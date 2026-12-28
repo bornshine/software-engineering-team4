@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -78,9 +79,163 @@ def default_api_base_for_provider(provider: Any) -> str:
     if prov == "compatible":
         return ""
     return (os.environ.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_API_BASE).strip().rstrip("/")
+
+
+_KNOWN_PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "magpie": {
+        "base": DEFAULT_MAGPIE_API_BASE,
+        "envs": ("MAGPIE_API_KEY",),
+    },
+    "openai": {
+        "base": DEFAULT_OPENAI_API_BASE,
+        "envs": ("OPENAI_API_KEY",),
+    },
+    "deepseek": {
+        "base": DEFAULT_DEEPSEEK_API_BASE,
+        "envs": ("DEEPSEEK_API_KEY",),
+    },
+    "google": {
+        "base": DEFAULT_GOOGLE_API_BASE,
+        "envs": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    },
+    "anthropic": {
+        "base": DEFAULT_ANTHROPIC_API_BASE,
+        "envs": ("ANTHROPIC_API_KEY",),
+    },
+    "ollama": {
+        "base": DEFAULT_OLLAMA_API_BASE,
+        "envs": ("OLLAMA_API_KEY",),
+    },
+    "lmstudio": {
+        "base": DEFAULT_LMSTUDIO_API_BASE,
+        "envs": ("OPENAI_API_KEY",),
+    },
+    "compatible": {
+        "base": "",
+        "envs": ("OPENAI_API_KEY",),
+    },
+}
+
+
+def provider_default_api_bases(provider: Any) -> set[str]:
+    """Return all canonical/current default API bases for one provider."""
+    prov = normalize_http_provider(provider)
+    out: set[str] = set()
+    for candidate in (
+        default_api_base_for_provider(prov),
+        (_KNOWN_PROVIDER_DEFAULTS.get(prov) or {}).get("base", ""),
+    ):
+        base = str(candidate or "").strip().rstrip("/").lower()
+        if base:
+            out.add(base)
+    return out
+
+
+def _all_known_provider_default_bases() -> set[str]:
+    out: set[str] = set()
+    for prov in _KNOWN_PROVIDER_DEFAULTS:
+        out.update(provider_default_api_bases(prov))
+    return out
+
+
+def is_foreign_provider_default_base(provider: Any, api_base: Any) -> bool:
+    """True when ``api_base`` is another provider's known default (stale after provider switch)."""
+    base = str(api_base or "").strip().rstrip("/").lower()
+    if not base:
+        return False
+    return base in (_all_known_provider_default_bases() - provider_default_api_bases(provider))
+
+
+def provider_default_api_key_envs(provider: Any) -> set[str]:
+    """Return all default API-key environment variable names for one provider."""
+    prov = normalize_http_provider(provider)
+    envs = (_KNOWN_PROVIDER_DEFAULTS.get(prov) or {}).get("envs")
+    if envs:
+        return {str(name).strip().upper() for name in envs if str(name).strip()}
+    return {default_api_key_env_for_provider(prov).strip().upper()}
+
+
+def _all_known_provider_default_envs() -> set[str]:
+    out: set[str] = set()
+    for prov in _KNOWN_PROVIDER_DEFAULTS:
+        out.update(provider_default_api_key_envs(prov))
+    return out
+
+
+def is_foreign_provider_default_env(provider: Any, api_key_env: Any) -> bool:
+    """True when ``api_key_env`` is another provider's default env (e.g. MAGPIE_API_KEY after switch)."""
+    env_name = str(api_key_env or "").strip().upper()
+    if not env_name:
+        return False
+    return env_name in (_all_known_provider_default_envs() - provider_default_api_key_envs(provider))
+
+
+_STREAM_OPTIONS_CAPS_LOCK = threading.Lock()
+_STREAM_OPTIONS_UNSUPPORTED: Dict[Tuple[str, str, str], bool] = {}
+
+
+def _stream_options_cap_key(provider: Any, api_base: Any, model: Any) -> Tuple[str, str, str]:
+    return (
+        normalize_http_provider(provider),
+        str(api_base or "").strip().rstrip("/").lower(),
+        str(model or "").strip().lower(),
+    )
+
+
+def stream_options_supported(provider: Any, api_base: Any = "", model: Any = "") -> bool:
+    """Whether ``stream_options.include_usage`` has not been rejected for this endpoint."""
+    key = _stream_options_cap_key(provider, api_base, model)
+    with _STREAM_OPTIONS_CAPS_LOCK:
+        return not bool(_STREAM_OPTIONS_UNSUPPORTED.get(key))
+
+
+def mark_stream_options_unsupported(provider: Any, api_base: Any = "", model: Any = "") -> None:
+    """Cache that an endpoint rejected ``stream_options`` with HTTP 400 (retry without it)."""
+    key = _stream_options_cap_key(provider, api_base, model)
+    with _STREAM_OPTIONS_CAPS_LOCK:
+        _STREAM_OPTIONS_UNSUPPORTED[key] = True
+
+
+def reset_stream_options_caps() -> None:
+    """Clear cached stream_options capability (primarily for tests)."""
+    with _STREAM_OPTIONS_CAPS_LOCK:
+        _STREAM_OPTIONS_UNSUPPORTED.clear()
+
+
+class SseStreamError(RuntimeError):
+    """Raised when an upstream gateway returns a structured error (SSE chunk or JSON body)."""
+
+    def __init__(self, message: str, payload: Any = None) -> None:
+        super().__init__(message)
+        self.payload = payload
+
+
+def _error_message_from_upstream(error_obj: Any) -> str:
+    if isinstance(error_obj, dict):
+        for key in ("message", "detail", "msg", "error_description", "type", "code"):
+            value = error_obj.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        try:
+            return json.dumps(error_obj, ensure_ascii=False)
+        except Exception:
+            return str(error_obj)
+    return str(error_obj or "").strip()
+
+
+def _preserve_error_tail(text: str, limit: int = 1200) -> str:
+    """Collapse whitespace and keep both head and tail of a long upstream error body."""
+    raw = " ".join(str(text or "").split())
+    if len(raw) <= limit:
+        return raw
+    head = max(1, limit // 3)
+    tail = max(1, limit - head - 1)
+    return raw[:head] + "…" + raw[-tail:]
+
+
 _LOCAL_GATEWAY_LOCK = threading.Lock()
-_LOCAL_GATEWAY_SEM: Optional[threading.Semaphore] = None
-_LOCAL_GATEWAY_SEM_LIMIT: int = 0
+_LOCAL_GATEWAY_SEMS: Dict[Tuple[str, str, int], Tuple[int, threading.Semaphore]] = {}
+MAX_PARAM_REBUILDS = 5
 
 
 def is_loopback_url(url: str) -> bool:
@@ -92,19 +247,187 @@ def is_loopback_url(url: str) -> bool:
     return host in {"127.0.0.1", "localhost", "::1"}
 
 
-def get_local_gateway_semaphore() -> threading.Semaphore:
-    """Concurrency semaphore for local reverse proxies (e.g. Magpie), default 2."""
-    global _LOCAL_GATEWAY_SEM, _LOCAL_GATEWAY_SEM_LIMIT
-    raw = os.environ.get("MAGPIE_MAX_CONCURRENCY", "2").strip()
+def _local_gateway_limit() -> int:
+    raw = (
+        os.environ.get("SE_LOCAL_GATEWAY_MAX_CONCURRENCY")
+        or os.environ.get("MAGPIE_MAX_CONCURRENCY")
+        or "2"
+    ).strip()
     try:
-        limit = max(1, int(raw))
+        return max(1, int(raw))
     except ValueError:
-        limit = 2
+        return 2
+
+
+def _local_gateway_key(url: str) -> Tuple[str, str, int]:
+    try:
+        parsed = urllib.parse.urlparse(url or "")
+    except Exception:
+        return ("http", "127.0.0.1", 80)
+    scheme = (parsed.scheme or "http").lower()
+    host = (parsed.hostname or "127.0.0.1").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, int(port))
+
+
+def get_local_gateway_semaphore(url: str = "") -> threading.Semaphore:
+    """Concurrency semaphore scoped per local ``(scheme, host, port)`` gateway.
+
+    Defaults to 2 via ``SE_LOCAL_GATEWAY_MAX_CONCURRENCY`` (falling back to
+    ``MAGPIE_MAX_CONCURRENCY``).  Calling without ``url`` uses a shared default
+    bucket for backwards compatibility.
+    """
+    limit = _local_gateway_limit()
+    key = _local_gateway_key(url) if url else ("default", "default", 0)
     with _LOCAL_GATEWAY_LOCK:
-        if _LOCAL_GATEWAY_SEM is None or _LOCAL_GATEWAY_SEM_LIMIT != limit:
-            _LOCAL_GATEWAY_SEM = threading.Semaphore(limit)
-            _LOCAL_GATEWAY_SEM_LIMIT = limit
-        return _LOCAL_GATEWAY_SEM
+        cached = _LOCAL_GATEWAY_SEMS.get(key)
+        if cached is None or cached[0] != limit:
+            sem = threading.Semaphore(limit)
+            _LOCAL_GATEWAY_SEMS[key] = (limit, sem)
+            return sem
+        return cached[1]
+
+
+def parse_max_tokens_limit_from_error(detail: str) -> Optional[int]:
+    """Extract a provider-reported upper bound for ``max_tokens`` from an HTTP 400 body."""
+    text = str(detail or "")
+    if not text:
+        return None
+    patterns = (
+        r"valid\s+range[^\[\n]{0,40}\[\s*\d+\s*,\s*(\d+)\s*\]",
+        r"range[^\[\n]{0,40}\[\s*\d+\s*,\s*(\d+)\s*\]",
+        r"between\s+\d+\s+and\s+(\d+)",
+        r"max(?:[_-]?completion|[_-]?output)?[_-]?tokens?[^0-9]{0,40}(?:<=|less than or equal to|must not exceed|exceeds?|at most|up to)\D{0,12}(\d+)",
+        r"max(?:completion|output)tokens?[^0-9]{0,40}(?:<=|less than or equal to|must not exceed|exceeds?|at most|up to)\D{0,12}(\d+)",
+        r"(?:maximum|max)(?:\s+(?:value|allowed|supported|limit|output|tokens?)){0,3}\s*(?:is|of|:|=)?\s*(\d+)",
+        r"(?:at most|up to|not exceed)\s+(\d+)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            try:
+                value = int(match.group(1))
+            except (TypeError, ValueError):
+                continue
+            if 64 <= value <= 1_000_000:
+                return value
+    return None
+
+
+def _is_local_free_endpoint(provider: str, api_base: str) -> bool:
+    """Return True for local self-hosted inference providers with zero marginal API cost."""
+    prov = normalize_http_provider(provider)
+    if prov in ("ollama", "lmstudio"):
+        return True
+    if prov == "magpie" or not api_base or not is_loopback_url(api_base):
+        return False
+    try:
+        port = urllib.parse.urlparse(api_base).port
+    except Exception:
+        return False
+    return port in (11434, 1234)
+
+
+def _read_sse_or_json_dict(resp: Any, timeout_sec: float) -> Dict[str, Any]:
+    """Read an OpenAI-compat response body as either SSE stream or plain JSON."""
+    max_bytes = 8 * 1024 * 1024
+    deadline = time.monotonic() + max(0.1, float(timeout_sec or 90.0))
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    plain_parts: list[bytes] = []
+    is_plain: Optional[bool] = None
+    finish_reason: Optional[str] = None
+    usage: Optional[Dict[str, Any]] = None
+    model_name = ""
+    total_bytes = 0
+    if hasattr(resp, "readline"):
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("读取流式响应超时")
+            line = resp.readline(max_bytes + 1)
+            if not line:
+                break
+            total_bytes += len(line)
+            if total_bytes > max_bytes:
+                raise ConnectionError("响应体超过读取上限")
+            item = line.decode("utf-8", errors="replace").strip()
+            if not item:
+                continue
+            if is_plain is None:
+                is_plain = not item.startswith(("data:", "event:", "id:", ":"))
+            if is_plain:
+                plain_parts.append(line)
+                continue
+            if not item.startswith("data:"):
+                continue
+            data = item[5:].strip()
+            if not data:
+                continue
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except ValueError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("error"):
+                err_obj = chunk.get("error")
+                message = _error_message_from_upstream(err_obj)
+                raise SseStreamError(f"SSE stream error: {message or err_obj}", err_obj)
+            if chunk.get("model"):
+                model_name = str(chunk["model"])
+            if isinstance(chunk.get("usage"), dict):
+                usage = chunk["usage"]
+            choices = chunk.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                choice = choices[0]
+                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message")
+                if isinstance(delta, dict):
+                    content = delta.get("content")
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(content, str) and content:
+                        content_parts.append(content)
+                    if isinstance(reasoning, str) and reasoning:
+                        reasoning_parts.append(reasoning)
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+        if is_plain:
+            parsed = json.loads(b"".join(plain_parts).decode("utf-8", errors="replace"))
+            if not isinstance(parsed, dict):
+                raise ValueError("expected JSON object")
+            if parsed.get("error") and not parsed.get("choices"):
+                err_obj = parsed.get("error")
+                message = _error_message_from_upstream(err_obj)
+                raise SseStreamError(f"上游网关返回错误响应：{message or err_obj}", parsed)
+            return parsed
+        return {
+            "model": model_name,
+            "choices": [
+                {
+                    "finish_reason": finish_reason or "stop",
+                    "message": {
+                        "content": "".join(content_parts),
+                        "reasoning_content": "".join(reasoning_parts),
+                    },
+                }
+            ],
+            "usage": usage or {},
+        }
+    raw_bytes = read_body(resp, timeout_sec)
+    parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    if not isinstance(parsed, dict):
+        raise ValueError("expected JSON object")
+    if parsed.get("error") and not parsed.get("choices"):
+        err_obj = parsed.get("error")
+        message = _error_message_from_upstream(err_obj)
+        raise SseStreamError(f"上游网关返回错误响应：{message or err_obj}", parsed)
+    return parsed
 
 
 def open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
@@ -189,8 +512,18 @@ MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
 }
 
 
-def extract_usage_and_cost(raw_resp: Dict[str, Any], protocol: str, model: str) -> Tuple[int, int, float]:
+def extract_usage_and_cost(
+    raw_resp: Dict[str, Any],
+    protocol: str,
+    model: str,
+    *,
+    provider: str = "",
+    api_base: str = "",
+    request_text: str = "",
+    response_text: str = "",
+) -> Tuple[int, int, float]:
     """Extract prompt/completion tokens and compute estimated USD cost across providers."""
+    raw_resp = raw_resp if isinstance(raw_resp, dict) else {}
     prompt_tokens = 0
     completion_tokens = 0
     cached_tokens = 0
@@ -213,15 +546,54 @@ def extract_usage_and_cost(raw_resp: Dict[str, Any], protocol: str, model: str) 
         if isinstance(details, dict):
             cached_tokens = int(details.get("cached_tokens") or 0)
 
+    if prompt_tokens <= 0 and completion_tokens <= 0:
+        # 网关未返回 usage（常见于未请求 stream_options.include_usage 的流式响应）：
+        # 严禁伪造固定 $0.01 假计费；有文本时按 ~4 chars/token 估算，无文本则明确记 0。
+        est_prompt = 0
+        if str(request_text or "").strip():
+            est_prompt = max(1, (len(str(request_text)) + 3) // 4)
+        resp_text = str(response_text or "")
+        if not resp_text:
+            try:
+                resp_text = extract_llm_content(raw_resp or {}, protocol) or ""
+            except Exception:
+                resp_text = ""
+            if not resp_text:
+                try:
+                    choices = (raw_resp or {}).get("choices") or []
+                    choice0 = choices[0] if choices and isinstance(choices[0], dict) else {}
+                    msg = choice0.get("message") or choice0.get("delta") or {}
+                    if isinstance(msg, dict):
+                        resp_text = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+                except Exception:
+                    resp_text = ""
+        est_completion = max(1, (len(resp_text) + 3) // 4) if resp_text else 0
+        if est_prompt or est_completion:
+            logger.warning(
+                "LLM 响应缺少 usage，已按文本长度估算 token（prompt≈%s, completion≈%s, provider=%s, model=%s）",
+                est_prompt,
+                est_completion,
+                provider or "unknown",
+                model,
+            )
+            prompt_tokens, completion_tokens = est_prompt, est_completion
+        else:
+            logger.warning(
+                "LLM 响应缺少 usage 且无文本可估算，成本按 0 记录（provider=%s, model=%s）",
+                provider or "unknown",
+                model,
+            )
+            return 0, 0, 0.0
+
+    if _is_local_free_endpoint(provider, api_base):
+        return prompt_tokens, completion_tokens, 0.0
+
     in_rate, out_rate = (2.0, 8.0)
     low_m = (model or "").lower()
     for prefix, rates in MODEL_PRICING_PER_1M.items():
         if prefix in low_m:
             in_rate, out_rate = rates
             break
-
-    if prompt_tokens == 0 and completion_tokens == 0:
-        return 0, 0, 0.01
 
     billable_in = max(0, prompt_tokens - cached_tokens)
     cost = (
@@ -242,23 +614,47 @@ def resolve_provider_api_key(
     prov = normalize_http_provider(provider)
     if api_key.strip():
         return api_key.strip()
-    if api_key_env and os.environ.get(api_key_env, "").strip():
-        return os.environ.get(api_key_env, "").strip()
-    fallback = {
-        "magpie": ("MAGPIE_API_KEY", "OPENAI_API_KEY"),
-        "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-        "anthropic": ("ANTHROPIC_API_KEY",),
-        "deepseek": ("DEEPSEEK_API_KEY", "OPENAI_API_KEY"),
-        "ollama": ("OLLAMA_API_KEY", "OPENAI_API_KEY"),
-        "lmstudio": ("OPENAI_API_KEY",),
-        "openai": ("OPENAI_API_KEY",),
-    }
-    for k in fallback.get(prov, ("OPENAI_API_KEY",)):
-        v = os.environ.get(k, "").strip()
-        if v:
-            return v
-    if prov == "magpie" or is_loopback_url(api_base):
+    explicit_env = (api_key_env or "").strip()
+    own_envs: Tuple[str, ...]
+    if prov == "google":
+        own_envs = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+    elif prov == "magpie":
+        own_envs = ("MAGPIE_API_KEY",)
+    elif prov == "anthropic":
+        own_envs = ("ANTHROPIC_API_KEY",)
+    elif prov == "deepseek":
+        own_envs = ("DEEPSEEK_API_KEY",)
+    elif prov == "ollama":
+        own_envs = ("OLLAMA_API_KEY",)
+    elif prov in ("openai", "lmstudio", "compatible"):
+        own_envs = ("OPENAI_API_KEY",)
+    else:
+        own_envs = (default_api_key_env_for_provider(prov),)
+    all_default_envs = _all_known_provider_default_envs()
+    explicit_env_upper = explicit_env.upper()
+    explicit_is_foreign_default = (
+        bool(explicit_env)
+        and explicit_env_upper in all_default_envs
+        and explicit_env_upper not in {name.upper() for name in own_envs}
+    )
+    candidates: list[str] = []
+    if explicit_env and not explicit_is_foreign_default:
+        candidates.append(explicit_env)
+    for env_name in own_envs:
+        if env_name not in candidates:
+            candidates.append(env_name)
+    if explicit_env and explicit_env not in candidates:
+        # 显式指定了其它 provider 的默认变量名：优先当前 provider 默认 env；
+        # 若当前默认 env 全部未配置，仍按显式环境变量名取值（保留合法自定义网关用法）。
+        candidates.append(explicit_env)
+    for env_name in candidates:
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            return value
+    if prov == "magpie":
         return "magpie"
+    if is_loopback_url(api_base):
+        return "local"
     if prov in ("ollama", "lmstudio") and not api_base:
         return "local"
     return ""
@@ -362,17 +758,19 @@ def _merge_anthropic_content(first: Any, second: Any) -> Any:
 
 
 def _is_native_google(prov: str, raw_base: str) -> bool:
-    if prov != "google":
+    if normalize_http_provider(prov) != "google":
         return False
-    low = raw_base.lower()
-    return not raw_base or ("openai" not in low and not low.endswith("/chat/completions"))
+    base = (raw_base or "").strip().rstrip("/")
+    low = base.lower()
+    return not base or ("openai" not in low and not low.endswith("/chat/completions"))
 
 
 def _is_native_anthropic(prov: str, raw_base: str) -> bool:
-    if prov != "anthropic":
+    if normalize_http_provider(prov) != "anthropic":
         return False
-    low = raw_base.lower()
-    return not raw_base or ("openai" not in low and not low.endswith("/chat/completions"))
+    base = (raw_base or "").strip().rstrip("/")
+    low = base.lower()
+    return not base or ("openai" not in low and not low.endswith("/chat/completions"))
 
 
 def build_messages_http_request(
@@ -387,7 +785,9 @@ def build_messages_http_request(
     reasoning_effort: Optional[str] = None,
     temperature: float = 0.2,
     max_tokens: Optional[int] = None,
+    use_max_completion_tokens: bool = False,
     stream: bool = False,
+    include_stream_options: bool = True,
 ) -> Tuple[urllib.request.Request, str]:
     """Build a provider-native or OpenAI-compatible HTTP request from OpenAI-shaped messages.
 
@@ -465,7 +865,7 @@ def build_messages_http_request(
                 system_text = f"{system_text}\n{json_hint}" if system_text else json_hint
         payload_obj = {
             "model": model,
-            "max_tokens": max_tokens or 4096,
+            "max_tokens": max_tokens or 16384,
             "messages": anth_messages,
         }
         if include_temperature:
@@ -488,6 +888,7 @@ def build_messages_http_request(
         )
 
     base = raw_base or default_api_base_for_provider(prov) or DEFAULT_OPENAI_API_BASE
+    base = base.rstrip("/")
     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
     req_payload: Dict[str, Any] = {
         "model": model,
@@ -498,11 +899,16 @@ def build_messages_http_request(
     if include_temperature:
         req_payload["temperature"] = temperature
     if max_tokens:
-        req_payload["max_tokens"] = max_tokens
+        if use_max_completion_tokens:
+            req_payload["max_completion_tokens"] = max_tokens
+        else:
+            req_payload["max_tokens"] = max_tokens
     if include_response_format:
         req_payload["response_format"] = {"type": "json_object"}
     if stream:
         req_payload["stream"] = True
+        if include_stream_options and stream_options_supported(prov, base, model):
+            req_payload["stream_options"] = {"include_usage": True}
     body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
     return (
         urllib.request.Request(
@@ -528,6 +934,9 @@ def build_llm_http_request(
     reasoning_effort: Optional[str] = None,
     temperature: float = 0.2,
     max_tokens: Optional[int] = None,
+    use_max_completion_tokens: bool = False,
+    stream: bool = False,
+    include_stream_options: bool = True,
 ) -> Tuple[urllib.request.Request, str]:
     return build_messages_http_request(
         provider=provider,
@@ -543,6 +952,9 @@ def build_llm_http_request(
         reasoning_effort=reasoning_effort,
         temperature=temperature,
         max_tokens=max_tokens,
+        use_max_completion_tokens=use_max_completion_tokens,
+        stream=stream,
+        include_stream_options=include_stream_options,
     )
 
 
@@ -698,6 +1110,7 @@ class HttpLlmClient:
         attempts: int,
         timeout_sec: float,
         status: Optional[int] = None,
+        detail: str = "",
     ) -> None:
         """Remember the last transport failure (never includes credentials)."""
         if isinstance(exc, TimeoutError):
@@ -720,6 +1133,8 @@ class HttpLlmClient:
         }
         if status is not None:
             entry["status"] = int(status)
+        if detail:
+            entry["upstream_message"] = _preserve_error_tail(detail)[:500]
         self.last_error = entry
 
     def resolve_api_key(self) -> str:
@@ -741,6 +1156,9 @@ class HttpLlmClient:
         include_reasoning: bool = True,
         temperature: float = 0.2,
         max_tokens: Optional[int] = None,
+        use_max_completion_tokens: bool = False,
+        stream: bool = False,
+        include_stream_options: bool = True,
     ) -> Tuple[urllib.request.Request, str]:
         return build_llm_http_request(
             provider=self.provider,
@@ -754,6 +1172,9 @@ class HttpLlmClient:
             reasoning_effort=self.reasoning_effort if include_reasoning else None,
             temperature=temperature,
             max_tokens=max_tokens,
+            use_max_completion_tokens=use_max_completion_tokens,
+            stream=stream,
+            include_stream_options=include_stream_options,
         )
 
     def extract_content(self, raw: Dict[str, Any], protocol: str) -> str:
@@ -768,6 +1189,7 @@ class HttpLlmClient:
         temperature: float = 0.2,
         max_tokens: Optional[int] = None,
         max_attempts: int = 1,
+        stream: bool = False,
     ) -> Tuple[Dict[str, Any], int, int, float]:
         """Call the model and return ``(parsed_json, prompt_tokens, completion_tokens, cost)``.
 
@@ -788,6 +1210,11 @@ class HttpLlmClient:
         include_rf = True
         include_temp = True
         include_reasoning = bool(self.reasoning_effort)
+        include_stream = bool(stream)
+        include_stream_options = bool(include_stream)
+        use_max_completion_tokens = False
+        effective_max_tokens = max_tokens
+        rebuilds = 0
         attempt = 0
         while True:
             req, protocol = self.build_request(
@@ -798,14 +1225,24 @@ class HttpLlmClient:
                 include_temperature=include_temp,
                 include_reasoning=include_reasoning,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=effective_max_tokens,
+                use_max_completion_tokens=use_max_completion_tokens,
+                stream=(include_stream and self.provider not in ("google", "anthropic")),
+                include_stream_options=include_stream_options,
             )
             use_local_sem = is_loopback_url(req.full_url)
             try:
-                guard = gateway_slot(get_local_gateway_semaphore, bounded_timeout) if use_local_sem else nullcontext()
+                guard = (
+                    gateway_slot(lambda: get_local_gateway_semaphore(req.full_url), bounded_timeout)
+                    if use_local_sem
+                    else nullcontext()
+                )
                 with guard:
                     with open_http_request(req, timeout=bounded_timeout) as resp:
-                        raw = json.loads(read_body(resp, bounded_timeout).decode("utf-8"))
+                        if include_stream and protocol == "openai_compat":
+                            raw = _read_sse_or_json_dict(resp, bounded_timeout)
+                        else:
+                            raw = json.loads(read_body(resp, bounded_timeout).decode("utf-8"))
                 content = self.extract_content(raw, protocol)
                 finish_reason = extract_llm_finish_reason(raw, protocol)
                 try:
@@ -815,47 +1252,100 @@ class HttpLlmClient:
                         parsed = extract_json_object(content)
                 except ValueError as exc:
                     raise ModelJsonError(content, finish_reason) from exc
-                pt, ct, cost = extract_usage_and_cost(raw, protocol, self.model)
+                pt, ct, cost = extract_usage_and_cost(
+                    raw,
+                    protocol,
+                    self.model,
+                    provider=self.provider,
+                    api_base=self.api_base,
+                    request_text=f"{prompt_sys}\n{prompt_user}",
+                )
                 return parsed, pt, ct, cost
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:
-                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:240]
+                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:8192]
                 except Exception:
                     pass
+                if detail:
+                    try:
+                        setattr(exc, "_se_upstream_detail", detail)
+                    except Exception:
+                        pass
                 try:
                     exc.close()
                 except Exception:
                     pass
                 low = detail.lower()
-                if exc.code == 400 and protocol == "openai_compat":
-                    if include_reasoning and "reasoning_effort" in low:
+                rebuilt = False
+                if exc.code == 400 and protocol == "openai_compat" and rebuilds < MAX_PARAM_REBUILDS:
+                    mentions_temp = "temperature" in low
+                    mentions_effort = "reasoning_effort" in low or ("reasoning" in low and "effort" in low)
+                    mentions_max_completion = "max_completion_tokens" in low
+                    mentions_max = "max_tokens" in low or mentions_max_completion or "max_output_tokens" in low
+                    mentions_rf = any(k in low for k in ("response_format", "json_object", "structured"))
+                    mentions_stream_options = any(
+                        k in low
+                        for k in ("stream_options", "streamoptions", "stream options", "include_usage", "include usage")
+                    )
+                    mentions_stream = "stream" in low
+                    if mentions_max_completion and effective_max_tokens and not use_max_completion_tokens:
+                        use_max_completion_tokens = True
+                        rebuilt = True
+                    elif mentions_max and effective_max_tokens:
+                        parsed_limit = parse_max_tokens_limit_from_error(detail)
+                        if parsed_limit is not None and parsed_limit < effective_max_tokens:
+                            effective_max_tokens = parsed_limit
+                            rebuilt = True
+                        else:
+                            # 400 指明 max_tokens/max_output_tokens 但无可解析上限：移除该字段重建
+                            effective_max_tokens = None
+                            rebuilt = True
+                    if include_reasoning and mentions_effort:
                         include_reasoning = False
-                        continue
-                    rebuilt = False
-                    if include_temp and "temperature" in low:
+                        rebuilt = True
+                    if include_temp and mentions_temp:
                         include_temp = False
                         rebuilt = True
-                    if include_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
-                        if "temperature" not in low or "response_format" in low or "json_object" in low:
-                            include_rf = False
-                            rebuilt = True
-                    if rebuilt:
-                        continue
-                elif exc.code == 400 and protocol == "google_native":
-                    rebuilt = False
+                    if include_rf and mentions_rf:
+                        include_rf = False
+                        rebuilt = True
+                    if include_stream_options and mentions_stream_options:
+                        include_stream_options = False
+                        mark_stream_options_unsupported(self.provider, self.api_base, self.model)
+                        rebuilt = True
+                    if include_stream and mentions_stream and not mentions_stream_options:
+                        include_stream = False
+                        rebuilt = True
+                elif exc.code == 400 and protocol == "google_native" and rebuilds < MAX_PARAM_REBUILDS:
                     if include_temp and "temperature" in low:
                         include_temp = False
                         rebuilt = True
                     if include_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
                         include_rf = False
                         rebuilt = True
-                    if rebuilt:
-                        continue
-                elif exc.code == 400 and protocol == "anthropic_native":
+                    if effective_max_tokens and any(
+                        k in low for k in ("maxoutputtokens", "max_output_tokens", "max_tokens")
+                    ):
+                        parsed_limit = parse_max_tokens_limit_from_error(detail)
+                        if parsed_limit is not None and parsed_limit < effective_max_tokens:
+                            effective_max_tokens = parsed_limit
+                        else:
+                            effective_max_tokens = None
+                        rebuilt = True
+                elif exc.code == 400 and protocol == "anthropic_native" and rebuilds < MAX_PARAM_REBUILDS:
                     if include_temp and "temperature" in low:
                         include_temp = False
-                        continue
+                        rebuilt = True
+                    if "max_tokens" in low:
+                        base_limit = effective_max_tokens or 16384
+                        parsed_limit = parse_max_tokens_limit_from_error(detail)
+                        if parsed_limit is not None and parsed_limit < base_limit:
+                            effective_max_tokens = parsed_limit
+                            rebuilt = True
+                if rebuilt:
+                    rebuilds += 1
+                    continue
                 if is_retryable_http_error(exc) and attempt + 1 < bounded_attempts:
                     logger.warning(
                         "LLM HTTP %s (attempt %s/%s, timeout=%ss, model=%s)，准备重试",
@@ -869,7 +1359,11 @@ class HttpLlmClient:
                     attempt += 1
                     continue
                 self._record_error(
-                    exc, attempts=attempt + 1, timeout_sec=bounded_timeout, status=exc.code
+                    exc,
+                    attempts=attempt + 1,
+                    timeout_sec=bounded_timeout,
+                    status=exc.code,
+                    detail=detail,
                 )
                 raise
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -920,11 +1414,12 @@ class HttpLlmClient:
                 "error_message": "",
             }
         except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:240]
-            except Exception:
-                pass
+            full_detail = str(getattr(exc, "_se_upstream_detail", "") or "")[:8192]
+            if not full_detail:
+                try:
+                    full_detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:8192]
+                except Exception:
+                    pass
             return {
                 "ok": False,
                 "mode": "api",
@@ -932,7 +1427,9 @@ class HttpLlmClient:
                 "model": self.model,
                 "latency_sec": round(time.perf_counter() - started, 4),
                 "reply": "",
-                "error_message": f"HTTP {exc.code}: {detail or exc.reason}",
+                "error_message": f"HTTP {exc.code}: {_preserve_error_tail(full_detail) or exc.reason}",
+                "upstream_status": int(exc.code),
+                "error_detail": full_detail,
             }
         except Exception as exc:
             return {

@@ -48,6 +48,7 @@ const executionBoard = (() => {
   let aiSettingsMeta = null;
   let deadLettersList = null;
   let recentEvents = [];
+  let lastAuxEventSeq = 0;
   let stream;
   let studioLayerActive = (() => {
     if (typeof window === "undefined" || window.parent === window) return true;
@@ -548,6 +549,7 @@ const executionBoard = (() => {
     aiSettingsMeta = null;
     deadLettersList = null;
     recentEvents = [];
+    lastAuxEventSeq = 0;
     selectedGroupId = null;
     live = busy = false;
     loadingInitial = Boolean(selection);
@@ -587,9 +589,10 @@ const executionBoard = (() => {
 
   async function refreshAux(current) {
     try {
+      const reqSince = Math.max(0, lastAuxEventSeq);
       const [aiData, evData] = await Promise.all([
         apiGet(`${current.url}/ai-settings`).catch(() => null),
-        apiGet(`${current.url}/events?since_seq=0`).catch(() => null),
+        apiGet(`${current.url}/events?since_seq=${reqSince}`).catch(() => null),
       ]);
       if (current !== selection) return false;
       let auxChanged = false;
@@ -600,11 +603,31 @@ const executionBoard = (() => {
         aiSettingsMeta = aiData;
       }
       if (Array.isArray(evData?.events)) {
-        const nextEvents = evData.events.slice(-24).reverse();
         const prevTopSeq = recentEvents[0]?.seq ?? -1;
-        const nextTopSeq = nextEvents[0]?.seq ?? -1;
-        if (recentEvents.length !== nextEvents.length || prevTopSeq !== nextTopSeq) auxChanged = true;
-        recentEvents = nextEvents;
+        const prevLen = recentEvents.length;
+        const incoming = evData.events;
+        let maxSeq = lastAuxEventSeq;
+        for (const ev of incoming) {
+          const seqNum = Number(ev?.seq ?? 0);
+          if (seqNum > maxSeq) maxSeq = seqNum;
+        }
+        if (reqSince === 0) {
+          recentEvents = incoming.slice(-24).reverse();
+        } else if (incoming.length > 0) {
+          const bySeq = new Map();
+          for (const ev of recentEvents) {
+            if (ev && ev.seq !== undefined) bySeq.set(Number(ev.seq), ev);
+          }
+          for (const ev of incoming) {
+            if (ev && ev.seq !== undefined) bySeq.set(Number(ev.seq), ev);
+          }
+          recentEvents = Array.from(bySeq.values())
+            .sort((a, b) => Number(b?.seq ?? 0) - Number(a?.seq ?? 0))
+            .slice(0, 24);
+        }
+        if (maxSeq > lastAuxEventSeq) lastAuxEventSeq = maxSeq;
+        const nextTopSeq = recentEvents[0]?.seq ?? -1;
+        if (prevLen !== recentEvents.length || prevTopSeq !== nextTopSeq) auxChanged = true;
       }
       return auxChanged;
     } catch {
@@ -2655,10 +2678,16 @@ const executionBoard = (() => {
         const row = testBtn.closest("[data-l3r-row]");
         const rolePath = testBtn.getAttribute("data-l3r-test");
         const spec = {};
-        row.querySelectorAll("[data-l3r-f]").forEach((inp) => { spec[inp.getAttribute("data-l3r-f")] = inp.value.trim(); });
+        row.querySelectorAll("[data-l3r-f]").forEach((inp) => {
+          const k = inp.getAttribute("data-l3r-f");
+          const v = inp.value.trim();
+          if (!k) return;
+          if (v === "" && (k === "api_key_env" || k === "fallback_model" || k === "api_base" || k === "model" || k === "provider")) return;
+          spec[k] = v;
+        });
         testBtn.disabled = true;
         try {
-          const res = await apiPost(`${selection.url}/ai-settings/test`, { role: rolePath, model_spec: spec, ...spec });
+          const res = await apiPost(`${selection.url}/ai-settings/test`, spec);
           msgEl.textContent = res.ok ? `✓ ${rolePath} 连通正常` : `✕ ${rolePath} 连通失败：${res.error || res.message || JSON.stringify(res)}`;
         } catch (err) {
           msgEl.textContent = `✕ 测试失败：${err.message}`;
@@ -2937,10 +2966,20 @@ const executionBoard = (() => {
               error = [stopMsg, errSummary].filter(Boolean).join(" | ");
             }
           } else if (isChain) {
-            const doneG = Array.isArray(res.groups_completed) ? res.groups_completed : [];
-            notice = `R-01 链式推进结束：完成 ${doneG.length} 组${doneG.length ? `（${doneG.join("、")}）` : ""}${stopMsg ? ` · 停止原因：${stopMsg}` : ""}`;
-            if (errSummary || (stopMsg && doneG.length === 0 && stepCount === 0)) {
-              error = [stopMsg, errSummary].filter(Boolean).join(" | ");
+            const doneItems = Array.isArray(res.groups)
+              ? res.groups.filter((g) => g && (g.outcome === "completed" || (!g.outcome && g.delivered === true)))
+              : [];
+            const completedCount = Array.isArray(res.groups)
+              ? doneItems.length
+              : (res.budget?.groups_driven ?? (Array.isArray(res.groups_completed) ? res.groups_completed.length : (res.groups_completed ?? 0)));
+            const completedIds = Array.isArray(res.groups)
+              ? doneItems.map((g) => g.group_id).filter(Boolean)
+              : (Array.isArray(res.groups_completed) ? res.groups_completed : []);
+            const chainStop = String(res.stop_detail || res.stopped_reason || "").trim();
+            const chainCompleted = res.completed === true || res.stopped_reason === "completed";
+            notice = `R-01 链式推进结束：完成 ${completedCount} 组${completedIds.length ? `（${completedIds.join("、")}）` : ""}${chainStop ? ` · ${chainCompleted ? "结果" : "停止原因"}：${chainStop}` : ""}`;
+            if (errSummary || (!chainCompleted && chainStop && completedCount === 0 && stepCount === 0)) {
+              error = [chainStop, errSummary].filter(Boolean).join(" | ");
             }
           } else if (res.delivered) {
             error = "";

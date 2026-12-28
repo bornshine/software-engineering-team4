@@ -2,6 +2,28 @@
 import threading
 from uuid import uuid4
 
+_CLEAN_CHAIN_STOP_REASONS = frozenset({
+    "completed",
+    "all_done",
+    "all_groups_terminal",
+    "budget_exhausted",
+    "max_groups_exceeded",
+    "max_duration_exceeded",
+    "awaiting_human_review",
+    "awaiting_review",
+    "waiting_human_review",
+    "waiting_manual_approval",
+    "waiting_activation",
+    "manual_gate",
+    "approval_required",
+    "paused_for_review",
+    "paused",
+    "no_ready_groups",
+    "no_runnable_groups",
+    "dependency_blocked",
+    "authorization_revoked",
+})
+
 
 class AutorunJobs:
     def __init__(self):
@@ -54,9 +76,16 @@ class AutorunJobs:
                 result = run(project, **kwargs)
                 errors = result.get("errors")
                 is_wave = isinstance(result, dict) and "wave_groups" in result
+                is_chain = job_kind == "chain" or (
+                    isinstance(result, dict) and "groups" in result and "stopped_reason" in result
+                )
+                stopped_reason = str(result.get("stopped_reason") or "").strip() if isinstance(result, dict) else ""
                 if errors:
                     code = errors[0].get("error_code") or "ERR_AUTORUN_FAILED"
                 elif is_wave and (result.get("delivered_groups") or result.get("pending_review_groups")):
+                    update("succeeded", result=result)
+                    return
+                elif is_chain and (result.get("delivered") or stopped_reason in _CLEAN_CHAIN_STOP_REASONS):
                     update("succeeded", result=result)
                     return
                 elif not result.get("steps"):

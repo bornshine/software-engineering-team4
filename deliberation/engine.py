@@ -55,9 +55,21 @@ from .step4_auditor import run_step4_audit
 from .step5_handoff import build_director_review_summary, freeze_handoff_bundle
 
 
-def _default_canon_for_project(project_id: str, seed_idea: str) -> List[CanonFactEntry]:
-    blob = f"{project_id} {seed_idea}".lower()
-    if any(k in blob for k in ("女儿国", "子母河", "西游", "nverguo", "xiyou")):
+def _default_canon_for_project(
+    project_id: str,
+    seed_idea: str,
+    *,
+    fixture_demo: bool = True,
+) -> List[CanonFactEntry]:
+    """Build initial canon; the xiyou demo fixture canon requires explicit fixture/demo mode.
+
+    ``create_project`` passes ``fixture_demo`` only for mock/demo runs or when
+    config explicitly enables ``fixture_demo_canon``. Production projects
+    (even if they reuse the historical fixture id) only get the generic
+    seed-derived canon. The default ``fixture_demo=True`` preserves direct
+    fixture/test helper callers.
+    """
+    if fixture_demo and str(project_id or "").strip().lower() == "xiyou-nverguo":
         return [
             CanonFactEntry(
                 canon_id="CANON-CHAR-01",
@@ -113,6 +125,7 @@ class DeliberationEngine:
         force_mock: bool = False,
     ) -> None:
         self.config = config
+        self.fixture_demo_canon = bool(config.get("fixture_demo_canon", False))
         self.base_dir = base_dir.resolve()
         state_root = self._resolve_path(config.get("state_root", ".deliberation/"))
         memory_root = self._resolve_path(config.get("memory_root", ".deliberation/memory/"))
@@ -600,7 +613,11 @@ class DeliberationEngine:
                     created_at=now,
                     updated_at=now,
                     boundary=boundary,
-                    canon_entries=_default_canon_for_project(boundary.project_id, boundary.seed_idea),
+                    canon_entries=_default_canon_for_project(
+                        boundary.project_id,
+                        boundary.seed_idea,
+                        fixture_demo=self.is_mock_mode() or self.fixture_demo_canon,
+                    ),
                 )
                 for pre_msg in pending_msgs:
                     self.store.broadcast_live([], pre_msg, persist_project_id=boundary.project_id)

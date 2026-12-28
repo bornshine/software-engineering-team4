@@ -16,6 +16,8 @@ from se_contracts.error_catalog import error_payload_fields, list_error_catalog
 from .engine import DeliberationEngine
 from .schemas import DeliberationError, DeltaRfcInput, Step0FormInput
 
+_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+
 STATIC_FILES = {
     "/": "index.html",
     "/index.html": "index.html",
@@ -55,8 +57,31 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
         self._send_json(code, payload)
 
     def _read_json(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0:
+        raw_cl = str(self.headers.get("Content-Length", "") or "").strip()
+        if not raw_cl:
+            length = 0
+        else:
+            try:
+                length = int(raw_cl)
+            except (TypeError, ValueError) as exc:
+                raise DeliberationError(
+                    "ERR_BAD_CONTENT_LENGTH",
+                    "Content-Length 非法。",
+                    {"http_status": 400},
+                ) from exc
+        if length < 0:
+            raise DeliberationError(
+                "ERR_BAD_CONTENT_LENGTH",
+                "Content-Length 不能为负数。",
+                {"http_status": 400},
+            )
+        if length > _MAX_REQUEST_BODY_BYTES:
+            raise DeliberationError(
+                "ERR_PAYLOAD_TOO_LARGE",
+                f"请求体超过上限（{_MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB）。",
+                {"http_status": 413},
+            )
+        if length == 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
         if not raw.strip():
@@ -123,10 +148,11 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
     def _handle_sse(self, project_id: str) -> None:
         engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
         last_id = int(self.headers.get("Last-Event-ID", "0") or 0)
+        self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
 
         q = engine.store.subscribe(project_id)
@@ -151,10 +177,11 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_live_sse(self, channel: str) -> None:
         engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
+        self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
 
         q = engine.store.subscribe_live(channel)
@@ -265,7 +292,8 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未知路径: {path}")
         except DeliberationError as exc:
-            self._send_error_json(400, exc.code, exc.message, exc.details)
+            status_code = int(exc.details.get("http_status", 400)) if isinstance(exc.details, dict) else 400
+            self._send_error_json(status_code, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
 

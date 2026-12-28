@@ -44,6 +44,10 @@ _HUD_SELECTORS = (
     "#hud-combo-mult",
     '[data-testid="game-state"]',
     '[data-testid="game-phase"]',
+    "[data-hud]",
+    "#hud",
+    ".hud",
+    '[role="status"]',
 )
 
 
@@ -81,6 +85,7 @@ class _BrowserPage:
         self.sequence = 0
         self.errors: List[str] = []
         self.failed_requests: List[Dict[str, Any]] = []
+        self.fetched_audio_urls: List[str] = []
         self._request_urls: Dict[str, str] = {}
         self.responses = {}
 
@@ -119,9 +124,17 @@ class _BrowserPage:
             resp = params.get("response") or {}
             url = str(resp.get("url") or "")
             status = int(resp.get("status") or 0)
-            if url.startswith(self.origin + "/") and status >= 400:
-                if not (status == 404 and self._is_ignored_local_url(url)):
-                    self.failed_requests.append({"url": url, "status": status, "reason": f"HTTP {status}"})
+            if url.startswith(self.origin + "/"):
+                if status >= 400:
+                    if not (status == 404 and self._is_ignored_local_url(url)):
+                        self.failed_requests.append({"url": url, "status": status, "reason": f"HTTP {status}"})
+                elif 200 <= status < 400:
+                    try:
+                        suffix = Path(urlsplit(url).path.lower()).suffix
+                    except ValueError:
+                        suffix = ""
+                    if suffix in _AUDIO_SUFFIXES and url not in self.fetched_audio_urls:
+                        self.fetched_audio_urls.append(url)
         elif method == "Network.loadingFailed":
             req_id = str(params.get("requestId") or "")
             url = self._request_urls.get(req_id, "")
@@ -179,6 +192,58 @@ class _BrowserPage:
             f"入口断言 {step.id} 未达到预期状态：selector={step.selector} "
             f"attribute={step.attribute or 'textContent'} 期望 {expected!r}，"
             f"实际 {observed}。{hint}")
+
+    def press_key(self, key: str, code: str, vk: int) -> None:
+        self.call("Input.dispatchKeyEvent", type="keyDown", key=key, code=code, windowsVirtualKeyCode=vk)
+        self.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=code, windowsVirtualKeyCode=vk)
+
+    def probe_fallback_inputs(self, *, max_buttons: int = 3) -> Dict[str, Any]:
+        points = self.evaluate(
+            f"""(() => {{
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const skipRe = /(restart|reset|mute|unmute|audio|sound|重开|重新开始|静音|音效)/i;
+  const isVisible = (el) => {{
+    if (!el || el.hidden || el.disabled) return false;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    if (Number.parseFloat(cs.opacity || '1') <= 0) return false;
+    return true;
+  }};
+  const results = [];
+  const nodes = Array.from(document.querySelectorAll('[data-input-id]'));
+  for (const node of nodes) {{
+    if (results.length >= {int(max_buttons)}) break;
+    if (!isVisible(node)) continue;
+    const label = [
+      node.id || '',
+      node.getAttribute('data-input-id') || '',
+      node.getAttribute('aria-label') || '',
+      (node.textContent || '').trim(),
+    ].join(' ');
+    if (skipRe.test(label)) continue;
+    const rect = node.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
+    results.push({{
+      input_id: node.getAttribute('data-input-id') || '',
+      x: rect.x + rect.width / 2,
+      y: rect.y + rect.height / 2,
+    }});
+  }}
+  return results;
+}})()"""
+        ) or []
+        clicked_buttons: List[str] = []
+        for pt in points:
+            self.call("Input.dispatchMouseEvent", type="mousePressed", button="left", clickCount=1, x=pt["x"], y=pt["y"])
+            self.call("Input.dispatchMouseEvent", type="mouseReleased", button="left", clickCount=1, x=pt["x"], y=pt["y"])
+            clicked_buttons.append(str(pt.get("input_id") or ""))
+        pressed_keys: List[str] = []
+        for key, code, vk in ((" ", "Space", 32), ("ArrowRight", "ArrowRight", 39), ("Enter", "Enter", 13)):
+            self.press_key(key, code, vk)
+            pressed_keys.append(code)
+        return {"clicked_buttons": clicked_buttons, "pressed_keys": pressed_keys}
 
     def wait_ready(self, timeout=5.0):
         end = min(self.deadline, time.monotonic() + timeout)
@@ -256,11 +321,20 @@ def _open_html_session(
             )
             deadline = time.monotonic() + max(5.0, float(timeout_sec))
             port_file = Path(profile) / "DevToolsActivePort"
-            while not port_file.is_file() and time.monotonic() < deadline and browser.poll() is None:
+            port_text = ""
+            while time.monotonic() < deadline and browser.poll() is None:
+                if port_file.is_file():
+                    try:
+                        candidate = port_file.read_text(encoding="utf-8", errors="replace").strip()
+                    except OSError:
+                        candidate = ""
+                    if candidate:
+                        port_text = candidate
+                        break
                 time.sleep(0.05)
-            if not port_file.is_file():
+            if not port_text:
                 raise RuntimeError("浏览器未启动本地验收会话。")
-            port = int(port_file.read_text(encoding="utf-8").splitlines()[0])
+            port = int(port_text.splitlines()[0].strip())
             opener = build_opener(ProxyHandler({}))
             with opener.open(f"http://127.0.0.1:{port}/json/list", timeout=3) as response:
                 targets = json.load(response)
@@ -452,22 +526,38 @@ _PROBE_MEDIA_JS = r"""
   const domAudios = document.querySelectorAll('audio').length;
   const renderedSvgCount = Number(telemetry.renderedSvgCount || 0);
   const loadedSvgCount = Number(telemetry.loadedSvgCount || 0);
+  const audioRegisteredCount = Number(telemetry.audioRegisteredCount || 0);
+  const audioLoadedCount = Number(telemetry.audioLoadedCount || 0);
   const audioDecodedCount = Number(telemetry.audioDecodedCount || 0);
   const audioPlayedCount = Number(telemetry.audioPlayedCount || 0);
   return {
     telemetry: {
       renderedSvgCount,
       loadedSvgCount,
+      audioRegisteredCount,
+      audioLoadedCount,
       audioDecodedCount,
       audioPlayedCount,
     },
     loadedDomImgs,
     domAudios,
     svg_or_image_rendered: Boolean(renderedSvgCount > 0 || loadedSvgCount > 0 || loadedDomImgs > 0),
-    audio_wired: Boolean(audioDecodedCount > 0 || audioPlayedCount > 0 || domAudios > 0),
+    audio_wired: Boolean(
+      audioLoadedCount > 0 || audioDecodedCount > 0 || audioPlayedCount > 0 || domAudios > 0
+    ),
   };
 })()
 """
+
+
+def _diff_hud_snapshots(before: List[Dict[str, Any]], after: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    before_map = {item["key"]: (item.get("text", ""), item.get("gameState")) for item in before}
+    after_map = {item["key"]: (item.get("text", ""), item.get("gameState")) for item in after}
+    changes: List[Dict[str, Any]] = []
+    for key in sorted(set(before_map) | set(after_map)):
+        if before_map.get(key) != after_map.get(key):
+            changes.append({"key": key, "before": before_map.get(key), "after": after_map.get(key)})
+    return changes
 
 
 def probe_html_playability(
@@ -510,6 +600,15 @@ def probe_html_playability(
 
         canvas_after = page.evaluate(_PROBE_CANVAS_JS) or {"has_canvas": False, "png": None, "tainted": False}
         hud_after = page.evaluate(hud_js) or []
+        hud_changes = _diff_hud_snapshots(hud_before, hud_after)
+        extra_inputs_probed: Dict[str, Any] = {"clicked_buttons": [], "pressed_keys": []}
+        if not hud_changes:
+            extra_inputs_probed = page.probe_fallback_inputs()
+            time.sleep(min(0.4, max(0.15, float(wait_after_input_ms) / 2000.0)))
+            page.drain_events()
+            canvas_after = page.evaluate(_PROBE_CANVAS_JS) or {"has_canvas": False, "png": None, "tainted": False}
+            hud_after = page.evaluate(hud_js) or []
+            hud_changes = _diff_hud_snapshots(hud_before, hud_after)
         media_evidence = page.evaluate(_PROBE_MEDIA_JS) or {
             "telemetry": {},
             "loadedDomImgs": 0,
@@ -520,6 +619,7 @@ def probe_html_playability(
 
         js_errors = list(page.errors)
         failed_requests = list(page.failed_requests)
+        fetched_audio_urls = list(page.fetched_audio_urls)
 
     no_js_errors = len(js_errors) == 0
     no_failed_assets = len(failed_requests) == 0
@@ -535,18 +635,17 @@ def probe_html_playability(
         canvas_tainted = False
         canvas_changed = True
 
-    before_map = {item["key"]: (item.get("text", ""), item.get("gameState")) for item in hud_before}
-    after_map = {item["key"]: (item.get("text", ""), item.get("gameState")) for item in hud_after}
-    hud_changes: List[Dict[str, Any]] = []
-    for key in sorted(set(before_map) | set(after_map)):
-        if before_map.get(key) != after_map.get(key):
-            hud_changes.append({"key": key, "before": before_map.get(key), "after": after_map.get(key)})
     hud_or_state_changed = len(hud_changes) > 0
 
     has_art_assets = len(art_files) > 0
     has_audio_assets = len(audio_files) > 0
     art_assets_rendered = bool(media_evidence.get("svg_or_image_rendered")) if has_art_assets else True
-    audio_assets_wired = bool(media_evidence.get("audio_wired")) if has_audio_assets else True
+    network_audio_fetched = len(fetched_audio_urls) > 0
+    audio_assets_wired = (
+        bool(media_evidence.get("audio_wired") or network_audio_fetched)
+        if has_audio_assets
+        else True
+    )
 
     checks = {
         "no_js_errors": no_js_errors,
@@ -581,7 +680,7 @@ def probe_html_playability(
         )
     if not audio_assets_wired:
         failures.append(
-            f"项目包含 {len(audio_files)} 个音频资源（如 {audio_files[0]}），但浏览器未检测到任何已解码/播放音频或 <audio> 元素（疑似未真正接线音频）"
+            f"项目包含 {len(audio_files)} 个音频资源（如 {audio_files[0]}），但浏览器未检测到任何已加载/解码/播放音频、200 OK 音频请求或 <audio> 元素（疑似未真正接线音频）"
         )
 
     return {
@@ -591,10 +690,12 @@ def probe_html_playability(
         "details": {
             "js_errors": js_errors,
             "failed_requests": failed_requests,
+            "fetched_audio_urls": fetched_audio_urls,
             "viewport": viewport_report.get("viewport"),
             "controls": viewport_report.get("controls", []),
             "start_clicked": start_clicked,
             "canvas_clicked": canvas_clicked,
+            "extra_inputs_probed": extra_inputs_probed,
             "has_canvas": has_canvas,
             "canvas_tainted": canvas_tainted,
             "canvas_before_len": len(canvas_before.get("png") or ""),

@@ -189,47 +189,76 @@ def run_step4_audit(
         )
 
     # 5. 跨表 ST_* / EVT_* 与 Canon ID 闭合
+    def _extract_symbol_id(entry: Any) -> str:
+        if isinstance(entry, dict):
+            return str(entry.get("id") or "").strip()
+        if isinstance(entry, str):
+            return entry.strip()
+        return ""
+
     cross_table_ok = True
     sys_tbl = step3.reduced_requirements.get("system", {})
+    if not isinstance(sys_tbl, dict):
+        sys_tbl = {}
     declared_states: Set[str] = set()
     declared_events: Set[str] = set()
-    for s_item in sys_tbl.get("stage_deliverables", []):
-        for st in s_item.get("exposed_state_ids", []):
-            declared_states.add(str(st["id"]))
-        for ev in s_item.get("emitted_event_ids", []):
-            declared_events.add(str(ev["id"]))
+    for s_item in sys_tbl.get("stage_deliverables", []) or []:
+        if not isinstance(s_item, dict):
+            continue
+        for st in s_item.get("exposed_state_ids", []) or []:
+            sid = _extract_symbol_id(st)
+            if sid:
+                declared_states.add(sid)
+        for ev in s_item.get("emitted_event_ids", []) or []:
+            eid = _extract_symbol_id(ev)
+            if eid:
+                declared_events.add(eid)
     canon_ids = {c.canon_id for c in canon_entries}
 
     for disc in ("narrative", "art", "audio"):
         tbl = step3.reduced_requirements.get(disc, {})  # type: ignore[arg-type]
-        for item in tbl.get("stage_deliverables", []):
+        if not isinstance(tbl, dict):
+            continue
+        for item in tbl.get("stage_deliverables", []) or []:
+            if not isinstance(item, dict):
+                continue
+            item_label = str(item.get("title") or item.get("req_id") or disc)
             tpath = str(item.get("tree_path", item.get("req_id", disc)))
-            for st_id in item.get("linked_state_ids", []):
+            for raw_st in item.get("linked_state_ids", []) or []:
+                st_id = _extract_symbol_id(raw_st)
+                if not st_id:
+                    continue
                 if st_id not in declared_states:
                     cross_table_ok = False
                     _add(
                         "4A_MECHANICAL",
                         "UNDECLARED_STATE_REF",
                         tpath,
-                        f"「{item.get('title') or item['req_id']}」引用了一个还没定义的状态，请先补上定义。", symbol=st_id,
+                        f"「{item_label}」引用了一个还没定义的状态，请先补上定义。", symbol=st_id,
                     )
-            for ev_id in item.get("trigger_event_ids", []):
+            for raw_ev in item.get("trigger_event_ids", []) or []:
+                ev_id = _extract_symbol_id(raw_ev)
+                if not ev_id:
+                    continue
                 if ev_id not in declared_events:
                     cross_table_ok = False
                     _add(
                         "4A_MECHANICAL",
                         "UNDECLARED_EVENT_REF",
                         tpath,
-                        f"「{item.get('title') or item['req_id']}」引用了一个还没定义的事件，请先补上定义。", symbol=ev_id,
+                        f"「{item_label}」引用了一个还没定义的事件，请先补上定义。", symbol=ev_id,
                     )
-            for cid in item.get("canon_refs", []):
+            for raw_cid in item.get("canon_refs", []) or []:
+                cid = _extract_symbol_id(raw_cid)
+                if not cid:
+                    continue
                 if cid not in canon_ids:
                     cross_table_ok = False
                     _add(
                         "4A_MECHANICAL",
                         "UNDECLARED_CANON_REF",
                         tpath,
-                        f"「{item.get('title') or item['req_id']}」引用了一条不存在的核心设定，请核对设定名称。",
+                        f"「{item_label}」引用了一条不存在的核心设定，请核对设定名称。",
                     )
 
     # 6. 首 5 分钟新概念硬统计 <= 3 & ANCHOR <= 2 & 4 表 understanding_echo 非空

@@ -30,12 +30,18 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
+from se_contracts.model_pool import normalize_model_bare_name
 from se_contracts.schemas import (
     HandoffBundle,
     OrchestratorError,
     TaskKind,
     TaskRecord,
     TaskStatus,
+)
+from se_llm.http_client import (
+    default_api_base_for_provider,
+    default_api_key_env_for_provider,
+    normalize_http_provider,
 )
 from orchestrator.pilot_profile import build_default_pilot_profile, validate_pilot_profile
 
@@ -71,6 +77,7 @@ DEFAULT_ARCHITECT_CONFIG: Dict[str, Any] = {
     "mode": "off",  # off | deterministic | api | mock
     "enabled": False,
     "provider": "magpie",
+    "runtime": "",
     "model": "auto/glm-5.4",
     "fallback_model": "",
     "api_base": "http://127.0.0.1:3425/v1",
@@ -1570,7 +1577,13 @@ class ArchitecturePlanResult:
 
 
 def normalize_arch_config(config: Any) -> Dict[str, Any]:
-    """Accept a dict / None and merge with defaults (unknown keys ignored)."""
+    """Accept a dict / None and merge with provider-aware defaults (unknown keys ignored).
+
+    Magpie keeps its local gateway defaults (``auto/glm-5.4`` / 3425 / ``MAGPIE_API_KEY``).
+    For any other HTTP provider missing model/base/key_env we never leak those Magpie
+    defaults: the model stays empty (caller raises a clear config error) and base/env
+    resolve from the selected provider.
+    """
     cfg = dict(DEFAULT_ARCHITECT_CONFIG)
     src = config if isinstance(config, dict) else getattr(config, "raw", None) or {}
     block = None
@@ -1579,6 +1592,7 @@ def normalize_arch_config(config: Any) -> Dict[str, Any]:
     if not isinstance(block, dict):
         # 已归一化的扁平配置（engine 传 planner_cfg=dict(cfg)）直接当 block
         block = src if isinstance(src, dict) and "mode" in src else {}
+    block = dict(block) if isinstance(block, dict) else {}
     for key in DEFAULT_ARCHITECT_CONFIG:
         if key in block and block[key] is not None:
             cfg[key] = block[key]
@@ -1587,20 +1601,48 @@ def normalize_arch_config(config: Any) -> Dict[str, Any]:
         cfg["api_key"] = block["api_key"].strip()
     cfg["mode"] = str(cfg.get("mode") or ("api" if cfg.get("enabled") else "off")).lower()
     cfg["enabled"] = bool(cfg.get("enabled")) and cfg["mode"] in ("api", "llm", "cli", "mock")
+    adapter = "cli" if cfg["mode"] == "cli" else ("mock" if cfg["mode"] == "mock" else "api")
+    raw_provider = str(cfg.get("provider") or "magpie").strip().lower()
+    provider = raw_provider if adapter in ("cli", "mock") else normalize_http_provider(raw_provider)
+    cfg["provider"] = provider
+    block_model = str(block.get("model") or "").strip() if "model" in block else ""
+    if block_model:
+        cfg["model"] = block_model
+    else:
+        cfg["model"] = DEFAULT_ARCHITECT_CONFIG["model"] if provider == "magpie" else ""
+    if "api_base" not in block or block.get("api_base") is None:
+        cfg["api_base"] = "" if adapter in ("cli", "mock") else default_api_base_for_provider(provider)
+    else:
+        cfg["api_base"] = str(block.get("api_base") or "").strip()
+    if "api_key_env" not in block or not str(block.get("api_key_env") or "").strip():
+        cfg["api_key_env"] = default_api_key_env_for_provider(provider)
+    else:
+        cfg["api_key_env"] = str(block.get("api_key_env") or "").strip()
     return cfg
 
 
 def _build_client(cfg: Dict[str, Any]):
     from se_llm import HttpLlmClient
 
-    api_key_env = str(cfg.get("api_key_env") or "MAGPIE_API_KEY")
+    raw_provider = str(cfg.get("provider") or "magpie").strip().lower()
+    provider = normalize_http_provider(raw_provider) if raw_provider else "magpie"
+    model = str(cfg.get("model") or "").strip()
+    if not model:
+        if provider == "magpie":
+            model = DEFAULT_ARCHITECT_CONFIG["model"]
+        else:
+            raise OrchestratorError(
+                "ERR_CONFIG_INVALID",
+                f"DAG 架构师配置错误：provider={provider} 未指定 model，拒绝兜底自动套用默认模型。",
+                {"provider": provider, "model": "", "reason": "missing_model"},
+            )
+    api_key_env = str(cfg.get("api_key_env") or "").strip() or default_api_key_env_for_provider(provider)
     direct_key = str(cfg.get("api_key") or "").strip()
-    model = str(cfg.get("model") or DEFAULT_ARCHITECT_CONFIG["model"])
     effort = normalize_reasoning_effort(cfg.get("reasoning_effort"))
-    if not effort and model.lower().startswith("glm"):
+    if not effort and normalize_model_bare_name(model).startswith("glm"):
         effort = "low"
     return HttpLlmClient(
-        provider=str(cfg.get("provider") or "magpie"),
+        provider=provider,
         model=model,
         api_base=str(cfg.get("api_base") or "").strip() or None,
         api_key_env=api_key_env,
@@ -1751,6 +1793,17 @@ def plan_architecture(
         meta["fallback_reason"] = "mock_mode"
         return det("mock_mode", source="deterministic")
 
+    if mode in ("api", "llm") and not str(cfg.get("model") or "").strip():
+        provider = normalize_http_provider(cfg.get("provider") or "magpie")
+        raise OrchestratorError(
+            "ERR_CONFIG_INVALID",
+            (
+                f"DAG 架构师配置错误：provider={provider} 未指定 model，"
+                "拒绝兜底自动套用 gpt-4o-mini / auto/glm-5.4 等默认模型。"
+            ),
+            {"provider": provider, "model": "", "reason": "missing_model"},
+        )
+
     meta["model"] = str(cfg.get("model") or "")
     meta["provider"] = str(cfg.get("provider") or "")
     total_prompt = 0
@@ -1768,14 +1821,27 @@ def plan_architecture(
 
                 client = CliArchitectClient(cfg)
             else:
+                from se_llm.http_client import is_loopback_url, resolve_provider_api_key
+
                 provider_lc = str(cfg.get("provider") or "").strip().lower()
+                api_base_str = str(cfg.get("api_base") or "").strip()
                 direct_key = str(cfg.get("api_key") or "").strip()
-                key_env = str(cfg.get("api_key_env") or "MAGPIE_API_KEY")
-                if (
-                    not direct_key
-                    and not os.environ.get(key_env)
-                    and provider_lc not in ("magpie", "ollama", "lmstudio")
-                ):
+                key_env = (
+                    str(cfg.get("api_key_env") or "").strip()
+                    or default_api_key_env_for_provider(provider_lc or "magpie")
+                )
+                is_local_no_key = provider_lc in ("magpie", "ollama", "lmstudio") or (
+                    provider_lc == "compatible"
+                    and bool(api_base_str)
+                    and is_loopback_url(api_base_str)
+                )
+                resolved_key = resolve_provider_api_key(
+                    provider_lc or "magpie",
+                    api_key=direct_key,
+                    api_key_env=key_env,
+                    api_base=(api_base_str if provider_lc in ("magpie", "ollama", "lmstudio", "compatible") else ""),
+                )
+                if not resolved_key and not is_local_no_key:
                     raise OrchestratorError("ERR_ARCH_LLM", f"缺少 API Key 环境变量 {cfg.get('api_key_env')}")
                 client = _build_client(cfg)
     except Exception as exc:

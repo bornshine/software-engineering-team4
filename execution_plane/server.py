@@ -1538,11 +1538,29 @@ class StandaloneExecutionRuntime:
         if not target.is_dir() or not (target / "manifest.json").is_file():
             raise OrchestratorError("ERR_HANDOFF_NOT_FOUND", "handoff_dir 不存在或缺少 manifest.json。")
 
+        # Heavy handoff validation & engine profile checks run outside self._lock so
+        # healthchecks / live-status / unrelated projects are never blocked by disk I/O.
+        from se_contracts.contract_validator import validate_handoff_for_execution
+
+        auxiliary_mode = str((self.config or {}).get("ingest", {}).get("auxiliary_files", "compat"))
+        validated_bundle = validate_handoff_for_execution(target, auxiliary_mode=auxiliary_mode)
+        if validated_bundle.manifest.project_id != project_id:
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT",
+                f"reload_project_binding 的 handoff 项目 ID ({validated_bundle.manifest.project_id}) 与目标 ({project_id}) 不一致。",
+            )
+        propose_tech_profile(
+            validated_bundle,
+            engine_plugin_id=req_engine,
+            selection_source="engine_switch_reload",
+        )
+
         merged_count = 0
         with self._lock:
             db_path = Path(self.service.database)
             if db_path.is_file():
                 with closing(sqlite3.connect(str(db_path), timeout=30.0)) as db:
+                    db.execute("PRAGMA busy_timeout=30000")
                     has_tp = db.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='total_packages'"
                     ).fetchone()
@@ -1559,23 +1577,9 @@ class StandaloneExecutionRuntime:
                     f"项目 {project_id} 已有 {merged_count} 个已合流包，禁止切换引擎重载绑定。",
                     {"merged_packages": merged_count, "project_id": project_id},
                 )
-            # Validate handoff & engine plugin BEFORE clearing stale pre-merge DB rows.
-            from se_contracts.contract_validator import validate_handoff_for_execution
-
-            auxiliary_mode = str((self.config or {}).get("ingest", {}).get("auxiliary_files", "compat"))
-            validated_bundle = validate_handoff_for_execution(target, auxiliary_mode=auxiliary_mode)
-            if validated_bundle.manifest.project_id != project_id:
-                raise OrchestratorError(
-                    "ERR_EXEC_CONFLICT",
-                    f"reload_project_binding 的 handoff 项目 ID ({validated_bundle.manifest.project_id}) 与目标 ({project_id}) 不一致。",
-                )
-            propose_tech_profile(
-                validated_bundle,
-                engine_plugin_id=req_engine,
-                selection_source="engine_switch_reload",
-            )
             if db_path.is_file():
                 with closing(sqlite3.connect(str(db_path), timeout=30.0)) as db, db:
+                    db.execute("PRAGMA busy_timeout=30000")
                     has_ep = db.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_plans'"
                     ).fetchone()
@@ -1796,9 +1800,30 @@ class StandaloneExecutionRuntime:
 
     def _build_light_snapshot(self, session: SessionState, bundle: HandoffBundle) -> Dict[str, Any]:
         try:
-            return self.service.snapshot(session, bundle, include_heavy=False)
+            snap = self.service.snapshot(session, bundle, include_heavy=False)
         except TypeError:
-            return self.service.snapshot(session, bundle)
+            snap = self.service.snapshot(session, bundle)
+        # The lightweight integration projection carries only state/counts/packages;
+        # enrich the small scalar fields so /live-status reports the same compact
+        # integration summary whether it served a light or full snapshot.
+        integ = snap.get("integration") if isinstance(snap, dict) else None
+        if isinstance(integ, dict) and integ.get("available"):
+            try:
+                getter = getattr(self.service, "_get_total_merger", None)
+                merger = getter() if callable(getter) else None
+                light_fn = getattr(merger, "light_integration_projection", None)
+                if callable(light_fn):
+                    light = light_fn(session.project_id, session.spec_version)
+                    if isinstance(light, dict):
+                        for key in ("head_commit", "head_commit_short", "qa_final", "final_delivery"):
+                            if integ.get(key) is None and key in light:
+                                integ[key] = light[key]
+            except Exception as exc:
+                logger.warning(
+                    "Failed to enrich light integration projection [project=%s spec=%s]: %s",
+                    session.project_id, session.spec_version, exc,
+                )
+        return snap
 
     def get_snapshot(self, project_id: str) -> Dict[str, Any]:
         session, bundle = self._project_refs(project_id)
@@ -2368,10 +2393,12 @@ class StandaloneExecutionRuntime:
                 failed_groups.append(gid)
 
         stopped_reason: Optional[str] = None
-        if pending_review_groups and not delivered_groups and not failed_groups:
-            stopped_reason = f"待人工审核：{', '.join(pending_review_groups)}"
-        elif failed_groups and not delivered_groups and not pending_review_groups:
-            stopped_reason = f"并行推进失败：{', '.join(failed_groups)}"
+        if failed_groups and not delivered_groups and not pending_review_groups:
+            stopped_reason = "failed"
+        elif failed_groups:
+            stopped_reason = "partial_failed"
+        elif pending_review_groups:
+            stopped_reason = "pending_review"
 
         return {
             "project_id": project_id,
@@ -2947,7 +2974,7 @@ class StandaloneExecutionRuntime:
                 and target_ids[0] in cand_items
             )
             reworked_ids: List[str] = []
-            if can_use_resolve:
+            if can_use_resolve and len(target_ids) == 1:
                 assert pr_obj is not None
                 auth_id_val = (_initial_grp.get("manifest") or {}).get("authorization_id")
                 resolve_body: Dict[str, Any] = {
@@ -2978,13 +3005,9 @@ class StandaloneExecutionRuntime:
                         "errors": errors,
                         "stopped_reason": f"触发返工失败：{exc}",
                     }
-                if len(target_ids) > 1:
-                    reworked_ids.extend(
-                        self._force_rework_group_items(
-                            project_id, target_gid, target_ids[1:], rework_reason, clear_delivery=False,
-                        )
-                    )
             else:
+                # Reopen multiple items atomically in one DB transaction so a failure
+                # mid-way cannot leave half the group reopened and half stuck in old state.
                 reworked_ids = self._force_rework_group_items(
                     project_id, target_gid, target_ids, rework_reason, clear_delivery=True,
                 )
@@ -4295,12 +4318,15 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         pending_reviews: List[Dict[str, Any]] = []
         pending_group_reviews: List[Dict[str, Any]] = []
         ai_errors: List[Dict[str, Any]] = []
+        item_states: Dict[str, Dict[str, str]] = {}
         next_runnable: Optional[Dict[str, Any]] = None
 
         for gid, g in groups_map.items():
             if not isinstance(g, dict):
                 continue
             items_map = g.get("items") or {}
+            grp_item_states: Dict[str, str] = {}
+            item_states[gid] = grp_item_states
             first_title = next((str(it.get("title") or "") for it in items_map.values() if isinstance(it, dict) and it.get("title")), gid)
             deliv = g.get("delivery")
             pr = g.get("pending_review")
@@ -4331,6 +4357,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     continue
                 total_tasks += 1
                 st = str(it.get("state") or "")
+                grp_item_states[str(tid)] = st
                 if st == "APPROVED":
                     approved_tasks += 1
                 elif st == "EXECUTING":
@@ -4472,6 +4499,52 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     "status": "RUNNING",
                 })
 
+        integration_summary: Optional[Dict[str, Any]] = None
+        try:
+            if isinstance(integ, dict) and integ:
+                qa_raw = integ.get("qa_final") if isinstance(integ.get("qa_final"), dict) else None
+                qa_compact: Optional[Dict[str, Any]] = None
+                if qa_raw is not None:
+                    qa_status = qa_raw.get("status")
+                    if not qa_status:
+                        if qa_raw.get("passed") is True:
+                            qa_status = "PASSED"
+                        elif qa_raw.get("verdict"):
+                            qa_status = str(qa_raw.get("verdict"))
+                    # Keep the compact projection faithful to the full snapshot:
+                    # L2's WorkflowDag reads qa_final.passed / release_eligible /
+                    # verification_mode to render the final-validation node.
+                    qa_compact = {}
+                    for qa_key in (
+                        "verdict", "status", "passed", "release_eligible",
+                        "verification_mode", "verdict_reason", "stale",
+                    ):
+                        if qa_key == "status":
+                            qa_compact["status"] = qa_status
+                        elif qa_key in qa_raw and qa_raw.get(qa_key) is not None:
+                            qa_compact[qa_key] = qa_raw.get(qa_key)
+                fd_raw = integ.get("final_delivery") if isinstance(integ.get("final_delivery"), dict) else None
+                fd_compact: Optional[Dict[str, Any]] = None
+                if fd_raw is not None:
+                    fd_compact = {
+                        "release_tag": fd_raw.get("release_tag"),
+                        "delivered_at": fd_raw.get("delivered_at") or fd_raw.get("accepted_at"),
+                    }
+                head_commit = str(integ.get("head_commit") or "")
+                head_short = integ.get("head_commit_short") or (head_commit[:12] if head_commit else None)
+                release_tag = integ.get("release_tag") or (fd_compact.get("release_tag") if fd_compact else None)
+                integration_summary = {
+                    "state": integ.get("state"),
+                    "head_commit_short": head_short,
+                    "release_tag": release_tag,
+                    "qa_final": qa_compact,
+                    "final_delivery": fd_compact,
+                    "counts": integ.get("counts"),
+                }
+        except Exception as exc:
+            logger.warning("Failed to build compact integration summary [project=%s]: %s", project_id, exc)
+            integration_summary = None
+
         self._send_json(200, {
             "project_id": project_id,
             "project_name": snap.get("project_name") or project_id,
@@ -4494,6 +4567,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             "live_preview_available": bool(live_preview_url),
             "live_preview_url": live_preview_url,
             "last_event_seq": snap.get("last_event_seq"),
+            "integration": integration_summary,
+            "item_states": item_states,
         })
 
     def _live_preview(self, project_id: str, relative: str) -> None:
@@ -4737,15 +4812,41 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, rt.get_check_index(m.group(1)))
                 return
 
+            def _parse_query_int(raw_val: Any, name: str, default: int = 0, minimum: int = 0) -> int:
+                s = str(raw_val if raw_val is not None else "").strip()
+                if not s:
+                    return default
+                try:
+                    val = int(s)
+                except ValueError as exc:
+                    raise OrchestratorError(
+                        "ERR_SCHEMA_INVALID",
+                        f"查询参数 {name} 必须为整数。",
+                        {"param": name, "value": s},
+                    ) from exc
+                if val < minimum:
+                    raise OrchestratorError(
+                        "ERR_SCHEMA_INVALID",
+                        f"查询参数 {name} 不能小于 {minimum}。",
+                        {"param": name, "value": val},
+                    )
+                return val
+
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/events/stream", path)
             if m:
                 pid = m.group(1)
-                since = int(self.headers.get("Last-Event-ID") or (qs.get("since_seq") or ["0"])[0] or 0)
+                since = _parse_query_int(
+                    self.headers.get("Last-Event-ID") or (qs.get("since_seq") or ["0"])[0],
+                    "since_seq",
+                    default=0,
+                    minimum=0,
+                )
                 rt._require_project(pid)
+                self.close_connection = True
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 cursor = since
                 try:
@@ -4768,7 +4869,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/events", path)
             if m:
-                since = int((qs.get("since_seq") or ["0"])[0])
+                since = _parse_query_int((qs.get("since_seq") or ["0"])[0], "since_seq", default=0, minimum=0)
                 self._send_json(200, {"events": rt.list_events(m.group(1), since_seq=since)})
                 return
 
@@ -4777,8 +4878,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 if not is_local_operator(self):
                     self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机编排器轮询执行层协议消息。")
                     return
-                after_seq = int((qs.get("after_seq") or ["0"])[0])
-                limit = int((qs.get("limit") or ["100"])[0])
+                after_seq = _parse_query_int((qs.get("after_seq") or ["0"])[0], "after_seq", default=0, minimum=0)
+                limit = _parse_query_int((qs.get("limit") or ["100"])[0], "limit", default=100, minimum=1)
                 self._send_json(200, rt.poll_protocol(m.group(1), after_seq=after_seq, limit=limit))
                 return
 

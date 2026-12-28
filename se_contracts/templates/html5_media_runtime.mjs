@@ -161,6 +161,8 @@ export function createMediaAssetBank(options = {}) {
   const artUrlSet = new Set();
 
   const audioState = {
+    registeredCount: 0,
+    loadedCount: 0,
     decodedCount: 0,
     playedCount: 0,
     lastPlayed: null,
@@ -169,7 +171,10 @@ export function createMediaAssetBank(options = {}) {
   };
   const audioRecords = [];
   const audioByKey = new Map();
+  const audioUrlSet = new Set();
+  const audioRawBuffers = new Map();
   const audioBuffers = new Map();
+  const pendingFetches = new Map();
   const pendingDecodes = new Map();
   let audioCtx = null;
 
@@ -193,6 +198,10 @@ export function createMediaAssetBank(options = {}) {
         if (res && typeof res.catch === "function") res.catch(() => {});
       }
       audioState.unlocked = true;
+      if (audioRecords.length) {
+        const p = preloadAllAudio();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
       return true;
     } catch {
       return false;
@@ -289,6 +298,8 @@ export function createMediaAssetBank(options = {}) {
     }
     const record = { entry, url: resolvedUrl };
     audioRecords.push(record);
+    audioUrlSet.add(resolvedUrl);
+    audioState.registeredCount = audioUrlSet.size;
     registerEntryKeys(audioByKey, entry, resolvedUrl, record);
     return record;
   }
@@ -377,23 +388,48 @@ export function createMediaAssetBank(options = {}) {
     return audioRecords.slice();
   }
 
+  async function fetchAudioBuffer(url) {
+    if (audioRawBuffers.has(url)) return audioRawBuffers.get(url);
+    if (pendingFetches.has(url)) return pendingFetches.get(url);
+    if (!fetchFn) return null;
+    const promise = (async () => {
+      try {
+        const resp = await fetchFn(url);
+        if (!resp || (typeof resp.ok === "boolean" && !resp.ok)) return null;
+        const arrayBuf = await resp.arrayBuffer();
+        if (arrayBuf) {
+          audioRawBuffers.set(url, arrayBuf);
+          audioState.loadedCount = Math.max(audioBuffers.size, audioRawBuffers.size);
+        }
+        return arrayBuf || null;
+      } catch {
+        return null;
+      } finally {
+        pendingFetches.delete(url);
+      }
+    })();
+    pendingFetches.set(url, promise);
+    return promise;
+  }
+
   async function decodeAudio(query) {
     const rec = findAudio(query);
     if (!rec) return null;
     if (audioBuffers.has(rec.url)) return audioBuffers.get(rec.url);
     if (pendingDecodes.has(rec.url)) return pendingDecodes.get(rec.url);
-    const ctx = ensureAudioContext();
-    if (!ctx || typeof ctx.decodeAudioData !== "function" || !fetchFn) return null;
 
     const promise = (async () => {
       try {
-        const resp = await fetchFn(rec.url);
-        if (!resp || (typeof resp.ok === "boolean" && !resp.ok)) return null;
-        const arrayBuf = await resp.arrayBuffer();
-        const decoded = await ctx.decodeAudioData(arrayBuf);
+        const arrayBuf = await fetchAudioBuffer(rec.url);
+        if (!arrayBuf) return null;
+        const ctx = ensureAudioContext();
+        if (!ctx || typeof ctx.decodeAudioData !== "function") return null;
+        const inputBuf = typeof arrayBuf.slice === "function" ? arrayBuf.slice(0) : arrayBuf;
+        const decoded = await ctx.decodeAudioData(inputBuf);
         if (decoded) {
           audioBuffers.set(rec.url, decoded);
           audioState.decodedCount = audioBuffers.size;
+          audioState.loadedCount = Math.max(audioBuffers.size, audioRawBuffers.size);
         }
         return decoded || null;
       } catch {
@@ -545,7 +581,7 @@ export function createMediaAssetBank(options = {}) {
   async function loadAll(cfg = {}) {
     if (cfg.artIndex || cfg.artUrl) await loadArtIndex(cfg.artIndex || cfg.artUrl);
     if (cfg.audioIndex || cfg.audioUrl) await loadAudioIndex(cfg.audioIndex || cfg.audioUrl);
-    if (cfg.preloadAudio !== false && audioRecords.length && audioCtx) {
+    if (cfg.preloadAudio !== false && audioRecords.length) {
       await preloadAllAudio();
     }
     return getStats();
@@ -561,6 +597,8 @@ export function createMediaAssetBank(options = {}) {
         loadedSvgCount,
       },
       audio: {
+        registeredCount: audioState.registeredCount,
+        loadedCount: audioState.loadedCount,
         decodedCount: audioState.decodedCount,
         playedCount: audioState.playedCount,
         lastPlayed: audioState.lastPlayed,
@@ -704,15 +742,53 @@ function resolveFeedbackFromGenerated(generated, state, emitted) {
   return result;
 }
 
-function deriveActiveGameState(state) {
-  const allowed = new Set(["ready", "playing", "paused", "won", "lost"]);
+const ALLOWED_GAME_STATES = new Set(["ready", "playing", "paused", "won", "lost"]);
+const GAME_STATE_ALIASES = new Map([
+  ["victory", "won"],
+  ["win", "won"],
+  ["won", "won"],
+  ["cleared", "won"],
+  ["game_over", "lost"],
+  ["defeat", "lost"],
+  ["lose", "lost"],
+  ["lost", "lost"],
+  ["dead", "lost"],
+  ["failed", "lost"],
+  ["playing", "playing"],
+  ["active", "playing"],
+  ["running", "playing"],
+  ["in_game", "playing"],
+  ["paused", "paused"],
+  ["pause", "paused"],
+  ["ready", "ready"],
+  ["title", "ready"],
+  ["menu", "ready"],
+  ["idle", "ready"],
+]);
+
+function normalizeGameStateToken(raw) {
+  const token = String(raw ?? "").trim().toLowerCase();
+  if (!token) return null;
+  if (ALLOWED_GAME_STATES.has(token)) return token;
+  return GAME_STATE_ALIASES.get(token) || null;
+}
+
+function deriveActiveGameState(state, customMapper = null) {
+  if (typeof customMapper === "function") {
+    const mapped = normalizeGameStateToken(customMapper(state));
+    if (mapped) return mapped;
+  }
   for (const key of ["se_state", "ST_GAME_STATE", "gameState"]) {
-    const val = String(state[key] ?? "").trim().toLowerCase();
-    if (allowed.has(val)) return val;
+    const normalized = normalizeGameStateToken(state[key]);
+    if (normalized) return normalized;
   }
   if (state.runEnded === true) return state.runWon === false ? "lost" : "won";
   if (state.runPaused === true || state.ST_PAUSED === true) return "paused";
   if (state.runActive === true || state.ST_RUN_ACTIVE === true) return "playing";
+  for (const key of ["ST_PHASE", "ST_STATUS", "phase", "status"]) {
+    const normalized = normalizeGameStateToken(state[key]);
+    if (normalized) return normalized;
+  }
   return "ready";
 }
 
@@ -767,6 +843,7 @@ export function createPlayableGameHost(options = {}) {
   const renderHooks = typeof options.renderHooks === "function" ? options.renderHooks : null;
   const onStateChange = typeof options.onStateChange === "function" ? options.onStateChange : null;
   const onEvent = typeof options.onEvent === "function" ? options.onEvent : null;
+  const customDeriveGameState = typeof options.deriveGameState === "function" ? options.deriveGameState : null;
 
   const systemEntries = (Array.isArray(options.systems) ? options.systems : [])
     .map((entry, idx) => normalizeSystemEntry(entry, idx, options.params));
@@ -797,19 +874,23 @@ export function createPlayableGameHost(options = {}) {
     stateUpdates: 0,
     loadedSvgCount: 0,
     renderedSvgCount: 0,
+    audioRegisteredCount: 0,
+    audioLoadedCount: 0,
     audioDecodedCount: 0,
     audioPlayedCount: 0,
-    activeGameState: deriveActiveGameState(state),
+    activeGameState: deriveActiveGameState(state, customDeriveGameState),
   };
 
   function syncTelemetry() {
     if (mediaBank && typeof mediaBank.getStats === "function") {
       const stats = mediaBank.getStats();
       telemetry.loadedSvgCount = stats.art.loadedSvgCount;
+      telemetry.audioRegisteredCount = Number(stats.audio.registeredCount || 0);
+      telemetry.audioLoadedCount = Number(stats.audio.loadedCount || 0);
       telemetry.audioDecodedCount = stats.audio.decodedCount;
       telemetry.audioPlayedCount = stats.audio.playedCount;
     }
-    telemetry.activeGameState = deriveActiveGameState(state);
+    telemetry.activeGameState = deriveActiveGameState(state, customDeriveGameState);
     if (win && typeof win === "object") {
       win.__SE_RUNTIME_TELEMETRY__ = { ...telemetry };
     }
@@ -818,7 +899,7 @@ export function createPlayableGameHost(options = {}) {
 
   function syncDom() {
     if (!doc) return;
-    const gameState = deriveActiveGameState(state);
+    const gameState = deriveActiveGameState(state, customDeriveGameState);
     const stateEl = safeQuerySelector(doc, '[data-testid="game-state"]');
     if (stateEl) {
       if (typeof stateEl.setAttribute === "function") {

@@ -126,6 +126,15 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 
 ## 3. 当前状态（2026-12-25）
 
+- **全链路鲁棒性大修 + 深审 P0/P1 清零（2026-12-28，基于 `new-SE@6240641`）**：
+  - **模型调用层彻底去 Magpie 硬编码**：L1/L2/L3 共享调用层的 reasoning_effort/流式/max_tokens/思考看门狗/熔断/Peer 升级不再只认 `provider == "magpie"`；跨厂商返工不再硬切不存在的 `qwen4-max`；OpenAI 兼容流式发送 `stream_options.include_usage` 并在 400 时自动剔除缓存，缺失 usage 时按文本估算 token 且不再伪造 `$0.01/次`；上游 HTTP 错误体保留首尾真实原因并进入异常/事件 details；Ollama 本地扫描免 Key/45s 冷启动探活、OpenAI `o1/o3/gpt-5` 自动改用 `max_completion_tokens`、Anthropic/Google 原生 base 识别对齐。
+  - **Provider 切换与模型配置**：Studio / L1 / L2 / L3 前后端在 provider 切换时自动重置旧 Magpie 默认 `api_base/api_key_env`（用户自定义值保留）；非 Magpie 空 model 明确报配置错误，不再静默套 `gpt-4o-mini`/`auto/glm-5.4`；API Key 不再跨厂商回退 `OPENAI_API_KEY`。
+  - **L2 QA 与契约闸门**：流式请求 400 可自动降级 `stream`/`stream_options` 并缓存端点能力，SSE error chunk 与 HTTP 200 `{\"error\":...}` 按可重试传输错误处理；`e8_receiver` 的 INTEG-RUNTIME 上下文通过共享 `se_contracts/integ_runtime_contract.py` 补联调 AC/需求/声明（`orchestrator` 零 `execution_plane` 导入），INTEG 包缺装配/声明不再被 L2 QA 静默放行；错误摘要改为保留尾部真实原因。
+  - **L3 / 0-Token 脚手架 / Studio**：`html5-web` 与 `web-canvas-ts` 的 TECH-001 首次生成走 0-Token 确定性脚手架（与权威 `scenario_replay.mjs` 字段对齐，`game/src/modules/` 通配写域兼容任意项目），存在 previous_feedback/历史版本返工时回退带反馈的 LLM 路径；`rule_runtime.mjs` 字符串 `-`/`+` 赋值与数值增量区分、`html5_media_runtime.mjs` 音频/状态通用化、无头 Edge 试玩硬门 HUD/输入通用化、`asset_synth` 防重名覆写；Studio live 模式默认异步派发、SSE 代理正确传递 EOF/`close_connection`、`/live-status` 轻量快照补全 compact integration（含 `qa_final.passed/release_eligible/verification_mode`）与 `item_states`、多任务原子返工与 QA_FINAL 异常回滚；autorun 链正常停靠（含 `dependency_blocked`）不再误标 failed；已交付组的授权不再被静默自动续签（上游漂移必须走返工/重签）。
+  - **前端**：修复 L3 11 角色 AI 阵容测通 400（剔除空可选字段）、L2 轻量 `/live-status` 恢复 files/artifact 与 integration 终态、`autorun_chain` 以 `outcome` 统计避免把拒收组算完成、Studio 202 任务轮询失败弹窗、独立访问防 404、provider 切换默认 base/env 重置与 Studio 模型中心按激活项目校正 `live_applied`。
+  - **硬编码清理**：Step2 `tech HARD_CONSTRAINT` ADR 去西游文本/伪 refs 改为项目真实推导、`engine` 西游 canon 仅限 mock/fixture、`tools/export_godot_web.py` 删除个人 Linux Godot 路径改跨平台自动探测、委托交付分支不再把 `bornshinenew` 当唯一合法分支（`main/master` 仍禁）、`run_fullchain_godot.py` 模型名集中可被 env/CLI/claims 覆盖；`.team/` 与 `deliverables/` 加入 `.gitignore`。
+  - **验证**：全量 `python tools/test_gate.py full --jobs 8` **175/175 模块 PASS（1685 ran / 14 skipped / 0 failures / 0 errors，339.01s）**；5 套前端 JS 测试全绿（`ui_truth_frontend`、`test_arch_viz_frontend` 641 checks、`test_workflow_dag_frontend`、`test_agent_chat_frontend`、`viz_topology_frontend`）。
+
 - **L2 全链路真实 API Godot 4.7.2 达成 `RELEASED`（2026-12-25，基于 `origin/new-SE@1ff7725`，隔离 runtime `%TEMP%\se_fullchain_d2b40ee\run`，本机 Godot 4.7.2 无头控制台引擎，报告 `docs/reports/12_25_L2_fullchain_godot_released_report.md`，成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`）**：
   - **首次在 `acceptance-basis/v3` + `XINTEG-STATIC-01` 接缝硬门 + 统一 `--model-claims` 动态跨厂商模型池下全链 `RELEASED`**：
     - L1 冻结 handoff `2a8b8865e0ac20df` → L2 纯 LLM 建图（`gemini-helium-high`, `llm_repaired`, `fallback_reason=None`, `plan a2b2cff4a1709bf9`, 9 组, `pilot=True`）→ G2 冻结场景 `88391b7e63633d7b`（`claude-sonnet-5-5-high`, 0 空步）→ **9/9 必需组全部 `MERGED / MILESTONE_ACTIVE`**（`verification_mode=real`, `upstream_mock_groups=[]`, 158 次计费调用 / `$12.0317`）；

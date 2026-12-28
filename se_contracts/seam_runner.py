@@ -543,6 +543,7 @@ def pack_tree_archive(repo_dir: Path, head_commit: str, blob_store: ArtifactBlob
         cwd=str(repo_dir),
         capture_output=True,
         check=True,
+        timeout=120,
     )
     meta = blob_store.put_bytes(proc.stdout)
     return str(meta["storage_ref"]), str(meta["sha256"])
@@ -583,7 +584,10 @@ def extract_tree_from_delivery(
         cwd=str(repo_path),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
+        timeout=60,
     ).stdout.strip()
     if expected_tree and actual_tree != expected_tree:
         raise ValueError(
@@ -594,6 +598,7 @@ def extract_tree_from_delivery(
         cwd=str(repo_path),
         capture_output=True,
         check=True,
+        timeout=120,
     )
     _safe_extract_tar(proc.stdout, dest_dir)
     return Path(dest_dir), actual_tree

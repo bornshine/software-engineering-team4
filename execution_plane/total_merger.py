@@ -482,39 +482,7 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
                 completion = CompletionRecord.model_validate(row["completion"])
             except Exception:
                 completion = None
-        qa_summary = None
-        if isinstance(row.get("qa_final_report"), dict):
-            try:
-                qa_summary = QaFinalReport.model_validate(row["qa_final_report"]).summary()
-                # 摘要投影带上验收证据引用，L2 完成投影据此与本地计划对齐。
-                raw_report = row["qa_final_report"]
-                raw_evidence = raw_report.get("acceptance_evidence") \
-                    if isinstance(raw_report.get("acceptance_evidence"), dict) else {}
-                qa_summary.update({
-                    # F19/P0-4: three-state verdict + gate detail in the
-                    # projection; stale marks a retained pre-rework audit
-                    # snapshot (reject_total no longer clears the report).
-                    "verdict": raw_report.get("verdict") or (
-                        QA_VERDICT_PASS if raw_report.get("passed")
-                        else QA_VERDICT_REJECT),
-                    "verdict_reason": raw_report.get("verdict_reason"),
-                    "retryable": bool(raw_report.get("retryable")),
-                    "l2_qa_executed": raw_report.get("l2_qa_executed"),
-                    "release_gate_error": raw_report.get("release_gate_error"),
-                    "stale": int(raw_report.get("rework_generation") or 0)
-                        != self._rework_generation(row),
-                    "current_rework_generation": self._rework_generation(row),
-                    "plan_version": raw_evidence.get("plan_version"),
-                    "check_version": raw_report.get("check_version"),
-                    "plan_sha256": raw_report.get("plan_sha256") or raw_evidence.get("plan_sha256"),
-                    "acceptance_basis_sha256": raw_report.get("acceptance_basis_sha256")
-                        or raw_evidence.get("acceptance_basis_sha256"),
-                    "check_config_sha256": raw_report.get("check_config_sha256")
-                        or raw_evidence.get("check_config_sha256"),
-                    "legacy_plan": raw_evidence.get("legacy_plan"),
-                })
-            except Exception:
-                qa_summary = None
+        qa_summary = self._project_qa_summary(row)
         head_commit = row.get("head_commit")
         delivery = None
         if row.get("state") in (
@@ -545,8 +513,15 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
         if row.get("state") != TotalIntegrationState.RELEASED.value:
             try:
                 comp_blockers, missing_expected, _ = self._completion_blockers(project_id, spec_version)
-            except Exception:
-                comp_blockers, missing_expected = {}, []
+            except Exception as exc:
+                logger.warning(
+                    "total_merger._snapshot completion_blockers failed [project=%s spec=%s]: %s",
+                    project_id,
+                    spec_version,
+                    exc,
+                )
+                comp_blockers = {"INTERNAL_ERROR": [str(exc)[:200]]}
+                missing_expected = []
         return IntegrationSnapshot(
             state=TotalIntegrationState(row.get("state") or "COLLECTING"),
             rework_generation=self._rework_generation(row),
@@ -565,6 +540,79 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
             missing_expected_groups=missing_expected,
             packages=package_summaries,
         )
+
+    def _project_qa_summary(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Compact qa_final projection shared by full and lightweight snapshots."""
+        raw_report = row.get("qa_final_report")
+        if not isinstance(raw_report, dict):
+            return None
+        try:
+            qa_summary = QaFinalReport.model_validate(raw_report).summary()
+            # 摘要投影带上验收证据引用，L2 完成投影据此与本地计划对齐。
+            raw_evidence = raw_report.get("acceptance_evidence") \
+                if isinstance(raw_report.get("acceptance_evidence"), dict) else {}
+            qa_summary.update({
+                # F19/P0-4: three-state verdict + gate detail in the
+                # projection; stale marks a retained pre-rework audit
+                # snapshot (reject_total no longer clears the report).
+                "verdict": raw_report.get("verdict") or (
+                    QA_VERDICT_PASS if raw_report.get("passed")
+                    else QA_VERDICT_REJECT),
+                "verdict_reason": raw_report.get("verdict_reason"),
+                "retryable": bool(raw_report.get("retryable")),
+                "l2_qa_executed": raw_report.get("l2_qa_executed"),
+                "release_gate_error": raw_report.get("release_gate_error"),
+                "stale": int(raw_report.get("rework_generation") or 0)
+                    != self._rework_generation(row),
+                "current_rework_generation": self._rework_generation(row),
+                "plan_version": raw_evidence.get("plan_version"),
+                "check_version": raw_report.get("check_version"),
+                "plan_sha256": raw_report.get("plan_sha256") or raw_evidence.get("plan_sha256"),
+                "acceptance_basis_sha256": raw_report.get("acceptance_basis_sha256")
+                    or raw_evidence.get("acceptance_basis_sha256"),
+                "check_config_sha256": raw_report.get("check_config_sha256")
+                    or raw_evidence.get("check_config_sha256"),
+                "legacy_plan": raw_evidence.get("legacy_plan"),
+            })
+            return qa_summary
+        except Exception:
+            return None
+
+    def light_integration_projection(self, project_id: str, spec_version: str) -> Dict[str, Any]:
+        """Minimal integration fields needed by ``/live-status`` compact summary.
+
+        The lightweight execution snapshot deliberately omits heavy package/scanner
+        detail; this fills in the small scalar fields so the live-status payload is
+        identical whether the runtime served a light or full snapshot.
+        """
+        try:
+            _validate_id(project_id, "project_id")
+            _validate_id(spec_version, "spec_version")
+        except IntegrationError:
+            return {}
+        row = self.store.get_integration(project_id, spec_version)
+        if not row:
+            return {}
+        state = str(row.get("state") or TotalIntegrationState.COLLECTING.value)
+        head_commit = row.get("head_commit")
+        delivery = None
+        if state in (
+            TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value,
+            TotalIntegrationState.RELEASED.value,
+        ):
+            try:
+                fd = self.final_delivery(project_id, spec_version)
+            except Exception:
+                fd = None
+            if fd is not None:
+                delivery = fd.model_dump(mode="json")
+        return {
+            "state": state,
+            "head_commit": head_commit,
+            "head_commit_short": short_commit(head_commit),
+            "qa_final": self._project_qa_summary(row),
+            "final_delivery": delivery,
+        }
 
     def snapshot_projection(self, project_id: str, spec_version: str) -> Dict[str, Any]:
         try:
@@ -636,4 +684,3 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
                 return head
             row = self.store.get_integration(project_id, spec_version)
             return row.get("head_commit") if row else None
-

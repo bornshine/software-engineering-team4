@@ -4974,9 +4974,15 @@
             <button class="quiet-btn" id="btn-view-bundle">查看方案文档</button>
             <button class="quiet-btn gold-outline" id="btn-open-delta">局部修改出新版</button>
           </div>
-          <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="quiet-btn" id="btn-push-to-orch-review">送入待确认引擎</button>
-            <button class="primary-btn" id="btn-push-to-orch">✦ 送入制作并启动编排 →</button>
+          <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+            ${
+              IN_STUDIO
+                ? `<button class="quiet-btn" id="btn-push-to-orch-review">送入待确认引擎</button>
+                   <button class="primary-btn" id="btn-push-to-orch">✦ 送入制作并启动编排 →</button>`
+                : `<span class="panel-hint" style="font-size:12px;">请通过 Studio 统一工作台访问，即可送入制作排程（L2）</span>
+                   <button class="quiet-btn" id="btn-push-to-orch-review" disabled title="需通过 Studio 工作台访问">送入待确认引擎</button>
+                   <button class="primary-btn" id="btn-push-to-orch" disabled title="需通过 Studio 工作台访问">✦ 送入制作并启动编排 →</button>`
+            }
           </div>
         </div>
       `
@@ -5129,6 +5135,10 @@
     const deltaBtn = $("btn-open-delta");
     if (deltaBtn) deltaBtn.onclick = () => openDeltaRfcModal();
     const pushToOrch = async ({ autoStart, triggerBtn, idleLabel }) => {
+      if (!IN_STUDIO) {
+        toast("请通过 Studio 统一工作台访问以送入制作排程", "err");
+        return;
+      }
       triggerBtn.disabled = true;
       triggerBtn.textContent = autoStart ? "正在送入并启动编排…" : "正在送入制作…";
       playTone("fuse");
@@ -5138,34 +5148,43 @@
           handoff_dir: s.frozen_handoff_dir || "",
           auto_start: Boolean(autoStart),
         });
-        if (IN_STUDIO) {
-          notifyStudio("studio:pushed-to-orchestrator", {
-            project_id: res.project_id,
-            spec_version: res.spec_version,
-            load_mode: res.load_mode,
-            auto_started: Boolean(res.auto_started),
-            dispatched_groups: res.dispatched_groups || [],
-          });
+        notifyStudio("studio:pushed-to-orchestrator", {
+          project_id: res.project_id,
+          spec_version: res.spec_version,
+          load_mode: res.load_mode,
+          auto_started: Boolean(res.auto_started),
+          dispatched_groups: res.dispatched_groups || [],
+          l3_loaded: res.l3_loaded,
+          l3_configured: res.l3_configured,
+          l3_error: res.l3_error || "",
+          scenario_approval_required: Boolean(res.scenario_approval_required),
+          dispatch_blockers: res.dispatch_blockers || [],
+          dispatch_job_id: res.dispatch_job_id || "",
+        });
+        const blockers = Array.isArray(res.dispatch_blockers)
+          ? res.dispatch_blockers
+              .map((b) => (typeof b === "string" ? b : (b?.message || b?.reason || b?.code || JSON.stringify(b))))
+              .filter(Boolean)
+          : (res.dispatch_blockers && typeof res.dispatch_blockers === "object"
+              ? Object.entries(res.dispatch_blockers).map(([k, v]) => `${k}: ${typeof v === "string" ? v : (v?.message || JSON.stringify(v))}`)
+              : []);
+        const dispGroups = Array.isArray(res.dispatched_groups) ? res.dispatched_groups : [];
+        const dispMsg = dispGroups.length ? `，已派发 ${dispGroups.join("、")}` : "";
+
+        if (res.l3_loaded === false && res.l3_configured !== false) {
+          toast(`已送入第二层（${res.spec_version || ""}），但执行层尚未加载该项目：${res.l3_error || "执行层尚未加载该项目"}`, "err");
+        } else if (res.scenario_approval_required) {
+          const blkText = blockers.length ? `（阻塞项：${blockers.slice(0, 2).join("；")}）` : "";
+          toast(`已送入第二层（${res.spec_version || ""}），需先在制作排程完成 G2 验收场景审批后才会开始生产${blkText}`, "err");
+        } else if (blockers.length > 0) {
+          toast(`已送入第二层（${res.spec_version || ""}），但派发受阻：${blockers.slice(0, 3).join("；")}`, "err");
+        } else if (res.dispatch_job_id) {
+          toast(`已提交编排派发任务（${String(res.dispatch_job_id).slice(0, 8)}），正在后台准备...`, "ok");
+        } else if (res.auto_started) {
+          toast(`已启动第二层编排（${res.spec_version || ""}${dispMsg}）`, "ok");
         } else {
-          const studioHref = `/#layer=orchestrator&project=${encodeURIComponent(res.project_id || s.project_id)}`;
-          openModal(
-            "已送入制作排程（L2）",
-            `项目 ${res.project_id || s.project_id} · ${res.spec_version || ""}`,
-            `<div class="kv-card"><div class="k">导出目录</div><div class="v"><code>${esc(s.frozen_handoff_dir || "")}</code></div></div>
-             <div style="margin-top:14px; display:flex; justify-content:flex-end;">
-               <a class="primary-btn" href="${esc(studioHref)}" style="text-decoration:none;">前往制作排程 →</a>
-             </div>`
-          );
+          toast(`已送入制作排程（${res.spec_version || ""}），请确认引擎方案`, "ok");
         }
-        const dispMsg = (res.dispatched_groups || []).length
-          ? `，已派发 ${res.dispatched_groups.join("、")}`
-          : "";
-        toast(
-          res.auto_started
-            ? `已启动第二层编排（${res.spec_version}${dispMsg}）`
-            : `已送入制作排程（${res.spec_version}），请确认引擎方案`,
-          "ok"
-        );
       } catch (err) {
         toast(err.message, "err");
       } finally {
@@ -5486,10 +5505,18 @@
   function openDeltaRfcModal(prefill = null) {
     const s = state.session;
     const allReqs = [];
+    const reqsByDiscipline = {};
     for (const d of ["system", "narrative", "art", "audio"]) {
-      for (const item of s.step3.reduced_requirements[d]?.stage_deliverables || []) allReqs.push(item.req_id);
+      for (const item of s.step3?.reduced_requirements?.[d]?.stage_deliverables || []) {
+        const rid = String(item?.req_id || "").trim();
+        if (!rid) continue;
+        allReqs.push(rid);
+        if (!reqsByDiscipline[d]) reqsByDiscipline[d] = rid;
+      }
     }
-    const defaultImpact = allReqs.includes("SYS-002") ? "SYS-002, AUD-002" : allReqs.slice(0, 2).join(", ");
+    const defaultImpact =
+      [reqsByDiscipline.system, reqsByDiscipline.audio].filter(Boolean).join(", ") ||
+      allReqs.slice(0, 2).join(", ");
     let v2Payload = prefill && hasRfcV2Fields(prefill) ? { ...prefill } : null;
 
     const rfcIdVal = prefill?.request_id || `CR-${Date.now().toString().slice(-6)}`;
@@ -5497,8 +5524,8 @@
     const rfcReqsVal = Array.isArray(prefill?.impacted_req_ids)
       ? prefill.impacted_req_ids.join(", ")
       : prefill?.impacted_req_ids || defaultImpact;
-    const rfcProbVal = prefill?.problem_statement || "试玩反馈高危警示偏晚，玩家误以为仍处于安全区。";
-    const rfcDeltaVal = prefill?.requested_delta || "将高危警示与紧绷音乐轨切入阈值从 60 下调至 50。";
+    const rfcProbVal = prefill?.problem_statement || "";
+    const rfcDeltaVal = prefill?.requested_delta || "";
     const rfcSourceVal = DELTA_SOURCE_ZH[prefill?.trigger_source] ? prefill.trigger_source : "playtest_feedback";
 
     const sourceOptionsHtml = Object.entries(DELTA_SOURCE_ZH)
@@ -5535,7 +5562,7 @@
           </div>
           <div class="field full">
             <label>涉及的任务编号（点击下方标签可快速勾选）</label>
-            <input id="rfc-reqs" class="input" value="${esc(rfcReqsVal)}" />
+            <input id="rfc-reqs" class="input" value="${esc(rfcReqsVal)}" placeholder="${allReqs.length ? "点击下方标签，或输入受影响的需求编号（逗号分隔）" : "输入受影响的需求编号（逗号分隔）"}" />
             ${
               allReqs.length
                 ? `<div class="rfc-req-picker" id="rfc-req-picker">${allReqs
@@ -5544,8 +5571,8 @@
                 : ""
             }
           </div>
-          <div class="field full"><label>发现了什么问题</label><textarea id="rfc-prob" class="input" rows="2">${esc(rfcProbVal)}</textarea></div>
-          <div class="field full"><label>打算怎么改</label><textarea id="rfc-delta" class="input" rows="3">${esc(rfcDeltaVal)}</textarea></div>
+          <div class="field full"><label>发现了什么问题</label><textarea id="rfc-prob" class="input" rows="2" placeholder="描述当前版本暴露的具体问题或试玩反馈">${esc(rfcProbVal)}</textarea></div>
+          <div class="field full"><label>打算怎么改</label><textarea id="rfc-delta" class="input" rows="3" placeholder="说明希望如何调整需求或验收标准">${esc(rfcDeltaVal)}</textarea></div>
         </div>
         <div class="form-footer">
           <span class="panel-hint" id="rfc-schema-hint">${v2Payload ? "将携带 change_request/v2 能力边界基线提交" : "小幅微调会自动更新对应文档并生成对比清单"}</span>
@@ -5724,12 +5751,82 @@
     if ($("mp-back-bottom")) $("mp-back-bottom").onclick = goBack;
   }
 
+  // 与 se_llm/http_client.py 的 DEFAULT_*_API_BASE / default_api_*_for_provider 对齐（前端内置同表）。
+  const MODEL_PROVIDER_DEFAULT_BASES = {
+    magpie: "http://127.0.0.1:3425/v1",
+    openai: "https://api.openai.com/v1",
+    anthropic: "https://api.anthropic.com/v1",
+    google: "https://generativelanguage.googleapis.com/v1beta",
+    deepseek: "https://api.deepseek.com/v1",
+    ollama: "http://127.0.0.1:11434/v1",
+    lmstudio: "http://127.0.0.1:1234/v1",
+  };
+
+  function normalizeModelProvider(provider) {
+    const p = String(provider || "").trim().toLowerCase();
+    if (p === "gemini") return "google";
+    if (p === "claude") return "anthropic";
+    return p;
+  }
+
+  function defaultModelBase(provider, magpieBase = "") {
+    const p = normalizeModelProvider(provider);
+    if (p === "magpie") {
+      const explicit = String(magpieBase || "").trim().replace(/\/+$/, "");
+      return explicit || MODEL_PROVIDER_DEFAULT_BASES.magpie;
+    }
+    return MODEL_PROVIDER_DEFAULT_BASES[p] || "";
+  }
+
   function defaultModelEnv(provider) {
-    if (provider === "magpie") return "MAGPIE_API_KEY";
-    if (provider === "google" || provider === "gemini-cli" || provider === "agy-cli") return "GEMINI_API_KEY";
-    if (provider === "anthropic" || provider === "claude-cli") return "ANTHROPIC_API_KEY";
-    if (provider === "deepseek") return "DEEPSEEK_API_KEY";
+    const p = normalizeModelProvider(provider);
+    if (p === "magpie") return "MAGPIE_API_KEY";
+    if (p === "google" || p === "gemini-cli" || p === "agy-cli") return "GEMINI_API_KEY";
+    if (p === "anthropic" || p === "claude-cli") return "ANTHROPIC_API_KEY";
+    if (p === "deepseek") return "DEEPSEEK_API_KEY";
+    if (p === "ollama") return "OLLAMA_API_KEY";
     return "OPENAI_API_KEY";
+  }
+
+  function normalizeModelBaseForCompare(base) {
+    return String(base || "").trim().replace(/\/+$/, "").toLowerCase();
+  }
+
+  const KNOWN_MODEL_DEFAULT_BASES = new Set([
+    "",
+    ...Object.values(MODEL_PROVIDER_DEFAULT_BASES).map(normalizeModelBaseForCompare),
+  ]);
+
+  function resolveModelProviderSwitch({
+    prevProvider = "",
+    nextProvider = "",
+    apiBase = "",
+    apiKeyEnv = "",
+    isCli = null,
+    magpieBase = "",
+  } = {}) {
+    const prev = normalizeModelProvider(prevProvider);
+    const next = normalizeModelProvider(nextProvider);
+    const nextIsCli = isCli === null ? next.endsWith("-cli") : Boolean(isCli);
+    const rawBase = String(apiBase || "").trim();
+    const rawEnv = String(apiKeyEnv || "").trim();
+    const normalizedBase = normalizeModelBaseForCompare(rawBase);
+    const prevDefaultBase = normalizeModelBaseForCompare(defaultModelBase(prev, magpieBase));
+    const baseIsDefault =
+      !rawBase ||
+      KNOWN_MODEL_DEFAULT_BASES.has(normalizedBase) ||
+      (Boolean(prevDefaultBase) && normalizedBase === prevDefaultBase);
+    const nextBase = nextIsCli
+      ? ""
+      : baseIsDefault
+        ? defaultModelBase(next, magpieBase)
+        : rawBase;
+    const prevDefaultEnv = defaultModelEnv(prev);
+    const nextEnv =
+      !rawEnv || rawEnv.toUpperCase() === prevDefaultEnv
+        ? defaultModelEnv(next)
+        : rawEnv;
+    return { api_base: nextBase, api_key_env: nextEnv };
   }
 
   async function renderModelPoolPage(container, active) {
@@ -5748,7 +5845,7 @@
     if (!active()) return;
 
     const localEnv = data.local_env || { clis: [], env_keys: {}, magpie: null };
-    const magpieInfo = localEnv.magpie || { installed: false, running: false, api_base: "http://127.0.0.1:3425/v1", models: [] };
+    const magpieInfo = localEnv.magpie || { installed: false, running: false, api_base: defaultModelBase("magpie"), models: [] };
     const strategies = data.strategies || [];
     const tagLabels = data.tag_labels || {};
     let strategy = data.strategy || "free_diverse";
@@ -5771,7 +5868,9 @@
     let models = hydrateModels(data.models);
 
     const providersFor = (adapter) =>
-      adapter === "cli" ? ["agy-cli", "gemini-cli", "claude-cli", "codex-cli"] : ["magpie", "google", "openai", "anthropic", "deepseek", "custom"];
+      adapter === "cli"
+        ? ["agy-cli", "gemini-cli", "claude-cli", "codex-cli"]
+        : ["magpie", "google", "openai", "anthropic", "deepseek", "ollama", "lmstudio", "compatible", "custom"];
 
     const VENDOR_ZH = {
       stepfun: "阶跃",
@@ -5837,6 +5936,16 @@
               ? m.runtime
               : m.provider
             : pOpts[0];
+          const baseDefault = defaultModelBase(curProv, magpieInfo.api_base);
+          const basePlaceholder =
+            m.adapter === "cli"
+              ? "本地 CLI 无需 API Base"
+              : curProv === "magpie"
+                ? `接口地址（默认 ${baseDefault}）`
+                : baseDefault
+                  ? `接口地址（默认 ${baseDefault}，留空即用默认）`
+                  : "接口地址（自定义兼容接口地址）";
+          const envPlaceholder = `环境变量名（默认 ${defaultModelEnv(curProv)}）`;
           const tr = m._testRes;
           const testMsgHtml = tr
             ? `<div class="agent-test-msg ${tr.ok ? "ok" : "err"}">${tr.ok ? `✓ 连接正常（${tr.latency_sec}s）` : `✕ ${esc(tr.error_message || "连接失败")}`}</div>`
@@ -5884,8 +5993,8 @@
                         <input class="input" data-pool-field="label" data-pool-idx="${idx}" value="${esc(m.label || "")}" placeholder="显示名称" />
                       </div>
                       <div class="agent-extra">
-                        <input class="input" data-pool-field="api_base" data-pool-idx="${idx}" value="${esc(m.api_base || "")}" placeholder="接口地址（默认 http://127.0.0.1:3425/v1）" ${m.adapter === "cli" ? "disabled" : ""} />
-                        <input class="input" data-pool-field="api_key_env" data-pool-idx="${idx}" value="${esc(m.api_key_env || defaultModelEnv(curProv))}" placeholder="环境变量名（可选）" />
+                        <input class="input" data-pool-field="api_base" data-pool-idx="${idx}" value="${esc(m.api_base || "")}" placeholder="${esc(basePlaceholder)}" ${m.adapter === "cli" ? "disabled" : ""} />
+                        <input class="input" data-pool-field="api_key_env" data-pool-idx="${idx}" value="${esc(m.api_key_env || defaultModelEnv(curProv))}" placeholder="${esc(envPlaceholder)}" />
                         <input class="input" type="password" data-pool-field="_newKey" data-pool-idx="${idx}" value="${esc(m._newKey || "")}" placeholder="${curProv === "magpie" ? "本地网关无需填写密钥" : "输入 API Key"}" />
                       </div>
                       <div style="display:flex; justify-content:flex-end; margin-top:8px;">
@@ -6021,8 +6130,8 @@
           provider: useMagpie ? "magpie" : "openai",
           runtime: "codex-cli",
           model: "",
-          api_base: useMagpie ? magpieInfo.api_base || "http://127.0.0.1:3425/v1" : "",
-          api_key_env: useMagpie ? "MAGPIE_API_KEY" : "OPENAI_API_KEY",
+          api_base: useMagpie ? defaultModelBase("magpie", magpieInfo.api_base) : "",
+          api_key_env: useMagpie ? defaultModelEnv("magpie") : defaultModelEnv("openai"),
           has_api_key: useMagpie,
           vendor: "custom",
           modality: "chat",
@@ -6109,20 +6218,40 @@
         const field = el.dataset.poolField;
         const onChange = () => {
           if (field === "adapter") {
-            models[idx].adapter = el.value;
+            const m = models[idx];
+            const prevProvider = m.adapter === "cli" ? m.runtime || m.provider : m.provider;
             const nextP = providersFor(el.value)[0];
-            models[idx].provider = nextP;
-            if (el.value === "cli") models[idx].runtime = nextP;
-            models[idx].api_key_env = defaultModelEnv(nextP);
+            const patch = resolveModelProviderSwitch({
+              prevProvider,
+              nextProvider: nextP,
+              apiBase: m.api_base,
+              apiKeyEnv: m.api_key_env,
+              isCli: el.value === "cli",
+              magpieBase: magpieInfo.api_base,
+            });
+            m.adapter = el.value;
+            m.provider = nextP;
+            if (el.value === "cli") m.runtime = nextP;
+            m.api_base = patch.api_base;
+            m.api_key_env = patch.api_key_env;
+            if (el.value === "api" && nextP === "magpie") m.has_api_key = true;
             paint();
           } else if (field === "provider") {
-            models[idx].provider = el.value;
-            if (models[idx].adapter === "cli") models[idx].runtime = el.value;
-            models[idx].api_key_env = defaultModelEnv(el.value);
-            if (el.value === "magpie" && !models[idx].api_base) {
-              models[idx].api_base = magpieInfo.api_base || "http://127.0.0.1:3425/v1";
-              models[idx].has_api_key = true;
-            }
+            const m = models[idx];
+            const prevProvider = m.adapter === "cli" ? m.runtime || m.provider : m.provider;
+            const patch = resolveModelProviderSwitch({
+              prevProvider,
+              nextProvider: el.value,
+              apiBase: m.api_base,
+              apiKeyEnv: m.api_key_env,
+              isCli: m.adapter === "cli",
+              magpieBase: magpieInfo.api_base,
+            });
+            m.provider = el.value;
+            if (m.adapter === "cli") m.runtime = el.value;
+            m.api_base = patch.api_base;
+            m.api_key_env = patch.api_key_env;
+            if (m.adapter !== "cli" && el.value === "magpie") m.has_api_key = true;
             paint();
           } else {
             models[idx][field] = el.value;
@@ -6579,13 +6708,20 @@
     state.l1SyncTimer = setInterval(() => {
       void pollL1BackendOnce();
     }, 5000);
-    document.addEventListener("visibilitychange", () => {
+    if (state.l1VisibilityHandler) {
+      document.removeEventListener("visibilitychange", state.l1VisibilityHandler);
+    }
+    state.l1VisibilityHandler = () => {
       if (!document.hidden) void pollL1BackendOnce();
-    });
+    };
+    document.addEventListener("visibilitychange", state.l1VisibilityHandler);
   }
 
   async function loadProject(pid, opts = {}) {
+    state.loadProjectSeq = (state.loadProjectSeq || 0) + 1;
+    const reqSeq = state.loadProjectSeq;
     const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
+    if (reqSeq !== state.loadProjectSeq) return;
     state.syncState = "ok";
     state.lastSyncLabel = nowHms();
     applySessionPayload(data, {

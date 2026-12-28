@@ -2,7 +2,8 @@
 import argparse
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import Mapping, Optional
 import re
 import shutil
 import subprocess
@@ -10,8 +11,240 @@ import sys
 import tempfile
 from zipfile import ZipFile, BadZipFile
 
+
+def resolve_godot_templates_dir(
+    version: str,
+    *,
+    platform_name: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """Resolve Godot export templates directory across Windows/macOS/Linux."""
+    env_map = os.environ if env is None else env
+    override = str(env_map.get("SE_GODOT_TEMPLATES_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("win"):
+        appdata = str(env_map.get("APPDATA") or "").strip()
+        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        return base / "Godot" / "export_templates" / version
+    if plat == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Godot" / "export_templates" / version
+    xdg_data = str(env_map.get("XDG_DATA_HOME") or "").strip()
+    base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+    return base / "godot" / "export_templates" / version
+
+
+def safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
+    """Extract a zip archive while blocking Zip-Slip, absolute paths, and symlinks."""
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    with ZipFile(archive_path) as source:
+        for info in source.infolist():
+            raw_name = info.filename
+            norm = raw_name.replace("\\", "/")
+            if (
+                not norm
+                or norm.startswith("/")
+                or ":" in norm
+                or PureWindowsPath(raw_name).is_absolute()
+                or ".." in Path(norm).parts
+            ):
+                raise ValueError(f"拒绝不安全的 zip 成员路径：{raw_name!r}")
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f"拒绝 zip 内的符号链接：{raw_name!r}")
+            target = (dest_root / norm).resolve()
+            if not target.is_relative_to(dest_root) and target != dest_root:
+                raise ValueError(f"zip 成员路径越界：{raw_name!r}")
+        for info in source.infolist():
+            norm = info.filename.replace("\\", "/")
+            target = (dest_root / norm).resolve()
+            if info.is_dir() or norm.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.open(info, "r") as src_fh, target.open("wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT = Path.home() / "workspace/tools/godot/Godot_v4.7.2-stable_linux.x86_64"
+_GODOT_ENV_KEYS = ("SE_GODOT_EXECUTABLE", "GODOT_BIN", "GODOT4_BIN", "GODOT_EXECUTABLE")
+_BAD_SUFFIXES = {".zip", ".tpz", ".txt", ".md", ".json", ".cfg", ".ini"}
+
+
+def _looks_like_godot_executable(path: Path) -> bool:
+    name = path.name.lower()
+    if name in {"godot", "godot4", "godot.exe", "godot4.exe", "godot4.7.exe"}:
+        return True
+    if not name.startswith("godot_v"):
+        return False
+    if path.suffix.lower() in _BAD_SUFFIXES:
+        return False
+    return True
+
+
+def _prefer_console_sibling(path: Path) -> Path:
+    if path.name.lower().endswith(".exe") and not path.name.lower().endswith("_console.exe"):
+        sibling = path.with_name(path.stem + "_console.exe")
+        try:
+            if sibling.is_file():
+                return sibling
+        except OSError:
+            pass
+    return path
+
+
+def _scan_godot_dir(directory: Path, *, depth: int = 1) -> Optional[Path]:
+    try:
+        if not directory.is_dir():
+            return None
+        entries = sorted(directory.iterdir(), key=lambda p: p.name.lower(), reverse=True)
+    except OSError:
+        return None
+    hits: list[Path] = []
+    for entry in entries:
+        try:
+            if entry.is_file() and _looks_like_godot_executable(entry):
+                hits.append(entry)
+        except OSError:
+            continue
+    if hits:
+        for hit in hits:
+            if hit.name.lower().endswith("_console.exe"):
+                return _prefer_console_sibling(hit)
+        return _prefer_console_sibling(hits[0])
+    if depth > 0:
+        for entry in entries:
+            try:
+                if entry.is_dir() and ("godot" in entry.name.lower() or entry.name.isdigit()):
+                    found = _scan_godot_dir(entry, depth=depth - 1)
+                    if found is not None:
+                        return found
+            except OSError:
+                continue
+    return None
+
+
+def _godot_common_search_dirs(
+    *,
+    platform_name: str,
+    env: Mapping[str, str],
+    root: Path,
+) -> list[Path]:
+    plat = platform_name.lower()
+    dirs: list[Path] = [
+        root / "tools" / "godot",
+        root / "tools",
+        root / ".tools" / "godot",
+    ]
+    if plat.startswith("win"):
+        for key in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "USERPROFILE"):
+            base = str(env.get(key) or "").strip()
+            if not base:
+                continue
+            b = Path(base)
+            dirs.extend([
+                b / "Programs" / "Godot",
+                b / "Godot",
+                b / "Apps" / "Godot",
+                b / "scoop" / "apps" / "godot",
+                b / "scoop" / "shims",
+            ])
+    elif plat == "darwin":
+        home = str(env.get("HOME") or "").strip()
+        base = Path(home) if home else Path.home()
+        dirs.extend([
+            Path("/Applications/Godot.app/Contents/MacOS"),
+            base / "Applications" / "Godot.app" / "Contents" / "MacOS",
+            Path("/opt/homebrew/bin"),
+            Path("/usr/local/bin"),
+            base / "tools" / "godot",
+        ])
+    else:
+        home = str(env.get("HOME") or "").strip()
+        base = Path(home) if home else Path.home()
+        dirs.extend([
+            base / ".local" / "bin",
+            base / "bin",
+            base / "tools" / "godot",
+            base / "Applications",
+            Path("/usr/local/bin"),
+            Path("/usr/bin"),
+            Path("/opt/godot"),
+            Path("/snap/bin"),
+        ])
+    return dirs
+
+
+def resolve_godot_executable(
+    explicit: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    platform_name: Optional[str] = None,
+    which=None,
+    root: Optional[Path] = None,
+) -> Optional[str]:
+    """Resolve Godot executable with cross-platform probing.
+
+    Priority: explicit ``--godot`` > env (SE_GODOT_EXECUTABLE / GODOT_BIN /
+    GODOT4_BIN / GODOT_EXECUTABLE) > PATH > common install locations.
+    Explicit/env values that point nowhere raise ValueError instead of
+    silently falling back to another binary.
+    """
+    env_map = os.environ if env is None else env
+    plat = (platform_name or sys.platform).lower()
+    which_fn = shutil.which if which is None else which
+    root_dir = ROOT if root is None else Path(root)
+
+    def _resolve_value(raw: str, *, label: str) -> Optional[str]:
+        value = raw.strip().strip('"').strip("'")
+        if not value:
+            return None
+        candidate = Path(value).expanduser()
+        try:
+            if candidate.is_file():
+                return str(_prefer_console_sibling(candidate))
+            if candidate.is_dir():
+                hit = _scan_godot_dir(candidate)
+                if hit is not None:
+                    return str(hit)
+                raise ValueError(f"{label} 指向的目录中未找到 Godot 可执行文件：{value}")
+        except OSError:
+            pass
+        if os.sep not in value and (os.altsep is None or os.altsep not in value):
+            hit = which_fn(value)
+            if hit:
+                return str(_prefer_console_sibling(Path(hit)))
+        raise ValueError(f"{label} 指向的 Godot 可执行文件不存在：{value}")
+
+    if explicit is not None and str(explicit).strip():
+        resolved = _resolve_value(str(explicit), label="--godot")
+        if resolved:
+            return resolved
+    for key in _GODOT_ENV_KEYS:
+        raw = str(env_map.get(key) or "").strip()
+        if raw:
+            resolved = _resolve_value(raw, label=key)
+            if resolved:
+                return resolved
+    for name in ("godot4", "godot", "godot4.7", "godot4.6", "Godot", "Godot4", "godot.exe", "godot4.exe"):
+        hit = which_fn(name)
+        if hit:
+            path = Path(hit)
+            try:
+                if path.is_file():
+                    return str(_prefer_console_sibling(path))
+            except OSError:
+                continue
+    for directory in _godot_common_search_dirs(
+        platform_name=plat, env=env_map, root=root_dir
+    ):
+        hit = _scan_godot_dir(directory)
+        if hit is not None:
+            return str(hit)
+    return None
+
+
 PRESET = """[preset.0]
 name="Web"
 platform="Web"
@@ -133,18 +366,31 @@ def check_cjk_font(game):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", nargs="?", type=Path)
+    parser.add_argument(
+        "--godot",
+        default=None,
+        help="Godot 4 可执行文件路径（优先级最高；也可设 SE_GODOT_EXECUTABLE / GODOT_BIN）",
+    )
     args = parser.parse_args()
-    exe = os.getenv("SE_GODOT_EXECUTABLE") or (
-        str(DEFAULT) if DEFAULT.is_file() else shutil.which("godot") or shutil.which("godot4"))
+    exe = resolve_godot_executable(args.godot, env=os.environ)
     if not exe:
-        raise ValueError("未找到 Godot，请设置 SE_GODOT_EXECUTABLE")
+        raise ValueError(
+            "未找到 Godot 4 可执行文件：请用 --godot 指定路径，或设置 "
+            "SE_GODOT_EXECUTABLE / GODOT_BIN，或加入 PATH / 常见安装目录。"
+        )
     exe = os.path.expanduser(exe)
-    version = subprocess.check_output([exe, "--version"], text=True).strip()
+    version = subprocess.check_output(
+        [exe, "--version"],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    ).strip()
     print(exe, version, flush=True)
     match = re.match(r"(4\.\d+(?:\.\d+)?\.\w+)", version)
     if not match:
         raise ValueError("无法识别 Godot 4 版本")
-    templates = Path.home() / ".local/share/godot/export_templates" / match[1]
+    templates = resolve_godot_templates_dir(match[1])
     template = templates / "web_nothreads_release.zip"
     if not template.is_file():
         print(f"缺少 Godot {match[1]} 单线程 Web 发布模板 {template.name}，"
@@ -158,8 +404,7 @@ def main():
     target.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         work = Path(tmp)
-        with ZipFile(archive) as source:
-            source.extractall(work / "source")
+        safe_extract_zip(archive, work / "source")
         game = work / "source/game"
         if not (game / "project.godot").is_file():
             raise ValueError("缺少 game/project.godot")
@@ -168,8 +413,8 @@ def main():
         out = work / "web"
         out.mkdir()
         cmd = [exe, "--headless", "--path", str(game)]
-        subprocess.run([*cmd, "--import"], check=True)
-        subprocess.run([*cmd, "--export-release", "Web", str(out / "index.html")], check=True)
+        subprocess.run([*cmd, "--import"], check=True, encoding="utf-8", errors="replace", timeout=300)
+        subprocess.run([*cmd, "--export-release", "Web", str(out / "index.html")], check=True, encoding="utf-8", errors="replace", timeout=600)
         for ext in ("html", "wasm", "pck", "js"):
             file = out / f"index.{ext}"
             if not file.is_file() or not file.stat().st_size:

@@ -739,7 +739,15 @@ def run_step3_tree_fill(
                 default_disc=disc,
                 default_req_id=f"{disc[:3].upper()}-{leaf.scene_id}",
                 default_tree_path=leaf.tree_path,
-                default_gdd_ref=leaf.linked_gdd_refs[0] if leaf.linked_gdd_refs else "GDD-M01",
+                default_gdd_ref=(
+                    leaf.linked_gdd_refs[0]
+                    if leaf.linked_gdd_refs
+                    else (
+                        str(skeleton.systems[0].gdd_id).strip()
+                        if skeleton.systems and str(skeleton.systems[0].gdd_id or "").strip()
+                        else ""
+                    )
+                ),
                 valid_gdd_ids=valid_gdd_ids,
                 valid_canon_ids=valid_canon_ids,
                 state_meta=state_meta,

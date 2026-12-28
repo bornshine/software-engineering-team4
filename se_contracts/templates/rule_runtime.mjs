@@ -113,8 +113,10 @@ function ruleEvents(rule) {
   return [];
 }
 
+const NUMERIC_DELTA_RE = /^[+-]\d+(?:\.\d+)?$/;
+
 function applyOneSetState(state, rule, key, expr) {
-  if (typeof expr === "string" && (expr.startsWith("+") || expr.startsWith("-"))) {
+  if (typeof expr === "string" && NUMERIC_DELTA_RE.test(expr)) {
     const cur = Number(state[key] ?? 0);
     const delta = Number(expr);
     let nxt = Number.isFinite(cur) && Number.isFinite(delta) ? cur + delta : cur;

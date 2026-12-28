@@ -19,6 +19,10 @@ from tempfile import TemporaryDirectory
 from se_contracts.context import BOOTSTRAP_SKELETON_REVIEW_SCOPE
 from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError, TaskKind
+from se_contracts.tech_scaffold import (
+    build_deterministic_web_tech_scaffold,
+    supports_deterministic_web_tech,
+)
 from se_contracts.write_scope import is_path_allowed
 
 from .ai import NOTE_MAX_CHARS, Calls, RepairPatchRejected
@@ -63,6 +67,32 @@ def _lean_verify_enabled() -> bool:
     return str(os.environ.get("SE_EXEC_LEAN_VERIFY") or "").strip().lower() in (
         "1", "true", "yes", "on",
     )
+
+
+def _deterministic_scaffold_rework_context(item: dict) -> bool:
+    """True when TECH-001 is being re-produced after a prior attempt or rejection.
+
+    The deterministic Web scaffold ignores ``previous_feedback`` and always emits the
+    exact same bytes, so re-running it on rework can never converge (identical SHA ->
+    same rejection -> convergence hard stop). First-pass dispatch guidance may live in
+    both ``guidance_notes`` and ``feedback``; only prior versions, rejection counters/
+    fingerprints, or feedback outside the initial guidance count as rework and must go
+    through the feedback-aware LLM producer instead.
+    """
+    if not isinstance(item, dict):
+        return False
+    if item.get("versions"):
+        return True
+    for key in ("god_reject_count", "machine_gap_count", "autorun_retry_count"):
+        try:
+            if int(item.get(key) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    if item.get("failure_fingerprints"):
+        return True
+    guidance = set(_feedback_list(item.get("guidance_notes")))
+    return any(entry not in guidance for entry in _feedback_list(item.get("feedback")))
 
 
 _ANCHOR_GENERIC_TOKENS = frozenset({
@@ -400,6 +430,7 @@ class _ServiceProduceMixin:
         is_bootstrap_tech = False
         is_integ_runtime = False
         is_godot_sys = False
+        use_deterministic_web_tech = False
         sys_inputs = None
         input_normalizations = []
         sys_prompt = ""
@@ -519,101 +550,140 @@ class _ServiceProduceMixin:
                     is_godot_tech = (
                         is_bootstrap_tech and ctx["output_contract"].get("engine_plugin_id") == "godot4-2d"
                     )
-                    replay_rules = ""
-                    if task.kind == TaskKind.TECH:
-                        # 骨架口径：TECH 只搭骨架，不下发 SYS 全量业务硬要求。
-                        replay_rules = (
-                            GODOT_TECH_PRODUCE_RULES
-                            if is_godot_tech
-                            else BOOTSTRAP_TECH_PRODUCE_RULES
-                        )
-                    elif is_integ_runtime:
-                        # 联调口径：接运行时而非再写 SYS，SYS 全量业务硬要求不下发。
-                        replay_rules = _integ_produce_rules(_integ_params(session, bundle))
-                    elif is_godot_sys:
-                        replay_rules = GODOT_SYS_PRODUCE_RULES
-                    elif task.kind == TaskKind.SYS:
-                        replay_rules = SYS_PRODUCE_RULES
-                    if (item.get("claim") or {}).get("strategy") == "rebuild_sys":
-                        replay_rules += (
-                            "常规返工已耗尽。本轮从空规则表重新推导，先按输入和 mode 分组，"
-                            "逐动作列出状态前后值及事件，再合并通用规则。逐场景检查缺省字段、"
-                            "同动作多规则串联和边界值。只提交重建后的文件，不输出推导过程。"
-                        )
-                    # 写域优先于通用硬性要求：写域为窄目录时，通用要求里
-                    # package.json/replay_harness/其它系统等域外文件一律不产出，
-                    # 否则模型照通用要求写必被写域护栏整批拒绝（SYS-001 实证）。
-                    scope_override = (_integ_scope_override(
-                        getattr(session.tech_profile, "engine_plugin_id", None))
-                        if is_integ_runtime else "")
-                    _scope = [str(p) for p in (item.get("write_scope") or [])]
-                    if not is_integ_runtime and _scope and all(p.rstrip("/") != "game" for p in _scope):
-                        scope_override = (
-                            "【写域覆盖规则，优先级最高，与上文冲突时以本条为准】"
-                            f"本任务授权写域仅为：{'、'.join(_scope)}。"
-                            "返回的每个 files[].path 必须位于上述写域内；"
-                            "上文提到的 game/package.json、game/src/replay_harness.*、"
-                            "game/data/save_schema.yaml、其它系统的 *_system.json、"
-                            "scripts/ 脚本等写域外文件一律不要产出（那些由骨架/其它任务负责，"
-                            "写了会被写域护栏整批拒绝）。本任务只需在写域内产出本系统声明文件"
-                            "（如 *_system.json：states/events/inputs 声明齐全，transitions 逐条"
-                            "编码验收场景 expect 的状态变化与事件触发，语义方向以场景原文为准）"
-                            "及写域内测试文件。"
-                        )
-                    result = calls.call(agent,
-                        '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
-                        '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
-                        '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
-                        '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
-                        '不要写场景验收文件或以模拟证明替代实际产物。'
-                        + ("" if is_bootstrap_tech else _svc().contract_acceptance_prompt(ctx))
-                        + replay_rules
-                        # 有验收回放场景时把场景原文显式写进提示并要求逐条自检
-                        # （与 ctx["scenarios_readonly"] 同源；无场景为空串，提示不变）。
-                        + sys_prompt
-                        + _svc().scenario_prompt_section(ctx.get("scenarios_readonly"))
-                        + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech)
-                        + scope_override
-                        + (ART_PRODUCTION_PROMPT if task.kind == TaskKind.ART else "")
-                        + _svc()._audio_prompt(ctx)
-                        + ("若覆盖总工程中的现有文件，files 条目必须明确声明从 "
-                           "total_write_scope_base_sha256 读取的 base_sha256。"
-                           if ctx.get("total_write_scope_base_sha256") else ""), ctx)
-                    if is_godot_tech:
-                        _svc()._add_godot_metadata(result, ctx, session.project_id)
-                    if sys_inputs is not None:
-                        input_normalizations.extend(_svc()._normalize_sys_inputs(
-                            result.get("files"), task.req_id, sys_inputs, 0, session))
-                    manifest = _svc().materialize(result, ctx, root)
-                    for entry in result.get("files") or []:
-                        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-                            base_sha = entry.get("base_sha256")
-                            if base_sha is not None:
-                                require(isinstance(base_sha, str) and re.fullmatch(r"[0-9a-f]{64}", base_sha),
-                                        "覆盖产物的 base_sha256 必须为 64 位十六进制 SHA-256。")
-                                declared_bases[entry["path"]] = base_sha
-                    scope_base = ctx.get("total_write_scope_base_sha256")
-                    if isinstance(scope_base, dict):
-                        normalized_base = {
-                            str(p).replace("\\", "/").lstrip("./"): str(h)
-                            for p, h in scope_base.items()
-                            if isinstance(p, str) and isinstance(h, str)
-                        }
-                        # 覆盖总工程已有文件时，base_sha256 是集成基的客观事实。
-                        # 模型漏写该字段时由编排器按写域基线哈希补齐，避免产物明明基于
-                        # 该文件却因 declared=None 被合流发布证据门误判为共享路径冲突。
-                        for entry in manifest.files:
-                            path = str(entry.path)
-                            if path in normalized_base and path not in declared_bases:
-                                declared_bases[path] = normalized_base[path]
+                    engine_plugin_id = str(
+                        ctx["output_contract"].get("engine_plugin_id")
+                        or getattr(session.tech_profile, "engine_plugin_id", "")
+                        or ""
+                    ).strip().lower()
+                    force_tech_llm = str(os.environ.get("SE_TECH_FORCE_LLM") or "").strip().lower() in (
+                        "1", "true", "yes", "on",
+                    )
+                    # 0-Token deterministic scaffold is first-pass only: it cannot react
+                    # to previous_feedback, so any rework falls back to the feedback-aware
+                    # LLM producer (prompt + ctx.previous_feedback) to avoid byte-identical
+                    # regeneration loops. First-pass generation stays zero-token.
+                    scaffold_rework = _deterministic_scaffold_rework_context(item)
+                    use_deterministic_web_tech = (
+                        is_bootstrap_tech
+                        and live_producer
+                        and _lean_verify_enabled()
+                        and not force_tech_llm
+                        and not scaffold_rework
+                        and supports_deterministic_web_tech(engine_plugin_id)
+                    )
+                    if use_deterministic_web_tech:
+                        result = build_deterministic_web_tech_scaffold(session, bundle, ctx)
+                        manifest = _svc().materialize(result, ctx, root)
+                        scope_base = ctx.get("total_write_scope_base_sha256")
+                        if isinstance(scope_base, dict):
+                            normalized_base = {
+                                str(p).replace("\\", "/").lstrip("./"): str(h)
+                                for p, h in scope_base.items()
+                                if isinstance(p, str) and isinstance(h, str)
+                            }
+                            for entry in manifest.files:
+                                path = str(entry.path)
+                                if path in normalized_base and path not in declared_bases:
+                                    declared_bases[path] = normalized_base[path]
+                        producer_model_used = "deterministic-web-scaffold"
+                        producer_served_model = "deterministic-web-scaffold"
+                        producer_fallback_used = False
+                    else:
+                        replay_rules = ""
+                        if task.kind == TaskKind.TECH:
+                            # 骨架口径：TECH 只搭骨架，不下发 SYS 全量业务硬要求。
+                            replay_rules = (
+                                GODOT_TECH_PRODUCE_RULES
+                                if is_godot_tech
+                                else BOOTSTRAP_TECH_PRODUCE_RULES
+                            )
+                        elif is_integ_runtime:
+                            # 联调口径：接运行时而非再写 SYS，SYS 全量业务硬要求不下发。
+                            replay_rules = _integ_produce_rules(_integ_params(session, bundle))
+                        elif is_godot_sys:
+                            replay_rules = GODOT_SYS_PRODUCE_RULES
+                        elif task.kind == TaskKind.SYS:
+                            replay_rules = SYS_PRODUCE_RULES
+                        if (item.get("claim") or {}).get("strategy") == "rebuild_sys":
+                            replay_rules += (
+                                "常规返工已耗尽。本轮从空规则表重新推导，先按输入和 mode 分组，"
+                                "逐动作列出状态前后值及事件，再合并通用规则。逐场景检查缺省字段、"
+                                "同动作多规则串联和边界值。只提交重建后的文件，不输出推导过程。"
+                            )
+                        # 写域优先于通用硬性要求：写域为窄目录时，通用要求里
+                        # package.json/replay_harness/其它系统等域外文件一律不产出，
+                        # 否则模型照通用要求写必被写域护栏整批拒绝（SYS-001 实证）。
+                        scope_override = (_integ_scope_override(
+                            getattr(session.tech_profile, "engine_plugin_id", None))
+                            if is_integ_runtime else "")
+                        _scope = [str(p) for p in (item.get("write_scope") or [])]
+                        if not is_integ_runtime and _scope and all(p.rstrip("/") != "game" for p in _scope):
+                            scope_override = (
+                                "【写域覆盖规则，优先级最高，与上文冲突时以本条为准】"
+                                f"本任务授权写域仅为：{'、'.join(_scope)}。"
+                                "返回的每个 files[].path 必须位于上述写域内；"
+                                "上文提到的 game/package.json、game/src/replay_harness.*、"
+                                "game/data/save_schema.yaml、其它系统的 *_system.json、"
+                                "scripts/ 脚本等写域外文件一律不要产出（那些由骨架/其它任务负责，"
+                                "写了会被写域护栏整批拒绝）。本任务只需在写域内产出本系统声明文件"
+                                "（如 *_system.json：states/events/inputs 声明齐全，transitions 逐条"
+                                "编码验收场景 expect 的状态变化与事件触发，语义方向以场景原文为准）"
+                                "及写域内测试文件。"
+                            )
+                        result = calls.call(agent,
+                            '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
+                            '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
+                            '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
+                            '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
+                            '不要写场景验收文件或以模拟证明替代实际产物。'
+                            + ("" if is_bootstrap_tech else _svc().contract_acceptance_prompt(ctx))
+                            + replay_rules
+                            # 有验收回放场景时把场景原文显式写进提示并要求逐条自检
+                            # （与 ctx["scenarios_readonly"] 同源；无场景为空串，提示不变）。
+                            + sys_prompt
+                            + _svc().scenario_prompt_section(ctx.get("scenarios_readonly"))
+                            + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech)
+                            + scope_override
+                            + (ART_PRODUCTION_PROMPT if task.kind == TaskKind.ART else "")
+                            + _svc()._audio_prompt(ctx)
+                            + ("若覆盖总工程中的现有文件，files 条目必须明确声明从 "
+                               "total_write_scope_base_sha256 读取的 base_sha256。"
+                               if ctx.get("total_write_scope_base_sha256") else ""), ctx)
+                        if is_godot_tech:
+                            _svc()._add_godot_metadata(result, ctx, session.project_id)
+                        if sys_inputs is not None:
+                            input_normalizations.extend(_svc()._normalize_sys_inputs(
+                                result.get("files"), task.req_id, sys_inputs, 0, session))
+                        manifest = _svc().materialize(result, ctx, root)
                         for entry in result.get("files") or []:
                             if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-                                norm = str(entry["path"]).replace("\\", "/").lstrip("./")
-                                if norm in normalized_base and norm not in declared_bases:
-                                    declared_bases[norm] = normalized_base[norm]
-                    producer_model_used = getattr(calls, "last_model_used", "") or agent.model
-                    producer_served_model = getattr(calls, "last_served_model", "") or ""
-                    producer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
+                                base_sha = entry.get("base_sha256")
+                                if base_sha is not None:
+                                    require(isinstance(base_sha, str) and re.fullmatch(r"[0-9a-f]{64}", base_sha),
+                                            "覆盖产物的 base_sha256 必须为 64 位十六进制 SHA-256。")
+                                    declared_bases[entry["path"]] = base_sha
+                        scope_base = ctx.get("total_write_scope_base_sha256")
+                        if isinstance(scope_base, dict):
+                            normalized_base = {
+                                str(p).replace("\\", "/").lstrip("./"): str(h)
+                                for p, h in scope_base.items()
+                                if isinstance(p, str) and isinstance(h, str)
+                            }
+                            # 覆盖总工程已有文件时，base_sha256 是集成基的客观事实。
+                            # 模型漏写该字段时由编排器按写域基线哈希补齐，避免产物明明基于
+                            # 该文件却因 declared=None 被合流发布证据门误判为共享路径冲突。
+                            for entry in manifest.files:
+                                path = str(entry.path)
+                                if path in normalized_base and path not in declared_bases:
+                                    declared_bases[path] = normalized_base[path]
+                            for entry in result.get("files") or []:
+                                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                                    norm = str(entry["path"]).replace("\\", "/").lstrip("./")
+                                    if norm in normalized_base and norm not in declared_bases:
+                                        declared_bases[norm] = normalized_base[norm]
+                        producer_model_used = getattr(calls, "last_model_used", "") or agent.model
+                        producer_served_model = getattr(calls, "last_served_model", "") or ""
+                        producer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
                 else:
                     result = _svc().MockWorker(task.role).run(ctx, root, 30)
                     require(result.ok and result.manifest is not None, "模拟 Worker 未生成有效的产物清单。")
@@ -825,7 +895,24 @@ class _ServiceProduceMixin:
             and not is_bootstrap_tech
         )
         if reviewer:
-            if is_tier1_lean:
+            if use_deterministic_web_tech:
+                all_det_ok = all(check["result"] == "PASS" for check in checks)
+                checks.append({
+                    "check_id": "AI.REVIEW.v1",
+                    "result": "PASS" if all_det_ok else "FAIL",
+                    "detail": (
+                        "确定性 Web 骨架脚手架（0-Token 契约对齐，已过 TECH.L1.v1 与文件校验，跳过冗余纯文本审校）"
+                        if all_det_ok
+                        else "确定性 Web 骨架校验未通过"
+                    ),
+                    "evidence": {
+                        "run_mode": "LEAN_DETERMINISTIC_SCAFFOLD",
+                        "lean_skipped": True,
+                        "discipline": task.kind.value,
+                        "producer_model": "deterministic-web-scaffold",
+                    },
+                })
+            elif is_tier1_lean:
                 all_det_ok = all(check["result"] == "PASS" for check in checks)
                 checks.append({
                     "check_id": "AI.REVIEW.v1",
@@ -844,7 +931,7 @@ class _ServiceProduceMixin:
             elif all(check["result"] == "PASS" for check in checks):
                 _run_review(files, declared, checks)
         initial_live_review_calls = live_review_calls
-        initial_logical_calls = (1 if live_producer else 0) + live_review_calls
+        initial_logical_calls = (1 if (live_producer and not use_deterministic_web_tech) else 0) + live_review_calls
         has_live_reviewer = reviewer is not None and reviewer.adapter != "mock"
         repair_supported = not item.get("derived")
 
@@ -872,7 +959,8 @@ class _ServiceProduceMixin:
                 },
             }
         repair_attempted = bool(
-            repair_policy.get("enabled") and live_producer and repair_supported and agent is not None
+            repair_policy.get("enabled") and live_producer and not use_deterministic_web_tech
+            and repair_supported and agent is not None
             and any(check["result"] != "PASS" for check in checks)
         )
         if repair_attempted:
@@ -1347,4 +1435,3 @@ class _ServiceProduceMixin:
         except Exception as exc:  # pragma: no cover - 心跳失败仅记录
             logger.warning("L3 claim 续租失败 [project=%s task=%s]: %s", session.project_id, task_id, exc)
             return False
-

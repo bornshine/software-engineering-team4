@@ -549,11 +549,49 @@ def run_step0_boundary(
                 if p in ALL_PILLARS and p not in ai_pillars:
                     ai_pillars.append(p)  # type: ignore[arg-type]
             lead_pillars = ai_pillars[:2] if ai_pillars else _infer_lead_pillars_from_text(combined_source)
+        _quote_punct_trans = str.maketrans({
+            "“": '"',
+            "”": '"',
+            "„": '"',
+            "‟": '"',
+            "‘": "'",
+            "’": "'",
+            "‚": "'",
+            "‛": "'",
+            "，": ",",
+            "。": ".",
+            "：": ":",
+            "；": ";",
+            "！": "!",
+            "？": "?",
+            "（": "(",
+            "）": ")",
+            "【": "[",
+            "】": "]",
+            "　": " ",
+        })
+
+        def _norm_quote(text: str) -> str:
+            return re.sub(r"\s+", " ", str(text or "").translate(_quote_punct_trans)).strip()
+
+        norm_raw_para = _norm_quote(raw_para)
         if not negatives:
-            negatives = [str(x).strip() for x in parsed.get("negatives", []) if str(x).strip()]
-        for item in parsed.get("explicit_anchors", []):
+            raw_negs = parsed.get("negatives")
+            if isinstance(raw_negs, list):
+                negatives = [str(x).strip() for x in raw_negs if str(x).strip()]
+            elif isinstance(raw_negs, str):
+                negatives = [seg.strip() for seg in re.split(r"[、,，;；\n]+", raw_negs) if seg.strip()]
+            else:
+                negatives = []
+        raw_anchors = parsed.get("explicit_anchors")
+        if not isinstance(raw_anchors, list):
+            raw_anchors = []
+        for item in raw_anchors:
+            if not isinstance(item, dict):
+                continue
             quote = str(item.get("source_quote", "")).strip()
-            if not quote or quote not in raw_para:
+            norm_q = _norm_quote(quote)
+            if not norm_q or (quote not in raw_para and norm_q not in norm_raw_para):
                 raise DeliberationError(
                     "ERR_STEP0_UNGROUNDED_QUOTE",
                     f"提取锚点缺少原文逐字 source_quote 校验: '{quote}'。",
@@ -567,12 +605,21 @@ def run_step0_boundary(
                 )
             )
         existing_ref_names: set[str] = set()
-        for item in parsed.get("reference_games", []) or []:
+        raw_ref_games = parsed.get("reference_games")
+        if not isinstance(raw_ref_games, list):
+            raw_ref_games = []
+        for item in raw_ref_games:
             if not isinstance(item, dict):
                 continue
             r_name = str(item.get("name", "")).strip()
             r_quote = str(item.get("source_quote", "")).strip()
-            if r_name and r_quote and r_quote in raw_para and r_name not in existing_ref_names:
+            norm_rq = _norm_quote(r_quote)
+            if (
+                r_name
+                and norm_rq
+                and (r_quote in raw_para or norm_rq in norm_raw_para)
+                and r_name not in existing_ref_names
+            ):
                 existing_ref_names.add(r_name)
                 explicit_anchors.append(
                     ExplicitAnchor(key="对标参考游戏", value=r_name, source_quote=r_quote)

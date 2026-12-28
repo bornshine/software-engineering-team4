@@ -23,9 +23,51 @@ from se_contracts.model_pool import (
 )
 
 try:  # 与 API adapter 共用同一 magpie 网关地址常量
-    from se_llm.http_client import DEFAULT_MAGPIE_API_BASE
+    from se_llm.http_client import (
+        DEFAULT_MAGPIE_API_BASE,
+        default_api_base_for_provider,
+        default_api_key_env_for_provider,
+        is_foreign_provider_default_base,
+        is_foreign_provider_default_env,
+        normalize_http_provider,
+    )
 except Exception:  # pragma: no cover - 极端环境下退回内置默认
     DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+
+    def normalize_http_provider(provider: Any) -> str:  # type: ignore[misc]
+        prov = str(provider or "openai").strip().lower()
+        if prov == "gemini":
+            return "google"
+        if prov == "claude":
+            return "anthropic"
+        return prov or "openai"
+
+    def default_api_base_for_provider(provider: Any) -> str:  # type: ignore[misc]
+        prov = normalize_http_provider(provider)
+        return {
+            "magpie": DEFAULT_MAGPIE_API_BASE,
+            "google": "https://generativelanguage.googleapis.com/v1beta",
+            "anthropic": "https://api.anthropic.com/v1",
+            "deepseek": "https://api.deepseek.com/v1",
+            "ollama": "http://127.0.0.1:11434/v1",
+            "lmstudio": "http://127.0.0.1:1234/v1",
+            "compatible": "",
+        }.get(prov, "https://api.openai.com/v1")
+
+    def default_api_key_env_for_provider(provider: Any) -> str:  # type: ignore[misc]
+        return {
+            "magpie": "MAGPIE_API_KEY",
+            "google": "GEMINI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "deepseek": "DEEPSEEK_API_KEY",
+            "ollama": "OLLAMA_API_KEY",
+        }.get(normalize_http_provider(provider), "OPENAI_API_KEY")
+
+    def is_foreign_provider_default_base(provider: Any, api_base: Any) -> bool:  # type: ignore[misc]
+        return False
+
+    def is_foreign_provider_default_env(provider: Any, api_key_env: Any) -> bool:  # type: ignore[misc]
+        return False
 
 
 @dataclass
@@ -40,6 +82,8 @@ class AdapterResponse:
     model: str = "mock-deliberation"
     calls_used: int = 1
     runtime_sec: float = 0.0
+    upstream_status: Optional[int] = None
+    error_detail: str = ""
 
 
 class RuntimeAdapter(Protocol):
@@ -225,6 +269,15 @@ def _is_failover_worthy_error(error_message: str) -> bool:
     return any(kw in msg for kw in _FAILOVER_ERROR_KEYWORDS)
 
 
+def _preserve_error_tail(text: str, limit: int = 1000) -> str:
+    raw = str(text or "").strip()
+    if len(raw) <= limit:
+        return raw
+    head = max(1, limit // 3)
+    tail = max(1, limit - head - 1)
+    return raw[:head] + "…" + raw[-tail:]
+
+
 class _FailoverRuntimeAdapter:
     """
     运行期透明自动切模代理：
@@ -330,7 +383,10 @@ class _FailoverRuntimeAdapter:
                 "from_provider": str(getattr(current, "provider", "") or ""),
                 "to_provider": str(getattr(next_adp, "provider", "") or ""),
                 "task_kind": str(task_kind or ""),
-                "reason": str(resp.error_message or "")[:240],
+                "reason": _preserve_error_tail(str(resp.error_message or ""), 1000),
+                "reason_detail": str(
+                    getattr(resp, "error_detail", "") or resp.error_message or ""
+                )[:4000],
                 "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
             self._registry._notify_failover(event)
@@ -442,12 +498,16 @@ class AdapterRegistry:
         p = provider.lower()
         if p == "magpie":
             return "MAGPIE_API_KEY"
-        if p in ("google",):
+        if p in ("google", "gemini"):
             return "GEMINI_API_KEY"
-        if p in ("anthropic",):
+        if p in ("anthropic", "claude"):
             return "ANTHROPIC_API_KEY"
         if p == "deepseek":
             return "DEEPSEEK_API_KEY"
+        if p == "ollama":
+            return "OLLAMA_API_KEY"
+        if p == "lmstudio":
+            return "OPENAI_API_KEY"
         return "OPENAI_API_KEY"
 
     def _normalize_spec(self, spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -474,11 +534,27 @@ class AdapterRegistry:
         provider = str(spec.get("provider", spec.get("runtime", provider_default)) or provider_default).strip()
         runtime = str(spec.get("runtime", provider if adapter == "cli" else runtime_default) or runtime_default).strip()
         model = str(spec.get("model") or model_default).strip()
-        api_base = str(spec.get("api_base") or "").strip()
-        api_key_env = str(spec.get("api_key_env") or self._default_env_for(runtime if adapter == "cli" else provider)).strip() or "OPENAI_API_KEY"
+        api_base = str(spec.get("api_base") or "").strip().rstrip("/")
+        api_key_env = str(spec.get("api_key_env") or "").strip()
         api_key = str(spec.get("api_key") or "").strip()
-        if adapter == "api" and provider == "magpie" and not api_base:
-            api_base = DEFAULT_MAGPIE_API_BASE
+        if adapter == "api":
+            eff_provider = normalize_http_provider(provider)
+            if eff_provider == "magpie":
+                default_base = (
+                    os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE
+                ).strip().rstrip("/")
+            else:
+                default_base = (default_api_base_for_provider(eff_provider) or "").strip().rstrip("/")
+            default_env = default_api_key_env_for_provider(eff_provider) or "OPENAI_API_KEY"
+            # Provider 切换后清理旧 provider 默认 base/env（例如残留的 Magpie 地址/密钥名）；
+            # 用户自定义的非默认 base/env 保留。
+            if not api_base or is_foreign_provider_default_base(eff_provider, api_base):
+                api_base = default_base
+            if not api_key_env or is_foreign_provider_default_env(eff_provider, api_key_env):
+                api_key_env = default_env
+        else:
+            api_key_env = api_key_env or self._default_env_for(runtime if adapter == "cli" else provider)
+        api_key_env = api_key_env or "OPENAI_API_KEY"
         normalized = {
             "adapter": adapter,
             "provider": provider or provider_default,
@@ -779,10 +855,17 @@ class AdapterRegistry:
                 key = entry["key"]
                 spec = self._specs.get(key, self._normalize_spec({}))
                 env_name = spec["api_key_env"]
+                prov_low = spec["provider"].lower()
                 is_local_gw = spec["adapter"] == "api" and (
-                    spec["provider"].lower() == "magpie" or is_loopback_url(spec.get("api_base", ""))
+                    prov_low in ("magpie", "ollama", "lmstudio")
+                    or is_loopback_url(spec.get("api_base", ""))
                 )
-                has_key = bool(spec.get("api_key") or os.environ.get(env_name, "").strip() or is_local_gw)
+                has_key = bool(
+                    spec.get("api_key")
+                    or os.environ.get(env_name, "").strip()
+                    or (prov_low in ("google", "gemini") and os.environ.get("GOOGLE_API_KEY", "").strip())
+                    or is_local_gw
+                )
                 # 统一口径：只暴露 live/mock；真实底座细节由 adapter 字段承载。
                 effective_mode = "mock" if (self.force_mock or spec["adapter"] == "mock") else "live"
                 items.append(

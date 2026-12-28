@@ -16,6 +16,23 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_REPLACE_RETRY_ATTEMPTS = 8
+_REPLACE_RETRY_BASE_SEC = 0.01
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """os.replace with exponential backoff for transient Windows PermissionError / WinError 5, 32."""
+    for attempt in range(_REPLACE_RETRY_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            is_retryable = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not is_retryable or attempt == _REPLACE_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_RETRY_BASE_SEC * (2 ** min(attempt, 5)))
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     """Write text atomically (same-dir temp file -> flush -> fsync -> os.replace)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -26,7 +43,7 @@ def atomic_write_text(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
     except Exception:
         if tmp_path.exists():
             try:

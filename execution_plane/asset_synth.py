@@ -1454,13 +1454,21 @@ def materialize_assets(
 
         # Auto-bind any missing trigger_event_ids so L1 event coverage succeeds deterministically
         missing_events = [ev for ev in required_events if ev not in covered_events]
+        existing_asset_ids = {str(it.get("asset_id") or "") for it in normalized_items}
         for offset, ev in enumerate(missing_events):
             if offset < len(normalized_items) and not normalized_items[offset]["binds"].get("event_trigger"):
                 normalized_items[offset]["binds"]["event_trigger"] = {"event_id": ev}
             else:
                 idx = len(normalized_items) + 1
-                asset_id = f"{req_id}-S{idx:02d}"
                 rel_file = f"{base_scope}{slug}_{idx:02d}.wav"
+                asset_id = f"{req_id}-S{idx:02d}"
+                while rel_file in produced or asset_id in existing_asset_ids:
+                    idx += 1
+                    rel_file = f"{base_scope}{slug}_{idx:02d}.wav"
+                    asset_id = f"{req_id}-S{idx:02d}"
+                if not is_path_allowed(rel_file, scopes):
+                    raise OrchestratorError("ERR_ASSET_SYNTH", f"合成音频路径越界: {rel_file}")
+                existing_asset_ids.add(asset_id)
                 out_path = workdir / rel_file
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_bytes(synthesize_wav_bytes(duration_sec=1.0, asset_id=asset_id, kind="sfx", intent=ev))

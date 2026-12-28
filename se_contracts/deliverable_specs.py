@@ -96,6 +96,12 @@ ENGINE_DELIVERABLE_SPECS: Dict[str, EngineDeliverableSpec] = {
             "2) game/src/main.js（ES Module 实质入口 ≥800 字节，可直接由 Node 语法检查通过，使用 Canvas 2D 渲染，不得残留空壳模板注释）；"
             "3) game/styles.css（页面样式）；4) game/package.json（type=module，scripts.build/test/replay 等目标必须真实存在且非占位命令）；"
             "5) game/tools/ 下的 Node 工具脚本（构建校验、冒烟、权威场景回放），不得删除或伪造其输出。"
+            "平台权威受管文件声明：game/tools/scenario_replay.mjs、game/tools/rule_runtime.mjs、"
+            "game/src/platform/rule_runtime.mjs 与 game/src/platform/html5_media_runtime.mjs "
+            "为平台权威受管文件（合入主线后由编排器统一覆盖注入）；scenario_replay.mjs 真实导出为 "
+            "evaluateScenario/runScenario/replayScenario，返回对象字段为 "
+            "{ passed, scenario_id, req_id, final_state, emitted_events, errors }（没有 scenario_result/v1 字段），"
+            "严禁自测脚本断言不存在的私有字段。"
             "严禁产出 TypeScript/打包器依赖；游戏必须能由静态服务器直接打开试玩。"
         ),
     ),

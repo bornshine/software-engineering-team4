@@ -254,11 +254,22 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-        q: queue.Queue[Dict[str, Any]] = queue.Queue()
+        q: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=256)
 
         def _on_ev(ev: Dict[str, Any]) -> None:
-            if ev.get("project_id") == project_id:
-                q.put(ev)
+            if ev.get("project_id") != project_id:
+                return
+            try:
+                q.put_nowait(ev)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(ev)
+                except queue.Full:
+                    pass
 
         last_sent_seq = int(since_seq or 0)
         engine.subscribe_sse(_on_ev)

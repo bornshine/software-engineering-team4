@@ -14,9 +14,11 @@ delivery-directive/v1) is adapted here as well:
   (architecture_directive / quality_directives / delivery_directive /
   capabilities) plus plan-v3 manifest extras; an E1 without them parses
   to ``None`` and every legacy path is byte-for-byte unchanged.
-- Delegated delivery requires an explicit execution target of new-SE or
-  bornshinenew. The merger publishes that branch in its local baseline
-  repository for L2 to audit.
+- Delegated delivery requires an explicit, non-protected execution target
+  branch (generic default new-SE, the current git branch, configured
+  branches or SE_DELEGATED_TARGET_BRANCHES). The old bornshinenew name is
+  kept only as a historical compatibility branch. The merger publishes the
+  target branch in its local baseline repository for L2 to audit.
 - ``task_prompt_notes`` renders substeps / acceptance_focus / quality
   tier / contract-symbol guardrails into produce+review prompt notes
   (TECH/bootstrap skeleton scope still wins over SYS business rules).
@@ -34,6 +36,7 @@ delivery-directive/v1) is adapted here as well:
 from __future__ import annotations
 
 import copy
+import os
 import re
 import shlex
 import subprocess
@@ -42,10 +45,108 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from se_contracts.hashing import stable_json_sha256
 
-#: The only branch the execution layer may self-merge into under a
-#: delegated delivery directive (explicit configuration required).
+#: Branches that may never be used as a delegated self-merge target.
+PROTECTED_TARGET_BRANCHES = frozenset({"main", "master"})
+#: Generic defaults for new delegated deliveries.
+DEFAULT_DELEGATED_TARGET_BRANCHES = frozenset({"new-SE"})
+#: Historical compatibility only: the old HTML delivery branch name is kept
+#: so existing fixtures/receipts keep validating. It is never the only
+#: accepted branch; new branches resolve via current git branch, explicit
+#: configured target, or env.
+LEGACY_DELEGATED_TARGET_BRANCHES = frozenset({"bornshinenew"})
+# Backwards-compatible module aliases for callers that imported them.
 ALLOWED_DELEGATED_TARGET_BRANCH = "bornshinenew"
-DELEGATED_TARGET_BRANCHES = frozenset({"new-SE", ALLOWED_DELEGATED_TARGET_BRANCH})
+DELEGATED_TARGET_BRANCHES = DEFAULT_DELEGATED_TARGET_BRANCHES | LEGACY_DELEGATED_TARGET_BRANCHES
+
+
+def _normalize_target_branch(name: Any) -> Optional[str]:
+    text = str(name or "").strip()
+    if text.lower().startswith("refs/heads/"):
+        text = text[len("refs/heads/"):].strip()
+    return text or None
+
+
+def _is_protected_branch(name: Any) -> bool:
+    text = _normalize_target_branch(name)
+    return bool(text and text.lower() in PROTECTED_TARGET_BRANCHES)
+
+
+def _is_valid_target_branch(name: Any) -> bool:
+    """Safe, non-protected branch name usable as a git ref target."""
+    text = _normalize_target_branch(name)
+    if not text or _is_protected_branch(text):
+        return False
+    if text.lower().startswith("refs/"):
+        return False
+    if text.startswith(("-", "/")) or text.endswith(("/", ".")):
+        return False
+    if ".." in text or "//" in text or "@{" in text:
+        return False
+    if any(ord(ch) < 32 or ch in " ~^:?*[\\" for ch in text):
+        return False
+    return True
+
+
+def _current_git_branch() -> Optional[str]:
+    """Best-effort detection of the integration working copy's branch."""
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(Path(__file__).resolve().parents[1]),
+                "rev-parse",
+                "--abbrev-ref",
+                "HEAD",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        return None
+    branch = _normalize_target_branch(proc.stdout if proc.returncode == 0 else "")
+    return branch if _is_valid_target_branch(branch) else None
+
+
+def _env_target_branches(key: str) -> List[str]:
+    raw = str(os.getenv(key) or "").strip()
+    if not raw:
+        return []
+    out: List[str] = []
+    for item in raw.replace(";", ",").split(","):
+        name = _normalize_target_branch(item)
+        if name and _is_valid_target_branch(name) and name not in out:
+            out.append(name)
+    return out
+
+
+def resolve_delegated_target_branches(
+    *,
+    extra: Iterable[str] = (),
+) -> frozenset[str]:
+    """Return supported delegated target branches.
+
+    Generic defaults + historical compatibility branch + current git branch +
+    SE_DELEGATED_TARGET_BRANCHES / SE_DELEGATION_TARGET_BRANCH + explicit
+    ``extra`` branches. Protected branches (main/master) are always excluded.
+    """
+    branches: set[str] = set(DEFAULT_DELEGATED_TARGET_BRANCHES) | set(
+        LEGACY_DELEGATED_TARGET_BRANCHES
+    )
+    current = _current_git_branch()
+    if current:
+        branches.add(current)
+    branches.update(_env_target_branches("SE_DELEGATED_TARGET_BRANCHES"))
+    branches.update(_env_target_branches("SE_DELEGATION_TARGET_BRANCH"))
+    for item in extra or ():
+        name = _normalize_target_branch(item)
+        if name and _is_valid_target_branch(name):
+            branches.add(name)
+    return frozenset(name for name in branches if _is_valid_target_branch(name))
+
+
 DELIVERY_DIRECTIVE_SCHEMA = "delivery-directive/v1"
 MERGE_AUDIT_RECEIPT_SCHEMA = "merge-audit-receipt/v1"
 VERIFICATION_EVIDENCE_SCHEMA = "verification-evidence/v1"
@@ -221,13 +322,15 @@ def resolve_delegation(
 ) -> Dict[str, Any]:
     """Decide delegated vs legacy delivery for one group.
 
-    The configured branch must be supported and match the directive.
-    Preserve the historical bornshinenew override of the default main grant.
+    The configured branch must be supported (any explicitly configured safe
+    non-main branch is accepted) and match the directive. The historical
+    override of a default ``main`` directive is preserved for any explicit
+    safe integration branch, not only one hardcoded personal branch name.
     """
     v6 = v6 if isinstance(v6, dict) else {}
     directive = v6.get("delivery_directive")
     directive = directive if isinstance(directive, dict) else None
-    configured = str(configured_target_branch or "").strip() or None
+    configured = _normalize_target_branch(configured_target_branch)
     responsibilities = (directive or {}).get("responsibilities") or {}
     merge_req = responsibilities.get("merge") or {}
     commit_req = responsibilities.get("commit") or {}
@@ -258,7 +361,10 @@ def resolve_delegation(
         return policy
     if policy["directive_mode"] != "delegated":
         return policy
-    if configured not in DELEGATED_TARGET_BRANCHES:
+    allowed_branches = resolve_delegated_target_branches(
+        extra=(configured,) if configured and _is_valid_target_branch(configured) else ()
+    )
+    if configured not in allowed_branches:
         policy.update(
             refused=True,
             refusal_code=(
@@ -269,7 +375,7 @@ def resolve_delegation(
             refusal_reason=(
                 "delivery_directive 要求 delegated 自合流到 "
                 f"{directive_target or 'main'}，但执行层未显式配置 "
-                f"target_branch ({', '.join(sorted(DELEGATED_TARGET_BRANCHES))})；"
+                f"target_branch ({', '.join(sorted(allowed_branches))})；"
                 "拒绝 delegated 模式，回退 legacy E8，绝不默认直合 main。"
                 if configured is None
                 else f"执行层配置 target_branch={configured} 不是 "
@@ -279,9 +385,11 @@ def resolve_delegation(
         )
         return policy
     mismatch = directive_target != configured
-    # Historical bornshinenew grants used the default main directive.
-    if mismatch and not (configured == ALLOWED_DELEGATED_TARGET_BRANCH
-                         and directive_target in (None, "main")):
+    # Historical/legacy grants used the default main directive; the execution
+    # side may already point at its explicit non-main integration branch.
+    if mismatch and not (
+        directive_target in (None, "main") and _is_valid_target_branch(configured)
+    ):
         policy.update(
             refused=True,
             refusal_code="DELEGATED_TARGET_BRANCH_MISMATCH",
@@ -347,7 +455,7 @@ def is_delegated(v6: Dict[str, Any] | None) -> bool:
     policy = (v6 or {}).get("delegation") or {}
     return (
         policy.get("effective_mode") == "delegated"
-        and policy.get("target_branch") in DELEGATED_TARGET_BRANCHES
+        and _is_valid_target_branch(policy.get("target_branch"))
     )
 
 
@@ -696,7 +804,7 @@ def _run_xintegr_command(command: str, *, root: Path, name: str) -> Dict[str, An
                 "evidence_ref": "xintegr:command:rejected"}
     try:
         proc = subprocess.run(argv, cwd=str(root), capture_output=True,
-                              text=True, timeout=60)
+                              text=True, encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"name": name, "executable": True, "status": "FAIL",
                 "detail": f"xintegr 命令执行失败：{exc}",
@@ -878,14 +986,15 @@ def validate_merge_audit_receipt(
     task_ids: Optional[Iterable[str]] = None,
     candidate_id: Optional[str] = None,
     manifest_sha256: Optional[str] = None,
-    target_branch: str = ALLOWED_DELEGATED_TARGET_BRANCH,
+    target_branch: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Local mirror of new-SE delegation_contract.validate_merge_audit_receipt.
 
     Used by the service as a final self-audit before emitting the
     delivered event, and by tests for the illegal-receipt cases.  The
-    target-branch expectation defaults to bornshinenew: a receipt
-    naming ``main`` is invalid here even if its hashes line up.
+    target-branch expectation accepts any valid non-protected branch by
+    default (or matches ``target_branch`` exactly when supplied). A receipt
+    naming ``main``/``master`` is invalid even if its hashes line up.
     """
     errors: List[str] = []
     if not isinstance(receipt, dict):
@@ -899,9 +1008,16 @@ def validate_merge_audit_receipt(
         errors.append("authorization_id 与派单授权不匹配")
     if revision_seq is not None and receipt.get("revision_seq") != revision_seq:
         errors.append("revision_seq 与派单修订不一致")
-    if receipt.get("target_branch") != target_branch:
+    receipt_branch = _normalize_target_branch(receipt.get("target_branch"))
+    expected_branch = _normalize_target_branch(target_branch) if target_branch is not None else None
+    if expected_branch is not None:
+        if receipt_branch != expected_branch:
+            errors.append(
+                f"target_branch 与委托配置不一致: {receipt.get('target_branch')!r} != {target_branch!r}"
+            )
+    elif not _is_valid_target_branch(receipt_branch):
         errors.append(
-            f"target_branch 与委托配置不一致: {receipt.get('target_branch')!r} != {target_branch!r}"
+            f"target_branch 不是允许的委托交付分支: {receipt.get('target_branch')!r}"
         )
     if candidate_id is not None and receipt.get("candidate_id") != candidate_id:
         errors.append("candidate_id 与交付 payload 不一致")

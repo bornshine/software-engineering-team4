@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -19,6 +20,23 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+_REPLACE_RETRY_ATTEMPTS = 8
+_REPLACE_RETRY_BASE_SEC = 0.01
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """os.replace with exponential backoff for transient Windows PermissionError / WinError 5, 32."""
+    for attempt in range(_REPLACE_RETRY_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            is_retryable = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not is_retryable or attempt == _REPLACE_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_RETRY_BASE_SEC * (2 ** min(attempt, 5)))
+
+
 def atomic_write_text(path: Path, content: str) -> None:
     """同目录临时文件 -> flush + fsync -> os.replace 原子落盘（§10.1）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -28,7 +46,7 @@ def atomic_write_text(path: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        _replace_with_retry(tmp, path)
     finally:
         if tmp.exists():
             try:

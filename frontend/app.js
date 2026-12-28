@@ -95,6 +95,84 @@ const PROJECT_STATES = [
   "APPLYING_DELTA",
 ];
 
+// 与 se_llm/http_client.py 的 DEFAULT_*_API_BASE / default_api_*_for_provider 对齐。
+const L2_PROVIDER_DEFAULT_BASES = Object.freeze({
+  magpie: "http://127.0.0.1:3425/v1",
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com/v1",
+  google: "https://generativelanguage.googleapis.com/v1beta",
+  deepseek: "https://api.deepseek.com/v1",
+  ollama: "http://127.0.0.1:11434/v1",
+  lmstudio: "http://127.0.0.1:1234/v1",
+});
+
+function normalizeHttpProvider(provider) {
+  const p = String(provider || "").trim().toLowerCase();
+  if (p === "gemini") return "google";
+  if (p === "claude") return "anthropic";
+  return p;
+}
+
+function defaultBaseForProvider(provider) {
+  return L2_PROVIDER_DEFAULT_BASES[normalizeHttpProvider(provider)] || "";
+}
+
+function defaultEnvForProvider(provider) {
+  const p = normalizeHttpProvider(provider);
+  if (p === "magpie") return "MAGPIE_API_KEY";
+  if (p === "google" || p === "gemini-cli" || p === "agy-cli") return "GEMINI_API_KEY";
+  if (p === "anthropic" || p === "claude-cli") return "ANTHROPIC_API_KEY";
+  if (p === "deepseek") return "DEEPSEEK_API_KEY";
+  if (p === "ollama") return "OLLAMA_API_KEY";
+  return "OPENAI_API_KEY";
+}
+
+function normalizeProviderBaseForCompare(base) {
+  return String(base || "").trim().replace(/\/+$/, "").toLowerCase();
+}
+
+const KNOWN_PROVIDER_DEFAULT_BASES = new Set([
+  "",
+  ...Object.values(L2_PROVIDER_DEFAULT_BASES).map(normalizeProviderBaseForCompare),
+]);
+
+function resolveProviderSwitch({
+  prevProvider = "",
+  nextProvider = "",
+  apiBase = "",
+  apiKeyEnv = "",
+  isCli = null,
+} = {}) {
+  const prev = normalizeHttpProvider(prevProvider);
+  const next = normalizeHttpProvider(nextProvider);
+  const nextIsCli = isCli === null ? next.endsWith("-cli") : Boolean(isCli);
+  const rawBase = String(apiBase || "").trim();
+  const rawEnv = String(apiKeyEnv || "").trim();
+  const normalizedBase = normalizeProviderBaseForCompare(rawBase);
+  const prevDefaultBase = normalizeProviderBaseForCompare(defaultBaseForProvider(prev));
+  const baseIsDefault =
+    !rawBase ||
+    KNOWN_PROVIDER_DEFAULT_BASES.has(normalizedBase) ||
+    (Boolean(prevDefaultBase) && normalizedBase === prevDefaultBase);
+  const nextBase = nextIsCli
+    ? ""
+    : baseIsDefault
+      ? defaultBaseForProvider(next)
+      : rawBase;
+  const prevDefaultEnv = defaultEnvForProvider(prev);
+  const nextEnv = !rawEnv || rawEnv.toUpperCase() === prevDefaultEnv ? defaultEnvForProvider(next) : rawEnv;
+  return { api_base: nextBase, api_key_env: nextEnv };
+}
+
+function l2ProviderBasePlaceholder(provider) {
+  const prov = normalizeHttpProvider(provider);
+  const base = defaultBaseForProvider(prov);
+  if (prov === "compatible" || prov === "custom") {
+    return "自定义兼容接口地址（如 https://example.com/v1）";
+  }
+  return base ? `留空使用默认：${base}` : "留空由后端决定默认地址";
+}
+
 let projectsMeta = [];
 let fixturesMeta = [];
 let enginePluginsMeta = [];
@@ -114,6 +192,145 @@ let dagViewMode = "architecture"; // architecture | topology | swimlane
 let selectedGroupId = null;
 let topologyMeta = null;
 let topologyModel = null;
+const _l3TaskArtifactCache = new Map();
+const _l3TaskArtifactInFlight = new Set();
+
+function _hydrateL3ItemArtifact(pid, gid, tid, state) {
+  if (!pid || !gid || !tid) return;
+  if (!(IN_STUDIO || API_BASE === "/orchestrator")) return;
+  const key = `${pid}:${tid}:${state || ""}`;
+  if (_l3TaskArtifactCache.has(key) || _l3TaskArtifactInFlight.has(key)) return;
+  _l3TaskArtifactInFlight.add(key);
+  fetch(`/execution/api/projects/${encodeURIComponent(pid)}/execution`)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((full) => {
+      if (full && full.groups && typeof full.groups === "object") {
+        for (const [fgid, fgrp] of Object.entries(full.groups)) {
+          if (!fgrp || !fgrp.items || typeof fgrp.items !== "object") continue;
+          for (const [ftid, fitem] of Object.entries(fgrp.items)) {
+            if (!fitem || typeof fitem !== "object") continue;
+            const fkey = `${pid}:${ftid}:${fitem.state || ""}`;
+            const art = fitem.artifact && typeof fitem.artifact === "object" ? fitem.artifact : null;
+            _l3TaskArtifactCache.set(fkey, art);
+            const liveTarget = l3LiveSnapshot?.groups?.[fgid]?.items?.[ftid];
+            if (liveTarget && art && !liveTarget.artifact) {
+              liveTarget.artifact = art;
+            }
+          }
+        }
+      }
+      if (!_l3TaskArtifactCache.has(key)) {
+        _l3TaskArtifactCache.set(key, null);
+      }
+      if (currentProjectId === pid && selectedTaskId === tid) {
+        renderTaskDetail();
+      }
+    })
+    .catch(() => {
+      _l3TaskArtifactCache.set(key, null);
+    })
+    .finally(() => {
+      _l3TaskArtifactInFlight.delete(key);
+    });
+}
+
+function _adaptL3LiveStatus(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if (raw.groups && typeof raw.groups === "object") return raw;
+  const groups = {};
+  const ensureGroup = (gid) => {
+    if (!groups[gid]) groups[gid] = { group_id: gid, items: {} };
+    return groups[gid];
+  };
+  const mergeItem = (gid, tid, patch) => {
+    if (!gid || !tid) return;
+    const g = ensureGroup(gid);
+    const prev = g.items[tid] && typeof g.items[tid] === "object" ? g.items[tid] : {};
+    g.items[tid] = {
+      ...prev,
+      ...patch,
+      task_id: tid,
+    };
+  };
+  // 1. 先灌入 item_states，保留 APPROVED / REJECTED / SCREEN_REJECTED / WAITING_DISPOSITION 等真实态
+  if (raw.item_states && typeof raw.item_states === "object") {
+    for (const [gid, taskMap] of Object.entries(raw.item_states)) {
+      if (!gid || !taskMap || typeof taskMap !== "object") continue;
+      for (const [tid, st] of Object.entries(taskMap)) {
+        if (!tid) continue;
+        const stateStr = typeof st === "string" ? st : (st && typeof st === "object" ? st.state : "");
+        if (!stateStr) continue;
+        mergeItem(gid, tid, {
+          ...(st && typeof st === "object" ? st : {}),
+          state: stateStr,
+        });
+      }
+    }
+  }
+  // 2. 合并 executing
+  for (const ex of Array.isArray(raw.executing) ? raw.executing : []) {
+    if (ex && ex.group_id && ex.task_id) {
+      mergeItem(ex.group_id, ex.task_id, {
+        title: ex.title || ex.task_id,
+        discipline: ex.discipline || "",
+        state: "EXECUTING",
+      });
+    }
+  }
+  // 3. 合并 pending_reviews，保留 files / version / artifact_sha256 到 item.artifact
+  for (const pr of Array.isArray(raw.pending_reviews) ? raw.pending_reviews : []) {
+    if (pr && pr.group_id && pr.task_id) {
+      const files = Array.isArray(pr.files) ? pr.files : (Array.isArray(pr.artifact?.files) ? pr.artifact.files : []);
+      const version = pr.version ?? pr.artifact?.version ?? null;
+      const sha = pr.artifact_sha256 || pr.artifact?.artifact_sha256 || "";
+      const artifact = { files, version, artifact_sha256: sha };
+      mergeItem(pr.group_id, pr.task_id, {
+        title: pr.title || pr.task_id,
+        discipline: pr.discipline || "",
+        state: "PENDING_GOD",
+        version,
+        artifact_sha256: sha,
+        files,
+        artifact,
+      });
+    }
+  }
+  const merged = Number(raw.merged_groups || 0);
+  const total = Number(raw.total_groups || 0);
+  const rejected = Array.isArray(raw.rejected_packages) ? raw.rejected_packages.length : 0;
+  const rawInteg = raw.integration && typeof raw.integration === "object" ? raw.integration : null;
+  const rawCounts = rawInteg && rawInteg.counts && typeof rawInteg.counts === "object" ? rawInteg.counts : {};
+  const finalDelivery = rawInteg?.final_delivery || raw.final_delivery || (
+    rawInteg?.release_tag ? { release_tag: rawInteg.release_tag } : undefined
+  );
+  const qaFinal = rawInteg?.qa_final || raw.qa_final || undefined;
+  const headCommitShort = rawInteg?.head_commit_short || raw.head_commit_short || undefined;
+  const integration = {
+    ...(rawInteg || {}),
+    expected_merged: typeof rawInteg?.expected_merged === "number" ? rawInteg.expected_merged : merged,
+    expected_total: typeof rawInteg?.expected_total === "number" ? rawInteg.expected_total : total,
+    counts: {
+      ...rawCounts,
+      merged: typeof rawCounts.merged === "number" ? rawCounts.merged : merged,
+      rejected: typeof rawCounts.rejected === "number" ? rawCounts.rejected : rejected,
+    },
+    state: rawInteg?.state || (raw.busy ? "RUNNING" : undefined),
+    ...(headCommitShort ? { head_commit_short: headCommitShort } : {}),
+    ...(rawInteg?.release_tag ? { release_tag: rawInteg.release_tag } : {}),
+    ...(qaFinal ? { qa_final: qaFinal } : {}),
+    ...(finalDelivery ? { final_delivery: finalDelivery } : {}),
+  };
+  return {
+    ...raw,
+    is_live_status: true,
+    groups,
+    integration,
+    ...(qaFinal ? { qa_final: qaFinal } : {}),
+    ...(finalDelivery ? { final_delivery: finalDelivery } : {}),
+    ...(headCommitShort ? { head_commit_short: headCommitShort } : {}),
+  };
+}
+
 let l3LiveSnapshot = null;
 let workflowUiState = {
   zoom: 0.9,
@@ -764,9 +981,9 @@ async function studioPost(url, payload = {}) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = await resp.json();
+  const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(humanizeErrorText(`[${data.error_code || resp.status}] ${data.message || "操作请求失败"}`));
+    throw new Error(humanizeErrorText(`[${data.error_code || resp.status}] ${data.message || `HTTP ${resp.status} 操作请求失败`}`));
   }
   return data;
 }
@@ -996,9 +1213,9 @@ async function refreshSession() {
     executionBoard.sync(reqPid, sessionData.spec_version);
     executionChecks.sync(reqPid);
 
-    // 阶段 3（非阻塞）：并行拉取慢接口（L3 3.5MB 快照 / Studio 状态 / 契约 / 接缝 / CCR / 任务详情），完成后增量刷新
+    // 阶段 3（非阻塞）：并行拉取慢接口（优先使用轻量 L3 live-status 避免每轮拉取 13MB 全量快照）
     const fetchL3Snap = (IN_STUDIO || API_BASE === "/orchestrator")
-      ? fetch(`/execution/api/projects/${encPid}/execution`)
+      ? fetch(`/execution/api/projects/${encPid}/live-status`)
           .then((r) => (r.ok ? r.json() : null))
           .catch(() => null)
       : Promise.resolve(null);
@@ -1016,7 +1233,7 @@ async function refreshSession() {
       refreshModeAndEvidence().catch(() => null),
     ]);
     if (reqPid !== currentProjectId) return;
-    l3LiveSnapshot = l3SnapRes && typeof l3SnapRes === "object" ? l3SnapRes : null;
+    l3LiveSnapshot = _adaptL3LiveStatus(l3SnapRes);
     acceptanceContractData = acRes;
     seamReceiptsData = srRes;
     l3CriteriaMetaData = l3CcrRes && typeof l3CcrRes === "object" ? l3CcrRes : null;
@@ -3991,7 +4208,17 @@ function renderTaskDetail() {
 
   // 从 L3 实时快照提取该任务真实产出的图片 / 音频 / HTML 画面
   const l3Item = ownerGid ? l3LiveSnapshot?.groups?.[ownerGid]?.items?.[selectedTaskId] : null;
-  const l3Art = l3Item?.artifact || null;
+  const _l3ArtKey = `${currentProjectId}:${selectedTaskId}:${l3Item?.state || ""}`;
+  let l3Art = l3Item?.artifact || null;
+  if (!l3Art && l3Item && _l3TaskArtifactCache.has(_l3ArtKey)) {
+    l3Art = _l3TaskArtifactCache.get(_l3ArtKey);
+    if (l3Art) l3Item.artifact = l3Art;
+  } else if (!l3Art && l3Item && !Array.isArray(l3Item?.artifact?.files)) {
+    const stUpper = String(l3Item.state || "").toUpperCase();
+    if (stUpper && stUpper !== "READY" && stUpper !== "WAITING_DEPS" && stUpper !== "PENDING" && stUpper !== "EXECUTING") {
+      _hydrateL3ItemArtifact(currentProjectId, ownerGid, selectedTaskId, l3Item.state);
+    }
+  }
   const l3Files = Array.isArray(l3Art?.files) ? l3Art.files : [];
   const imgFiles = l3Files.filter((f) => /\.(svg|png|jpe?g|webp|gif)$/i.test(String(f.path || "")));
   const audioFiles = l3Files.filter((f) => /\.(wav|mp3|ogg|flac|m4a)$/i.test(String(f.path || "")));
@@ -4025,9 +4252,10 @@ function renderTaskDetail() {
     </div>`;
   } else {
     const isMedia = ["art", "audio"].includes(String(t.role || "").toLowerCase());
+    const hydrating = _l3TaskArtifactInFlight.has(_l3ArtKey);
     mediaHtml = `<div class="detail-section">
       <h4>实物预览</h4>
-      <div style="color:var(--text-muted);font-size:12px;">${isMedia ? "该美术/音频任务尚未产出可预览文件，产出后会直接在这里看图听音。" : "暂无可视图片或音频文件（代码/数据见下方折叠详情）。"}</div>
+      <div style="color:var(--text-muted);font-size:12px;">${hydrating ? "正在读取产出预览…" : (isMedia ? "该美术/音频任务尚未产出可预览文件，产出后会直接在这里看图听音。" : "暂无可视图片或音频文件（代码/数据见下方折叠详情）。")}</div>
       ${IN_STUDIO ? `<div style="margin-top:8px;"><button type="button" class="quiet-btn btn-xs" onclick="notifyStudio('studio:switch-layer', { layer: 'execution', project_id: currentProjectId })">去执行层看大屏与全部产出 →</button></div>` : ""}
     </div>`;
   }
@@ -4487,16 +4715,18 @@ async function openL2ModelsModal() {
     ]);
     const qa = qaRes.settings || qaRes.qa_spec || qaRes || {};
     const ar = archRes.settings || archRes.arch_spec || archRes || {};
+    const qaProvider = String(qa.provider || "magpie").trim() || "magpie";
+    const arProvider = String(ar.provider || "magpie").trim() || "magpie";
     body.innerHTML = `
       <div class="gov-card" style="margin-bottom:10px">
         <h4>独立 QA 验收官（ROLE_QA_INTEG）</h4>
         <div class="gov-form-grid">
           <label>模式 <select id="m-qa-mode"><option value="api" ${qa.mode === "api" ? "selected" : ""}>API</option><option value="cli" ${qa.mode === "cli" ? "selected" : ""}>CLI</option><option value="mock" ${qa.mode === "mock" ? "selected" : ""}>Mock</option></select></label>
-          <label>Provider <input id="m-qa-provider" value="${esc(qa.provider || "magpie")}" /></label>
+          <label>Provider <input id="m-qa-provider" value="${esc(qaProvider)}" /></label>
           <label>模型 <input id="m-qa-model" value="${esc(qa.model || "")}" /></label>
           <label>Fallback 模型 <input id="m-qa-fallback" value="${esc(qa.fallback_model || "")}" /></label>
-          <label>API Base <input id="m-qa-base" value="${esc(qa.api_base || "")}" /></label>
-          <label>API Key Env <input id="m-qa-keyenv" value="${esc(qa.api_key_env || "MAGPIE_API_KEY")}" /></label>
+          <label>API Base <input id="m-qa-base" value="${esc(qa.api_base || "")}" placeholder="${esc(l2ProviderBasePlaceholder(qaProvider))}" /></label>
+          <label>API Key Env <input id="m-qa-keyenv" value="${esc(qa.api_key_env || defaultEnvForProvider(qaProvider))}" placeholder="${esc(defaultEnvForProvider(qaProvider))}" /></label>
         </div>
         <div class="btn-row" style="margin-top:8px">
           <button type="button" class="primary-btn btn-xs" id="btn-save-qa-model">保存 QA 配置</button>
@@ -4507,30 +4737,80 @@ async function openL2ModelsModal() {
         <h4>DAG 架构师（ROLE_DAG_ARCHITECT）</h4>
         <div class="gov-form-grid">
           <label>模式 <select id="m-ar-mode"><option value="api" ${ar.mode === "api" ? "selected" : ""}>API</option><option value="cli" ${ar.mode === "cli" ? "selected" : ""}>CLI</option><option value="mock" ${ar.mode === "mock" ? "selected" : ""}>Mock</option><option value="off" ${ar.mode === "off" ? "selected" : ""}>关闭</option></select></label>
-          <label>Provider <input id="m-ar-provider" value="${esc(ar.provider || "magpie")}" /></label>
+          <label>Provider <input id="m-ar-provider" value="${esc(arProvider)}" /></label>
           <label>模型 <input id="m-ar-model" value="${esc(ar.model || "")}" /></label>
-          <label>API Base <input id="m-ar-base" value="${esc(ar.api_base || "")}" /></label>
-          <label>API Key Env <input id="m-ar-keyenv" value="${esc(ar.api_key_env || "MAGPIE_API_KEY")}" /></label>
+          <label>API Base <input id="m-ar-base" value="${esc(ar.api_base || "")}" placeholder="${esc(l2ProviderBasePlaceholder(arProvider))}" /></label>
+          <label>API Key Env <input id="m-ar-keyenv" value="${esc(ar.api_key_env || defaultEnvForProvider(arProvider))}" placeholder="${esc(defaultEnvForProvider(arProvider))}" /></label>
         </div>
         <div class="btn-row" style="margin-top:8px">
           <button type="button" class="primary-btn btn-xs" id="btn-save-ar-model">保存架构师配置</button>
           <button type="button" class="quiet-btn btn-xs" id="btn-test-ar-model">测试连通</button>
         </div>
       </div>`;
+    const bindProviderDraft = ({ providerId, baseId, envId, initialProvider }) => {
+      const providerEl = document.getElementById(providerId);
+      const baseEl = document.getElementById(baseId);
+      const envEl = document.getElementById(envId);
+      let lastProvider = String(initialProvider || "").trim() || "magpie";
+      const syncPlaceholders = () => {
+        const prov = String(providerEl.value || "").trim() || "magpie";
+        baseEl.placeholder = l2ProviderBasePlaceholder(prov);
+        envEl.placeholder = defaultEnvForProvider(prov);
+      };
+      const applyProviderChange = () => {
+        const nextProvider = String(providerEl.value || "").trim() || "magpie";
+        if (nextProvider === lastProvider) {
+          syncPlaceholders();
+          return;
+        }
+        const patch = resolveProviderSwitch({
+          prevProvider: lastProvider,
+          nextProvider,
+          apiBase: baseEl.value,
+          apiKeyEnv: envEl.value,
+        });
+        baseEl.value = patch.api_base;
+        envEl.value = patch.api_key_env;
+        lastProvider = nextProvider;
+        syncPlaceholders();
+      };
+      providerEl.addEventListener("change", applyProviderChange);
+      providerEl.addEventListener("blur", applyProviderChange);
+      syncPlaceholders();
+      return {
+        read() {
+          // 即使 provider 输入框被脚本/自动填充改写而未触发 change，提交与测通前也按当前 provider 修正旧默认值
+          if ((String(providerEl.value || "").trim() || "magpie") !== lastProvider) applyProviderChange();
+          return {
+            provider: String(providerEl.value || "").trim(),
+            api_base: String(baseEl.value || "").trim(),
+            api_key_env: String(envEl.value || "").trim(),
+          };
+        },
+      };
+    };
+    const qaDraft = bindProviderDraft({
+      providerId: "m-qa-provider",
+      baseId: "m-qa-base",
+      envId: "m-qa-keyenv",
+      initialProvider: qaProvider,
+    });
+    const arDraft = bindProviderDraft({
+      providerId: "m-ar-provider",
+      baseId: "m-ar-base",
+      envId: "m-ar-keyenv",
+      initialProvider: arProvider,
+    });
     const readQa = () => ({
       mode: document.getElementById("m-qa-mode").value,
-      provider: document.getElementById("m-qa-provider").value.trim(),
+      ...qaDraft.read(),
       model: document.getElementById("m-qa-model").value.trim(),
       fallback_model: document.getElementById("m-qa-fallback").value.trim(),
-      api_base: document.getElementById("m-qa-base").value.trim(),
-      api_key_env: document.getElementById("m-qa-keyenv").value.trim(),
     });
     const readAr = () => ({
       mode: document.getElementById("m-ar-mode").value,
-      provider: document.getElementById("m-ar-provider").value.trim(),
+      ...arDraft.read(),
       model: document.getElementById("m-ar-model").value.trim(),
-      api_base: document.getElementById("m-ar-base").value.trim(),
-      api_key_env: document.getElementById("m-ar-keyenv").value.trim(),
     });
     document.getElementById("btn-save-qa-model").onclick = async () => {
       try { await apiPost("/api/settings/qa-model", readQa()); showToast("已保存独立 QA 模型配置"); await refreshSession(); } catch (e) { showToast(e.message, "error"); }
@@ -4859,7 +5139,7 @@ function bindStaticEvents() {
       <div class="form-row"><label>希望如何修改</label><textarea id="cr-delta" rows="2" placeholder="描述期望的最小修改方向或备选方案"></textarea></div>
       <div class="btn-row">
         <button id="cr-submit" class="${IN_STUDIO ? "quiet-btn" : "primary-btn"}">保存修改记录</button>
-        ${IN_STUDIO ? `<button id="cr-push-delib" class="primary-btn">✦ 提交修改并回策划定稿 →</button>` : ""}
+        ${IN_STUDIO ? `<button id="cr-push-delib" class="primary-btn">✦ 提交修改并回策划定稿 →</button>` : `<span style="font-size:12px;color:var(--text-muted);align-self:center;">请通过 Studio 统一工作台访问以跨层回退定稿</span>`}
       </div>`;
     document.getElementById("modal-backdrop").classList.remove("hidden");
     const srcEl = document.getElementById("cr-source");
@@ -4899,6 +5179,10 @@ function bindStaticEvents() {
     const pushDelibBtn = document.getElementById("cr-push-delib");
     if (pushDelibBtn) {
       pushDelibBtn.addEventListener("click", async () => {
+        if (!IN_STUDIO) {
+          showToast("请通过 Studio 统一工作台访问以跨层回退定稿", "error");
+          return;
+        }
         const prob = document.getElementById("cr-prob").value.trim();
         const delta = document.getElementById("cr-delta").value.trim();
         if (!prob || !delta) {
@@ -7881,6 +8165,11 @@ function bindArchitectureEvents() {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    defaultBaseForProvider,
+    defaultEnvForProvider,
+    resolveProviderSwitch,
+    l2ProviderBasePlaceholder,
+    _adaptL3LiveStatus,
     deriveTopology,
     buildTopologyHtml,
     resolveTopologyFocusNode,

@@ -212,6 +212,48 @@ function loadExecution() {
   return { exec: sandbox.__executionUiTruth__ };
 }
 
+function loadFrontendAppApi() {
+  const sandbox = {
+    window: {
+      location: { pathname: "/orchestrator/", origin: "http://127.0.0.1:8090", search: "", hash: "" },
+      addEventListener() {},
+      parent: null,
+      localStorage: { getItem: () => "", setItem() {}, removeItem() {} },
+    },
+    module: { exports: {} },
+    exports: {},
+    console,
+    URLSearchParams: NodeURLSearchParams,
+    URL,
+    setTimeout: () => 0,
+    clearTimeout: () => 0,
+    setInterval: () => 0,
+    clearInterval: () => 0,
+    fetch: () => Promise.reject(new Error("offline in unit test")),
+  };
+  sandbox.window.parent = sandbox.window;
+  sandbox.exports = sandbox.module.exports;
+  sandbox.globalThis = sandbox;
+  const context = vm.createContext(sandbox);
+  const code = fs.readFileSync(path.join(REPO_ROOT, "frontend", "app.js"), "utf8");
+  vm.runInContext(code, context, { filename: "frontend/app.js" });
+  return sandbox.module.exports;
+}
+
+function loadL1ModelHelpers() {
+  const code = fs.readFileSync(path.join(REPO_ROOT, "deliberation_frontend", "app.js"), "utf8");
+  const start = code.indexOf("  const MODEL_PROVIDER_DEFAULT_BASES");
+  const end = code.indexOf("  async function renderModelPoolPage", start);
+  assert.ok(start > 0 && end > start, "deliberation app.js 应保留模型 provider 默认配置辅助块");
+  const snippet =
+    code.slice(start, end) +
+    "\n;globalThis.__l1ModelHelpers = { defaultModelBase, defaultModelEnv, resolveModelProviderSwitch };";
+  const sandbox = { console };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(snippet, vm.createContext(sandbox), { filename: "deliberation_frontend/model-helpers.js" });
+  return sandbox.__l1ModelHelpers;
+}
+
 /* ------------------------------------------------------------------ *
  * 1. Studio：RELEASED 文案与验收真实性
  * ------------------------------------------------------------------ */
@@ -602,6 +644,189 @@ const MOCK_QA_REPORT = {
   });
   assert.ok(evidenceHtml.includes("✓ 通过"));
   assert.ok(evidenceHtml.includes("✕ 未通过"));
+}
+
+/* ------------------------------------------------------------------ *
+ * 9. Studio：模型中心 provider 切换重置 + live_applied 项目上下文
+ * ------------------------------------------------------------------ */
+{
+  const { ui } = loadStudioApp();
+  const studioSrc = fs.readFileSync(path.join(REPO_ROOT, "studio_frontend", "app.js"), "utf8");
+
+  const magpieToOpenai = ui.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(magpieToOpenai.api_base, "https://api.openai.com/v1");
+  assert.equal(magpieToOpenai.api_key_env, "OPENAI_API_KEY");
+
+  const magpieToAnthropic = ui.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "anthropic",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(magpieToAnthropic.api_base, "https://api.anthropic.com/v1");
+  assert.equal(magpieToAnthropic.api_key_env, "ANTHROPIC_API_KEY");
+
+  const customPreserved = ui.resolveProviderSwitch({
+    prevProvider: "openai",
+    nextProvider: "deepseek",
+    apiBase: "https://proxy.example.com/v1",
+    apiKeyEnv: "MY_CUSTOM_KEY",
+  });
+  assert.equal(customPreserved.api_base, "https://proxy.example.com/v1");
+  assert.equal(customPreserved.api_key_env, "MY_CUSTOM_KEY");
+
+  const emptyToGoogle = ui.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "google",
+    apiBase: "",
+    apiKeyEnv: "",
+  });
+  assert.equal(emptyToGoogle.api_base, "https://generativelanguage.googleapis.com/v1beta");
+  assert.equal(emptyToGoogle.api_key_env, "GEMINI_API_KEY");
+
+  const toCompatible = ui.resolveProviderSwitch({
+    prevProvider: "openai",
+    nextProvider: "compatible",
+    apiBase: "https://api.openai.com/v1",
+    apiKeyEnv: "OPENAI_API_KEY",
+  });
+  assert.equal(toCompatible.api_base, "");
+
+  const toCli = ui.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "agy-cli",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+    isCli: true,
+  });
+  assert.equal(toCli.api_base, "");
+  assert.equal(toCli.api_key_env, "GEMINI_API_KEY");
+
+  assert.equal(
+    ui.buildModelPoolUrl({ refresh: true, projectId: "proj-a/b c" }),
+    "/api/studio/model-pool?refresh=1&project_id=proj-a%2Fb%20c"
+  );
+  assert.equal(ui.buildModelPoolUrl({ projectId: "proj-1" }), "/api/studio/model-pool?project_id=proj-1");
+  assert.ok(studioSrc.includes("project_id=${encodeURIComponent(pid)}"), "模型池 URL 必须对 project_id 做 encodeURIComponent");
+  assert.ok(studioSrc.includes('apiGet(buildModelPoolUrl({ refresh: true, projectId: activePid }))'));
+  assert.ok(studioSrc.includes("hydratePoolStateWithLive"));
+  assert.ok(studioSrc.includes("project_id: resolveLiveProjectId() || undefined"));
+  assert.ok(studioSrc.includes("msg.l3_loaded === false && msg.l3_configured !== false"));
+  assert.ok(!studioSrc.includes('apiGet("/api/studio/model-pool?refresh=1")'), "不得再遗漏激活项目 project_id");
+}
+
+/* ------------------------------------------------------------------ *
+ * 10. L2 编排台：模型配置弹窗 provider 切换重置 + 动态 env/base 提示
+ * ------------------------------------------------------------------ */
+{
+  const l2 = loadFrontendAppApi();
+  const l2Src = fs.readFileSync(path.join(REPO_ROOT, "frontend", "app.js"), "utf8");
+
+  assert.equal(l2.defaultBaseForProvider("magpie"), "http://127.0.0.1:3425/v1");
+  assert.equal(l2.defaultEnvForProvider("magpie"), "MAGPIE_API_KEY");
+  assert.equal(l2.defaultEnvForProvider("claude"), "ANTHROPIC_API_KEY");
+  assert.equal(l2.defaultEnvForProvider("gemini"), "GEMINI_API_KEY");
+  assert.equal(l2.defaultEnvForProvider("deepseek"), "DEEPSEEK_API_KEY");
+  assert.equal(l2.defaultEnvForProvider("ollama"), "OLLAMA_API_KEY");
+
+  const qaSwitch = l2.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(qaSwitch.api_base, "https://api.openai.com/v1");
+  assert.equal(qaSwitch.api_key_env, "OPENAI_API_KEY");
+
+  const arSwitch = l2.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "anthropic",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(arSwitch.api_base, "https://api.anthropic.com/v1");
+  assert.equal(arSwitch.api_key_env, "ANTHROPIC_API_KEY");
+
+  const preserved = l2.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "https://gateway.example/v1",
+    apiKeyEnv: "CUSTOM_KEY",
+  });
+  assert.equal(preserved.api_base, "https://gateway.example/v1");
+  assert.equal(preserved.api_key_env, "CUSTOM_KEY");
+
+  const clearedCompat = l2.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "compatible",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(clearedCompat.api_base, "");
+  assert.equal(clearedCompat.api_key_env, "OPENAI_API_KEY");
+
+  assert.ok(l2.l2ProviderBasePlaceholder("openai").includes("https://api.openai.com/v1"));
+  assert.ok(l2.l2ProviderBasePlaceholder("compatible").includes("自定义"));
+  assert.ok(l2Src.includes("bindProviderDraft"));
+  assert.ok(l2Src.includes("defaultEnvForProvider(qaProvider)"));
+  assert.ok(l2Src.includes("defaultEnvForProvider(arProvider)"));
+  assert.ok(!l2Src.includes('qa.api_key_env || "MAGPIE_API_KEY"'), "QA 默认 env 不得写死 MAGPIE_API_KEY");
+  assert.ok(!l2Src.includes('ar.api_key_env || "MAGPIE_API_KEY"'), "架构师默认 env 不得写死 MAGPIE_API_KEY");
+}
+
+/* ------------------------------------------------------------------ *
+ * 11. L1 策划台：provider 切换重置 + 动态默认影响面 + provider 提示
+ * ------------------------------------------------------------------ */
+{
+  const l1 = loadL1ModelHelpers();
+  const l1Src = fs.readFileSync(path.join(REPO_ROOT, "deliberation_frontend", "app.js"), "utf8");
+
+  assert.equal(l1.defaultModelBase("magpie"), "http://127.0.0.1:3425/v1");
+  assert.equal(l1.defaultModelBase("magpie", "http://127.0.0.1:9999/v1"), "http://127.0.0.1:9999/v1");
+  assert.equal(l1.defaultModelBase("google"), "https://generativelanguage.googleapis.com/v1beta");
+  assert.equal(l1.defaultModelEnv("ollama"), "OLLAMA_API_KEY");
+  assert.equal(l1.defaultModelEnv("gemini-cli"), "GEMINI_API_KEY");
+
+  const switched = l1.resolveModelProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(switched.api_base, "https://api.openai.com/v1");
+  assert.equal(switched.api_key_env, "OPENAI_API_KEY");
+
+  const custom = l1.resolveModelProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "https://my-gateway.example/v1",
+    apiKeyEnv: "MY_KEY",
+  });
+  assert.equal(custom.api_base, "https://my-gateway.example/v1");
+  assert.equal(custom.api_key_env, "MY_KEY");
+
+  const resetFromCustomBase = l1.resolveModelProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "http://127.0.0.1:9999/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+    magpieBase: "http://127.0.0.1:9999/v1",
+  });
+  assert.equal(resetFromCustomBase.api_base, "https://api.openai.com/v1", "旧 Magpie 网关默认地址应切换为新 provider 默认值");
+
+  assert.ok(!l1Src.includes('allReqs.includes("SYS-002")'), "L1 默认影响面不得写死西游旧 ID");
+  assert.ok(l1Src.includes("reqsByDiscipline.system") && l1Src.includes("reqsByDiscipline.audio"));
+  assert.ok(!l1Src.includes('placeholder="接口地址（默认 http://127.0.0.1:3425/v1）"'), "API Base 占位不得写死 Magpie 默认值");
+  assert.ok(l1Src.includes("basePlaceholder") && l1Src.includes("envPlaceholder"));
+  assert.ok(l1Src.includes("resolveModelProviderSwitch"));
+  assert.ok(l1Src.includes("l3_configured: res.l3_configured"));
+  assert.ok(l1Src.includes("res.l3_loaded === false && res.l3_configured !== false"));
+  assert.ok(!l1Src.includes("试玩反馈高危警示偏晚"), "L1 RFC 默认文案不得残留西游题材硬编码");
 }
 
 console.log("ui_truth_frontend_ok");

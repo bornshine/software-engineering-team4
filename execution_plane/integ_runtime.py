@@ -131,7 +131,7 @@ WRITE_SCOPE: List[str] = [
     "game/src/modules/contract_registry.js",
     "game/src/modules/game_state.js",
     "game/src/modules/renderer.js",
-    "game/src/modules/gdd-m01/",
+    "game/src/modules/",
     "game/tests/integration/",
 ]
 
@@ -231,7 +231,7 @@ PRODUCE_RULES = (
     "generated 索引接进运行时入口，不再写 SYS 系统。integ_reference 是总工程 "
     "head 只读摘录（JS/HTML 原文、JSON 结构摘要），以它核对接口形状，不臆造"
     "文件/导出名；未覆盖接口按契约与索引形状通用处理。"
-    "1. 纯运行时核心：写域内（如 game/src/modules/gdd-m01/）抽零 DOM 核心，"
+    "1. 纯运行时核心：写域内（如 game/src/modules/<模块ID>/）抽零 DOM 核心，"
     "main.js 只做薄装配（取 DOM、fetch、绑事件、渲染）；核心以依赖注入接收 "
     "systems 声明与 generated 数据（浏览器 fetch、Node 测试传对象），浏览器与"
     "集成测试共用同一核心。"
@@ -295,7 +295,7 @@ PRODUCE_RULES = (
     "game/contracts/、game/package.json、game/data/、game/assets/。"
     "11. 改版/返工最小修改（整包重写是回归主因，2026-12-17 多轮实证）："
     "integ_reference 已含当前 head 全部联调写域文件原文（main.js/index.html/"
-    "四 modules/gdd-m01 目录含 runtime_core/两集成测试，未标 truncated 即"
+    "四 modules/<模块ID> 目录含 runtime_core/两集成测试，未标 truncated 即"
     "完整原文）。改版=在上一版原文基础上只改 previous_feedback 点名的问题，"
     "反馈未提及的文件逐字保留原文重交，不得重写/重构/改名/删减断言；点名"
     "文件也只做最小修改、其余部分逐字保留。禁止凭记忆重写 runtime_core 与"
@@ -403,8 +403,45 @@ def engine_family(engine: Any = None) -> str:
     return "godot" if "godot" in str(engine or "").lower() else "html"
 
 
-def write_scope_for(engine: Any = None) -> List[str]:
-    return list(GODOT_WRITE_SCOPE if engine_family(engine) == "godot" else WRITE_SCOPE)
+def _project_module_dirs(bundle: Any = None, session: Any = None) -> List[str]:
+    """Derive ``game/src/modules/<gdd_id>/`` write dirs from the real project (no xiyou fallback)."""
+    ids: List[str] = []
+    gdd_index = getattr(bundle, "gdd_index", None) if bundle is not None else None
+    for mod in (getattr(gdd_index, "modules", None) or []):
+        gid = str(getattr(mod, "gdd_id", "") or "").strip().lower()
+        if gid and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", gid) and ".." not in gid:
+            path = f"game/src/modules/{gid}/"
+            if path not in ids:
+                ids.append(path)
+    if not ids and session is not None:
+        tasks = getattr(session, "tasks", None) or {}
+        for task in tasks.values():
+            gid = str(getattr(task, "gdd_ref", "") or "").strip().lower()
+            if gid and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", gid) and ".." not in gid:
+                path = f"game/src/modules/{gid}/"
+                if path not in ids:
+                    ids.append(path)
+    return sorted(ids)
+
+
+def write_scope_for(
+    engine: Any = None,
+    *,
+    bundle: Any = None,
+    session: Any = None,
+) -> List[str]:
+    if engine_family(engine) == "godot":
+        return list(GODOT_WRITE_SCOPE)
+    base = list(WRITE_SCOPE)
+    if bundle is not None or session is not None:
+        module_dirs = _project_module_dirs(bundle=bundle, session=session)
+        if module_dirs:
+            idx = base.index("game/src/modules/") if "game/src/modules/" in base else len(base) - 1
+            base = [p for p in base if p != "game/src/modules/"]
+            for off, mdir in enumerate(module_dirs):
+                if mdir not in base:
+                    base.insert(idx + off, mdir)
+    return base
 
 
 def required_files_for(engine: Any = None) -> List[str]:
@@ -604,7 +641,7 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
     godot = params.get("engine_family") == "godot"
     scope = "、".join(params.get("write_scope") or [])
     required = "、".join(params.get("required_files") or [])
-    plugin_id = str(params.get("engine_plugin_id") or "").strip().lower()
+    plugin_id = str(params.get("engine_plugin_id") or params.get("engine") or "").strip().lower()
     if not plugin_id:
         plugin_id = "godot4-2d" if godot else "html5-web"
     media_guidance = _plugin_media_guidance(plugin_id)
@@ -624,9 +661,11 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             + GODOT_FINISH_RULE
             + media_guidance)
     else:
+        module_dirs = [p for p in (params.get("write_scope") or []) if str(p).startswith("game/src/modules/") and str(p).endswith("/")]
+        module_dir_hint = module_dirs[0] if module_dirs else "game/src/modules/<模块ID>/"
         entry_rules = (
             "入口形态：纯运行时核心放写域模块目录（如 "
-            "game/src/modules/gdd-m01/），main.js 只做薄装配（取 DOM、fetch、"
+            f"{module_dir_hint}），main.js 只做薄装配（取 DOM、fetch、"
             "绑事件、渲染），核心以依赖注入接收 systems 声明与 generated "
             "数据，浏览器与集成测试共用同一核心；顶层访问 document/window/"
             "canvas 前加 typeof 守卫，Node import 全部产物不崩。规则求值必须 "
@@ -679,7 +718,7 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             "后状态停在 playing。无 on_input 只有 when_state 的转移同理每次驱动求值。"
             "when_state 的键即状态 id 本身，逐键取共享状态同名值比较，禁止把键写死为 "
             "se_state 或找不到操作符就默认 true。开局禁止注入终局/完成类事件"
-            "（如 EVT_DOOR_OPENED）作弊保证反馈非空，事件只能由 transitions "
+            "（如终局/完成事件）作弊保证反馈非空，事件只能由 transitions "
             "emit_events 真实产出后进入反馈解析。GDScript 类型硬规矩：无返回"
             "类型标注的函数返回值是 Variant，调用处禁止用 := 推断赋值"
             "（编译错误 Cannot infer the type），一律用 = 或给函数标注返回"
@@ -925,7 +964,7 @@ _REFERENCE_GLOBS = (
 #: 凭记忆重产反复回归——2026-12-17 最新版 runtime_integration 破咒后
 #: stage 3!==0）。module_binding.json 是合流器受管文件、禁写，只以
 #: JSON 摘要出现在只读消费面，不进写域原文清单。
-_REFERENCE_WRITE_DIRS = ("game/src/modules/gdd-m01/", "game/tests/integration/")
+_REFERENCE_WRITE_DIRS = ("game/src/modules/", "game/tests/integration/")
 _REFERENCE_FIXED = [*WRITE_SCOPE[:6]]
 #: 参考摘录上限：此前单文件 16000 / 总量 110000 且 JSON 整份注入是联调
 #: 生产超时（reasoning 近 10 万字符）主因；精简版单文件 8000/总量 48000
@@ -1021,6 +1060,15 @@ def collect_reference(
                     if rel.endswith("/module_binding.json"):
                         continue  # 受管禁写文件，只进 JSON 摘要面
                     add(rel)
+        if not godot:
+            modules_root = root / "game" / "src" / "modules"
+            if modules_root.is_dir():
+                for sub in sorted(p for p in modules_root.iterdir() if p.is_dir()):
+                    for path in sorted(p for p in sub.rglob("*") if p.is_file()):
+                        rel = path.relative_to(root).as_posix()
+                        if rel.endswith("/module_binding.json"):
+                            continue
+                        add(rel)
         write_domain = list(rels)
         add("game/package.json")
         for pattern in _REFERENCE_GLOBS:
@@ -1359,6 +1407,8 @@ def static_violations(
     existing_paths: Optional[Iterable[str]] = None,
     existing_declaration_texts: Optional[Mapping[str, str]] = None,
     warnings: Optional[List[str]] = None,
+    session: Any = None,
+    bundle: Any = None,
 ) -> List[str]:
     """确定性静态门：必备文件（含集成测试）、骨架残留、入口引用、写域，
     以及集成测试假声明门（禁内嵌 transitions/on_input/on_event 定义、
@@ -1384,11 +1434,12 @@ def static_violations(
     当 existing_paths（会整门误放行）；声明真实存在但未加载仍整包拒绝。
     """
     violations: List[str] = []
-    declarations = (
-        [str(path) for path in system_declarations]
-        if system_declarations is not None
-        else list(REAL_SYSTEM_DECLARATIONS)
-    )
+    if system_declarations is not None:
+        declarations = [str(path) for path in system_declarations]
+    elif session is not None or bundle is not None:
+        declarations = system_declarations_for(session, bundle, existing_paths=existing_paths)
+    else:
+        declarations = list(REAL_SYSTEM_DECLARATIONS)
     declarations, missing_declarations = filter_existing_declarations(
         declarations, existing_paths)
     if missing_declarations and warnings is not None:
@@ -1396,7 +1447,7 @@ def static_violations(
             f"系统声明 {rel} 在总工程中不存在（无生产任务/未合流），"
             "联调加载门豁免加载该声明"
             for rel in missing_declarations)
-    scope = write_scope_for(engine)
+    scope = write_scope_for(engine, bundle=bundle, session=session)
     required_files = required_files_for(engine)
     required_tests = required_test_files_for(engine)
     godot = engine_family(engine) == "godot"
@@ -1414,7 +1465,7 @@ def static_violations(
         path = str(entry.get("path") or "")
         if path and not is_path_allowed(path, scope):
             violations.append(f"联调产物超出写域: {path}")
-        # 写域目录（gdd-m01/）内仍禁写受管文件：module_binding 由合流器
+        # 写域目录（game/src/modules/）内仍禁写受管文件：module_binding 由合流器
         # 确定性再生，系统声明/generated 只消费不改写。
         if path.endswith("/module_binding.json") or path.endswith("_system.json") \
                 or "/generated/" in path:

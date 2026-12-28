@@ -49,11 +49,11 @@ def l3_task_edges(edges):
     """
     return {tid: [dep for dep in deps if not is_xintegr_task(dep)]
             for tid, deps in (edges or {}).items() if not is_xintegr_task(tid)}
-#: HTML 联调写域（原样，向后兼容）。
+#: HTML 联调写域：使用 game/src/modules/ 以兼容任意 GDD 模块 ID（含历史 gdd-m01/）。
 RUNTIME_SCOPE = (
     "game/src/main.js", "game/index.html", "game/src/modules/input_handler.js",
     "game/src/modules/contract_registry.js", "game/src/modules/game_state.js",
-    "game/src/modules/renderer.js", "game/src/modules/gdd-m01/", "game/tests/integration/",
+    "game/src/modules/renderer.js", "game/src/modules/", "game/tests/integration/",
 )
 #: Godot 联调写域：工程文件 + 场景/脚本目录 + 入口脚本 + 集成测试目录。
 #: 与 execution_plane.integ_runtime.GODOT_WRITE_SCOPE 同形（se_contracts

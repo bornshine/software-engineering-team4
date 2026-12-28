@@ -816,8 +816,13 @@ class ExecutionService(
                 require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
                 if role:
                     if not self._upstream_matches(group, active):
-                        self._try_auto_renew_expired_authorization(
-                            session, plan, group, active, db=db, key=key)
+                        # Auto-renewal is only for undelivered work waiting on a
+                        # predecessor receipt. Once a package was delivered/merged,
+                        # upstream drift must remain a hard drift (rework/reissue),
+                        # never a silent re-pin of the old package to a new upstream.
+                        if not group.get("delivery"):
+                            self._try_auto_renew_expired_authorization(
+                                session, plan, group, active, db=db, key=key)
                     require(self._upstream_matches(group, active),
                             "上游生效回执已改变，远程授权已过期。")
                 else:
@@ -1006,4 +1011,3 @@ class ExecutionService(
                 self.guard.record_usage(session.budget, calls=calls, cost=cost)
             ok, _ = self.guard.can_dispatch(effective.budget)
             return ok
-

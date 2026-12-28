@@ -54,7 +54,7 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
             "game/src/modules/contract_registry.js",
             "game/src/modules/game_state.js",
             "game/src/modules/renderer.js",
-            "game/src/modules/gdd-m01/",
+            "game/src/modules/",
             "game/tests/integration/",
         ])
         # 文件项只授权该文件本身，目录项授权其下任意文件。
@@ -63,6 +63,8 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
         self.assertFalse(is_path_allowed("game/src/other.js", WRITE_SCOPE))
         self.assertTrue(is_path_allowed(
             "game/src/modules/gdd-m01/runtime_core.js", WRITE_SCOPE))
+        self.assertTrue(is_path_allowed(
+            "game/src/modules/gdd-ship/runtime_core.js", WRITE_SCOPE))
         self.assertTrue(is_path_allowed(
             "game/tests/integration/runtime.test.mjs", WRITE_SCOPE))
         for forbidden in (
@@ -75,10 +77,10 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
             "game/contracts/tech_profile.yaml",
             "game/package.json",
         ):
-            # module_binding 在 gdd-m01/ 写域目录下，靠提示禁写 + 静态门外
+            # module_binding 在 game/src/modules/ 写域目录下，靠提示禁写 + 静态门外
             # 的合流再生覆盖；其余必须被写域直接拒绝。
-            if forbidden.endswith("gdd-m01/module_binding.json"):
-                self.assertIn("game/src/modules/gdd-m01/", WRITE_SCOPE)
+            if forbidden.endswith("/module_binding.json"):
+                self.assertIn("game/src/modules/", WRITE_SCOPE)
                 continue
             self.assertFalse(is_path_allowed(forbidden, WRITE_SCOPE), forbidden)
         for prefix in FORBIDDEN_PATHS:

@@ -24,6 +24,10 @@ from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
 
 from se_contracts.context import pack_task_context
+from se_contracts.integ_runtime_contract import (
+    enrich_context as enrich_integ_context,
+    is_integ_task as is_runtime_integ_task,
+)
 from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256, stable_json_sha256
 from se_contracts import level2_qa as l2_qa
 from se_contracts.level1 import run_level1_checks
@@ -483,6 +487,11 @@ def run_l2_group_reviews(
         cache_miss_reason = ""
         try:
             t_ctx = pack_task_context(session, bundle, task, published_plan=published_plan)
+            if is_runtime_integ_task(task.task_id):
+                # L2 QA 与 L3 生产/审校同口径：INTEG-RUNTIME 需要真实联调需求/AC/
+                # 契约面（含 system_req_ids），否则 rule_runtime 装配与真实声明
+                # 加载门会因缺少声明集合被静默放宽。
+                t_ctx = enrich_integ_context(t_ctx, session, bundle)
             l1_model = Level1Report.model_validate(t_l1_data)
             prompt_messages = l2_qa.build_l2_review_messages(
                 task,
@@ -493,6 +502,7 @@ def run_l2_group_reviews(
                 vision_enabled=vision_enabled,
                 # L2-4: 完整候选清单随 payload 下发给组级 QA（与摘录文件同一清单）。
                 candidate_files=list(t_files),
+                bundle=bundle,
             )
             prompt_digest = stable_json_sha256(prompt_messages)
             context_digest = stable_json_sha256(_l2_task_context_snapshot(task, t_ctx))

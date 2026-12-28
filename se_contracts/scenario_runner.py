@@ -16,6 +16,14 @@ import yaml
 
 from .context import task_owned_contract_symbols
 from .hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
+from .integration_workspace import _format_smoke_failure_summary
+from .level2_qa import (
+    _clip_error_detail,
+    _get_endpoint_caps,
+    _update_endpoint_caps,
+    extract_upstream_error_message,
+)
+from .model_pool import normalize_model_bare_name
 from .process_runner import run_configured_command
 from .seam_governance import SEAM_SCENARIO_SCHEMA_VERSION, SeamScenarioSpec
 from .scenario_policy import (
@@ -56,6 +64,7 @@ from se_llm.http_client import (
     extract_llm_finish_reason,
     is_truncated_finish_reason,
     normalize_http_provider,
+    parse_max_tokens_limit_from_error,
     resolve_provider_api_key,
 )
 
@@ -786,7 +795,7 @@ def _try_pool_failover_qa_config(
         fo = store.failover_failed_model(
             failed_model=str(failed_model or ""),
             role_key="orch::ROLE_QA_INTEG",
-            error_message=str(error_message or "")[:240],
+            error_message=_clip_error_detail(str(error_message or ""), 480),
             verify_probe=True,
             max_probe_tries=4,
             probe_fn=probe_fn,
@@ -921,6 +930,27 @@ def _author_scenarios_via_llm(
             or DEFAULT_OPENAI_API_BASE
         ).rstrip("/")
 
+    raw_model = str(qa_config.get("model") or "").strip()
+    if raw_model:
+        model_name = raw_model
+    elif cli_runtime:
+        model_name = ""
+    elif provider == "magpie":
+        model_name = "auto/qwen4-max"
+    else:
+        raise OrchestratorError(
+            "ERR_CONFIG_INVALID",
+            (
+                f"L2 独立 QA 场景作者配置错误：provider={provider} 未指定 model，"
+                "拒绝兜底使用 gpt-4o-mini / auto/qwen4-max 等默认模型。"
+            ),
+            {
+                "provider": provider,
+                "reason": "missing_model",
+                "config_key": "qa_verifier.model",
+            },
+        )
+
     key_env = str(qa_config.get("api_key_env") or "").strip()
     if cli_runtime:
         api_key = str(qa_config.get("api_key") or "").strip() or (os.environ.get(key_env, "").strip() if key_env else "")
@@ -939,7 +969,6 @@ def _author_scenarios_via_llm(
                 {"reason": "missing_api_key", "provider": provider, "model": str(qa_config.get("model") or "")},
             )
 
-    model_name = str(qa_config.get("model") or "gpt-4o-mini")
     fallback_model = str(qa_config.get("fallback_model") or "").strip()
     timeout_sec = clamp_http_timeout(
         qa_config.get("timeout_sec") if qa_config.get("timeout_sec") is not None else 120,
@@ -1041,9 +1070,12 @@ def _author_scenarios_via_llm(
         with_rf = True
         with_temp = True
         with_reasoning = True
+        use_max_completion_tokens = False
+        cur_max_tokens = 16384
         format_rebuilds = 0
         attempts_used = 0
         repair_hint = ""
+        is_glm = normalize_model_bare_name(active_model).startswith("glm")
         while attempts_used < max_attempts:
             attempts_used += 1
             attempts_total += 1
@@ -1101,7 +1133,7 @@ def _author_scenarios_via_llm(
             # （2026-12-23 真跑场景著写挂 15 分钟实证，与 level2_qa 同口径）。
             reasoning_effort: Optional[str] = None
             if with_reasoning:
-                reasoning_effort = "low" if active_model.lower().startswith("glm") else "none"
+                reasoning_effort = "low" if is_glm else "none"
             req, protocol = build_messages_http_request(
                 provider=provider,
                 model=active_model,
@@ -1115,8 +1147,18 @@ def _author_scenarios_via_llm(
                 include_temperature=with_temp,
                 reasoning_effort=reasoning_effort,
                 temperature=0.1,
-                max_tokens=16384,
+                max_tokens=cur_max_tokens,
             )
+            if protocol == "openai_compat" and use_max_completion_tokens:
+                _payload = json.loads((req.data or b"{}").decode("utf-8"))
+                if isinstance(_payload, dict) and "max_tokens" in _payload:
+                    _payload["max_completion_tokens"] = _payload.pop("max_tokens")
+                    req = urllib.request.Request(
+                        req.full_url,
+                        data=json.dumps(_payload, ensure_ascii=False).encode("utf-8"),
+                        headers=dict(req.header_items()),
+                        method=req.get_method(),
+                    )
             use_local_sem = is_loopback_url(req.full_url)
             try:
                 guard = gateway_slot(get_local_gateway_semaphore, timeout_sec) if use_local_sem else nullcontext()
@@ -1146,40 +1188,54 @@ def _author_scenarios_via_llm(
                 return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
             except urllib.error.HTTPError as exc:
                 detail = ""
+                detail_full = ""
                 try:
-                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
+                    detail_full = read_body(exc, 5, 65536).decode("utf-8", errors="replace")
+                    detail = _clip_error_detail(detail_full, 1200)
                 except Exception as read_exc:
                     logger.debug("Scenario author HTTPError body read failed: %s", read_exc)
                 try:
                     exc.close()
                 except Exception as close_exc:
                     logger.debug("Scenario author HTTPError close failed: %s", close_exc)
-                low = detail.lower()
+                low = detail_full.lower()
                 rebuilt = False
                 if exc.code == 400:
                     if protocol == "openai_compat":
-                        if with_reasoning and "reasoning_effort" in low:
+                        if with_reasoning and ("reasoning_effort" in low or ("reasoning" in low and ("effort" in low or "unsupported" in low or "unknown" in low))):
                             with_reasoning = False
                             rebuilt = True
                         if with_temp and "temperature" in low:
                             with_temp = False
                             rebuilt = True
                         if with_rf and any(
-                            k in low for k in ("response_format", "json_object", "unsupported", "invalid")
+                            k in low for k in ("response_format", "json_object", "structured_output", "structured output", "json_schema")
                         ):
-                            if "temperature" not in low or "response_format" in low or "json_object" in low:
-                                with_rf = False
+                            with_rf = False
+                            rebuilt = True
+                        if not use_max_completion_tokens and "max_completion_tokens" in low:
+                            use_max_completion_tokens = True
+                            rebuilt = True
+                        elif ("max_tokens" in low or "max_completion_tokens" in low) and cur_max_tokens > 1024:
+                            _m = re.search(r"(?:<=|at most|maximum(?: of| is| allowed)?|between\s+\d+\s+and)\s*[:=]?\s*(\d{3,6})", low, re.I)
+                            _cap = int(_m.group(1)) if _m else cur_max_tokens // 2
+                            _new_limit = max(1024, min(_cap, cur_max_tokens - 1)) if _cap < cur_max_tokens else max(1024, cur_max_tokens // 2)
+                            if _new_limit < cur_max_tokens:
+                                cur_max_tokens = _new_limit
                                 rebuilt = True
                     elif protocol == "google_native":
                         if with_temp and "temperature" in low:
                             with_temp = False
                             rebuilt = True
-                        if with_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
+                        if with_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json_mode")):
                             with_rf = False
                             rebuilt = True
                     elif protocol == "anthropic_native":
                         if with_temp and "temperature" in low:
                             with_temp = False
+                            rebuilt = True
+                        if "max_tokens" in low and cur_max_tokens > 1024:
+                            cur_max_tokens = max(1024, cur_max_tokens // 2)
                             rebuilt = True
                 if rebuilt and format_rebuilds < SCENARIO_AUTHOR_MAX_FORMAT_REBUILDS:
                     format_rebuilds += 1
@@ -1224,7 +1280,7 @@ def _author_scenarios_via_llm(
 #: 场景模板；其他题材统一走契约驱动的通用场景生成器（不假设游戏专属状态名）。
 LEGACY_XIYOU_SCENARIO_PROFILE = "legacy-xiyou-scenario-profile/v1"
 _LEGACY_PROFILE_STATES = {"ST_WATER_CURSE_STAGE", "ST_COURT_SUSPICION",
-                          "door_progress", "door_resistance", "se_state"}
+                          "door_progress", "door_resistance"}
 _LEGACY_PROFILE_INPUTS = {"IN_PRESS", "IN_RELEASE", "se_drive", "IN_SUBMIT_EVIDENCE",
                           "IN_CHOOSE_CONCEAL", "IN_SPRING_SAMPLE_SAMPLE",
                           "IN_ADVANCE_PHASE_SWITCH_PHASE"}
@@ -1238,7 +1294,7 @@ def _scenario_profile(item: SystemDeliverable, contract: StateEventsContract) ->
               "IN_ADVANCE_PHASE", "IN_CONCEAL", "IN_SPRING_SAMPLE")
     if {"ST_WATER_CURSE_STAGE", "ST_COURT_SUSPICION"} & states:
         return "legacy_xiyou"
-    if (states & _LEGACY_PROFILE_STATES) and any(tok in inp for inp in inputs for tok in tokens):
+    if ({"door_progress", "door_resistance"} & states) and any(tok in inp for inp in inputs for tok in tokens):
         return "legacy_xiyou"
     return "generic"
 
@@ -1911,8 +1967,10 @@ def _run_via_external_harness(
             else:
                 if proc.returncode != 0:
                     outcome = "COMMAND_FAILED"
-                    detail = (proc.stderr or proc.stdout or "").strip()[:300]
-                    sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩失败 (exit={proc.returncode}) {detail}")
+                    detail = _format_smoke_failure_summary(
+                        "replay", proc.returncode, proc.stdout or "", proc.stderr or "", limit=600
+                    )
+                    sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩失败 ({detail})")
                 else:
                     try:
                         parsed = _decode_replay_result(proc.stdout, sc)
@@ -2590,12 +2648,14 @@ def run_seam_scenarios_replay(
                 continue
 
             if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "").strip()[:500]
+                detail = _format_smoke_failure_summary(
+                    "seam_replay", proc.returncode, proc.stdout or "", proc.stderr or "", limit=600
+                )
                 try:
                     decoded = _decode_seam_replay_result((proc.stdout or "").strip(), sc)
                     sc_errors.extend(decoded.get("errors") or [f"退出码 {proc.returncode}"])
                 except ValueError:
-                    sc_errors.append(f"{sc.scenario_id}: 回放进程退出码 {proc.returncode} {detail}".strip())
+                    sc_errors.append(f"{sc.scenario_id}: 回放进程失败 {detail}".strip())
                 errors.extend(sc_errors)
                 results.append({"scenario_id": sc.scenario_id, "passed": False, "errors": sc_errors})
                 continue
@@ -2728,14 +2788,40 @@ def _author_one_seam_scenario_via_llm(
     state_events: StateEventsContract,
     threshold_ref: Optional[str],
     qa_config: Dict[str, Any],
+    diagnostics: Optional[Any] = None,
 ) -> Optional[SeamScenarioSpec]:
     """Ask ROLE_QA_INTEG to author one non-tautological ``seam_scenario/v1`` JSON."""
+    def _record(diag: Dict[str, Any]) -> None:
+        if diagnostics is None:
+            return
+        if isinstance(diagnostics, dict):
+            diagnostics.setdefault("errors", []).append(diag)
+        elif isinstance(diagnostics, list):
+            diagnostics.append(diag)
+
     cli_runtime = _resolve_cli_qa_runtime(qa_config)
     raw_provider = str(qa_config.get("provider") or "openai").strip().lower()
     provider = raw_provider if cli_runtime else normalize_http_provider(raw_provider)
     raw_base = str(qa_config.get("api_base") or "").strip().rstrip("/")
     api_base = raw_base or ("" if cli_runtime else default_api_base_for_provider(provider))
     model = str(qa_config.get("model") or "").strip()
+    if not model and not cli_runtime:
+        if provider == "magpie":
+            model = "auto/qwen4-max"
+        else:
+            raise OrchestratorError(
+                "ERR_CONFIG_INVALID",
+                (
+                    f"L2 独立 QA 接缝场景作者配置错误：provider={provider} 未指定 model，"
+                    "拒绝兜底使用 gpt-4o-mini / auto/qwen4-max 等默认模型。"
+                ),
+                {
+                    "provider": provider,
+                    "model": "",
+                    "reason": "missing_model",
+                    "config_key": "qa_verifier.model",
+                },
+            )
     api_key_env = str(qa_config.get("api_key_env") or "").strip()
     if cli_runtime:
         api_key = str(qa_config.get("api_key") or "").strip() or (os.environ.get(api_key_env, "").strip() if api_key_env else "")
@@ -2746,7 +2832,35 @@ def _author_one_seam_scenario_via_llm(
             or os.environ.get("QA_API_KEY", "").strip()
             or resolve_provider_api_key(provider, api_key="", api_key_env="", api_base=api_base)
         )
-    if not cli_runtime and (not model or (not api_base and provider == "compatible") or not api_key):
+    if not cli_runtime and not api_base and provider == "compatible":
+        message = "L2 独立 QA 接缝场景作者配置错误：provider=compatible 未提供 api_base。"
+        info = {
+            "seam_id": seam_id,
+            "provider": provider,
+            "model": model,
+            "category": "config_error",
+            "retryable": False,
+            "message": message,
+        }
+        logger.warning("ROLE_QA_INTEG 接缝场景编写失败 [%s] category=config_error detail=%s", seam_id, message)
+        _record(info)
+        return None
+    if not cli_runtime and not api_key:
+        message = (
+            f"未配置 QA_API_KEY / {api_key_env or default_api_key_env_for_provider(provider)}，"
+            "无法调用独立 QA 模型编写接缝场景"
+        )
+        info = {
+            "seam_id": seam_id,
+            "provider": provider,
+            "model": model,
+            "category": "config_error",
+            "reason": "missing_api_key",
+            "retryable": False,
+            "message": message,
+        }
+        logger.warning("ROLE_QA_INTEG 接缝场景编写失败 [%s] category=config_error detail=%s", seam_id, message)
+        _record(info)
         return None
     declared_inputs = sorted({i.id for i in state_events.inputs})
     declared_states = sorted({s.id for s in state_events.states})
@@ -2766,6 +2880,7 @@ def _author_one_seam_scenario_via_llm(
         "declared_events": declared_events,
     }
     timeout = clamp_http_timeout(qa_config.get("timeout_sec"), default=60.0)
+    last_http_failure: Optional[Dict[str, Any]] = None
     try:
         if cli_runtime:
             import se_llm.cli_client as _cli_client_mod
@@ -2785,7 +2900,21 @@ def _author_one_seam_scenario_via_llm(
                     cwd=cli_cwd,
                 )
             if not cli_res.ok:
-                logger.warning("ROLE_QA_INTEG CLI 接缝场景编写失败 [%s]: %s", seam_id, cli_res.error_message)
+                message = _clip_error_detail(cli_res.error_message or "CLI 调用失败", 1200)
+                info = {
+                    "seam_id": seam_id,
+                    "provider": provider,
+                    "model": model,
+                    "category": "cli_error",
+                    "retryable": True,
+                    "message": message,
+                }
+                logger.warning(
+                    "ROLE_QA_INTEG CLI 接缝场景编写失败 [%s] category=cli_error detail=%s",
+                    seam_id,
+                    message,
+                )
+                _record(info)
                 return None
             parsed = (
                 cli_res.payload
@@ -2793,27 +2922,227 @@ def _author_one_seam_scenario_via_llm(
                 else extract_json_object(cli_res.raw_text)
             )
         else:
-            req, protocol = build_messages_http_request(
-                provider=provider,
-                model=model,
-                api_key=api_key,
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-                ],
-                api_base=api_base,
-                include_response_format=True,
-                include_temperature=True,
-                temperature=0.1,
-                max_tokens=4096,
-            )
-            sem = gateway_slot(get_local_gateway_semaphore, timeout) if is_loopback_url(req.full_url) else nullcontext()
-            with sem:
-                with open_http_request(req, timeout=timeout) as resp:
-                    raw_resp = json.loads(read_body(resp, timeout).decode("utf-8"))
+            caps = _get_endpoint_caps(provider, api_base, model)
+            with_rf = not bool(caps.get("no_rf"))
+            with_temp = not bool(caps.get("no_temp"))
+            with_reasoning = not bool(caps.get("no_reasoning"))
+            with_max_tokens = not bool(caps.get("no_max_tokens"))
+            use_max_completion_tokens = bool(caps.get("use_max_completion_tokens"))
+            cur_max_tokens = 8192
+            cached_cap = caps.get("max_tokens_cap")
+            if isinstance(cached_cap, int) and 256 <= cached_cap < cur_max_tokens:
+                cur_max_tokens = cached_cap
+            is_glm = normalize_model_bare_name(model).startswith("glm")
+            raw_resp = None
+            protocol = "openai_compat"
+
+            def _adjust_max_tokens(error_text: str) -> Tuple[bool, Dict[str, Any]]:
+                nonlocal cur_max_tokens, with_max_tokens
+                if not with_max_tokens:
+                    return False, {}
+                if cur_max_tokens > 1024:
+                    parsed_cap = parse_max_tokens_limit_from_error(error_text)
+                    if parsed_cap is not None and 256 <= parsed_cap < cur_max_tokens:
+                        new_limit = parsed_cap
+                    else:
+                        new_limit = max(1024, cur_max_tokens // 2)
+                    if new_limit < cur_max_tokens:
+                        cur_max_tokens = new_limit
+                        return True, {"max_tokens_cap": new_limit}
+                with_max_tokens = False
+                return True, {"no_max_tokens": True}
+
+            for rebuild_idx in range(5):
+                reasoning_effort = ("low" if is_glm else "none") if with_reasoning else None
+                req, protocol = build_messages_http_request(
+                    provider=provider,
+                    model=model,
+                    api_key=api_key,
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                    ],
+                    api_base=api_base,
+                    include_response_format=with_rf,
+                    include_temperature=with_temp,
+                    reasoning_effort=reasoning_effort,
+                    temperature=0.1,
+                    max_tokens=(cur_max_tokens if with_max_tokens else None),
+                )
+                if protocol == "openai_compat" and use_max_completion_tokens:
+                    _payload = json.loads((req.data or b"{}").decode("utf-8"))
+                    if isinstance(_payload, dict) and "max_tokens" in _payload:
+                        _payload["max_completion_tokens"] = _payload.pop("max_tokens")
+                        req = urllib.request.Request(
+                            req.full_url,
+                            data=json.dumps(_payload, ensure_ascii=False).encode("utf-8"),
+                            headers=dict(req.header_items()),
+                            method=req.get_method(),
+                        )
+                if not with_max_tokens:
+                    _payload = json.loads((req.data or b"{}").decode("utf-8"))
+                    if isinstance(_payload, dict):
+                        changed = False
+                        for key in ("max_tokens", "max_completion_tokens", "maxOutputTokens"):
+                            if key in _payload:
+                                _payload.pop(key, None)
+                                changed = True
+                        if changed:
+                            req = urllib.request.Request(
+                                req.full_url,
+                                data=json.dumps(_payload, ensure_ascii=False).encode("utf-8"),
+                                headers=dict(req.header_items()),
+                                method=req.get_method(),
+                            )
+                sem = gateway_slot(get_local_gateway_semaphore, timeout) if is_loopback_url(req.full_url) else nullcontext()
+                try:
+                    with sem:
+                        with open_http_request(req, timeout=timeout) as resp:
+                            raw_resp = json.loads(read_body(resp, timeout).decode("utf-8"))
+                    if isinstance(raw_resp, dict) and raw_resp.get("error"):
+                        err_obj = raw_resp.get("error")
+                        err_msg = _clip_error_detail(
+                            extract_upstream_error_message(err_obj) or str(err_obj), 1200
+                        )
+                        raise OrchestratorError(
+                            "ERR_L2_QA_MODEL_FAILED",
+                            f"接缝场景编写上游返回错误：{err_msg}",
+                            {
+                                "provider": provider,
+                                "model": model,
+                                "reason": "upstream_error",
+                                "upstream_message": err_msg,
+                            },
+                        )
+                    break
+                except urllib.error.HTTPError as http_exc:
+                    err_full = ""
+                    try:
+                        err_full = read_body(http_exc, 5, 65536).decode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+                    try:
+                        http_exc.close()
+                    except Exception:
+                        pass
+                    err_detail = _clip_error_detail(err_full or str(http_exc), 1200)
+                    low_err = err_full.lower()
+                    status_code = int(getattr(http_exc, "code", 0) or 0)
+                    if status_code in (401, 403):
+                        category = "auth_error"
+                    elif status_code == 404:
+                        category = "model_not_found"
+                    elif status_code == 429 or status_code >= 500:
+                        category = "http_error"
+                    else:
+                        category = "http_error"
+                    last_http_failure = {
+                        "seam_id": seam_id,
+                        "provider": provider,
+                        "model": model,
+                        "category": category,
+                        "http_status": status_code,
+                        "upstream_status": status_code,
+                        "message": f"HTTP {status_code}: {err_detail}",
+                        "upstream_detail": _clip_error_detail(err_full, 4000),
+                        "retryable": bool(status_code == 429 or status_code >= 500),
+                    }
+                    rebuilt = False
+                    cap_updates: Dict[str, Any] = {}
+                    if status_code == 400 and rebuild_idx < 4:
+                        if protocol == "openai_compat":
+                            if with_reasoning and ("reasoning_effort" in low_err or ("reasoning" in low_err and ("effort" in low_err or "unsupported" in low_err or "unknown" in low_err))):
+                                with_reasoning = False
+                                cap_updates["no_reasoning"] = True
+                                rebuilt = True
+                            if with_temp and "temperature" in low_err:
+                                with_temp = False
+                                cap_updates["no_temp"] = True
+                                rebuilt = True
+                            if with_rf and any(k in low_err for k in ("response_format", "json_object", "structured_output", "structured output", "json_schema")):
+                                with_rf = False
+                                cap_updates["no_rf"] = True
+                                rebuilt = True
+                            if not use_max_completion_tokens and "max_completion_tokens" in low_err:
+                                use_max_completion_tokens = True
+                                cap_updates["use_max_completion_tokens"] = True
+                                rebuilt = True
+                            elif with_max_tokens and (
+                                "max_tokens" in low_err
+                                or "max_completion_tokens" in low_err
+                                or "max_output_tokens" in low_err
+                            ):
+                                changed, updates = _adjust_max_tokens(err_full)
+                                if changed:
+                                    rebuilt = True
+                                    cap_updates.update(updates)
+                        elif protocol == "google_native":
+                            if with_temp and "temperature" in low_err:
+                                with_temp = False
+                                cap_updates["no_temp"] = True
+                                rebuilt = True
+                            if with_rf and any(k in low_err for k in ("responsemimetype", "response_mime_type", "json_mode")):
+                                with_rf = False
+                                cap_updates["no_rf"] = True
+                                rebuilt = True
+                            if with_max_tokens and (
+                                "max_tokens" in low_err
+                                or "maxoutputtokens" in low_err
+                                or "max_output_tokens" in low_err
+                            ):
+                                changed, updates = _adjust_max_tokens(err_full)
+                                if changed:
+                                    rebuilt = True
+                                    cap_updates.update(updates)
+                        elif protocol == "anthropic_native":
+                            if with_temp and "temperature" in low_err:
+                                with_temp = False
+                                cap_updates["no_temp"] = True
+                                rebuilt = True
+                            if with_max_tokens and "max_tokens" in low_err:
+                                changed, updates = _adjust_max_tokens(err_full)
+                                if changed:
+                                    rebuilt = True
+                                    cap_updates.update(updates)
+                    if rebuilt:
+                        if cap_updates:
+                            _update_endpoint_caps(provider, api_base, model, **cap_updates)
+                        continue
+                    raise
+            if not isinstance(raw_resp, dict):
+                message = "接缝场景编写模型返回非 JSON 对象"
+                info = {
+                    "seam_id": seam_id,
+                    "provider": provider,
+                    "model": model,
+                    "category": "content_invalid",
+                    "retryable": False,
+                    "message": message,
+                }
+                logger.warning(
+                    "ROLE_QA_INTEG 接缝场景编写失败 [%s] category=content_invalid detail=%s",
+                    seam_id,
+                    message,
+                )
+                _record(info)
+                return None
             content = extract_llm_content(raw_resp, protocol)
             parsed = extract_json_object(content)
         if not isinstance(parsed, dict):
+            info = {
+                "seam_id": seam_id,
+                "provider": provider,
+                "model": model,
+                "category": "content_invalid",
+                "retryable": False,
+                "message": "接缝场景响应不是 JSON 对象",
+            }
+            logger.warning(
+                "ROLE_QA_INTEG 接缝场景编写失败 [%s] category=content_invalid detail=%s",
+                seam_id,
+                info["message"],
+            )
+            _record(info)
             return None
         parsed["schema_version"] = SEAM_SCENARIO_SCHEMA_VERSION
         parsed["checkpoint_id"] = checkpoint_id
@@ -2824,11 +3153,61 @@ def _author_one_seam_scenario_via_llm(
             # Force symbolic threshold_ref rather than LLM-hardcoded mutable threshold.
             parsed["threshold_ref"] = threshold_ref
         spec = SeamScenarioSpec.model_validate(parsed)
-        if _seam_scenario_tautology_reason(spec):
+        taut_reason = _seam_scenario_tautology_reason(spec)
+        if taut_reason:
+            info = {
+                "seam_id": seam_id,
+                "provider": provider,
+                "model": model,
+                "category": "content_invalid",
+                "reason": "tautology",
+                "retryable": False,
+                "message": str(taut_reason),
+            }
+            logger.warning(
+                "ROLE_QA_INTEG 接缝场景编写失败 [%s] category=content_invalid reason=tautology detail=%s",
+                seam_id,
+                _clip_error_detail(str(taut_reason), 600),
+            )
+            _record(info)
             return None
         return spec
     except Exception as exc:
-        logger.warning("ROLE_QA_INTEG 接缝场景编写失败 [%s]，将尝试确定性回退: %s", seam_id, exc)
+        info: Dict[str, Any] = {
+            "seam_id": seam_id,
+            "provider": provider,
+            "model": model,
+            "error_type": type(exc).__name__,
+            "category": "content_invalid",
+            "retryable": False,
+            "message": _clip_error_detail(str(exc), 1200),
+        }
+        if isinstance(exc, OrchestratorError):
+            info["error_code"] = exc.code
+            info["message"] = _clip_error_detail(exc.message, 1200)
+            details = exc.details if isinstance(exc.details, dict) else {}
+            if details:
+                info["details"] = details
+            if exc.code == "ERR_CONFIG_INVALID":
+                info["category"] = "config_error"
+            elif details.get("reason") == "upstream_error":
+                info["category"] = "upstream_error"
+                info["retryable"] = True
+        elif isinstance(exc, (TimeoutError, urllib.error.URLError, urllib.error.HTTPError, OSError)):
+            info["category"] = "transport_error"
+            info["retryable"] = True
+        if last_http_failure:
+            info.update({k: v for k, v in last_http_failure.items() if v is not None})
+            info["category"] = last_http_failure.get("category") or info["category"]
+            info["message"] = last_http_failure.get("message") or info["message"]
+        logger.warning(
+            "ROLE_QA_INTEG 接缝场景编写失败 [%s] category=%s status=%s detail=%s（将尝试确定性回退）",
+            seam_id,
+            info.get("category"),
+            info.get("http_status") or info.get("upstream_status"),
+            _clip_error_detail(str(info.get("message") or ""), 1200),
+        )
+        _record(info)
         return None
 
 
@@ -2841,6 +3220,7 @@ def author_seam_scenarios_for_matrix(
     checkpoint_id: str = "XINTEG-REPLAY-01",
     qa_config: Optional[Dict[str, Any]] = None,
     is_mock_mode: bool = False,
+    diagnostics: Optional[Any] = None,
 ) -> Dict[str, List[str]]:
     """Author ``seam_scenario/v1`` YAML files for ``system_interaction_matrix`` clauses (A1).
 
@@ -2883,6 +3263,7 @@ def author_seam_scenarios_for_matrix(
                 state_events=state_events,
                 threshold_ref=threshold_ref,
                 qa_config=qa_config,
+                diagnostics=diagnostics,
             )
         if spec is None:
             spec = _deterministic_seam_scenario(

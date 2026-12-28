@@ -453,7 +453,7 @@ class TestOrchestratorV1(unittest.TestCase):
                     "game/src/modules/contract_registry.js",
                     "game/src/modules/game_state.js",
                     "game/src/modules/renderer.js",
-                    "game/src/modules/gdd-m01/",
+                    "game/src/modules/",
                     "game/tests/integration/",
                 ])
                 self.assertEqual(

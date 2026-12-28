@@ -7,8 +7,15 @@ global.window = { location: { pathname: "/" }, parent: null, addEventListener() 
 global.window.parent = global.window;
 const app = require("../frontend/app.js");
 
-const payload = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const payloadPath = process.argv[2];
+const payload = payloadPath ? JSON.parse(fs.readFileSync(payloadPath, "utf8")) : null;
+if (!payload) {
+  console.warn(
+    "[viz_topology_frontend] 未提供载荷文件路径，仅执行载荷无关断言；完整拓扑断言由 tests/test_viz_topology.py 生成载荷后运行。"
+  );
+}
 
+if (payload) {
 // ---- xiyou-nverguo: fallback derivation (old server without /topology) ----
 const x = app.deriveTopology(payload.xiyou.session, payload.xiyou.overview, null);
 assert.equal(x.summary.group_count, 4);
@@ -153,6 +160,7 @@ if (payload.proj) {
   assert.equal(app.resolveTopologyFocusNode(m, "QA-FINAL", null), "QA-FINAL");
   assert.equal(app.resolveTopologyFocusNode(m, "SYS-001", null), "TG-GDD-M01");
 }
+}
 
 // ---- shared four-stage / role definitions preserved for swimlane view ----
 assert.equal(app.STAGES.length, 4);
@@ -244,4 +252,4 @@ assert.equal(app.projectStateLabel("RELEASED", mockSummary), "已完成（未经
 assert.equal(app.projectStateLabel("RELEASED", null), "已完成（验收记录缺失）");
 assert.equal(app.projectStateLabel("RUNNING", mockSummary), "制作中");
 
-console.log("viz_topology_frontend_ok");
+console.log(payload ? "viz_topology_frontend_ok" : "viz_topology_frontend_ok (payload-independent checks only)");

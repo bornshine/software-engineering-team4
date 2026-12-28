@@ -22,7 +22,7 @@ import re
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Event, Lock, Thread
 from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -67,7 +67,10 @@ from se_llm.http_client import (
     is_loopback_url,
     is_retryable_http_error,
     is_truncated_finish_reason,
+    mark_stream_options_unsupported,
     normalize_http_provider,
+    parse_max_tokens_limit_from_error,
+    stream_options_supported,
 )
 
 try:
@@ -284,6 +287,65 @@ def default_reasoning_stall_seconds() -> int:
     return min(value, default_reasoning_guard_seconds())
 
 
+def _default_reasoning_effort_for_spec(spec: "Model") -> str:
+    """Pick a safe default ``reasoning_effort`` for OpenAI-compat models.
+
+    Magpie's local gateway accepts ``reasoning_effort: "none"`` (or ``"low"``
+    for GLM families) to curb runaway reasoning. Non-magpie providers must NOT
+    receive Magpie's private default unless the caller explicitly sets
+    ``spec.reasoning_effort``.
+    """
+    if spec.provider != "magpie":
+        return ""
+    bare = normalize_model_bare_name(spec.model)
+    if bare.startswith("glm") or re.search(r"(?:^|[-_/:])glm", bare):
+        return "low"
+    return default_reasoning_effort()
+
+
+def _default_max_tokens_for_spec(spec: "Model") -> int:
+    """Provider-aware default output token budget (overridable & auto-clamped on 400)."""
+    provider = normalize_http_provider(spec.provider)
+    if provider == "magpie":
+        return default_max_tokens()
+    if provider == "anthropic":
+        return 16384
+    if provider == "deepseek":
+        bare = normalize_model_bare_name(spec.model)
+        if any(tok in bare for tok in ("v4", "flash", "reasoner", "r1")):
+            return 16384
+        return 8192
+    if provider in ("openai", "google", "compatible", "ollama", "lmstudio"):
+        return 16384
+    return 0
+
+
+def _start_nonstream_heartbeat(callback, interval: float = 15.0):
+    """Run ``callback`` periodically while a blocking non-stream HTTP call is in flight."""
+    if callback is None:
+        return None
+    stop_event = Event()
+
+    def _loop() -> None:
+        while not stop_event.wait(interval):
+            try:
+                callback()
+            except Exception:  # pragma: no cover - 心跳失败不得中断模型调用
+                pass
+
+    thread = Thread(target=_loop, name="exec-ai-heartbeat", daemon=True)
+    thread.start()
+    return (stop_event, thread)
+
+
+def _stop_nonstream_heartbeat(handle) -> None:
+    if handle is None:
+        return
+    stop_event, thread = handle
+    stop_event.set()
+    thread.join(timeout=1.0)
+
+
 def default_call_timeout() -> int:
     return min(_env_positive_int("SE_EXEC_AI_TIMEOUT_SEC", CALL_TIMEOUT), MAX_CALL_TIMEOUT)
 
@@ -328,8 +390,9 @@ class Model(Policy):
     reasoning_effort: str = Field(default="", max_length=16)
     #: 单次响应 token 上限（含 reasoning）。0 表示按 provider 默认：magpie 默认 32768。
     max_tokens: int = Field(default=0, ge=0, le=1_000_000)
-    #: 是否使用 SSE 流式请求（首包后按 idle timeout 判定）。默认 false，magpie 默认启用。
-    stream: bool = False
+    #: 是否使用 SSE 流式请求（首包后按 idle timeout 判定）。None 表示按协议默认
+    #: （openai_compat 在 SE_EXEC_AI_STREAM 开启时默认启用流式，400 自动降级非流式）。
+    stream: bool | None = None
     #: 流式请求空闲超时（秒）；0 表示使用默认 120s。
     stream_idle_timeout: int = Field(default=0, ge=0, le=600)
     #: 推理失控中止阈值（秒）：只有 reasoning 没有 content 超过该时长才中止重试；0 表示用默认 240s。
@@ -426,7 +489,7 @@ class Model(Policy):
         if self.provider in ("ollama", "lmstudio") and (not self.api_base or is_loopback_url(self.api_base)):
             return "local"
         if is_loopback_url(self.api_base):
-            return "magpie"
+            return "local"
         return ""
 
     def credential_target(self):
@@ -718,8 +781,15 @@ class Roster(Policy):
             "api_base": agent.api_base,
             "api_key_env": agent.api_key_env,
             "vision": True,
-            "stream": agent.stream,
-            "max_tokens": agent.max_tokens or 24576,
+            "stream": (
+                bool(agent.stream)
+                if agent.stream is not None
+                else (
+                    agent.provider in ("magpie", "deepseek", "openai", "compatible", "ollama", "lmstudio")
+                    and default_stream_enabled()
+                )
+            ),
+            "max_tokens": agent.max_tokens or (24576 if agent.provider == "magpie" else 0),
             # 与共享 L2 QA 的 180 秒硬上限一致，显式截断 roster 超时。
             "timeout_sec": min(int(agent.timeout_sec), 180),
             "max_attempts": max(1, min(int(agent.max_attempts), 4)),
@@ -778,6 +848,8 @@ class _StreamOutcome:
     reasoning_runaway: bool = False
     reasoning_only_seconds: float | None = None
     reasoning_stalled: bool = False
+    #: 上游在 SSE chunk 中返回的 ``error`` 摘要（用于可诊断报错）。
+    error_message: str = ""
 
 
 def _monotonic() -> float:
@@ -915,6 +987,19 @@ def _read_stream_response(
             continue
         if not isinstance(chunk, dict):
             continue
+        if chunk.get("error"):
+            err_obj = chunk.get("error")
+            if isinstance(err_obj, dict):
+                err_msg = (
+                    err_obj.get("message")
+                    or err_obj.get("detail")
+                    or err_obj.get("type")
+                    or json.dumps(err_obj, ensure_ascii=False)
+                )
+            else:
+                err_msg = str(err_obj)
+            outcome.error_message = str(err_msg or "SSE stream error")[:1000]
+            break
         outcome.chunks += 1
         if outcome.first_chunk_seconds is None:
             outcome.first_chunk_seconds = round(_monotonic() - started, 3)
@@ -932,7 +1017,7 @@ def _read_stream_response(
             delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message")
             if isinstance(delta, dict):
                 content = delta.get("content")
-                reasoning = delta.get("reasoning_content")
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                 if isinstance(content, str) and content:
                     content_parts.append(content)
                 if isinstance(reasoning, str) and reasoning:
@@ -1013,6 +1098,47 @@ def _message_diagnostics(raw: dict, protocol: str) -> dict:
     except Exception:  # pragma: no cover - 诊断字段永不掩盖主错误
         pass
     return {}
+
+
+def _summarize_upstream_error(detail: str, limit: int = 240) -> str:
+    """Extract a concise, single-line upstream error summary from a gateway body."""
+    text = str(detail or "").strip()
+    if not text:
+        return ""
+    summary = ""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict):
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            for key in ("message", "detail", "msg", "type", "code"):
+                value = err_obj.get(key)
+                if isinstance(value, str) and value.strip():
+                    summary = value.strip()
+                    break
+            if not summary:
+                try:
+                    summary = json.dumps(err_obj, ensure_ascii=False)
+                except Exception:
+                    summary = str(err_obj)
+        elif isinstance(err_obj, str) and err_obj.strip():
+            summary = err_obj.strip()
+        else:
+            for key in ("message", "detail", "msg", "error_description"):
+                value = parsed.get(key)
+                if isinstance(value, str) and value.strip():
+                    summary = value.strip()
+                    break
+    if not summary:
+        summary = text
+    summary = " ".join(summary.split())
+    if len(summary) > limit:
+        head = limit // 3
+        tail = limit - head - 1
+        summary = summary[:head] + "…" + summary[-tail:]
+    return summary
 
 
 def _env_positive_float(name: str, default: float) -> float:
@@ -1337,9 +1463,10 @@ class Calls:
                     reviewer = None
                 if reviewer is not None and getattr(reviewer, "provider", None) == spec.provider:
                     candidates.append(str(getattr(reviewer, "model", "") or "").strip())
-        peer = CIRCUIT_PEER_MODELS.get(current)
-        if peer:
-            candidates.append(peer)
+        if spec.provider == "magpie":
+            peer = CIRCUIT_PEER_MODELS.get(current)
+            if peer:
+                candidates.append(peer)
         for name in candidates:
             normalized = normalize_model_identity(name)
             if not normalized or normalized == current or is_banned_model(name) or normalized in CIRCUIT_BANNED_MODELS:
@@ -1547,6 +1674,14 @@ class Calls:
                     payload["max_tokens"] = max_tokens
                 if stream:
                     payload["stream"] = True
+                    probe_provider = normalize_http_provider(spec.provider)
+                    probe_base = (
+                        spec.api_base
+                        or default_api_base_for_provider(probe_provider)
+                        or ""
+                    ).strip().rstrip("/")
+                    if stream_options_supported(probe_provider, probe_base, spec.model):
+                        payload["stream_options"] = {"include_usage": True}
                 request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
                 body = read_body(response, timeout, MAX_RESPONSE_BYTES)
@@ -1568,23 +1703,38 @@ class Calls:
         client = HttpLlmClient(provider=provider, model=spec.model, api_base=base)
         include_temp = True
         include_rf = True
-        # 请求侧收敛推理长度：magpie 便宜推理模型默认关闭推理并给足输出上限，
-        # 避免 10k tokens 大 context 触发超长 reasoning 把请求拖到超时。
+        include_thinking = True
+        use_max_completion_tokens = False
+        native_provider = spec.provider in ("google", "anthropic")
+        # 请求侧收敛推理长度与输出预算：所有 openai_compat 发送合理 max_tokens / stream，
+        # 仅 magpie 默认发送 reasoning_effort（其他 provider 仅在显式指定时发送；400 无损自适应）。
         effort = (spec.reasoning_effort or "").strip().lower()
-        if not effort and spec.provider == "magpie":
-            effort = default_reasoning_effort()
+        if not effort and not native_provider:
+            effort = _default_reasoning_effort_for_spec(spec)
         max_tokens = int(spec.max_tokens or 0)
-        if max_tokens <= 0 and spec.provider == "magpie":
-            max_tokens = default_max_tokens()
+        if max_tokens <= 0:
+            max_tokens = _default_max_tokens_for_spec(spec)
         include_effort = bool(effort)
         include_max_tokens = max_tokens > 0
-        use_stream = bool(spec.stream) or (spec.provider == "magpie" and default_stream_enabled())
+        if spec.stream is None:
+            use_stream = bool(
+                not native_provider
+                and spec.provider in ("magpie", "deepseek", "openai", "compatible", "ollama", "lmstudio")
+                and default_stream_enabled()
+            )
+        else:
+            use_stream = bool(spec.stream)
         idle_timeout = float(spec.stream_idle_timeout or 0) or float(default_stream_idle_timeout())
         guard_seconds = float(spec.reasoning_guard_sec or 0) or float(default_reasoning_guard_seconds())
         guard_chars = _env_positive_int("SE_EXEC_AI_REASONING_GUARD_CHARS", 0)
         stall_seconds = float(spec.reasoning_stall_sec or 0) or float(default_reasoning_stall_seconds())
-        native_provider = spec.provider in ("google", "anthropic")
         prompt_user = json.dumps(context, ensure_ascii=False)
+        stream_options_base = (
+            spec.api_base
+            or base
+            or default_api_base_for_provider(provider)
+            or ""
+        ).strip().rstrip("/")
         raw_bytes = b""
         raw = None
         protocol = "openai_compat"
@@ -1609,27 +1759,35 @@ class Calls:
                 max_tokens=(max_tokens if include_max_tokens and native_provider else None),
             )
             target = urlsplit(request.full_url)
+            aliyun_qwen = (
+                spec.model == "qwen3.8-flash"
+                and (target.hostname or "").endswith(".maas.aliyuncs.com")
+                and target.path == "/compatible-mode/v1/chat/completions"
+            )
             if protocol == "openai_compat":
-                aliyun_qwen = (
-                    spec.model == "qwen3.8-flash"
-                    and (target.hostname or "").endswith(".maas.aliyuncs.com")
-                    and target.path == "/compatible-mode/v1/chat/completions"
-                )
-                if include_effort or include_max_tokens or use_stream or aliyun_qwen:
+                if include_effort or include_max_tokens or use_stream or (aliyun_qwen and include_thinking):
                     payload = json.loads(request.data)
                     if include_effort:
                         payload["reasoning_effort"] = effort
                     if include_max_tokens:
-                        payload["max_tokens"] = max_tokens
+                        if use_max_completion_tokens:
+                            payload["max_completion_tokens"] = max_tokens
+                        else:
+                            payload["max_tokens"] = max_tokens
                     if use_stream:
                         payload["stream"] = True
-                    if aliyun_qwen:
+                        if stream_options_supported(provider, stream_options_base, spec.model):
+                            payload["stream_options"] = {"include_usage": True}
+                    if aliyun_qwen and include_thinking:
                         payload["enable_thinking"] = False
                     request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.count += 1
             deadline = _monotonic() + timeout
             used_stream = bool(use_stream and protocol == "openai_compat")
+            hb_handle = None
             try:
+                if not used_stream and self.heartbeat is not None:
+                    hb_handle = _start_nonstream_heartbeat(self.heartbeat)
                 with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
                     if used_stream:
                         outcome = _read_stream_response(
@@ -1641,6 +1799,22 @@ class Calls:
                             reasoning_stall_seconds=stall_seconds,
                             on_heartbeat=self.heartbeat,
                         )
+                        if outcome.error_message:
+                            safe_err = self.guard.redact_text(outcome.error_message)[:500]
+                            raise OrchestratorError(
+                                "ERR_EXEC_AI_PROVIDER",
+                                f"模型 {spec.model} 的流式响应返回错误：{safe_err[:200]}",
+                                {
+                                    "reason": "upstream_stream_error",
+                                    "upstream_message": safe_err,
+                                    "attempts": attempt,
+                                    "timeout_seconds": timeout,
+                                    "model": spec.model,
+                                    "billable_calls": self.billable_calls,
+                                    "non_billable_calls": self.non_billable_count,
+                                    "failed_attempts_by_reason": dict(self.failed_attempts_by_reason),
+                                },
+                            ) from None
                         if outcome.reasoning_runaway:
                             detail = {
                                 "reason": "reasoning_runaway",
@@ -1834,7 +2008,7 @@ class Calls:
                 self.last_upstream_status = int(exc.code)
                 detail = ""
                 try:
-                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
+                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")
                 except Exception:
                     pass
                 try:
@@ -1845,35 +2019,77 @@ class Calls:
                 rebuilt = False
                 if exc.code == 400 and protocol == "openai_compat":
                     mentions_temp = "temperature" in low
-                    mentions_effort = "reasoning" in low or "effort" in low
-                    mentions_max = any(
-                        k in low for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                    mentions_effort = "reasoning_effort" in low or ("reasoning" in low and "effort" in low)
+                    mentions_max_completion = "max_completion_tokens" in low
+                    mentions_max = "max_tokens" in low or mentions_max_completion or "max_output_tokens" in low
+                    mentions_rf = any(k in low for k in ("response_format", "json_object", "structured"))
+                    mentions_stream_options = (
+                        any(
+                            k in low
+                            for k in (
+                                "stream_options",
+                                "streamoptions",
+                                "stream options",
+                                "include_usage",
+                                "include usage",
+                            )
+                        )
                     )
-                    mentions_rf = any(k in low for k in ("response_format", "json_object"))
+                    mentions_stream = "stream" in low
+                    mentions_thinking = "enable_thinking" in low or (
+                        "thinking" in low and not mentions_effort
+                    )
+                    specific_hit = (
+                        mentions_temp
+                        or mentions_effort
+                        or mentions_max
+                        or mentions_rf
+                        or mentions_stream_options
+                        or mentions_stream
+                        or mentions_thinking
+                    )
                     generic = any(k in low for k in ("unsupported", "invalid", "unknown", "unrecognized"))
+                    if include_max_tokens and mentions_max_completion and not use_max_completion_tokens and max_tokens > 0:
+                        use_max_completion_tokens = True
+                        rebuilt = True
+                    elif include_max_tokens and mentions_max:
+                        parsed_limit = parse_max_tokens_limit_from_error(detail)
+                        if parsed_limit is not None and parsed_limit < max_tokens:
+                            max_tokens = parsed_limit
+                            rebuilt = True
+                        else:
+                            include_max_tokens = False
+                            rebuilt = True
                     if include_temp and mentions_temp:
                         include_temp = False
                         rebuilt = True
-                    if include_effort and (mentions_effort or generic) and not mentions_temp:
+                    if include_effort and mentions_effort:
                         include_effort = False
                         rebuilt = True
-                    if (
-                        include_max_tokens
-                        and (mentions_max or generic)
-                        and not mentions_temp
-                        and not mentions_effort
-                    ):
-                        include_max_tokens = False
-                        rebuilt = True
-                    if include_rf and (
-                        mentions_rf
-                        or (generic and not (mentions_temp or mentions_effort or mentions_max))
-                    ):
+                    if include_rf and mentions_rf:
                         include_rf = False
                         rebuilt = True
-                    if use_stream and "stream" in low and not (mentions_temp or mentions_effort or mentions_max):
+                    if use_stream and mentions_stream_options and stream_options_supported(
+                        provider, stream_options_base, spec.model
+                    ):
+                        mark_stream_options_unsupported(provider, stream_options_base, spec.model)
+                        rebuilt = True
+                    if use_stream and mentions_stream and not mentions_stream_options:
                         use_stream = False
                         rebuilt = True
+                    if include_thinking and mentions_thinking and aliyun_qwen:
+                        include_thinking = False
+                        rebuilt = True
+                    if not rebuilt and not specific_hit and generic:
+                        if include_effort:
+                            include_effort = False
+                            rebuilt = True
+                        elif include_rf:
+                            include_rf = False
+                            rebuilt = True
+                        elif include_temp:
+                            include_temp = False
+                            rebuilt = True
                 elif exc.code == 400 and protocol == "google_native":
                     if include_temp and "temperature" in low:
                         include_temp = False
@@ -1881,11 +2097,25 @@ class Calls:
                     if include_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
                         include_rf = False
                         rebuilt = True
+                    if include_max_tokens and any(
+                        k in low for k in ("maxoutputtokens", "max_output_tokens", "max_tokens")
+                    ):
+                        parsed_limit = parse_max_tokens_limit_from_error(detail)
+                        if parsed_limit is not None and parsed_limit < max_tokens:
+                            max_tokens = parsed_limit
+                        else:
+                            include_max_tokens = False
+                        rebuilt = True
                 elif exc.code == 400 and protocol == "anthropic_native":
                     if include_temp and "temperature" in low:
                         include_temp = False
                         rebuilt = True
-                if rebuilt and rebuilds < 4:
+                    if include_max_tokens and "max_tokens" in low:
+                        parsed_limit = parse_max_tokens_limit_from_error(detail)
+                        if parsed_limit is not None and parsed_limit < max_tokens:
+                            max_tokens = parsed_limit
+                            rebuilt = True
+                if rebuilt and rebuilds < 5:
                     self._record_non_billable("param_rebuild")
                     rebuilds += 1
                     attempt -= 1
@@ -1905,12 +2135,19 @@ class Calls:
                     if delay > 0:
                         time.sleep(delay)
                     continue
+                safe_detail = self.guard.redact_text(detail.strip())
+                upstream_message = safe_detail[:500]
+                summary = _summarize_upstream_error(safe_detail)
+                message = f"模型 {spec.model} 的网关返回 HTTP {exc.code}。"
+                if summary:
+                    message = f"模型 {spec.model} 的网关返回 HTTP {exc.code}：{summary}"
                 raise OrchestratorError(
                     "ERR_EXEC_AI_PROVIDER",
-                    f"模型 {spec.model} 的网关返回 HTTP {exc.code}。",
+                    message,
                     {
                         "reason": "http_error",
                         "upstream_status": exc.code,
+                        "upstream_message": upstream_message,
                         "attempts": attempt,
                         "timeout_seconds": timeout,
                         "model": spec.model,
@@ -1959,6 +2196,8 @@ class Calls:
                         "model": spec.model,
                     },
                 ) from None
+            finally:
+                _stop_nonstream_heartbeat(hb_handle)
         if raw is None and len(raw_bytes) > MAX_RESPONSE_BYTES:
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
@@ -1992,8 +2231,43 @@ class Calls:
             served = str(raw.get("model") or raw.get("modelVersion") or "").strip()
             if served:
                 self.last_served_model = served
+        if (
+            isinstance(raw, dict)
+            and raw.get("error")
+            and not raw.get("choices")
+            and not raw.get("candidates")
+            and not raw.get("content")
+            and not raw.get("stop_reason")
+        ):
+            err_raw = raw.get("error")
+            err_text = err_raw if isinstance(err_raw, str) else json.dumps(err_raw, ensure_ascii=False)
+            safe_err = self.guard.redact_text(err_text)[:500]
+            summary = _summarize_upstream_error(safe_err)
+            raise OrchestratorError(
+                "ERR_EXEC_AI_PROVIDER",
+                f"模型 {spec.model} 的网关返回错误：{summary}",
+                {
+                    "reason": "upstream_error_payload",
+                    "upstream_status": 200,
+                    "upstream_message": safe_err,
+                    "attempts": attempt,
+                    "timeout_seconds": timeout,
+                    "model": spec.model,
+                    "billable_calls": self.billable_calls,
+                    "non_billable_calls": self.non_billable_count,
+                    "failed_attempts_by_reason": dict(self.failed_attempts_by_reason),
+                },
+            ) from None
         try:
-            _, _, cost = extract_usage_and_cost(raw, protocol, spec.model)
+            request_text = f"{instructions}\n{prompt_user}"
+            _, _, cost = extract_usage_and_cost(
+                raw,
+                protocol,
+                spec.model,
+                provider=spec.provider,
+                api_base=base or "",
+                request_text=request_text,
+            )
         except (ValueError, TypeError, AttributeError, OverflowError):
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
@@ -2062,7 +2336,14 @@ class Calls:
                         if fb_served:
                             self.last_served_model = fb_served
                     try:
-                        _, _, retry_cost = extract_usage_and_cost(fallback, protocol, spec.model)
+                        _, _, retry_cost = extract_usage_and_cost(
+                            fallback,
+                            protocol,
+                            spec.model,
+                            provider=spec.provider,
+                            api_base=base or "",
+                            request_text=request_text,
+                        )
                         self.cost += retry_cost
                     except (ValueError, TypeError, AttributeError, OverflowError):
                         pass
@@ -2908,7 +3189,16 @@ class ExecutionAiRunner:
         self._lock = Lock()
 
     def test_connection(self, body: dict, *, force_mock: bool = False) -> dict:
-        spec = validate_model_settings(Model, body)
+        payload = body
+        if isinstance(body, dict):
+            nested = body.get("model_spec")
+            merged: dict = dict(nested) if isinstance(nested, dict) else {}
+            for key, value in body.items():
+                if key in ("role", "model_spec"):
+                    continue
+                merged[key] = value
+            payload = merged
+        spec = validate_model_settings(Model, payload)
         if spec.adapter == "mock":
             return {"ok": True, "message": "Mock 模式可用。"}
         if force_mock:

@@ -291,53 +291,6 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
     elif pb_raw is not None:
         out["pillar_brief"] = None
 
-    sym_raw = out.get("symbol_registry") if isinstance(out.get("symbol_registry"), dict) else {}
-    clean_states: List[Dict[str, Any]] = []
-    for s in _as_list(_alias_pick(sym_raw, ("states", "state_list", "state_registry"))):
-        if isinstance(s, str):
-            s = {"id": s}
-        if not isinstance(s, dict):
-            continue
-        sid = str(_alias_pick(s, ("id", "state_id", "key", "name")) or "").strip()
-        if sid:
-            clean_states.append({
-                "id": sid,
-                "value_type": str(_alias_pick(s, ("value_type", "type")) or "number"),
-                "owner_sys": str(_alias_pick(s, ("owner_sys", "owner", "system", "sys_id")) or "SYS-001"),
-                "meaning": str(_alias_pick(s, ("meaning", "description", "title", "name")) or sid),
-            })
-    clean_events: List[Dict[str, Any]] = []
-    for e in _as_list(_alias_pick(sym_raw, ("events", "event_list", "event_registry"))):
-        if isinstance(e, str):
-            e = {"id": e}
-        if not isinstance(e, dict):
-            continue
-        eid = str(_alias_pick(e, ("id", "event_id", "key", "name")) or "").strip()
-        if eid:
-            clean_events.append({
-                "id": eid,
-                "owner_sys": str(_alias_pick(e, ("owner_sys", "owner", "system", "sys_id")) or "SYS-001"),
-                "meaning": str(_alias_pick(e, ("meaning", "description", "title", "name")) or eid),
-            })
-    clean_inputs: List[Dict[str, Any]] = []
-    for i in _as_list(_alias_pick(sym_raw, ("inputs", "input_list", "input_registry"))):
-        if isinstance(i, str):
-            i = {"id": i}
-        if not isinstance(i, dict):
-            continue
-        iid = str(_alias_pick(i, ("id", "input_id", "key", "name")) or "").strip()
-        if iid:
-            clean_inputs.append({
-                "id": iid,
-                "owner_sys": str(_alias_pick(i, ("owner_sys", "owner", "system", "sys_id")) or "SYS-001"),
-                "description": str(_alias_pick(i, ("description", "meaning", "title", "label", "name")) or iid),
-            })
-    out["symbol_registry"] = {
-        "states": clean_states,
-        "events": clean_events,
-        "inputs": clean_inputs,
-    }
-
     clean_systems: List[Dict[str, Any]] = []
     for idx, s in enumerate(_as_list(out.get("systems")), start=1):
         if isinstance(s, str):
@@ -397,6 +350,54 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
         item["brief_goal"] = str(item.get("brief_goal") or "").strip()
         clean_systems.append(item)
     out["systems"] = clean_systems
+    default_sys_id = str(clean_systems[0]["sys_id"]).strip() if clean_systems else ""
+
+    sym_raw = out.get("symbol_registry") if isinstance(out.get("symbol_registry"), dict) else {}
+    clean_states: List[Dict[str, Any]] = []
+    for s in _as_list(_alias_pick(sym_raw, ("states", "state_list", "state_registry"))):
+        if isinstance(s, str):
+            s = {"id": s}
+        if not isinstance(s, dict):
+            continue
+        sid = str(_alias_pick(s, ("id", "state_id", "key", "name")) or "").strip()
+        if sid:
+            clean_states.append({
+                "id": sid,
+                "value_type": str(_alias_pick(s, ("value_type", "type")) or "number"),
+                "owner_sys": str(_alias_pick(s, ("owner_sys", "owner", "system", "sys_id")) or default_sys_id),
+                "meaning": str(_alias_pick(s, ("meaning", "description", "title", "name")) or sid),
+            })
+    clean_events: List[Dict[str, Any]] = []
+    for e in _as_list(_alias_pick(sym_raw, ("events", "event_list", "event_registry"))):
+        if isinstance(e, str):
+            e = {"id": e}
+        if not isinstance(e, dict):
+            continue
+        eid = str(_alias_pick(e, ("id", "event_id", "key", "name")) or "").strip()
+        if eid:
+            clean_events.append({
+                "id": eid,
+                "owner_sys": str(_alias_pick(e, ("owner_sys", "owner", "system", "sys_id")) or default_sys_id),
+                "meaning": str(_alias_pick(e, ("meaning", "description", "title", "name")) or eid),
+            })
+    clean_inputs: List[Dict[str, Any]] = []
+    for i in _as_list(_alias_pick(sym_raw, ("inputs", "input_list", "input_registry"))):
+        if isinstance(i, str):
+            i = {"id": i}
+        if not isinstance(i, dict):
+            continue
+        iid = str(_alias_pick(i, ("id", "input_id", "key", "name")) or "").strip()
+        if iid:
+            clean_inputs.append({
+                "id": iid,
+                "owner_sys": str(_alias_pick(i, ("owner_sys", "owner", "system", "sys_id")) or default_sys_id),
+                "description": str(_alias_pick(i, ("description", "meaning", "title", "label", "name")) or iid),
+            })
+    out["symbol_registry"] = {
+        "states": clean_states,
+        "events": clean_events,
+        "inputs": clean_inputs,
+    }
 
     clean_regions: List[Dict[str, Any]] = []
     for r_idx, reg in enumerate(_as_list(out.get("world_regions")), start=1):
@@ -1618,18 +1619,40 @@ def merge_and_verify_skeleton(
                 )
             )
             changed_paths.extend(pr.target_tree_paths)
-            # 若程序硬红线涉及并发优先级仲裁，确保写入 ADR-001 留痕
-            if pr.reviewer_role == "tech" and pr.severity == "HARD_CONSTRAINT" and not any(
-                "同帧" in a.decision or "并发" in a.context for a in adr_entries
-            ):
-                _append_adr(
-                    adr_entries,
-                    trigger="step2_tech_hard_constraint",
-                    context=pr.failure_reason,
-                    decision="同帧并发破咒事件与暴露事件时，强制优先结算破咒事件并取消当帧暴露结算。",
-                    rationale="依据程序硬红线锁死并发确定性，消除状态死锁并保障玩家孤注一掷破咒动作的确定性回报。",
-                    impacted_refs=["GDD-M01", "SYS-001"],
+            # 采纳程序评审的硬约束时用该建议自身的上下文固化 ADR，绝不把
+            # 某个示例题材的设定/默认编号塞给其它项目；重复合稿时按提案幂等。
+            if pr.reviewer_role == "tech" and pr.severity == "HARD_CONSTRAINT":
+                adr_trigger = f"step2_tech_hard_constraint:{pr.proposal_id}"
+                constraint_context = (
+                    str(pr.failure_reason or "").strip()
+                    or "程序评审提出必须提前锁定的实现约束。"
                 )
+                constraint_decision = (
+                    str(pr.proposed_alternative or "").strip()
+                    or str(pr.failure_reason or "").strip()
+                    or "按程序评审要求锁定该实现约束，并在后续设计中遵守。"
+                )
+                already_recorded = any(
+                    a.trigger == adr_trigger
+                    or (
+                        a.trigger.startswith("step2_tech_hard_constraint")
+                        and a.context == constraint_context
+                        and a.decision == constraint_decision
+                    )
+                    for a in adr_entries
+                )
+                if not already_recorded:
+                    _append_adr(
+                        adr_entries,
+                        trigger=adr_trigger,
+                        context=constraint_context,
+                        decision=constraint_decision,
+                        rationale="依据程序评审的硬约束提前锁定实现边界，避免后续设计与实现阶段产生歧义或返工。",
+                        impacted_refs=_infer_impacted_refs(
+                            step2.current_skeleton, list(pr.target_tree_paths)
+                        ),
+                        skeleton=step2.current_skeleton,
+                    )
 
     for conf in step2.pile_b_conflicts:
         exit_label = EXIT_TYPE_ZH.get(str(conf.exit_type or ""), "已定下方案")
@@ -1788,8 +1811,14 @@ def _append_adr(
     decision: str,
     rationale: str,
     impacted_refs: List[str],
+    skeleton: GameTreeSkeleton | None = None,
 ) -> AdrEntry:
     adr_id = f"ADR-{len(adr_entries) + 1:03d}"
+    fallback_gdd = (
+        str(skeleton.systems[0].gdd_id).strip()
+        if (skeleton is not None and skeleton.systems and str(skeleton.systems[0].gdd_id or "").strip())
+        else ""
+    )
     entry = AdrEntry(
         adr_id=adr_id,
         created_at=utc_now_iso(),
@@ -1798,7 +1827,7 @@ def _append_adr(
         context=context,
         decision=decision,
         rationale=rationale,
-        impacted_refs=impacted_refs or ["GDD-M01"],
+        impacted_refs=impacted_refs or ([fallback_gdd] if fallback_gdd else []),
     )
     adr_entries.append(entry)
     return entry
@@ -1806,7 +1835,7 @@ def _append_adr(
 
 def _infer_impacted_refs(skeleton: GameTreeSkeleton | None, paths: List[str]) -> List[str]:
     if skeleton is None:
-        return ["GDD-M01"]
+        return []
     refs: List[str] = []
     for p in paths:
         for s in skeleton.systems:
@@ -1820,4 +1849,9 @@ def _infer_impacted_refs(skeleton: GameTreeSkeleton | None, paths: List[str]) ->
                     for g in leaf.linked_gdd_refs:
                         if g not in refs:
                             refs.append(g)
-    return refs or ([skeleton.systems[0].gdd_id] if skeleton.systems else ["GDD-M01"])
+    first_gdd = (
+        str(skeleton.systems[0].gdd_id or "").strip()
+        if skeleton.systems
+        else ""
+    )
+    return refs or ([first_gdd] if first_gdd else [])

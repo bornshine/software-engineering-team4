@@ -34,10 +34,12 @@ from se_contracts.model_pool import (
     ERR_SLOT_INVALID,
     PoolModeError,
     normalize_mode,
+    normalize_model_bare_name,
 )
 from se_contracts.state_owner import atomic_write_text
 from se_llm import CliLlmClient, HttpLlmClient, detect_local_runtimes
 from se_llm.http_client import (
+    DEFAULT_MAGPIE_API_BASE,
     default_api_base_for_provider,
     default_api_key_env_for_provider,
     is_loopback_url,
@@ -86,6 +88,36 @@ def _bounded_float(value: Any, default: float, *, minimum: float, maximum: float
     except (TypeError, ValueError):
         parsed = default
     return max(minimum, min(parsed, maximum))
+
+
+_HTTP_PROVIDERS = {
+    "magpie", "openai", "google", "gemini", "anthropic", "claude",
+    "deepseek", "ollama", "lmstudio", "compatible",
+}
+
+
+def _normalize_base_url(value: Any) -> str:
+    return str(value or "").strip().rstrip("/").lower()
+
+
+def _provider_default_bases(provider: Any) -> set:
+    raw = str(provider or "").strip().lower()
+    if not raw:
+        return set()
+    bases: set = set()
+    try:
+        norm = normalize_http_provider(raw)
+        default_base = default_api_base_for_provider(norm)
+        if default_base:
+            bases.add(_normalize_base_url(default_base))
+        if norm == "magpie":
+            bases.add(_normalize_base_url(DEFAULT_MAGPIE_API_BASE))
+            env_base = os.environ.get("MAGPIE_BASE_URL")
+            if env_base:
+                bases.add(_normalize_base_url(env_base))
+    except Exception:
+        pass
+    return bases
 
 
 class CliArchitectClient:
@@ -179,16 +211,18 @@ class ArchitectModelRegistry:
             # config is off: keep the last-known/default model slot visible in the
             # model centre, but planning is disabled through ``_config_enabled``.
             adapter = "api"
-        model = str(block.get("model", DEFAULT_ARCHITECT_CONFIG["model"]) or DEFAULT_ARCHITECT_CONFIG["model"])
         raw_provider = str(block.get("provider", DEFAULT_ARCHITECT_CONFIG["provider"]) or "magpie").strip().lower()
         provider = raw_provider if adapter in ("cli", "mock") else normalize_http_provider(raw_provider)
+        raw_model = block.get("model")
+        if raw_model is None or not str(raw_model).strip():
+            model = DEFAULT_ARCHITECT_CONFIG["model"] if provider == "magpie" else ""
+        else:
+            model = str(raw_model).strip()
         runtime = str(block.get("runtime") or ("api" if adapter != "cli" else provider))
         if adapter in ("cli", "mock"):
             default_base = ""
-        elif provider in ("magpie", "google", "anthropic", "deepseek", "ollama", "lmstudio"):
-            default_base = default_api_base_for_provider(provider)
         else:
-            default_base = ""
+            default_base = default_api_base_for_provider(provider)
         raw_api_base = block.get("api_base")
         api_base = str(raw_api_base if raw_api_base is not None else default_base).strip()
         default_key_env = default_api_key_env_for_provider(provider)
@@ -303,7 +337,9 @@ class ArchitectModelRegistry:
         """Config dict for ``plan_architecture`` reflecting the currently applied slot."""
         spec = self.get_arch_spec()
         cfg = dict(DEFAULT_ARCHITECT_CONFIG)
-        cfg.update({k: spec[k] for k in ("provider", "api_base", "api_key_env", "api_key") if k in spec})
+        cfg.update(
+            {k: spec[k] for k in ("provider", "runtime", "api_base", "api_key_env", "api_key") if k in spec}
+        )
         # Allow GOOGLE_API_KEY seamlessly when provider is google and GEMINI_API_KEY is unset.
         prov_norm = normalize_http_provider(cfg.get("provider") or "")
         if (
@@ -394,6 +430,7 @@ class ArchitectModelRegistry:
 
             new_spec = dict(self._spec)
             prev_provider = str(new_spec.get("provider") or "").strip().lower()
+            prev_adapter = self._normalize_adapter(new_spec)
             explicit_mode: Optional[bool] = None
             if payload.get("force_mock") is not None:
                 explicit_mode = bool(payload["force_mock"])
@@ -436,7 +473,7 @@ class ArchitectModelRegistry:
                 return self.get_settings_snapshot()
             effective_mock = bool(requested_mock or self._force_mock_locked)
 
-            for key in ("model", "provider", "runtime", "api_base", "api_key_env", "fallback"):
+            for key in ("model", "provider", "runtime", "api_base", "api_key_env", "fallback_model", "fallback"):
                 if key in updates and updates[key] is not None:
                     new_spec[key] = str(updates[key])
             if "timeout_sec" in updates and updates["timeout_sec"] is not None:
@@ -481,11 +518,22 @@ class ArchitectModelRegistry:
             elif adapter_in == "cli":
                 new_spec["adapter"] = "cli"
                 new_spec["mode"] = "cli"
-                runtime = str(new_spec.get("runtime") or "").strip()
-                if not runtime or runtime in ("api", "mock"):
-                    runtime = str(new_spec.get("provider") or "codex-cli")
+                update_runtime = str(updates.get("runtime") or "").strip()
+                update_provider = str(updates.get("provider") or "").strip()
+                runtime = update_runtime
+                if not runtime:
+                    if update_provider and update_provider.lower() not in _HTTP_PROVIDERS and update_provider.lower() not in ("api", "mock"):
+                        runtime = update_provider
+                    elif str(new_spec.get("runtime") or "").strip() not in ("", "api", "mock"):
+                        runtime = str(new_spec.get("runtime") or "").strip()
+                    elif prev_adapter == "cli" and prev_provider and prev_provider not in _HTTP_PROVIDERS:
+                        runtime = prev_provider
+                    else:
+                        runtime = "codex-cli"
                 new_spec["runtime"] = runtime
-                if not new_spec.get("provider") or str(new_spec.get("provider")) in ("api", "mock"):
+                if update_provider and update_provider.lower() not in ("api", "mock"):
+                    new_spec["provider"] = update_provider
+                elif not new_spec.get("provider") or str(new_spec.get("provider")) in ("api", "mock") or str(new_spec.get("provider")).lower() in _HTTP_PROVIDERS:
                     new_spec["provider"] = runtime
                 if not str(new_spec.get("model") or "").strip():
                     raise PoolModeError(
@@ -496,24 +544,60 @@ class ArchitectModelRegistry:
             else:
                 new_spec["adapter"] = "api"
                 new_spec["mode"] = "api"
+                if "provider" not in updates and prev_adapter == "cli" and normalize_http_provider(prev_provider) not in _HTTP_PROVIDERS:
+                    new_spec["provider"] = "magpie"
                 new_provider = normalize_http_provider(new_spec.get("provider") or "magpie")
                 new_spec["provider"] = new_provider
-                if new_provider != prev_provider:
-                    if "api_base" not in updates or updates.get("api_base") is None:
-                        new_spec["api_base"] = (
-                            default_api_base_for_provider(new_provider)
-                            if new_provider in ("magpie", "google", "anthropic", "deepseek", "ollama", "lmstudio")
+                prev_provider_norm = normalize_http_provider(prev_provider or "magpie")
+                if prev_adapter != "api" or new_provider != prev_provider_norm:
+                    old_default_model = (
+                        DEFAULT_ARCHITECT_CONFIG["model"]
+                        if prev_provider_norm == "magpie"
+                        else ""
+                    )
+                    model_present = "model" in updates and updates.get("model") is not None
+                    submitted_model = (
+                        str(updates.get("model") or "").strip() if model_present else ""
+                    )
+                    if (
+                        not model_present
+                        or not submitted_model
+                        or submitted_model == old_default_model
+                    ):
+                        new_spec["model"] = (
+                            DEFAULT_ARCHITECT_CONFIG["model"]
+                            if new_provider == "magpie"
                             else ""
                         )
-                    if "api_key_env" not in updates or not str(updates.get("api_key_env") or "").strip():
+                    old_bases = _provider_default_bases(prev_provider or "magpie")
+                    base_present = "api_base" in updates and updates.get("api_base") is not None
+                    submitted_base = str(updates.get("api_base") or "").strip() if base_present else ""
+                    if not base_present or not submitted_base or _normalize_base_url(submitted_base) in old_bases:
+                        new_spec["api_base"] = default_api_base_for_provider(new_provider)
+                    else:
+                        new_spec["api_base"] = submitted_base
+                    old_env = default_api_key_env_for_provider(prev_provider_norm)
+                    env_present = "api_key_env" in updates and updates.get("api_key_env") is not None
+                    submitted_env = str(updates.get("api_key_env") or "").strip() if env_present else ""
+                    if not env_present or not submitted_env or submitted_env.upper() == old_env.upper():
                         new_spec["api_key_env"] = default_api_key_env_for_provider(new_provider)
+                    else:
+                        new_spec["api_key_env"] = submitted_env
+                if "runtime" not in updates or not str(updates.get("runtime") or "").strip():
+                    if prev_adapter != "api" or not str(new_spec.get("runtime") or "").strip() or str(new_spec.get("runtime")) in ("mock", "cli"):
+                        new_spec["runtime"] = "api"
                 if not new_spec.get("runtime") or str(new_spec.get("runtime")) in ("mock", "cli"):
                     new_spec["runtime"] = "api"
+                if new_provider == "magpie" and not str(new_spec.get("model") or "").strip():
+                    new_spec["model"] = DEFAULT_ARCHITECT_CONFIG["model"]
                 if not str(new_spec.get("model") or "").strip():
                     raise PoolModeError(
                         ERR_SLOT_INVALID,
-                        "API 架构师槽位缺少模型名。",
-                        {"role": ARCHITECT_ROLE, "adapter": "api"},
+                        (
+                            f"DAG 架构师配置错误：provider={new_provider} 未指定 model"
+                            "（拒绝兜底使用 gpt-4o-mini / auto/glm-5.4 等默认模型）。"
+                        ),
+                        {"role": ARCHITECT_ROLE, "adapter": "api", "provider": new_provider, "model": ""},
                     )
 
             self._spec = new_spec
@@ -537,9 +621,24 @@ class ArchitectModelRegistry:
         if merged.get("adapter") == "mock" or self.force_mock:
             return {"ok": True, "mode": "mock", "role": ARCHITECT_ROLE, "message": "DAG 架构师 Mock 模式就绪（将使用确定性架构基线）。"}
         if merged.get("adapter") == "cli":
+            eff_model = str(merged.get("model") or "").strip()
+            if not eff_model:
+                return {
+                    "ok": False,
+                    "mode": "cli",
+                    "role": ARCHITECT_ROLE,
+                    "provider": str(merged.get("provider") or merged.get("runtime") or ""),
+                    "model": "",
+                    "latency_sec": 0.0,
+                    "error_message": "配置错误：DAG 架构师 CLI 槽位未指定 model，无法测试连接。",
+                }
+            runtime = str(merged.get("runtime") or "").strip()
+            provider_raw = str(merged.get("provider") or "").strip()
+            if not runtime or runtime in ("api", "mock"):
+                runtime = provider_raw if provider_raw and provider_raw.lower() not in _HTTP_PROVIDERS else "codex-cli"
             client = CliLlmClient(
-                runtime=str(merged.get("runtime") or merged.get("provider") or "codex-cli"),
-                model=str(merged.get("model") or ""),
+                runtime=runtime,
+                model=eff_model,
                 api_key_env=str(merged.get("api_key_env") or ""),
                 api_key=str(merged.get("api_key") or ""),
             )
@@ -564,22 +663,55 @@ class ArchitectModelRegistry:
         if nested is None and isinstance(src_payload.get("roles"), dict) and isinstance(src_payload["roles"].get(ARCHITECT_ROLE), dict):
             nested = src_payload["roles"][ARCHITECT_ROLE]
         eff_src = nested if isinstance(nested, dict) else src_payload
-        provider_changed = bool(eff_src.get("provider")) and (
-            normalize_http_provider(eff_src.get("provider")) != normalize_http_provider(spec.get("provider") or "")
-        )
-        api_base = (
-            str(eff_src.get("api_base") or "").strip()
-            if provider_changed
-            else str(merged.get("api_base") or "").strip()
-        )
-        api_key_env = (
-            str(eff_src.get("api_key_env") or "").strip()
-            if provider_changed
-            else str(merged.get("api_key_env") or "").strip()
-        ) or default_api_key_env_for_provider(provider)
+        prev_provider = normalize_http_provider(spec.get("provider") or "magpie")
+        provider_changed = bool(eff_src.get("provider")) and provider != prev_provider
+        if provider_changed:
+            old_default_model = (
+                DEFAULT_ARCHITECT_CONFIG["model"] if prev_provider == "magpie" else ""
+            )
+            submitted_model = str(eff_src.get("model") or "").strip()
+            if not submitted_model or submitted_model == old_default_model:
+                merged["model"] = (
+                    DEFAULT_ARCHITECT_CONFIG["model"] if provider == "magpie" else ""
+                )
+        elif "model" in eff_src and not str(eff_src.get("model") or "").strip():
+            merged["model"] = ""
+        if provider_changed:
+            old_bases = _provider_default_bases(prev_provider)
+            submitted_base = str(eff_src.get("api_base") or "").strip()
+            if not submitted_base or _normalize_base_url(submitted_base) in old_bases:
+                api_base = default_api_base_for_provider(provider)
+            else:
+                api_base = submitted_base
+            old_env = default_api_key_env_for_provider(prev_provider)
+            submitted_env = str(eff_src.get("api_key_env") or "").strip()
+            if not submitted_env or submitted_env.upper() == old_env.upper():
+                api_key_env = default_api_key_env_for_provider(provider)
+            else:
+                api_key_env = submitted_env
+        else:
+            api_base = str(merged.get("api_base") or "").strip() or default_api_base_for_provider(provider)
+            api_key_env = str(merged.get("api_key_env") or "").strip() or default_api_key_env_for_provider(provider)
+        eff_model = str(merged.get("model") or "").strip()
+        if not eff_model:
+            if provider == "magpie":
+                eff_model = DEFAULT_ARCHITECT_CONFIG["model"]
+            else:
+                return {
+                    "ok": False,
+                    "mode": "api",
+                    "role": ARCHITECT_ROLE,
+                    "provider": provider,
+                    "model": "",
+                    "latency_sec": 0.0,
+                    "error_message": (
+                        f"配置错误：DAG 架构师 provider={provider} 未指定 model，"
+                        "拒绝兜底使用 gpt-4o-mini / auto/glm-5.4 等默认模型。"
+                    ),
+                }
         client = HttpLlmClient(
             provider=provider,
-            model=str(merged.get("model") or DEFAULT_ARCHITECT_CONFIG["model"]),
+            model=eff_model,
             api_base=api_base or None,
             api_key_env=api_key_env,
             api_key=str(merged.get("api_key") or "") or None,
@@ -588,7 +720,7 @@ class ArchitectModelRegistry:
                 normalize_reasoning_effort(
                     merged.get("reasoning_effort")
                 )
-                or ("low" if str(merged.get("model") or "").lower().startswith("glm") else None)
+                or ("low" if normalize_model_bare_name(eff_model).startswith("glm") else None)
             ),
         )
         return client.ping(timeout_sec=35)

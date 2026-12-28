@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type
@@ -29,6 +29,7 @@ from orchestrator.server import OrchestratorRequestHandler, discover_fixtures
 logger = logging.getLogger("studio.server")
 
 _DISCONNECT_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 _EXECUTION_PROXY_TIMEOUT_SEC = 120.0
 _EXECUTION_LONG_PROXY_TIMEOUT_SEC = 240.0
 _L3_LINK_CACHE_TTL_SEC = 15.0
@@ -60,6 +61,47 @@ def _resolve_execution_proxy_timeout(srv: Any, method: str, raw_path: str) -> fl
     except (TypeError, ValueError):
         return default
 
+
+def _orchestrator_dispatch_prefers_async(o_eng: Any) -> bool:
+    """Return True when the orchestrator is live (non-mock) and supports async dispatch.
+
+    ``OrchestratorEngine`` does NOT expose a top-level ``force_mock`` instance attribute
+    (only the constructor arg plus ``is_mock_mode()`` / ``qa_registry.force_mock``).
+    The old ``getattr(o_eng, "force_mock", True)`` fallback was therefore always True
+    and silently forced every live Studio handoff into blocking synchronous dispatch,
+    defeating the 202 control-job flow. Resolve the real mode first.
+    """
+    is_mock_mode = getattr(o_eng, "is_mock_mode", None)
+    if callable(is_mock_mode):
+        try:
+            return not bool(is_mock_mode())
+        except Exception as exc:  # pragma: no cover - defensive for malformed configs
+            logger.warning("Failed to resolve orchestrator mock mode via is_mock_mode(): %s", exc)
+    qa_registry = getattr(o_eng, "qa_registry", None)
+    if qa_registry is not None and hasattr(qa_registry, "force_mock"):
+        try:
+            return not bool(qa_registry.force_mock)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Failed to read qa_registry.force_mock: %s", exc)
+    # Lightweight test doubles / legacy objects may still provide only force_mock.
+    force_mock = getattr(o_eng, "force_mock", None)
+    if force_mock is not None:
+        return not bool(force_mock)
+    return False
+
+
+def _is_event_stream_content_type(value: Any) -> bool:
+    return str(value or "").strip().lower().startswith("text/event-stream")
+
+
+def _is_event_stream_path(raw_path: Any) -> bool:
+    try:
+        path_only = urlsplit(str(raw_path or "")).path
+    except ValueError:
+        return False
+    return path_only.rstrip("/").endswith("/events/stream")
+
+
 STUDIO_STATIC = {
     "/": "index.html",
     "/index.html": "index.html",
@@ -82,11 +124,62 @@ class _MountedServerView:
         return getattr(self._parent, name)
 
 
-def _fetch_l3_json(execution_url: str, path: str, timeout: float = 1.5) -> Dict[str, Any]:
-    parsed = urlsplit(execution_url)
+class _RequestBodyError(ValueError):
+    """Structured error for malformed or oversized HTTP request bodies."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def _parse_content_length(headers: Any, *, max_bytes: int = _MAX_REQUEST_BODY_BYTES) -> int:
+    raw = str(headers.get("Content-Length", "") or "").strip()
+    if not raw:
+        return 0
+    try:
+        length = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise _RequestBodyError(400, "ERR_BAD_CONTENT_LENGTH", "Content-Length 非法。") from exc
+    if length < 0:
+        raise _RequestBodyError(400, "ERR_BAD_CONTENT_LENGTH", "Content-Length 不能为负数。")
+    if length > max_bytes:
+        raise _RequestBodyError(
+            413,
+            "ERR_PAYLOAD_TOO_LARGE",
+            f"请求体超过上限（{max_bytes // (1024 * 1024)} MiB）。",
+        )
+    return length
+
+
+def _parse_exec_endpoint(execution_url: str) -> Tuple[str, str, int, str]:
+    """Parse execution server URL into (scheme, host, port, origin) supporting http/https."""
+    raw = str(execution_url or "").strip()
+    if not raw:
+        raise ValueError("执行层 URL 为空。")
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlsplit(raw)
+    scheme = (parsed.scheme or "http").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"不支持的执行层协议: {scheme}")
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 8081
-    conn = HTTPConnection(host, port, timeout=timeout)
+    default_port = 443 if scheme == "https" else 80
+    port = parsed.port if parsed.port is not None else default_port
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    origin = f"{scheme}://{host_fmt}" if port == default_port else f"{scheme}://{host_fmt}:{port}"
+    return scheme, host, port, origin
+
+
+def _open_exec_connection(execution_url: str, timeout: float = 15.0) -> Tuple[HTTPConnection, str]:
+    scheme, host, port, origin = _parse_exec_endpoint(execution_url)
+    conn_cls = HTTPSConnection if scheme == "https" else HTTPConnection
+    return conn_cls(host, port, timeout=timeout), origin
+
+
+def _fetch_l3_json(execution_url: str, path: str, timeout: float = 1.5) -> Dict[str, Any]:
+    conn, _origin = _open_exec_connection(execution_url, timeout=timeout)
     try:
         conn.request("GET", path, headers={"Accept": "application/json"})
         resp = conn.getresponse()
@@ -199,10 +292,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _read_json(self) -> Dict[str, Any]:
-        try:
-            length = int(self.headers.get("Content-Length", "0") or 0)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Content-Length 非法。") from exc
+        length = _parse_content_length(self.headers, max_bytes=_MAX_REQUEST_BODY_BYTES)
         if length <= 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
@@ -212,7 +302,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             obj = json.loads(raw)
             return obj if isinstance(obj, dict) else {}
         except Exception as exc:
-            raise ValueError(f"JSON 解析失败: {exc}") from exc
+            raise _RequestBodyError(400, "ERR_BAD_JSON", f"JSON 解析失败: {exc}") from exc
 
     def _drain_small_body(self) -> None:
         """在提前拒绝请求时读完小请求体，避免 Windows 关闭连接时 RST 丢弃 405/403 响应。"""
@@ -548,6 +638,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             overall_mode = "mixed"
         else:
             overall_mode = "live"
+        default_plugin_obj = plugin_reg.get(plugin_reg.default_plugin_id)
+        default_plugin_name = (
+            getattr(getattr(default_plugin_obj, "manifest", None), "name", None)
+            or plugin_reg.default_plugin_id
+        )
         return {
             "mode": overall_mode,
             "deliberation_mock": d_eng.is_mock_mode(),
@@ -575,6 +670,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             },
             "engine_plugins_summary": {
                 "default_plugin_id": plugin_reg.default_plugin_id,
+                "default_plugin_name": default_plugin_name,
                 "enabled_count": len(plugin_list),
             },
             "links": links,
@@ -588,10 +684,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def _probe_execution_health(
         self, execution_url: str
     ) -> Tuple[bool, List[str], Optional[bool], Optional[str]]:
-        parsed = urlsplit(execution_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 8081
-        conn = HTTPConnection(host, port, timeout=1.5)
+        conn, _origin = _open_exec_connection(execution_url, timeout=1.5)
         try:
             conn.request("GET", "/api/health")
             resp = conn.getresponse()
@@ -635,7 +728,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return fm
         return None
 
-    def _load_handoff_in_execution(self, target_dir: Path, *, engine_plugin_id: Optional[str] = None) -> bool:
+    def _load_handoff_in_execution_detailed(
+        self, target_dir: Path, *, engine_plugin_id: Optional[str] = None
+    ) -> Tuple[bool, str]:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         if srv.execution_runtime is not None:
             try:
@@ -644,24 +739,27 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     engine_plugin_id=engine_plugin_id,
                     selection_source="studio_handoff",
                 )
-                return True
-            except Exception:
-                return False
+                return True, ""
+            except Exception as exc:
+                err_detail = f"{type(exc).__name__}: {exc}"[:400]
+                logger.warning(
+                    "Failed to load handoff into in-process execution runtime [dir=%s]: %s",
+                    target_dir,
+                    err_detail,
+                )
+                return False, err_detail
         if srv.execution_url:
-            parsed = urlsplit(srv.execution_url)
-            host = parsed.hostname or "127.0.0.1"
-            port = parsed.port or 8081
-            origin = f"http://{host}:{port}"
-            payload = json.dumps(
-                {
-                    "handoff_dir": str(target_dir.resolve()),
-                    "engine_plugin_id": engine_plugin_id,
-                    "engine_selection_source": "studio_handoff",
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            conn = HTTPConnection(host, port, timeout=15)
+            conn = None
             try:
+                conn, origin = _open_exec_connection(srv.execution_url, timeout=15)
+                payload = json.dumps(
+                    {
+                        "handoff_dir": str(target_dir.resolve()),
+                        "engine_plugin_id": engine_plugin_id,
+                        "engine_selection_source": "studio_handoff",
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
                 conn.request(
                     "POST",
                     "/execution/api/projects/load",
@@ -669,21 +767,42 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     headers={"Content-Type": "application/json", "Origin": origin},
                 )
                 resp = conn.getresponse()
-                read_body(resp, 15, MAX_BRIDGE_BYTES)
-                return resp.status == 200
-            except Exception:
-                return False
+                raw_body = read_body(resp, 15, MAX_BRIDGE_BYTES)
+                if resp.status == 200:
+                    return True, ""
+                body_snip = raw_body.decode("utf-8", errors="replace").strip()[:300]
+                err_detail = f"HTTP {resp.status}: {body_snip}" if body_snip else f"HTTP {resp.status}"
+                logger.warning(
+                    "Failed to load handoff into execution service [url=%s dir=%s]: %s",
+                    srv.execution_url,
+                    target_dir,
+                    err_detail,
+                )
+                return False, err_detail
+            except Exception as exc:
+                err_detail = f"{type(exc).__name__}: {exc}"[:400]
+                logger.warning(
+                    "Exception loading handoff into execution service [url=%s dir=%s]: %s",
+                    srv.execution_url,
+                    target_dir,
+                    err_detail,
+                )
+                return False, err_detail
             finally:
-                conn.close()
-        return False
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return False, ""
+
+    def _load_handoff_in_execution(self, target_dir: Path, *, engine_plugin_id: Optional[str] = None) -> bool:
+        ok, _err = self._load_handoff_in_execution_detailed(target_dir, engine_plugin_id=engine_plugin_id)
+        return ok
 
     def _sync_default_execution_roster_over_http(self, execution_url: str, roster: Dict[str, Any]) -> bool:
-        parsed = urlsplit(execution_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 8081
-        origin = f"http://{host}:{port}"
+        conn, origin = _open_exec_connection(execution_url, timeout=15)
         payload = json.dumps({"roster": roster}, ensure_ascii=False).encode("utf-8")
-        conn = HTTPConnection(host, port, timeout=15)
         try:
             conn.request(
                 "POST",
@@ -863,16 +982,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     autorun_res = {"error": str(exc)}
             elif srv.execution_url:
-                parsed = urlsplit(srv.execution_url)
-                host = parsed.hostname or "127.0.0.1"
-                port = parsed.port or 8081
-                conn = HTTPConnection(host, port, timeout=15)
+                conn, origin = _open_exec_connection(srv.execution_url, timeout=15)
                 try:
                     conn.request(
                         "POST",
                         f"/execution/api/projects/{quote(project_id, safe='')}/execution/autorun",
                         body=json.dumps(ar_body, ensure_ascii=False).encode("utf-8"),
-                        headers={"Content-Type": "application/json", "Origin": f"http://{host}:{port}"},
+                        headers={"Content-Type": "application/json", "Origin": origin},
                     )
                     resp = conn.getresponse()
                     raw = read_body(resp, 15, MAX_BRIDGE_BYTES)
@@ -1019,13 +1135,28 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if o_sess.tech_profile is not None
             else req_engine_plugin
         )
-        l3_loaded = self._load_handoff_in_execution(target_dir, engine_plugin_id=chosen_engine)
+        l3_configured = bool(srv.execution_runtime is not None or srv.execution_url)
+        l3_loaded, l3_error = self._load_handoff_in_execution_detailed(
+            target_dir, engine_plugin_id=chosen_engine
+        )
+        if auto_start and l3_configured and not l3_loaded:
+            raise OrchestratorError(
+                "ERR_L3_HANDOFF_LOAD_FAILED",
+                f"交接包加载到执行层失败：{l3_error or '执行层未确认接收'}",
+                {"project_id": o_sess.project_id, "l3_error": l3_error},
+            )
         model_sync: Dict[str, Any] = {}
         if d_eng.model_pool.has_enabled_live_models() and not d_eng.is_mock_mode():
             model_sync = self._sync_pool_to_l2_and_l3(project_id=o_sess.project_id, force_mock=False)
 
         auto_started = False
         dispatched_groups: List[str] = []
+        dispatch_job_id: Optional[str] = None
+        dispatch_status: Optional[str] = None
+        scenario_approval_required = False
+        manifest_sha256: Optional[str] = None
+        dispatch_blockers: List[Any] = []
+        scenario_authoring_errors: List[Any] = []
         if auto_start:
             if o_sess.project_state.value == "AWAITING_TECH_CONFIRM":
                 g1_body: Dict[str, Any] = {"actor": "human_director", "note": "从策划定稿一键启动编排"}
@@ -1033,10 +1164,32 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     g1_body["engine_plugin_id"] = req_engine_plugin
                 o_sess = o_eng.apply_gate_decision(o_sess.project_id, "G1", g1_body)
             if o_sess.project_state.value == "RUNNING":
-                disp = o_eng.dispatch_ready_groups(o_sess.project_id)
-                dispatched_groups = list(disp.get("dispatched_groups") or [])
-                o_sess = o_eng.get_session(o_sess.project_id)
-                auto_started = True
+                async_pref = body.get("async_dispatch")
+                job_runner = getattr(o_eng, "job_runner", None)
+                use_async = bool(
+                    job_runner is not None
+                    and (
+                        async_pref is True
+                        or (async_pref is None and _orchestrator_dispatch_prefers_async(o_eng))
+                    )
+                )
+                if use_async:
+                    job = job_runner.submit(o_sess.project_id, "dispatch", {})
+                    dispatch_job_id = job.get("job_id")
+                    dispatch_status = job.get("status")
+                    o_sess = o_eng.get_session(o_sess.project_id)
+                    auto_started = True
+                else:
+                    disp = o_eng.dispatch_ready_groups(o_sess.project_id)
+                    dispatched_groups = list(disp.get("dispatched_groups") or [])
+                    scenario_approval_required = bool(disp.get("scenario_approval_required"))
+                    manifest_sha256 = disp.get("manifest_sha256")
+                    dispatch_blockers = list(
+                        disp.get("dispatch_blockers") or disp.get("blocked_groups") or []
+                    )
+                    scenario_authoring_errors = list(disp.get("scenario_authoring_errors") or [])
+                    o_sess = o_eng.get_session(o_sess.project_id)
+                    auto_started = bool(dispatched_groups) and not scenario_approval_required
 
         engine_sel = None
         if o_sess.tech_profile is not None:
@@ -1051,8 +1204,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "spec_version": o_sess.spec_version,
             "handoff_dir": target_dir.as_posix(),
             "l3_loaded": l3_loaded,
+            "l3_configured": l3_configured,
+            "l3_error": l3_error or None,
             "auto_started": auto_started,
             "dispatched_groups": dispatched_groups,
+            "dispatch_job_id": dispatch_job_id,
+            "dispatch_status": dispatch_status,
+            "scenario_approval_required": scenario_approval_required,
+            "manifest_sha256": manifest_sha256,
+            "dispatch_blockers": dispatch_blockers,
+            "scenario_authoring_errors": scenario_authoring_errors,
             "model_sync": model_sync,
             "engine_selection": engine_sel,
             "session": o_sess.model_dump(mode="json"),
@@ -1160,9 +1321,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def _proxy_to_execution(self, method: str) -> None:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         if srv.execution_url:
-            parsed = urlsplit(srv.execution_url)
-            host = parsed.hostname or "127.0.0.1"
-            port = parsed.port or 8081
             headers = {
                 name: self.headers[name]
                 for name in ("Accept", "Content-Type", "Origin", "Last-Event-ID", "Range", "If-Range")
@@ -1170,38 +1328,63 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             }
             body = None
             if method == "POST":
-                length = int(self.headers.get("Content-Length", "0") or 0)
+                length = _parse_content_length(self.headers, max_bytes=_MAX_REQUEST_BODY_BYTES)
                 body = self.rfile.read(length) if length > 0 else b""
             timeout_sec = _resolve_execution_proxy_timeout(srv, method, self.path)
-            conn = HTTPConnection(host, port, timeout=timeout_sec)
+            conn, _origin = _open_exec_connection(srv.execution_url, timeout=timeout_sec)
+            response_started = False
             try:
                 conn.request(method, self.path, body=body, headers=headers)
                 resp = conn.getresponse()
+                content_type = resp.getheader("Content-Type") or ""
+                content_length = resp.getheader("Content-Length")
+                is_event_stream = _is_event_stream_content_type(content_type) or (
+                    resp.status == HTTPStatus.OK and _is_event_stream_path(self.path)
+                )
+                # SSE / close-delimited responses have no Content-Length; the proxy must
+                # close the downstream connection after forwarding so EventSource observes
+                # EOF and reconnects (L3 caps each SSE stream at ~180s), while ordinary
+                # JSON responses keep Content-Length + keep-alive unchanged.
+                close_delimited = not str(content_length or "").strip()
+                if is_event_stream or close_delimited:
+                    self.close_connection = True
+                response_started = True
                 self.send_response(resp.status)
                 for name in ("Content-Type", "Content-Length", "Content-Range", "Cache-Control", "Location", "Content-Security-Policy", "Accept-Ranges", "Content-Disposition"):
                     val = resp.getheader(name)
                     if val:
                         self.send_header(name, val)
+                if is_event_stream or close_delimited:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 while chunk := resp.read1(65536):
                     self.wfile.write(chunk)
                     self.wfile.flush()
             except _DISCONNECT_ERRORS as exc:
                 logger.debug("studio proxy client disconnected: %s", exc)
+                self.close_connection = True
             except (TimeoutError, socket.timeout):
-                try:
-                    self._send_error_json(
-                        504,
-                        "ERR_EXEC_TIMEOUT",
-                        f"独立第三层执行服务响应超时（>{int(timeout_sec)}s），任务可能仍在后台继续执行，请稍后刷新查看进度: {srv.execution_url}",
-                    )
-                except _DISCONNECT_ERRORS as exc:
-                    logger.debug("studio proxy client disconnected: %s", exc)
+                if response_started:
+                    self.close_connection = True
+                    logger.debug("studio proxy upstream timed out after response started: %s", srv.execution_url)
+                else:
+                    try:
+                        self._send_error_json(
+                            504,
+                            "ERR_EXEC_TIMEOUT",
+                            f"独立第三层执行服务响应超时（>{int(timeout_sec)}s），任务可能仍在后台继续执行，请稍后刷新查看进度: {srv.execution_url}",
+                        )
+                    except _DISCONNECT_ERRORS as exc:
+                        logger.debug("studio proxy client disconnected: %s", exc)
             except (HTTPException, OSError):
-                try:
-                    self._send_error_json(502, "ERR_EXEC_UNAVAILABLE", f"独立第三层执行服务不可达: {srv.execution_url}")
-                except _DISCONNECT_ERRORS as exc:
-                    logger.debug("studio proxy client disconnected: %s", exc)
+                if response_started:
+                    self.close_connection = True
+                    logger.debug("studio proxy upstream error after response started: %s", srv.execution_url)
+                else:
+                    try:
+                        self._send_error_json(502, "ERR_EXEC_UNAVAILABLE", f"独立第三层执行服务不可达: {srv.execution_url}")
+                    except _DISCONNECT_ERRORS as exc:
+                        logger.debug("studio proxy client disconnected: %s", exc)
             finally:
                 conn.close()
             return
@@ -1219,7 +1402,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             sub.requestline = self.requestline
             sub.close_connection = self.close_connection
             sub.path = self.path
-            getattr(sub, f"do_{method}")()
+            try:
+                getattr(sub, f"do_{method}")()
+            finally:
+                # Mounted L3 handlers (e.g. SSE stream) set close_connection on the
+                # sub-handler after writing "Connection: close". Propagate it back so
+                # the outer Studio keep-alive handler actually closes the socket and
+                # the browser EventSource receives EOF; plain JSON stays keep-alive.
+                self.close_connection = bool(getattr(sub, "close_connection", self.close_connection))
             return
         self._send_error_json(
             503,
@@ -1228,12 +1418,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _sync_execution_ai_over_http(self, execution_url: str, project_id: str, expand_fn: Any) -> bool:
-        parsed = urlsplit(execution_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 8081
-        route = f"/execution/api/projects/{project_id}/execution/ai-settings"
-        origin = f"http://{host}:{port}"
-        conn = HTTPConnection(host, port, timeout=15)
+        route = f"/execution/api/projects/{quote(project_id, safe='')}/execution/ai-settings"
+        conn, origin = _open_exec_connection(execution_url, timeout=15)
         try:
             conn.request("GET", route, headers={"Origin": origin})
             resp = conn.getresponse()
@@ -1338,12 +1524,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return {"library": d_eng.get_model_library(), "applied": applied}
 
     def _list_execution_projects_over_http(self, execution_url: str) -> List[str]:
-        parsed = urlsplit(execution_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 8081
-        conn = HTTPConnection(host, port, timeout=5)
+        conn, origin = _open_exec_connection(execution_url, timeout=5)
         try:
-            conn.request("GET", "/execution/api/projects", headers={"Origin": f"http://{host}:{port}"})
+            conn.request("GET", "/execution/api/projects", headers={"Origin": origin})
             resp = conn.getresponse()
             raw = read_body(resp, 5, MAX_BRIDGE_BYTES)
             if resp.status != 200:
@@ -1361,7 +1544,30 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def _collect_live_applied_models(self) -> Dict[str, Any]:
+    def _pick_live_l3_project_id(self, pids: List[str], preferred_pid: str = "") -> Optional[str]:
+        if not pids:
+            return None
+        clean_pref = str(preferred_pid or "").strip()
+        if clean_pref and clean_pref in pids:
+            return clean_pref
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        try:
+            for item in srv.orchestrator_engine.list_projects():
+                pid = str((item or {}).get("project_id") or "").strip()
+                if pid and pid in pids:
+                    return pid
+        except Exception:
+            pass
+        try:
+            for item in srv.deliberation_engine.list_projects():
+                pid = str((item or {}).get("project_id") or "").strip()
+                if pid and pid in pids:
+                    return pid
+        except Exception:
+            pass
+        return pids[0]
+
+    def _collect_live_applied_models(self, preferred_project_id: str = "") -> Dict[str, Any]:
         """读取三层当前真正热生效中的运行模型（用于前端如实核对，杜绝模型中心与实际执行脱节）。"""
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         l1_map: Dict[str, str] = {}
@@ -1408,27 +1614,28 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             roster = None
             if srv.execution_runtime is not None:
                 pids = srv.execution_runtime.list_projects()
-                if pids:
-                    roster = srv.execution_runtime.ai_settings(pids[0]).get("roster")
+                target_pid = self._pick_live_l3_project_id(pids, preferred_project_id)
+                if target_pid:
+                    roster = srv.execution_runtime.ai_settings(target_pid).get("roster")
+                elif hasattr(srv.execution_runtime, "default_ai_settings"):
+                    roster = srv.execution_runtime.default_ai_settings().get("roster")
             elif srv.execution_url:
                 pids = self._list_execution_projects_over_http(srv.execution_url)
-                if pids:
-                    parsed = urlsplit(srv.execution_url)
-                    host = parsed.hostname or "127.0.0.1"
-                    port = parsed.port or 8081
-                    conn = HTTPConnection(host, port, timeout=5)
-                    try:
-                        conn.request(
-                            "GET",
-                            f"/execution/api/projects/{pids[0]}/execution/ai-settings",
-                            headers={"Origin": f"http://{host}:{port}"},
-                        )
-                        resp = conn.getresponse()
-                        raw = read_body(resp, 5, MAX_BRIDGE_BYTES)
-                        if resp.status == 200:
-                            roster = json.loads(raw.decode("utf-8")).get("roster")
-                    finally:
-                        conn.close()
+                target_pid = self._pick_live_l3_project_id(pids, preferred_project_id)
+                conn, origin = _open_exec_connection(srv.execution_url, timeout=5)
+                try:
+                    ai_path = (
+                        f"/execution/api/projects/{quote(target_pid, safe='')}/execution/ai-settings"
+                        if target_pid
+                        else "/execution/api/ai-settings/default"
+                    )
+                    conn.request("GET", ai_path, headers={"Origin": origin})
+                    resp = conn.getresponse()
+                    raw = read_body(resp, 5, MAX_BRIDGE_BYTES)
+                    if resp.status == 200:
+                        roster = json.loads(raw.decode("utf-8")).get("roster")
+                finally:
+                    conn.close()
             if isinstance(roster, dict):
                 def _fmt(spec: Any) -> str:
                     if not isinstance(spec, dict):
@@ -1561,8 +1768,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
                 qs = parse_qs(parsed.query)
                 do_refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                preferred_pid = (qs.get("project_id") or [""])[0].strip()
                 snap = srv.deliberation_engine.get_model_pool(refresh=do_refresh)
-                snap["live_applied"] = self._collect_live_applied_models()
+                snap["live_applied"] = self._collect_live_applied_models(preferred_project_id=preferred_pid)
                 self._send_json(200, snap)
                 return
 
@@ -1666,6 +1874,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到接口: {path}")
+        except _RequestBodyError as exc:
+            self._send_error_json(exc.status, exc.code, exc.message)
         except (DeliberationError, OrchestratorError, PluginValidationError) as exc:
             self._send_error_json(400, exc.code, exc.message, exc.details)
         except ValueError as exc:

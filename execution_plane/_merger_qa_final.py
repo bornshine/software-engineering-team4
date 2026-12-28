@@ -540,14 +540,30 @@ class _TotalMergerQaFinalMixin:
                         self._backfill_release_receipts(
                             project_id, spec_version, contract, current_session, current_bundle, config)
                         self._withdraw_failed_optionals(project_id, spec_version, contract)
+            prev_state = str(row.get("state") or TotalIntegrationState.COLLECTING.value)
             self.store.update_integration(
                 project_id, spec_version,
                 state=TotalIntegrationState.QA_FINAL_RUNNING.value,
             )
-            return self._run_qa_final_locked(
-                project_id, spec_version, triggered_by=triggered_by,
-                session=sess_in, bundle=bund_in,
-            )
+            try:
+                return self._run_qa_final_locked(
+                    project_id, spec_version, triggered_by=triggered_by,
+                    session=sess_in, bundle=bund_in,
+                )
+            except Exception:
+                try:
+                    cur_row = self.store.get_integration(project_id, spec_version)
+                    if cur_row and cur_row.get("state") == TotalIntegrationState.QA_FINAL_RUNNING.value:
+                        self.store.update_integration(
+                            project_id, spec_version,
+                            state=prev_state,
+                        )
+                except Exception as rb_exc:
+                    logger.warning(
+                        "Failed to roll back QA_FINAL_RUNNING [project=%s spec=%s]: %s",
+                        project_id, spec_version, rb_exc,
+                    )
+                raise
 
     def _qa_context(
         self, project_id: str, spec_version: str,

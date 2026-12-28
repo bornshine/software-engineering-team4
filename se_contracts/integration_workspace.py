@@ -21,6 +21,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -44,7 +45,111 @@ from .write_scope import get_scenario_dir, is_path_allowed
 
 from .git_sandbox import GitSandbox
 
-__all__ = ["WorkspaceManager", "IntegrationWorkspace"]
+__all__ = ["WorkspaceManager", "IntegrationWorkspace", "_format_smoke_failure_summary"]
+
+_SMOKE_NOISE_RE = re.compile(
+    r"(?:^\s*npm notice\b|"
+    r"^\s*\(node:\d+\)\s+(?:ExperimentalWarning|DeprecationWarning|\[DEP\d+\]):|"
+    r"^\s*\(Use\s+[`'\"]?node\s+--trace-(?:warnings|deprecation)\b)",
+    re.I,
+)
+_SMOKE_SIGNAL_TOKENS: Tuple[str, ...] = (
+    "✖",
+    "failing tests",
+    "AssertionError",
+    "SyntaxError",
+    "TypeError",
+    "ReferenceError",
+    "ERR_ASSERTION",
+    "Error:",
+    "FAILED",
+    "Expected",
+    "actual",
+    "expected",
+    "at ",
+)
+
+
+def _format_smoke_failure_summary(
+    label: str,
+    returncode: Optional[int],
+    stdout: str,
+    stderr: str,
+    limit: int = 900,
+) -> str:
+    """Build a concise smoke/build failure summary that strips Node warning noise
+    and preserves exact failing lines (plus tail context) within ``limit`` chars."""
+    prefix = f"{label} exit={returncode}: "
+    body_budget = max(80, int(limit) - len(prefix))
+
+    raw_lines: List[str] = []
+    for chunk in (stderr or "", stdout or ""):
+        for ln in chunk.splitlines():
+            stripped = ln.strip()
+            if not stripped:
+                continue
+            if _SMOKE_NOISE_RE.search(ln):
+                continue
+            raw_lines.append(stripped)
+
+    if not raw_lines:
+        fallback = "\n".join(x for x in ((stderr or "").strip(), (stdout or "").strip()) if x).strip()
+        return (prefix + fallback)[:limit]
+
+    signal_lines: List[str] = []
+    seen_signal_idx: set[int] = set()
+    for idx, ln in enumerate(raw_lines):
+        if any(tok in ln for tok in _SMOKE_SIGNAL_TOKENS):
+            if idx not in seen_signal_idx:
+                signal_lines.append(ln)
+                seen_signal_idx.add(idx)
+
+    tail_lines = raw_lines[-8:]
+
+    parts: List[str] = []
+    used = 0
+    if signal_lines:
+        sig_budget = body_budget if len(tail_lines) == 0 else int(body_budget * 0.68)
+        for ln in signal_lines:
+            # Avoid duplicating huge lines that blow out the entire budget
+            piece = ln if len(ln) <= 320 else ln[:317] + "..."
+            add_len = len(piece) + (1 if parts else 0)
+            if used + add_len > sig_budget:
+                break
+            parts.append(piece)
+            used += add_len
+
+    # Append tail lines not already included (preserve tail over noisy head)
+    existing = set(parts)
+    tail_add: List[str] = []
+    rem = body_budget - used - (5 if parts else 0)
+    if rem > 40:
+        for ln in reversed(tail_lines):
+            if ln in existing:
+                continue
+            piece = ln if len(ln) <= 280 else ln[:277] + "..."
+            add_len = len(piece) + (1 if tail_add else 0)
+            if add_len > rem:
+                if not tail_add and rem > 30:
+                    tail_add.append(piece[-rem:])
+                break
+            tail_add.append(piece)
+            rem -= add_len
+        tail_add.reverse()
+
+    if parts and tail_add:
+        body = "\n".join(parts) + "\n...\n" + "\n".join(tail_add)
+    elif parts:
+        body = "\n".join(parts)
+    else:
+        body = "\n".join(tail_lines)
+        if len(body) > body_budget:
+            body = "..." + body[-(body_budget - 3):]
+
+    summary = prefix + body
+    if len(summary) > limit:
+        summary = summary[: limit - 3] + "..."
+    return summary
 
 # Evidence log callback: (project_id, filename, log_text) -> relative log path.
 EvidenceLogWriter = Callable[[str, str, str], str]
@@ -454,11 +559,13 @@ class WorkspaceManager:
                 )
                 if proc.returncode != 0:
                     ok_all = False
-                    cleaned_err = "\n".join(
-                        ln for ln in (proc.stderr or "").splitlines() if not ln.lstrip().startswith("npm notice")
-                    ).strip()
-                    diag = "\n".join(x for x in (cleaned_err, (proc.stdout or "").strip()) if x).strip()
-                    fail_summary = f"{label} exit={proc.returncode}: {(diag or (proc.stderr or '').strip())[:360]}"
+                    fail_summary = _format_smoke_failure_summary(
+                        label,
+                        proc.returncode,
+                        proc.stdout or "",
+                        proc.stderr or "",
+                        limit=900,
+                    )
                     break
                 if "godot" in cmd.lower():
                     # Godot 4 --headless --editor --quit 在存在 GDScript Parse Error 时仍可能返回 exit 0，

@@ -3,6 +3,7 @@ from __future__ import annotations
 from se_llm.http_limits import gateway_slot, read_body
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -11,10 +12,77 @@ import urllib.request
 from contextlib import nullcontext
 from typing import Any, Dict, Optional
 
+from se_contracts.model_pool import normalize_model_bare_name
+from se_llm.http_client import (
+    DEFAULT_ANTHROPIC_API_BASE,
+    DEFAULT_GOOGLE_API_BASE,
+    DEFAULT_MAGPIE_API_BASE,
+    _is_native_anthropic,
+    _is_native_google,
+    default_api_base_for_provider,
+    default_api_key_env_for_provider,
+    extract_llm_finish_reason,
+    is_truncated_finish_reason,
+    mark_stream_options_unsupported,
+    normalize_http_provider,
+    resolve_provider_api_key,
+    stream_options_supported,
+)
+
 from .base import AdapterResponse
 from .cli_adapter import extract_json_object
 
-DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+_CLOUD_THINKING_PREFIXES = (
+    "deepseek-flash",
+    "deepseek-v4",
+    "deepseek-reasoner",
+    "glm",
+    "qwen3",
+    "qwen4",
+    "kimi-k2",
+    "kimi-k3",
+)
+_MAX_TOKENS_CAP_RE = re.compile(
+    r"(?:<=|at most|maximum(?: of| is| allowed)?|max(?:imum)?(?: value)?|less than or equal to|range[^\d]{0,10}\d+[^\d]{1,8}|between\s+\d+\s+and)\s*[:=]?\s*(\d{3,6})",
+    re.I,
+)
+_MAX_TOKENS_LADDER = (8192, 16384, 24576)
+_MAX_FORMAT_REBUILDS = 5
+
+
+def _default_reasoning_effort_for_model(model: str, *, is_local: bool) -> str:
+    bare = normalize_model_bare_name(model)
+    if bare.startswith("glm"):
+        return "low"
+    if is_local:
+        return "none"
+    if any(bare.startswith(p) for p in _CLOUD_THINKING_PREFIXES):
+        return "none"
+    return ""
+
+
+def _extract_max_tokens_cap(error_text: str) -> Optional[int]:
+    m = _MAX_TOKENS_CAP_RE.search(error_text or "")
+    if m:
+        try:
+            val = int(m.group(1))
+            if 256 <= val <= 131072:
+                return val
+        except ValueError:
+            pass
+    return None
+
+
+def _condense_error_detail(text: str, limit: int = 1200) -> str:
+    """Collapse whitespace and keep both head and tail of long upstream error bodies."""
+    raw = " ".join(str(text or "").split())
+    if len(raw) <= limit:
+        return raw
+    head = max(1, limit // 3)
+    tail = max(1, limit - head - 1)
+    return raw[:head] + "…" + raw[-tail:]
+
+
 _LOCAL_GATEWAY_LOCK = threading.Lock()
 _LOCAL_GATEWAY_SEM: Optional[threading.Semaphore] = None
 _LOCAL_GATEWAY_SEM_LIMIT: int = 0
@@ -61,12 +129,16 @@ def _open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
 def _parse_sse_chat_completion(body: bytes) -> Dict[str, Any]:
     """解析 OpenAI 兼容 SSE 流：逐行 data: {...} 拼接 delta.content，data: [DONE] 结束。
 
+    识别流内 error 对象并抛出异常；累计 delta.reasoning_content / delta.reasoning 长度。
     返回形状与非流式响应一致（choices[0].delta.content + finish_reason），
     供下游统一走 _extract_content / finish_reason 逻辑。
     """
     text = body.decode("utf-8", errors="replace")
     parts: list = []
+    reasoning_len = 0
     finish_reason: Optional[str] = None
+    usage: Optional[Dict[str, Any]] = None
+    model_name = ""
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line.startswith("data:"):
@@ -80,18 +152,35 @@ def _parse_sse_chat_completion(body: bytes) -> Dict[str, Any]:
             chunk = json.loads(data)
         except ValueError:
             continue
+        if isinstance(chunk, dict) and chunk.get("error"):
+            err_obj = chunk.get("error")
+            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+            raise RuntimeError(f"SSE stream error: {err_msg or err_obj}")
+        if isinstance(chunk, dict):
+            if chunk.get("model"):
+                model_name = str(chunk["model"])
+            if isinstance(chunk.get("usage"), dict):
+                usage = chunk["usage"]
         choices = chunk.get("choices") if isinstance(chunk, dict) else None
         if not isinstance(choices, list) or not choices:
             continue
         choice0 = choices[0] if isinstance(choices[0], dict) else {}
         delta = choice0.get("delta") or {}
-        piece = delta.get("content")
-        if piece:
-            parts.append(str(piece))
+        if isinstance(delta, dict):
+            reasoning_len += len(str(delta.get("reasoning_content") or delta.get("reasoning") or ""))
+            piece = delta.get("content")
+            if piece:
+                parts.append(str(piece))
         fr = choice0.get("finish_reason")
         if fr:
             finish_reason = fr
-    return {"choices": [{"finish_reason": finish_reason, "delta": {"content": "".join(parts)}}]}
+    choice_out: Dict[str, Any] = {"finish_reason": finish_reason, "delta": {"content": "".join(parts)}}
+    if reasoning_len:
+        choice_out["reasoning_len"] = reasoning_len
+    result: Dict[str, Any] = {"choices": [choice_out], "usage": usage or {}}
+    if model_name:
+        result["model"] = model_name
+    return result
 
 
 def _read_response_json(resp: Any, *, protocol: str, stream: bool, timeout: float = 180) -> Dict[str, Any]:
@@ -165,15 +254,12 @@ class ApiRuntimeAdapter:
         reasoning_effort: Optional[str] = None,
     ) -> None:
         self.role = role
-        self.provider = provider.strip().lower() or "openai"
+        self.provider = normalize_http_provider(provider)
         self.model = model
         self.raw_api_base = (api_base or "").strip().rstrip("/")
-        if self.provider == "magpie":
-            default_base = os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE
-            self.api_base = (self.raw_api_base or default_base).rstrip("/")
-        else:
-            self.api_base = (self.raw_api_base or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
-        self.api_key_env = api_key_env
+        default_base = default_api_base_for_provider(self.provider) or "https://api.openai.com/v1"
+        self.api_base = (self.raw_api_base or default_base).rstrip("/")
+        self.api_key_env = (api_key_env or "").strip() or default_api_key_env_for_provider(self.provider)
         self._inline_api_key = (api_key or "").strip()
         self.max_retries = max_retries
         self.backoff_base_sec = backoff_base_sec
@@ -181,36 +267,24 @@ class ApiRuntimeAdapter:
             self.reasoning_effort = str(reasoning_effort).strip().lower()
         else:
             env_effort = (os.environ.get("SE_DELIB_REASONING_EFFORT") or "").strip().lower()
-            self.reasoning_effort = env_effort or ("none" if self._is_local_gateway() else "")
+            self.reasoning_effort = env_effort or _default_reasoning_effort_for_model(
+                self.model, is_local=self._is_local_gateway()
+            )
 
     def _is_local_gateway(self) -> bool:
         target = self.raw_api_base or self.api_base
-        return self.provider == "magpie" or is_loopback_url(target)
+        return self.provider in ("magpie", "ollama", "lmstudio") or is_loopback_url(target)
 
     def has_api_key(self) -> bool:
-        if self._inline_api_key or os.environ.get(self.api_key_env, "").strip():
-            return True
-        return self._is_local_gateway()
+        return bool(self._resolve_api_key())
 
     def _resolve_api_key(self) -> str:
-        if self._inline_api_key:
-            return self._inline_api_key
-        if self.api_key_env and os.environ.get(self.api_key_env, "").strip():
-            return os.environ.get(self.api_key_env, "").strip()
-        fallback_envs = {
-            "magpie": ("MAGPIE_API_KEY", "OPENAI_API_KEY"),
-            "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-            "anthropic": ("ANTHROPIC_API_KEY",),
-            "deepseek": ("DEEPSEEK_API_KEY", "OPENAI_API_KEY"),
-            "openai": ("OPENAI_API_KEY",),
-        }
-        for k in fallback_envs.get(self.provider, ("OPENAI_API_KEY",)):
-            v = os.environ.get(k, "").strip()
-            if v:
-                return v
-        if self._is_local_gateway():
-            return "magpie"
-        return ""
+        return resolve_provider_api_key(
+            self.provider,
+            api_key=self._inline_api_key,
+            api_key_env=self.api_key_env,
+            api_base=self.raw_api_base or self.api_base,
+        )
 
     def _build_http_request(
         self,
@@ -222,7 +296,9 @@ class ApiRuntimeAdapter:
         include_response_format: bool = True,
         include_temperature: bool = True,
         max_tokens: Optional[int] = None,
+        use_max_completion_tokens: bool = False,
         include_stream: bool = True,
+        include_stream_options: bool = True,
         include_reasoning: bool = True,
     ) -> tuple[urllib.request.Request, str]:
         temp = 0.7 if task_kind in ("step1_draw_card", "step1_draw_cards_batch") else 0.25
@@ -230,19 +306,27 @@ class ApiRuntimeAdapter:
         user_text = json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))
 
         # 1. Google Gemini 原生 REST（未显式填写 /openai 兼容地址时默认走原生接口）
-        if self.provider == "google" and (not self.raw_api_base or "openai" not in self.raw_api_base.lower()):
-            base = self.raw_api_base or "https://generativelanguage.googleapis.com/v1beta"
-            url = f"{base}/models/{self.model}:generateContent"
-            body = json.dumps(
-                {
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-                    "generationConfig": {
-                        "temperature": temp,
-                        "responseMimeType": "application/json",
-                    },
-                }
-            ).encode("utf-8")
+        if _is_native_google(self.provider, self.raw_api_base):
+            base = (self.raw_api_base or DEFAULT_GOOGLE_API_BASE).rstrip("/")
+            clean_model = self.model[7:] if str(self.model).startswith("models/") else self.model
+            if base.endswith(":generateContent"):
+                url = base
+            else:
+                url = f"{base}/models/{clean_model}:generateContent"
+            gen_cfg: Dict[str, Any] = {}
+            if include_temperature:
+                gen_cfg["temperature"] = temp
+            if include_response_format:
+                gen_cfg["responseMimeType"] = "application/json"
+            if max_tokens is not None:
+                gen_cfg["maxOutputTokens"] = max_tokens
+            payload_obj: Dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            }
+            if gen_cfg:
+                payload_obj["generationConfig"] = gen_cfg
+            body = json.dumps(payload_obj).encode("utf-8")
             req = urllib.request.Request(
                 url,
                 data=body,
@@ -252,17 +336,23 @@ class ApiRuntimeAdapter:
             return req, "google_native"
 
         # 2. Anthropic 原生 Messages REST
-        if self.provider == "anthropic" and not self.raw_api_base:
-            url = "https://api.anthropic.com/v1/messages"
-            body = json.dumps(
-                {
-                    "model": self.model,
-                    "max_tokens": 2048,
-                    "temperature": temp,
-                    "system": f"{system_prompt}\n严格只输出合法 JSON 对象。",
-                    "messages": [{"role": "user", "content": user_text}],
-                }
-            ).encode("utf-8")
+        if _is_native_anthropic(self.provider, self.raw_api_base):
+            base = (self.raw_api_base or DEFAULT_ANTHROPIC_API_BASE).rstrip("/")
+            if base.endswith("/messages"):
+                url = base
+            elif base.endswith("/v1"):
+                url = f"{base}/messages"
+            else:
+                url = f"{base}/v1/messages"
+            anth_payload: Dict[str, Any] = {
+                "model": self.model,
+                "max_tokens": max_tokens or 8192,
+                "system": f"{system_prompt}\n严格只输出合法 JSON 对象。",
+                "messages": [{"role": "user", "content": user_text}],
+            }
+            if include_temperature:
+                anth_payload["temperature"] = temp
+            body = json.dumps(anth_payload).encode("utf-8")
             req = urllib.request.Request(
                 url,
                 data=body,
@@ -275,10 +365,8 @@ class ApiRuntimeAdapter:
             )
             return req, "anthropic_native"
 
-        # 3. 标准 OpenAI 兼容 Chat Completions（含 Magpie / DeepSeek / 自定义中转站）
-        base = self.raw_api_base or (
-            "https://api.deepseek.com/v1" if self.provider == "deepseek" else self.api_base
-        )
+        # 3. 标准 OpenAI 兼容 Chat Completions（含 Magpie / DeepSeek / Ollama / LM Studio / 自定义中转站）
+        base = (self.raw_api_base or default_api_base_for_provider(self.provider) or self.api_base).rstrip("/")
         enforced_sys = system_prompt.rstrip()
         if "严格只输出" not in enforced_sys and "只输出一个合法 JSON" not in enforced_sys:
             enforced_sys = f"{enforced_sys}\n严格只输出一个合法 JSON 对象，不要输出 Markdown 标题或任何额外解释文字。"
@@ -294,16 +382,20 @@ class ApiRuntimeAdapter:
         if include_response_format:
             req_payload["response_format"] = {"type": "json_object"}
         if max_tokens is not None:
-            req_payload["max_tokens"] = max_tokens
+            token_key = "max_completion_tokens" if use_max_completion_tokens else "max_tokens"
+            req_payload[token_key] = max_tokens
         if include_stream:
             # 百炼等兼容网关对非流式大响应会断连（403/RemoteDisconnected/IncompleteRead），
             # 实证同载荷 stream=true 返回 200，故 openai_compat 默认走流式。
             req_payload["stream"] = True
+            if include_stream_options and stream_options_supported(self.provider, base, self.model):
+                req_payload["stream_options"] = {"include_usage": True}
         if include_reasoning and self.reasoning_effort:
             req_payload["reasoning_effort"] = self.reasoning_effort
         body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
+        url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
         req = urllib.request.Request(
-            f"{base}/chat/completions",
+            url,
             data=body,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             method="POST",
@@ -349,7 +441,9 @@ class ApiRuntimeAdapter:
         include_rf = True
         include_temp = True
         include_stream = True
+        include_stream_options = True
         include_reasoning = bool(self.reasoning_effort)
+        use_max_completion_tokens = False
         cur_max_tokens: Optional[int] = None
         cur_sys_prompt = system_prompt
         req, protocol = self._build_http_request(
@@ -360,14 +454,20 @@ class ApiRuntimeAdapter:
             include_response_format=include_rf,
             include_temperature=include_temp,
             max_tokens=cur_max_tokens,
+            use_max_completion_tokens=use_max_completion_tokens,
             include_stream=include_stream,
+            include_stream_options=include_stream_options,
             include_reasoning=include_reasoning,
         )
         use_local_sem = is_loopback_url(req.full_url)
         http_timeout = max(30, min(timeout_sec, 180))
         json_repair_used = False
-        length_retry_used = False
+        length_retry_idx = 0
+        format_rebuilds = 0
+        reasoning_strip_retried = False
         last_err = ""
+        last_detail = ""
+        last_status: Optional[int] = None
         calls = 0
         # 防止单专员因 5 次 × 180s 超时放大成 15 分钟卡死并占满网关并发槽位
         total_attempts = max(1, min(3, self.max_retries + 1))
@@ -376,40 +476,75 @@ class ApiRuntimeAdapter:
                 total_attempts = max(1, min(total_attempts, int(max_attempts)))
             except (TypeError, ValueError):
                 pass
-        for attempt in range(total_attempts):
+        attempt = 0
+        while attempt < total_attempts:
             calls += 1
             try:
                 global_guard = gateway_slot(_get_local_gateway_semaphore, http_timeout) if use_local_sem else nullcontext()
                 with global_guard:
                     with _open_http_request(req, timeout=http_timeout) as resp:
                         raw = _read_response_json(resp, protocol=protocol, stream=include_stream, timeout=http_timeout)
-                choice0 = (raw.get("choices") or [{}])[0] if isinstance(raw.get("choices"), list) else {}
-                finish_reason = choice0.get("finish_reason") if isinstance(choice0, dict) else None
+                choice0 = (raw.get("choices") or [{}])[0] if isinstance(raw.get("choices"), list) and raw.get("choices") else {}
+                finish_reason = extract_llm_finish_reason(raw, protocol)
                 content = self._extract_content(raw, protocol)
+                msg0 = choice0.get("message") if isinstance(choice0, dict) and isinstance(choice0.get("message"), dict) else {}
+                reasoning_len = int(choice0.get("reasoning_len") or 0) if isinstance(choice0, dict) else 0
+                if not reasoning_len and msg0:
+                    reasoning_len = len(str(msg0.get("reasoning_content") or msg0.get("reasoning") or ""))
                 if not content.strip():
+                    if reasoning_len > 0 and include_reasoning and not reasoning_strip_retried:
+                        reasoning_strip_retried = True
+                        include_reasoning = False
+                        req, protocol = self._build_http_request(
+                            api_key,
+                            task_kind,
+                            cur_sys_prompt,
+                            user_payload,
+                            include_response_format=include_rf,
+                            include_temperature=include_temp,
+                            max_tokens=cur_max_tokens,
+                            use_max_completion_tokens=use_max_completion_tokens,
+                            include_stream=include_stream,
+                            include_stream_options=include_stream_options,
+                            include_reasoning=include_reasoning,
+                        )
+                        continue
                     # 网关偶发 200 + finish_reason=stop 但正文为空（reasoning 模型
                     # 只返回思考流或上游瞬时截断）。这不是格式错误，不能消耗
                     # JSON 修复机会后直接失败；按传输失败重试，耗尽后明确报空。
                     last_err = "返回内容为空"
+                    last_detail = last_err
                     if attempt + 1 < total_attempts:
                         time.sleep(self.backoff_base_sec * (2**attempt))
+                        attempt += 1
                         continue
                     break
-                if finish_reason == "length" and protocol == "openai_compat" and not length_retry_used:
-                    length_retry_used = True
-                    cur_max_tokens = 32000
-                    req, protocol = self._build_http_request(
-                        api_key,
-                        task_kind,
-                        cur_sys_prompt,
-                        user_payload,
-                        include_response_format=include_rf,
-                        include_temperature=include_temp,
-                        max_tokens=cur_max_tokens,
-                        include_stream=include_stream,
-                        include_reasoning=include_reasoning,
-                    )
-                    continue
+                if is_truncated_finish_reason(finish_reason) and length_retry_idx < len(_MAX_TOKENS_LADDER):
+                    next_tokens = _MAX_TOKENS_LADDER[length_retry_idx]
+                    if cur_max_tokens is not None:
+                        while length_retry_idx < len(_MAX_TOKENS_LADDER) and _MAX_TOKENS_LADDER[length_retry_idx] <= cur_max_tokens:
+                            length_retry_idx += 1
+                        if length_retry_idx >= len(_MAX_TOKENS_LADDER):
+                            next_tokens = 0
+                        else:
+                            next_tokens = _MAX_TOKENS_LADDER[length_retry_idx]
+                    if next_tokens > 0:
+                        length_retry_idx += 1
+                        cur_max_tokens = next_tokens
+                        req, protocol = self._build_http_request(
+                            api_key,
+                            task_kind,
+                            cur_sys_prompt,
+                            user_payload,
+                            include_response_format=include_rf,
+                            include_temperature=include_temp,
+                            max_tokens=cur_max_tokens,
+                            use_max_completion_tokens=use_max_completion_tokens,
+                            include_stream=include_stream,
+                            include_stream_options=include_stream_options,
+                            include_reasoning=include_reasoning,
+                        )
+                        continue
                 parsed = extract_json_object(content)
                 return AdapterResponse(
                     ok=True,
@@ -422,6 +557,7 @@ class ApiRuntimeAdapter:
                 )
             except ValueError as exc:
                 last_err = str(exc)
+                last_detail = last_err
                 if not json_repair_used:
                     json_repair_used = True
                     cur_sys_prompt = (
@@ -437,39 +573,101 @@ class ApiRuntimeAdapter:
                         include_response_format=include_rf,
                         include_temperature=include_temp,
                         max_tokens=cur_max_tokens,
+                        use_max_completion_tokens=use_max_completion_tokens,
                         include_stream=include_stream,
+                        include_stream_options=include_stream_options,
                         include_reasoning=include_reasoning,
                     )
                     continue
                 break
             except urllib.error.HTTPError as exc:
-                detail = ""
+                full_detail = ""
                 try:
-                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
+                    full_detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:8192]
                 except Exception:
                     pass
-                last_err = f"HTTP {exc.code}: {detail or exc.reason}"
-                low = detail.lower()
-                if exc.code == 400 and protocol == "openai_compat":
+                last_detail = full_detail
+                last_status = int(exc.code)
+                last_err = f"HTTP {exc.code}: {_condense_error_detail(full_detail) or exc.reason}"
+                low = full_detail.lower()
+                if exc.code == 400 and format_rebuilds < _MAX_FORMAT_REBUILDS:
                     rebuilt = False
-                    if include_reasoning and ("reasoning_effort" in low or "reasoning" in low):
-                        include_reasoning = False
-                        rebuilt = True
-                    if include_temp and "temperature" in low:
-                        include_temp = False
-                        rebuilt = True
-                    if include_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
-                        if "temperature" not in low or "response_format" in low or "json_object" in low:
+                    if protocol == "openai_compat":
+                        mentions_stream_options = (
+                            any(
+                                k in low
+                                for k in (
+                                    "stream_options",
+                                    "streamoptions",
+                                    "stream options",
+                                    "include_usage",
+                                    "include usage",
+                                )
+                            )
+                        )
+                        if include_reasoning and ("reasoning_effort" in low or ("reasoning" in low and ("effort" in low or "unsupported" in low or "unknown" in low))):
+                            include_reasoning = False
+                            rebuilt = True
+                        if include_temp and "temperature" in low:
+                            include_temp = False
+                            rebuilt = True
+                        if include_rf and any(k in low for k in ("response_format", "json_object", "structured_output", "structured output", "json_schema")):
                             include_rf = False
                             rebuilt = True
-                    if include_stream and ("stream" in low or "unsupported" in low):
-                        # 服务端不支持 stream 参数时降级为非流式重试
-                        include_stream = False
-                        rebuilt = True
-                    if cur_max_tokens is not None and "max_tokens" in low:
-                        cur_max_tokens = None
-                        rebuilt = True
+                        if include_stream and mentions_stream_options and include_stream_options:
+                            mark_stream_options_unsupported(self.provider, self.api_base, self.model)
+                            include_stream_options = False
+                            rebuilt = True
+                        if include_stream and "stream" in low and not mentions_stream_options:
+                            # 服务端不支持 stream 参数时降级为非流式重试（绝不因宽泛 unsupported 误关 stream）
+                            include_stream = False
+                            rebuilt = True
+                        if not use_max_completion_tokens and "max_completion_tokens" in low:
+                            use_max_completion_tokens = True
+                            rebuilt = True
+                        elif cur_max_tokens is not None and ("max_tokens" in low or "max_completion_tokens" in low):
+                            parsed_cap = _extract_max_tokens_cap(low)
+                            if parsed_cap is not None and parsed_cap < cur_max_tokens:
+                                cur_max_tokens = parsed_cap
+                                rebuilt = True
+                            elif parsed_cap is None and any(
+                                k in low for k in ("unsupported", "not supported", "unknown", "unrecognized")
+                            ):
+                                cur_max_tokens = None
+                                rebuilt = True
+                            else:
+                                new_limit = max(1024, cur_max_tokens // 2)
+                                if new_limit < cur_max_tokens:
+                                    cur_max_tokens = new_limit
+                                    rebuilt = True
+                    elif protocol == "google_native":
+                        if include_temp and "temperature" in low:
+                            include_temp = False
+                            rebuilt = True
+                        if include_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json_mode")):
+                            include_rf = False
+                            rebuilt = True
+                        if cur_max_tokens is not None and any(
+                            k in low for k in ("maxoutputtokens", "max_output_tokens", "max_tokens")
+                        ):
+                            parsed_cap = _extract_max_tokens_cap(low)
+                            if parsed_cap is not None and parsed_cap < cur_max_tokens:
+                                cur_max_tokens = parsed_cap
+                            else:
+                                cur_max_tokens = None
+                            rebuilt = True
+                    elif protocol == "anthropic_native":
+                        if include_temp and "temperature" in low:
+                            include_temp = False
+                            rebuilt = True
+                        if cur_max_tokens is not None and "max_tokens" in low:
+                            parsed_cap = _extract_max_tokens_cap(low)
+                            new_limit = parsed_cap if (parsed_cap is not None and parsed_cap < cur_max_tokens) else max(1024, cur_max_tokens // 2)
+                            if new_limit < cur_max_tokens:
+                                cur_max_tokens = new_limit
+                                rebuilt = True
                     if rebuilt:
+                        format_rebuilds += 1
                         req, protocol = self._build_http_request(
                             api_key,
                             task_kind,
@@ -478,22 +676,27 @@ class ApiRuntimeAdapter:
                             include_response_format=include_rf,
                             include_temperature=include_temp,
                             max_tokens=cur_max_tokens,
+                            use_max_completion_tokens=use_max_completion_tokens,
                             include_stream=include_stream,
+                            include_stream_options=include_stream_options,
                             include_reasoning=include_reasoning,
                         )
                         continue
-                if _is_quota_exhausted(exc.code, detail):
+                if _is_quota_exhausted(exc.code, full_detail):
                     # 额度/频率耗尽：原地指数退避只会把整条流水线拖死，
                     # 直接结束本模型的尝试，让上层立刻切换到下一档通道。
                     break
                 if (exc.code in (403, 408, 429) or exc.code >= 500) and attempt + 1 < total_attempts:
                     time.sleep(self.backoff_base_sec * (2**attempt))
+                    attempt += 1
                     continue
                 break
             except Exception as exc:
                 last_err = str(exc)
+                last_detail = last_err
                 if attempt + 1 < total_attempts:
                     time.sleep(self.backoff_base_sec * (2**attempt))
+                    attempt += 1
                     continue
                 break
 
@@ -504,4 +707,6 @@ class ApiRuntimeAdapter:
             model=self.model,
             calls_used=calls,
             runtime_sec=round(time.perf_counter() - started, 4),
+            upstream_status=last_status,
+            error_detail=last_detail,
         )

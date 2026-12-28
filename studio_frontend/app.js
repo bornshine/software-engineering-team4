@@ -90,6 +90,7 @@
     evidenceInFlight: {},
     // 动态模型中心状态
     poolData: null,
+    poolProjectId: "",
     poolModels: [],
     poolStrategy: "free_diverse",
     poolSingleId: "",
@@ -739,6 +740,7 @@
     refreshActiveProjectEvidence(false);
     renderVerificationBanner();
     void pollActiveProjectLive();
+    if (state.activeOverlay === "models") void openModelsPanel({ refresh: false });
   }
 
   function truthForLink(item) {
@@ -835,6 +837,9 @@
       execRaw = null;
     }
     const failed = !evidenceRaw && !sessionRaw && !execRaw;
+    if (state.projectEvidence[pid]?.key !== key) {
+      return state.projectEvidence[pid] || null;
+    }
     state.projectEvidence[pid] = {
       key,
       at: Date.now(),
@@ -845,9 +850,12 @@
       execution: execRaw,
       error: failed ? "接口未返回验收证据" : "",
     };
-    renderVerificationBanner();
+    const isActive = pid === findActiveProjectId();
+    if (isActive) {
+      renderVerificationBanner();
+      renderHeader();
+    }
     if (state.linksOpen) renderLinksPopover();
-    renderHeader();
     return state.projectEvidence[pid];
   }
 
@@ -1237,7 +1245,23 @@
       const ep = state.studioStatus?.engine_plugins_summary || state.studioStatus?.engine_plugins || state.pluginData || null;
       const defId = ep?.default_plugin_id || ep?.active_plugin_id || "";
       if (engEl && defId) {
-        engEl.textContent = defId === "html5-web" ? "HTML5" : defId === "godot4-2d" ? "Godot4" : defId === "web-canvas-ts" ? "WebTS" : defId;
+        const pluginList = Array.isArray(state.pluginData?.plugins)
+          ? state.pluginData.plugins
+          : Array.isArray(ep?.plugins)
+            ? ep.plugins
+            : [];
+        const activePlugin = pluginList.find((p) => p && (p.plugin_id === defId || p.is_default)) || null;
+        const manifest = activePlugin?.manifest || activePlugin || null;
+        engEl.textContent =
+          ep?.default_plugin_short_label ||
+          ep?.short_label ||
+          ep?.default_plugin_display_name ||
+          ep?.display_name ||
+          ep?.default_plugin_name ||
+          manifest?.short_label ||
+          manifest?.display_name ||
+          manifest?.name ||
+          defId;
       }
       renderHeader();
       refreshActiveProjectEvidence(false);
@@ -1274,36 +1298,77 @@
   /* ==========================================================================
      统一动态模型中心（实时探测本机网关/CLI + 刷新扫描 + 三层 Agent 智能推荐）
      ========================================================================== */
+  // 与 se_llm/http_client.py 的 DEFAULT_*_API_BASE / default_api_*_for_provider 对齐（前端内置同表）。
+  const PROVIDER_DEFAULT_BASES = Object.freeze({
+    magpie: "http://127.0.0.1:3425/v1",
+    openai: "https://api.openai.com/v1",
+    anthropic: "https://api.anthropic.com/v1",
+    google: "https://generativelanguage.googleapis.com/v1beta",
+    deepseek: "https://api.deepseek.com/v1",
+    ollama: "http://127.0.0.1:11434/v1",
+    lmstudio: "http://127.0.0.1:1234/v1",
+  });
+
+  function normalizeProvider(provider) {
+    const p = String(provider || "").trim().toLowerCase();
+    if (p === "gemini") return "google";
+    if (p === "claude") return "anthropic";
+    return p;
+  }
+
   function defaultEnvFor(provider) {
-    if (provider === "magpie") return "MAGPIE_API_KEY";
-    if (provider === "google" || provider === "gemini-cli" || provider === "agy-cli") return "GEMINI_API_KEY";
-    if (provider === "anthropic" || provider === "claude-cli") return "ANTHROPIC_API_KEY";
-    if (provider === "deepseek") return "DEEPSEEK_API_KEY";
-    if (provider === "ollama") return "OLLAMA_API_KEY";
+    const p = normalizeProvider(provider);
+    if (p === "magpie") return "MAGPIE_API_KEY";
+    if (p === "google" || p === "gemini-cli" || p === "agy-cli") return "GEMINI_API_KEY";
+    if (p === "anthropic" || p === "claude-cli") return "ANTHROPIC_API_KEY";
+    if (p === "deepseek") return "DEEPSEEK_API_KEY";
+    if (p === "ollama") return "OLLAMA_API_KEY";
     return "OPENAI_API_KEY";
   }
 
   function defaultBaseFor(provider) {
-    if (provider === "magpie") return "http://127.0.0.1:3425/v1";
-    if (provider === "openai") return "https://api.openai.com/v1";
-    if (provider === "anthropic") return "https://api.anthropic.com/v1";
-    if (provider === "google") return "https://generativelanguage.googleapis.com/v1beta";
-    if (provider === "deepseek") return "https://api.deepseek.com/v1";
-    if (provider === "ollama") return "http://127.0.0.1:11434/v1";
-    if (provider === "lmstudio") return "http://127.0.0.1:1234/v1";
-    return "";
+    const p = normalizeProvider(provider);
+    return PROVIDER_DEFAULT_BASES[p] || "";
+  }
+
+  function normalizeBaseForCompare(base) {
+    return String(base || "").trim().replace(/\/+$/, "").toLowerCase();
   }
 
   const KNOWN_DEFAULT_BASES = new Set([
     "",
-    "http://127.0.0.1:3425/v1",
-    "https://api.openai.com/v1",
-    "https://api.anthropic.com/v1",
-    "https://generativelanguage.googleapis.com/v1beta",
-    "https://api.deepseek.com/v1",
-    "http://127.0.0.1:11434/v1",
-    "http://127.0.0.1:1234/v1",
+    ...Object.values(PROVIDER_DEFAULT_BASES).map(normalizeBaseForCompare),
   ]);
+
+  function resolveProviderSwitch({
+    prevProvider = "",
+    nextProvider = "",
+    apiBase = "",
+    apiKeyEnv = "",
+    isCli = null,
+  } = {}) {
+    const prev = normalizeProvider(prevProvider);
+    const next = normalizeProvider(nextProvider);
+    const nextIsCli = isCli === null ? next.endsWith("-cli") : Boolean(isCli);
+    const rawBase = String(apiBase || "").trim();
+    const rawEnv = String(apiKeyEnv || "").trim();
+    const nextBase = nextIsCli
+      ? ""
+      : !rawBase || KNOWN_DEFAULT_BASES.has(normalizeBaseForCompare(rawBase))
+        ? defaultBaseFor(next)
+        : rawBase;
+    const prevDefaultEnv = defaultEnvFor(prev);
+    const nextEnv = !rawEnv || rawEnv.toUpperCase() === prevDefaultEnv ? defaultEnvFor(next) : rawEnv;
+    return { api_base: nextBase, api_key_env: nextEnv };
+  }
+
+  function buildModelPoolUrl({ refresh = false, projectId = "" } = {}) {
+    const pid = String(projectId || resolveLiveProjectId() || "").trim();
+    const params = [];
+    if (refresh) params.push("refresh=1");
+    if (pid) params.push(`project_id=${encodeURIComponent(pid)}`);
+    return `/api/studio/model-pool${params.length ? `?${params.join("&")}` : ""}`;
+  }
 
   function hydratePoolState(data) {
     state.poolData = data;
@@ -1323,6 +1388,23 @@
       _testing: false,
       _testRes: null,
     }));
+  }
+
+  async function hydratePoolStateWithLive(data) {
+    let merged = data || {};
+    const activePid = resolveLiveProjectId();
+    if (activePid) {
+      try {
+        const liveSnap = await apiGet(buildModelPoolUrl({ projectId: activePid }));
+        if (liveSnap && liveSnap.live_applied) {
+          merged = { ...merged, live_applied: liveSnap.live_applied };
+        }
+      } catch (_) {
+        /* 保留调用方返回的 live_applied，避免额外快照失败覆盖主数据 */
+      }
+    }
+    hydratePoolState(merged);
+    state.poolProjectId = activePid;
   }
 
   function buildCleanPoolModels() {
@@ -1394,7 +1476,7 @@
         force_mock: !hasLive,
         models: cleanModels,
       });
-      hydratePoolState(res);
+      await hydratePoolStateWithLive(res);
       await refreshStudioStatus();
       const ap = res.applied || {};
       const notices = [];
@@ -1427,18 +1509,25 @@
   async function openModelsPanel({ refresh = false } = {}) {
     setOverlay("models");
     const root = $("panel-models");
-    if (!state.poolData || refresh) {
+    const activePid = resolveLiveProjectId();
+    const poolProjectChanged = activePid !== state.poolProjectId;
+    if (!state.poolData || refresh || poolProjectChanged) {
       root.innerHTML = `<div class="panel-inner"><div class="sp-card"><p class="panel-sub">正在实时扫描本机模型网关（Magpie / Ollama / LM Studio）与本地 CLI…</p></div></div>`;
       try {
-        const data = refresh
-          ? await apiPost("/api/studio/model-pool/refresh", {
-              custom_endpoints: state.poolEndpoints,
-              allow_cli: state.poolAllowCli,
-              exclude_expensive: state.poolExcludeExpensive,
-              allow_non_magpie: state.poolAllowNonMagpie,
-            })
-          : await apiGet("/api/studio/model-pool?refresh=1");
-        hydratePoolState(data);
+        if (refresh) {
+          const data = await apiPost("/api/studio/model-pool/refresh", {
+            custom_endpoints: state.poolEndpoints,
+            allow_cli: state.poolAllowCli,
+            exclude_expensive: state.poolExcludeExpensive,
+            allow_non_magpie: state.poolAllowNonMagpie,
+            project_id: activePid || undefined,
+          });
+          await hydratePoolStateWithLive(data);
+        } else {
+          const data = await apiGet(buildModelPoolUrl({ refresh: true, projectId: activePid }));
+          hydratePoolState(data);
+          state.poolProjectId = activePid;
+        }
         await refreshStudioStatus();
       } catch (err) {
         root.innerHTML = `<div class="panel-inner"><div class="err-banner">扫描失败：${esc(err.message)}</div></div>`;
@@ -1824,8 +1913,9 @@
           allow_cli: state.poolAllowCli,
           exclude_expensive: state.poolExcludeExpensive,
           allow_non_magpie: state.poolAllowNonMagpie,
+          project_id: resolveLiveProjectId() || undefined,
         });
-        hydratePoolState(res);
+        await hydratePoolStateWithLive(res);
         await refreshStudioStatus();
         const cnt = (res.models || []).filter((m) => m.origin === "discovered").length;
         const cliCnt = (res.models || []).filter((m) => m.adapter === "cli").length;
@@ -1965,8 +2055,9 @@
           const res = await apiPost("/api/studio/model-pool/probe", {
             model_ids: ids,
             disable_failed: false,
+            project_id: resolveLiveProjectId() || undefined,
           });
-          hydratePoolState(res);
+          await hydratePoolStateWithLive(res);
           const sum = res.probe_summary || {};
           toast(`实测完成：通过 ${sum.ok || 0} / 失败 ${sum.fail || 0}（失败模型将在自动推荐中被优先跳过）`, sum.fail ? "warn" : "ok");
         } catch (err) {
@@ -2072,23 +2163,38 @@
       const onChange = () => {
         state.poolDirty = true;
         if (field === "adapter") {
-          state.poolModels[i].adapter = el.value;
+          const m = state.poolModels[i];
+          const prevProvider = m.adapter === "cli" ? m.runtime || m.provider : m.provider;
           const nextP = el.value === "cli" ? "agy-cli" : "openai";
-          state.poolModels[i].provider = nextP;
-          state.poolModels[i].runtime = nextP;
-          state.poolModels[i].api_key_env = defaultEnvFor(nextP);
-          state.poolModels[i].api_base = el.value === "cli" ? "" : defaultBaseFor(nextP);
+          const patch = resolveProviderSwitch({
+            prevProvider,
+            nextProvider: nextP,
+            apiBase: m.api_base,
+            apiKeyEnv: m.api_key_env,
+            isCli: el.value === "cli",
+          });
+          m.adapter = el.value;
+          m.provider = nextP;
+          m.runtime = nextP;
+          m.api_key_env = patch.api_key_env;
+          m.api_base = patch.api_base;
           renderModelsPanel();
         } else if (field === "provider") {
-          const prevBase = (state.poolModels[i].api_base || "").trim();
-          state.poolModels[i].provider = el.value;
-          if (state.poolModels[i].adapter === "cli") {
-            state.poolModels[i].runtime = el.value;
-            state.poolModels[i].api_base = "";
-          } else if (KNOWN_DEFAULT_BASES.has(prevBase)) {
-            state.poolModels[i].api_base = defaultBaseFor(el.value);
+          const m = state.poolModels[i];
+          const prevProvider = m.adapter === "cli" ? m.runtime || m.provider : m.provider;
+          const patch = resolveProviderSwitch({
+            prevProvider,
+            nextProvider: el.value,
+            apiBase: m.api_base,
+            apiKeyEnv: m.api_key_env,
+            isCli: m.adapter === "cli",
+          });
+          m.provider = el.value;
+          if (m.adapter === "cli") {
+            m.runtime = el.value;
           }
-          state.poolModels[i].api_key_env = defaultEnvFor(el.value);
+          m.api_base = patch.api_base;
+          m.api_key_env = patch.api_key_env;
           renderModelsPanel();
         } else {
           state.poolModels[i][field] = el.value;
@@ -2112,6 +2218,7 @@
             model: (m.model || "").trim() || "default",
             api_base: m.api_base || "",
             api_key_env: m.api_key_env || defaultEnvFor(m.provider),
+            project_id: resolveLiveProjectId() || undefined,
             ...(m._newKey ? { api_key: m._newKey } : {}),
           });
           m.probe_status = m._testRes.ok ? "ok" : "fail";
@@ -2518,12 +2625,36 @@
         await refreshStudioStatus();
         switchLayer("orchestrator", { projectId: msg.project_id });
         const disp = (msg.dispatched_groups || []).length ? ` · 已派发 ${msg.dispatched_groups.join("、")}` : "";
-        toast(
-          msg.auto_started
-            ? `已送入制作并启动编排（${msg.spec_version}${disp}）`
-            : `已送入制作排程（${msg.spec_version}）`,
-          "ok"
-        );
+        const blockers = Array.isArray(msg.dispatch_blockers)
+          ? msg.dispatch_blockers
+              .map((b) => (typeof b === "string" ? b : (b?.message || b?.reason || b?.code || JSON.stringify(b))))
+              .filter(Boolean)
+          : (msg.dispatch_blockers && typeof msg.dispatch_blockers === "object"
+              ? Object.entries(msg.dispatch_blockers).map(([k, v]) => `${k}: ${typeof v === "string" ? v : (v?.message || JSON.stringify(v))}`)
+              : []);
+        if (msg.l3_loaded === false && msg.l3_configured !== false) {
+          toast(
+            `已送入第二层（${msg.spec_version || ""}），但执行层尚未加载该项目：${msg.l3_error || "执行层尚未加载该项目"}`,
+            "err"
+          );
+        } else if (msg.scenario_approval_required) {
+          const blkText = blockers.length ? `（阻塞项：${blockers.slice(0, 2).join("；")}）` : "";
+          toast(
+            `已送入第二层（${msg.spec_version || ""}），需先在制作排程完成 G2 验收场景审批后才会开始生产${blkText}`,
+            "warn"
+          );
+        } else if (blockers.length > 0) {
+          toast(`已送入第二层（${msg.spec_version || ""}），但派发受阻：${blockers.slice(0, 3).join("；")}`, "warn");
+        } else if (msg.dispatch_job_id) {
+          toast(`已提交编排派发任务（${String(msg.dispatch_job_id).slice(0, 8)}），正在后台准备...`, "ok");
+        } else {
+          toast(
+            msg.auto_started
+              ? `已送入制作并启动编排（${msg.spec_version}${disp}）`
+              : `已送入制作排程（${msg.spec_version}）`,
+            "ok"
+          );
+        }
       } else if (msg.type === "studio:cr-to-deliberation") {
         await refreshStudioStatus();
         switchLayer("deliberation");
@@ -2933,6 +3064,89 @@
     modal.classList.remove("hidden");
   }
 
+  let _studioJobPollTimer = null;
+  let _studioJobPollSeq = 0;
+
+  function cancelStudioJobPoller() {
+    _studioJobPollSeq += 1;
+    if (_studioJobPollTimer) {
+      clearTimeout(_studioJobPollTimer);
+      _studioJobPollTimer = null;
+    }
+  }
+
+  function formatStudioJobError(job) {
+    const code = String(job?.error_code || "").trim();
+    const stopDetail = String(job?.result?.stop_detail || job?.result?.stopped_reason || "").trim();
+    const firstErr = Array.isArray(job?.result?.errors) && job.result.errors[0]
+      ? String(job.result.errors[0].message || job.result.errors[0].error_code || "").trim()
+      : "";
+    const detail = stopDetail || firstErr || String(job?.error || job?.message || "").trim();
+    const codeLabel = code === "ERR_AUTORUN_FAILED"
+      ? "后台执行失败"
+      : (code && BLOCKING_REASON_ZH[code] ? BLOCKING_REASON_ZH[code] : code);
+    if (detail && codeLabel && !detail.includes(codeLabel)) {
+      return `${codeLabel}：${detail}`;
+    }
+    return detail || codeLabel || "后台执行任务失败，请查看执行层详情";
+  }
+
+  function startStudioJobPoller(pid, jobId, label = "后台执行") {
+    if (!pid || !jobId) return;
+    cancelStudioJobPoller();
+    const mySeq = _studioJobPollSeq;
+    let attempts = 0;
+    const maxAttempts = 600;
+    const intervalMs = 2500;
+
+    const tick = async () => {
+      if (mySeq !== _studioJobPollSeq) return;
+      if (resolveLiveProjectId() !== pid) {
+        cancelStudioJobPoller();
+        return;
+      }
+      attempts += 1;
+      try {
+        const resp = await fetch(`/execution/api/projects/${encodeURIComponent(pid)}/execution/jobs/${encodeURIComponent(jobId)}`);
+        if (mySeq !== _studioJobPollSeq || resolveLiveProjectId() !== pid) return;
+        if (!resp.ok) {
+          if (resp.status === 404 || attempts >= maxAttempts) {
+            cancelStudioJobPoller();
+            return;
+          }
+        } else {
+          const job = await resp.json().catch(() => ({}));
+          if (mySeq !== _studioJobPollSeq || resolveLiveProjectId() !== pid) return;
+          if (job?.status === "failed") {
+            cancelStudioJobPoller();
+            toast(`${label}失败：${formatStudioJobError(job)}`, "err");
+            postToFrame("frame-execution", { type: "studio:refresh-execution" });
+            void pollActiveProjectLive();
+            return;
+          }
+          if (job?.status === "succeeded") {
+            cancelStudioJobPoller();
+            const note = String(job?.result?.stop_detail || "").trim();
+            if (note) {
+              toast(`${label}完成：${note}`, "ok");
+            }
+            postToFrame("frame-execution", { type: "studio:refresh-execution" });
+            void pollActiveProjectLive();
+            return;
+          }
+        }
+      } catch (_) {
+        /* ignore transient fetch errors while polling */
+      }
+      if (attempts >= maxAttempts || mySeq !== _studioJobPollSeq) {
+        cancelStudioJobPoller();
+        return;
+      }
+      _studioJobPollTimer = setTimeout(tick, intervalMs);
+    };
+    _studioJobPollTimer = setTimeout(tick, intervalMs);
+  }
+
   async function pollActiveProjectLive() {
     if (typeof document !== "undefined" && document.hidden) return;
     const pid = resolveLiveProjectId();
@@ -2943,9 +3157,12 @@
     try {
       const resp = await fetch(`/execution/api/projects/${encodeURIComponent(pid)}/live-status`);
       if (resp.ok) {
-        state.liveStatus = await resp.json();
+        const payload = await resp.json();
+        if (pid !== resolveLiveProjectId()) return;
+        state.liveStatus = payload;
         state.liveStatusPid = pid;
       } else if (resp.status === 404) {
+        if (pid !== resolveLiveProjectId()) return;
         if (state.liveStatusPid === pid || (state.liveStatus && state.liveStatus.project_id === pid)) {
           state.liveStatus = null;
         }
@@ -2954,6 +3171,7 @@
     } catch (_) {
       /* ignore transient */
     }
+    if (pid !== resolveLiveProjectId()) return;
     renderStudioLiveStrip();
     const bundle = buildAttentionBundle();
     const dismissed = readDismissedAttnKey();
@@ -3075,9 +3293,10 @@
         const pend = Array.isArray(res?.pending_review_groups) ? res.pending_review_groups : [];
         const failed = Array.isArray(res?.failed_groups) ? res.failed_groups : [];
         const stopReason = String(res?.stopped_reason || "").trim();
-        const isAsyncJob = res?.status === "queued" || res?.status === "running";
+        const isAsyncJob = res?.status === "queued" || res?.status === "running" || Boolean(res?.job_id && res?.status !== "succeeded" && res?.status !== "failed");
         if (isAsyncJob) {
           toast(`已提交并行波次（最多 ${runnableCnt} 组），AI 正在后台同步推进…`, "ok");
+          if (res?.job_id) startStudioJobPoller(pid, res.job_id, "并行波次推进");
           state.attentionOpen = false;
           renderAttentionModal(true);
         } else if (errs.length > 0 || (stopReason && steps.length === 0 && deliv.length === 0 && pend.length === 0)) {
@@ -3137,9 +3356,10 @@
         const errs = Array.isArray(res?.errors) ? res.errors : [];
         const steps = Array.isArray(res?.steps) ? res.steps : [];
         const stopReason = String(res?.stopped_reason || "").trim();
-        const isAsyncJob = res?.status === "queued" || res?.status === "running";
+        const isAsyncJob = res?.status === "queued" || res?.status === "running" || Boolean(res?.job_id && res?.status !== "succeeded" && res?.status !== "failed");
         if (isAsyncJob) {
           toast(isRework ? `已触发返工并在后台执行 ${groupId}…` : `已启动 ${groupId}，AI 正在后台执行…`, "ok");
+          if (res?.job_id) startStudioJobPoller(pid, res.job_id, isRework ? `自动返工 ${groupId}` : `推进 ${groupId}`);
           state.attentionOpen = false;
           renderAttentionModal(true);
         } else if (errs.length > 0 || (stopReason && steps.length === 0)) {
@@ -3307,6 +3527,10 @@
     applyVerificationBanner,
     collectVerificationExtra,
     setActiveProject,
+    defaultEnvFor,
+    defaultBaseFor,
+    resolveProviderSwitch,
+    buildModelPoolUrl,
     getStudioState: () => ({
       activeLayer: state.activeLayer,
       activeProjectId: state.activeProjectId,

@@ -4,24 +4,29 @@ import copy
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from se_contracts.model_pool import BANNED_MODELS, is_banned_model
+from se_contracts.model_pool import BANNED_MODELS, is_banned_model, normalize_model_bare_name
 from se_llm.cli_client import CliLlmClient, resolve_cli_executable
 from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
     build_messages_http_request,
+    default_api_base_for_provider,
     default_api_key_env_for_provider,
     extract_llm_content,
     extract_llm_finish_reason,
     get_local_gateway_semaphore,
+    is_foreign_provider_default_base,
+    is_foreign_provider_default_env,
     is_loopback_url,
     normalize_http_provider,
     open_http_request,
@@ -376,10 +381,24 @@ def normalize_slot_spec(spec: Dict[str, Any], *, fallback_base: str = DEFAULT_MA
     runtime_default = provider if adapter == "cli" else ("api" if adapter == "api" else "mock")
     runtime = str(spec.get("runtime", runtime_default)).strip() or runtime_default
     model = str(spec.get("model", "")).strip()
-    api_base = str(spec.get("api_base") or "").strip()
-    if adapter == "api" and provider == "magpie" and not api_base:
-        api_base = (os.environ.get("MAGPIE_BASE_URL") or fallback_base).strip().rstrip("/")
-    api_key_env = str(spec.get("api_key_env") or default_env_for_provider(runtime if adapter == "cli" else provider)).strip()
+    api_base = str(spec.get("api_base") or "").strip().rstrip("/")
+    api_key_env = str(spec.get("api_key_env") or "").strip()
+    if adapter == "api":
+        provider_norm = normalize_http_provider(provider)
+        if provider_norm == "magpie":
+            default_base = (os.environ.get("MAGPIE_BASE_URL") or fallback_base or DEFAULT_MAGPIE_API_BASE).strip().rstrip("/")
+        else:
+            default_base = (default_api_base_for_provider(provider_norm) or "").strip().rstrip("/")
+        default_env = default_env_for_provider(provider_norm)
+        # 切换 provider 后，前端/旧配置残留的旧 provider 默认 base/env 必须重置为新 provider 默认，
+        # 避免把 Magpie 本地地址（或旧 env 名）发给 OpenAI / DeepSeek / Anthropic 等远端端点；
+        # 用户自定义的非默认 base/env 原样保留。
+        if not api_base or is_foreign_provider_default_base(provider_norm, api_base):
+            api_base = default_base
+        if not api_key_env or is_foreign_provider_default_env(provider_norm, api_key_env):
+            api_key_env = default_env
+    else:
+        api_key_env = api_key_env or default_env_for_provider(runtime if adapter == "cli" else provider)
     api_key = str(spec.get("api_key") or "").strip()
     return {
         "adapter": adapter,
@@ -387,7 +406,7 @@ def normalize_slot_spec(spec: Dict[str, Any], *, fallback_base: str = DEFAULT_MA
         "runtime": runtime,
         "model": model,
         "api_base": api_base,
-        "api_key_env": api_key_env or "MAGPIE_API_KEY",
+        "api_key_env": api_key_env or default_env_for_provider(provider or "magpie"),
         "api_key": api_key,
     }
 
@@ -397,6 +416,41 @@ def _normalize_exec_model_identity(model: Any) -> str:
     if raw.startswith("auto/"):
         raw = raw[5:]
     return raw
+
+
+def _default_disabled_escalation() -> Dict[str, Dict[str, Any]]:
+    return {
+        d: {"enabled": False, "rework_threshold": 2, "model": ""}
+        for d in ("system", "narrative", "art", "audio")
+    }
+
+
+_SMALL_LOCAL_SIZE_RE = re.compile(
+    r"(?:^|[:\-_/])(?:0\.5|1|1\.5|2|3|4|7|8|9|11|12|13|14|20|22|24|27|30|32|34|40|70|72)b(?:$|[:\-_/])",
+    re.I,
+)
+
+
+def _is_small_local_model(entry: Dict[str, Any]) -> bool:
+    model = str(entry.get("model") or "").strip().lower()
+    return bool(_SMALL_LOCAL_SIZE_RE.search(model))
+
+
+def _rewrite_json_request_body(
+    req: urllib.request.Request,
+    mutator: Callable[[Dict[str, Any]], None],
+) -> urllib.request.Request:
+    raw_data = req.data or b"{}"
+    payload = json.loads(raw_data.decode("utf-8"))
+    if isinstance(payload, dict):
+        mutator(payload)
+    new_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return urllib.request.Request(
+        req.full_url,
+        data=new_body,
+        headers=dict(req.header_items()),
+        method=req.get_method(),
+    )
 
 
 def _mock_execution_spec() -> Dict[str, Any]:
@@ -437,6 +491,7 @@ def _total_qa_conflicts_with_roster(
 
 def _to_execution_model_spec(slot_spec: Dict[str, Any]) -> Dict[str, Any]:
     """将统一模型库槽位规格转换为第三层 execution_ai.Model 兼容字典。"""
+    slot_spec = normalize_slot_spec(dict(slot_spec))
     adapter = slot_spec["adapter"]
     provider = slot_spec["provider"]
     if adapter == "mock":
@@ -611,7 +666,7 @@ class ModelLibraryStore:
             self._load()
             out: List[Dict[str, Any]] = []
             for role_key, slot_id in DELIBERATION_ROLE_SLOT_MAP.items():
-                spec = dict(self._slots[slot_id])
+                spec = normalize_slot_spec(dict(self._slots[slot_id]))
                 spec["key"] = role_key
                 out.append(spec)
             return out
@@ -621,7 +676,7 @@ class ModelLibraryStore:
             self._load()
             out: List[Dict[str, Any]] = []
             for role_key, slot_id in ORCHESTRATOR_ROLE_SLOT_MAP.items():
-                spec = dict(self._slots[slot_id])
+                spec = normalize_slot_spec(dict(self._slots[slot_id]))
                 spec["key"] = role_key
                 out.append(spec)
             return out
@@ -684,6 +739,19 @@ class ModelLibraryStore:
             }
             if isinstance((existing_roster or {}).get("escalation"), dict):
                 out["escalation"] = copy.deepcopy(existing_roster["escalation"])
+            else:
+                slot_has_qwen4 = any(
+                    s.get("adapter") == "api"
+                    and s.get("provider") == "magpie"
+                    and normalize_model_bare_name(s.get("model")) == "qwen4-max"
+                    for s in self._slots.values()
+                )
+                all_magpie_producers = bool(producers) and all(
+                    p.get("adapter") == "api" and p.get("provider") == "magpie"
+                    for p in producers
+                )
+                if not all_magpie_producers or not slot_has_qwen4:
+                    out["escalation"] = _default_disabled_escalation()
             return out
 
 
@@ -1044,7 +1112,13 @@ ALL_LAYER_ROUTING_ROLES: List[Dict[str, Any]] = [
 ]
 
 
-def infer_model_metadata(model_id: str, *, provider: str = "magpie", adapter: str = "api") -> Dict[str, Any]:
+def infer_model_metadata(
+    model_id: str,
+    *,
+    provider: str = "magpie",
+    adapter: str = "api",
+    api_base: str = "",
+) -> Dict[str, Any]:
     """根据模型名与接入方式（含本地 CLI 与 Ollama/LM Studio）自动推断厂商、模态、能力标签与免费优先标志。"""
     p_low = (provider or "").strip().lower()
     a_low = (adapter or "api").strip().lower()
@@ -1154,10 +1228,12 @@ def infer_model_metadata(model_id: str, *, provider: str = "magpie", adapter: st
             tags = ["fast", "creative", "review"]
         tags = list(dict.fromkeys(tags))
 
+    is_local_base = bool(api_base) and is_loopback_url(api_base)
     free_priority = (
         low.startswith("auto/")
         or low.endswith("-free")
-        or p_low in ("compatible", "ollama", "lmstudio")
+        or p_low in ("ollama", "lmstudio")
+        or is_local_base
     )
     short_label = model_id.split("/")[-1] if "/" in model_id else model_id
     return {
@@ -1172,7 +1248,12 @@ def infer_model_metadata(model_id: str, *, provider: str = "magpie", adapter: st
 def normalize_pool_entry(raw: Dict[str, Any], *, fallback_base: str = DEFAULT_MAGPIE_API_BASE) -> Dict[str, Any]:
     spec = normalize_slot_spec(raw, fallback_base=fallback_base)
     model = spec["model"] if spec["adapter"] != "cli" else (spec["model"] or "")
-    inferred = infer_model_metadata(model or spec["runtime"], provider=spec["provider"], adapter=spec["adapter"])
+    inferred = infer_model_metadata(
+        model or spec["runtime"],
+        provider=spec["provider"],
+        adapter=spec["adapter"],
+        api_base=spec["api_base"],
+    )
     default_id = f"cli::{spec['runtime']}" if spec["adapter"] == "cli" and not model else f"{raw.get('source_id') or spec['provider']}::{model or spec['runtime']}"
     entry_id = str(raw.get("id") or default_id).strip()
     tags_raw = raw.get("tags")
@@ -1222,10 +1303,10 @@ def normalize_pool_entry(raw: Dict[str, Any], *, fallback_base: str = DEFAULT_MA
 def probe_pool_model(
     entry: Dict[str, Any],
     *,
-    api_timeout_sec: int = 18,
+    api_timeout_sec: Optional[int] = None,
     cli_timeout_sec: int = 35,
 ) -> Dict[str, Any]:
-    """轻量单模型实时探活（单次请求、无重试），供 failover 切换前预检与批量测通复用。"""
+    """轻量单模型实时探活（单次请求；仅在 400 参数不兼容时降级重试），供 failover 切换前预检与批量测通复用。"""
     started = time.perf_counter()
     entry_id = str(entry.get("id") or "").strip()
     adapter = str(entry.get("adapter") or "api").strip().lower()
@@ -1247,10 +1328,16 @@ def probe_pool_model(
             "error_message": "",
         }
 
+    prov_hint = normalize_http_provider(entry.get("provider") or "magpie")
+    base_hint = str(entry.get("api_base") or "").strip()
+    is_local_non_magpie = prov_hint in ("ollama", "lmstudio") or (
+        bool(base_hint) and is_loopback_url(base_hint) and prov_hint != "magpie"
+    )
+    default_api_to = 45 if is_local_non_magpie else 18
     try:
-        api_to = max(3, min(60, int(api_timeout_sec or 18)))
+        api_to = max(3, min(90, int(api_timeout_sec if api_timeout_sec is not None else default_api_to)))
     except (TypeError, ValueError):
-        api_to = 18
+        api_to = default_api_to
     try:
         cli_to = max(5, min(120, int(cli_timeout_sec or 35)))
     except (TypeError, ValueError):
@@ -1288,8 +1375,8 @@ def probe_pool_model(
         }
 
     # adapter == "api"（支持 OpenAI 兼容 / Magpie / DeepSeek / Google Gemini / Anthropic / Ollama / LM Studio）
-    provider = normalize_http_provider(entry.get("provider") or "magpie")
-    api_base = str(entry.get("api_base") or "").strip()
+    provider = prov_hint
+    api_base = base_hint
     api_key_env = str(entry.get("api_key_env") or "").strip() or default_api_key_env_for_provider(provider)
     api_key = resolve_provider_api_key(
         provider,
@@ -1305,91 +1392,113 @@ def probe_pool_model(
             "error_message": f"未配置 API 密钥（环境变量 {api_key_env} 为空）",
         }
 
-    try:
-        req, protocol = build_messages_http_request(
-            provider=provider,
-            model=raw_model,
-            api_key=api_key,
-            messages=[{"role": "user", "content": "Reply OK."}],
-            api_base=api_base,
-            include_response_format=False,
-            include_temperature=False,
-            max_tokens=16,
-            stream=False,
-        )
-        use_local_sem = is_loopback_url(req.full_url)
-        guard = gateway_slot(get_local_gateway_semaphore, api_to) if use_local_sem else nullcontext()
-        with guard:
-            with open_http_request(req, timeout=api_to) as resp:
-                raw = json.loads(read_body(resp, api_to).decode("utf-8"))
-        if isinstance(raw, dict) and raw.get("error"):
-            err_obj = raw.get("error")
-            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-            return {
-                "id": entry_id,
-                "ok": False,
-                "latency_sec": round(time.perf_counter() - started, 3),
-                "error_message": str(err_msg or "网关返回错误对象")[:240],
-            }
-        if not isinstance(raw, dict):
-            return {
-                "id": entry_id,
-                "ok": False,
-                "latency_sec": round(time.perf_counter() - started, 3),
-                "error_message": "响应体非合法 JSON 对象",
-            }
-        if protocol == "google_native" and not raw.get("candidates"):
-            return {
-                "id": entry_id,
-                "ok": False,
-                "latency_sec": round(time.perf_counter() - started, 3),
-                "error_message": "响应缺少 candidates 字段",
-            }
-        if protocol == "anthropic_native" and not raw.get("content"):
-            return {
-                "id": entry_id,
-                "ok": False,
-                "latency_sec": round(time.perf_counter() - started, 3),
-                "error_message": "响应缺少 content 字段",
-            }
-        if protocol == "openai_compat" and not raw.get("choices"):
-            return {
-                "id": entry_id,
-                "ok": False,
-                "latency_sec": round(time.perf_counter() - started, 3),
-                "error_message": "响应缺少 choices 字段",
-            }
-        _ = extract_llm_content(raw, protocol)
-        _ = extract_llm_finish_reason(raw, protocol)
-        return {
-            "id": entry_id,
-            "ok": True,
-            "latency_sec": round(time.perf_counter() - started, 3),
-            "error_message": "",
-        }
-    except urllib.error.HTTPError as exc:
-        detail = ""
+    use_max_completion_tokens = False
+    include_max_tokens = True
+    for rebuild_idx in range(3):
         try:
-            detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:240]
-        except Exception:
-            pass
-        try:
-            exc.close()
-        except Exception:
-            pass
-        return {
-            "id": entry_id,
-            "ok": False,
-            "latency_sec": round(time.perf_counter() - started, 3),
-            "error_message": f"HTTP {exc.code}: {detail or exc.reason}"[:240],
-        }
-    except Exception as exc:
-        return {
-            "id": entry_id,
-            "ok": False,
-            "latency_sec": round(time.perf_counter() - started, 3),
-            "error_message": str(exc)[:240],
-        }
+            req, protocol = build_messages_http_request(
+                provider=provider,
+                model=raw_model,
+                api_key=api_key,
+                messages=[{"role": "user", "content": "Reply OK."}],
+                api_base=api_base,
+                include_response_format=False,
+                include_temperature=False,
+                max_tokens=16 if include_max_tokens else None,
+                stream=False,
+            )
+            if protocol == "openai_compat" and use_max_completion_tokens and include_max_tokens:
+                def _swap_max_tokens(payload: Dict[str, Any]) -> None:
+                    if "max_tokens" in payload:
+                        payload["max_completion_tokens"] = payload.pop("max_tokens")
+                req = _rewrite_json_request_body(req, _swap_max_tokens)
+            use_local_sem = is_loopback_url(req.full_url)
+            guard = gateway_slot(get_local_gateway_semaphore, api_to) if use_local_sem else nullcontext()
+            with guard:
+                with open_http_request(req, timeout=api_to) as resp:
+                    raw = json.loads(read_body(resp, api_to).decode("utf-8"))
+            if isinstance(raw, dict) and raw.get("error"):
+                err_obj = raw.get("error")
+                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                return {
+                    "id": entry_id,
+                    "ok": False,
+                    "latency_sec": round(time.perf_counter() - started, 3),
+                    "error_message": str(err_msg or "网关返回错误对象")[:240],
+                }
+            if not isinstance(raw, dict):
+                return {
+                    "id": entry_id,
+                    "ok": False,
+                    "latency_sec": round(time.perf_counter() - started, 3),
+                    "error_message": "响应体非合法 JSON 对象",
+                }
+            if protocol == "google_native" and not raw.get("candidates"):
+                return {
+                    "id": entry_id,
+                    "ok": False,
+                    "latency_sec": round(time.perf_counter() - started, 3),
+                    "error_message": "响应缺少 candidates 字段",
+                }
+            if protocol == "anthropic_native" and not raw.get("content"):
+                return {
+                    "id": entry_id,
+                    "ok": False,
+                    "latency_sec": round(time.perf_counter() - started, 3),
+                    "error_message": "响应缺少 content 字段",
+                }
+            if protocol == "openai_compat" and not raw.get("choices"):
+                return {
+                    "id": entry_id,
+                    "ok": False,
+                    "latency_sec": round(time.perf_counter() - started, 3),
+                    "error_message": "响应缺少 choices 字段",
+                }
+            _ = extract_llm_content(raw, protocol)
+            _ = extract_llm_finish_reason(raw, protocol)
+            return {
+                "id": entry_id,
+                "ok": True,
+                "latency_sec": round(time.perf_counter() - started, 3),
+                "error_message": "",
+            }
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
+            except Exception:
+                pass
+            try:
+                exc.close()
+            except Exception:
+                pass
+            low = detail.lower()
+            if exc.code == 400 and rebuild_idx < 2:
+                if "max_completion_tokens" in low and not use_max_completion_tokens and include_max_tokens:
+                    use_max_completion_tokens = True
+                    continue
+                if include_max_tokens and any(k in low for k in ("max_tokens", "max_completion_tokens", "maxoutputtokens")):
+                    include_max_tokens = False
+                    continue
+            return {
+                "id": entry_id,
+                "ok": False,
+                "latency_sec": round(time.perf_counter() - started, 3),
+                "error_message": f"HTTP {exc.code}: {detail or exc.reason}"[:240],
+            }
+        except Exception as exc:
+            return {
+                "id": entry_id,
+                "ok": False,
+                "latency_sec": round(time.perf_counter() - started, 3),
+                "error_message": str(exc)[:240],
+            }
+    return {
+        "id": entry_id,
+        "ok": False,
+        "latency_sec": round(time.perf_counter() - started, 3),
+        "error_message": "探活参数重建次数耗尽",
+    }
 
 
 def _explain_recommendation(
@@ -1565,6 +1674,16 @@ def resolve_all_layer_routing(
         # v6：DAG 架构师需要长上下文 + 严格 JSON 结构化输出，优先走 API 模型；
         # 其余角色不设 prefer_api，评分与旧版完全一致。
         prefer_api = bool(role_meta.get("prefer_api"))
+        high_cap_role = role_meta.get("role_id") in ("total_qa", "ROLE_QA_INTEG", "ROLE_DAG_ARCHITECT") or (
+            role_meta.get("key") in (
+                "exec::total_qa",
+                "orch::ROLE_QA_INTEG",
+                "orch::ROLE_DAG_ARCHITECT",
+                "lead_designer",
+                "post_write_auditor",
+            )
+        )
+        has_larger_model = any(not _is_small_local_model(cand) for cand in chat_enabled)
 
         scored: List[Tuple[int, float, int, str, Dict[str, Any]]] = []
         for m in chat_enabled:
@@ -1579,6 +1698,8 @@ def resolve_all_layer_routing(
                 score += 4.5
             elif prefer_api and not is_cli:
                 score += 4.5
+            if high_cap_role and has_larger_model and _is_small_local_model(m):
+                score -= 22.0
             if require_fast:
                 score += 12.0 if "fast" in m_tags else (-6.0 if not is_cli else -3.0)
             elif "fast" in m_tags:
@@ -1964,20 +2085,25 @@ class ModelPoolStore:
 
         models_out: List[Dict[str, Any]] = []
         for m in self.models:
+            norm_spec = normalize_slot_spec(dict(m))
+            m_view = dict(m)
+            m_view["provider"] = norm_spec["provider"]
+            m_view["api_base"] = norm_spec["api_base"]
+            m_view["api_key_env"] = norm_spec["api_key_env"]
             is_local = m["adapter"] == "cli" or (
                 m["adapter"] == "api"
                 and (
-                    m["provider"] in ("magpie", "ollama", "lmstudio")
-                    or m["api_base"].startswith(("http://127.0.0.1", "http://localhost"))
+                    m_view["provider"] in ("magpie", "ollama", "lmstudio")
+                    or str(m_view["api_base"]).startswith(("http://127.0.0.1", "http://localhost"))
                 )
             )
             has_key = bool(
                 m.get("api_key")
-                or os.environ.get(m["api_key_env"], "").strip()
-                or (m.get("provider") == "google" and os.environ.get("GOOGLE_API_KEY", "").strip())
+                or os.environ.get(m_view["api_key_env"], "").strip()
+                or (m_view["provider"] == "google" and os.environ.get("GOOGLE_API_KEY", "").strip())
                 or is_local
             )
-            models_out.append({k: v for k, v in m.items() if k != "api_key"} | {"has_api_key": has_key})
+            models_out.append({k: v for k, v in m_view.items() if k != "api_key"} | {"has_api_key": has_key})
 
         return {
             "strategy": self.strategy,
@@ -2063,7 +2189,7 @@ class ModelPoolStore:
         include_failed: bool = True,
         model_ids: Optional[List[str]] = None,
         disable_failed: bool = False,
-        api_timeout_sec: int = 18,
+        api_timeout_sec: Optional[int] = None,
         cli_timeout_sec: int = 35,
         probe_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
@@ -2170,7 +2296,7 @@ class ModelPoolStore:
         error_message: str = "",
         verify_probe: bool = True,
         max_probe_tries: int = 5,
-        api_timeout_sec: int = 18,
+        api_timeout_sec: Optional[int] = None,
         cli_timeout_sec: int = 35,
         probe_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
@@ -2364,6 +2490,7 @@ class ModelPoolStore:
                 "api_key_env": "OPENAI_API_KEY",
                 "api_key": "",
             }
+        src = normalize_slot_spec(dict(src))
         return {
             "key": key,
             "adapter": src["adapter"],
@@ -2405,6 +2532,8 @@ class ModelPoolStore:
                 layer = str(row.get("layer") or "deliberation")
                 model_id = row.get("model_id", "")
                 src = by_id.get(model_id) if model_id else None
+                if isinstance(src, dict):
+                    src = normalize_slot_spec(dict(src))
                 adapter = row.get("adapter", "mock")
                 by_layer.setdefault(layer, {})[str(row["key"])] = {
                     "role_id": row.get("role_id", row["key"]),
@@ -2550,4 +2679,20 @@ class ModelPoolStore:
             }
             if isinstance((existing_roster or {}).get("escalation"), dict):
                 out["escalation"] = copy.deepcopy(existing_roster["escalation"])
+            else:
+                pool_has_qwen4 = any(
+                    m.get("enabled")
+                    and m.get("available", True)
+                    and m.get("probe_status") != "fail"
+                    and m.get("adapter") == "api"
+                    and m.get("provider") == "magpie"
+                    and normalize_model_bare_name(m.get("model")) == "qwen4-max"
+                    for m in self.models
+                )
+                all_magpie_producers = bool(producers) and all(
+                    p.get("adapter") == "api" and p.get("provider") == "magpie"
+                    for p in producers
+                )
+                if not all_magpie_producers or not pool_has_qwen4:
+                    out["escalation"] = _default_disabled_escalation()
             return out
