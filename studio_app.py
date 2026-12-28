@@ -188,7 +188,7 @@ def serve(args, base_dir, d_cfg, o_cfg):
         default_v1_exec = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
         if args.handoff:
             exec_rt.load_handoff(args.handoff.resolve())
-        elif default_v1_exec.is_dir():
+        elif (args.mock or args.demo_seed or args.execution_demo) and default_v1_exec.is_dir():
             exec_rt.load_handoff(default_v1_exec)
         embedded_exec_srv = ExecutionHTTPServer(("127.0.0.1", 0), exec_rt, base_dir / "frontend")
         exec_thread = threading.Thread(target=embedded_exec_srv.serve_forever, daemon=True)
@@ -201,7 +201,7 @@ def serve(args, base_dir, d_cfg, o_cfg):
     default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
     if args.handoff:
         o_engine.load_project(args.handoff.resolve())
-    elif not o_engine.list_projects() and default_v1.exists():
+    elif (args.mock or args.demo_seed or args.execution_demo) and not o_engine.list_projects() and default_v1.exists():
         o_engine.load_project(default_v1)
 
     # 3. 启动统一轻聚合门户 HTTP 服务（L3 通过 --execution-url 或自动本地 HTTP 协议桥代理）

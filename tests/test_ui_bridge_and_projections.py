@@ -589,6 +589,22 @@ class TestUiBridgeAndProjections(unittest.TestCase):
         boot_block = l2_js[boot_idx : boot_idx + 2800]
         self.assertLess(boot_block.index("if (EXECUTION_ENTRY)"), boot_block.index("loadEnginePlugins()"))
 
+        # Live game window must strictly isolate to current project (never fall back to release/html5 xiyou packages)
+        rpw_idx = exec_js.index("async function resolvePlayWindowUrl(")
+        rpw_end = exec_js.index("function ensureLiveHost()", rpw_idx)
+        rpw_block = exec_js[rpw_idx:rpw_end]
+        self.assertNotIn("/api/playwindow/packages", rpw_block)
+        self.assertIn("live-preview", rpw_block)
+        self.assertIn('liveFrame.src = "about:blank"', exec_js)
+
+        # Live-mode entrypoints must not unconditionally auto-load xiyou fixture
+        for entry_name in ("execution_app.py", "studio_app.py", "app.py"):
+            src = (REPO_ROOT / entry_name).read_text(encoding="utf-8")
+            self.assertNotIn("\n        elif default_v1.is_dir():", src)
+            self.assertNotIn("\n        elif default_v1_exec.is_dir():", src)
+            self.assertNotIn("\n    elif not o_engine.list_projects() and default_v1.exists():", src)
+            self.assertNotIn("\n        elif not engine.list_projects() and default_v1.exists():", src)
+
 
 if __name__ == "__main__":
     unittest.main()

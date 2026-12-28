@@ -169,7 +169,7 @@ def main():
         default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
         if args.handoff:
             runtime.load_handoff(args.handoff.resolve())
-        elif default_v1.is_dir():
+        elif (args.mock or args.execution_demo) and default_v1.is_dir():
             runtime.load_handoff(default_v1)
 
         with ExecutionHTTPServer((args.host, args.port), runtime, base_dir / "frontend") as server:

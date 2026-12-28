@@ -47,7 +47,7 @@ def main() -> None:
         default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
         if args.handoff:
             engine.load_project(args.handoff.resolve())
-        elif not engine.list_projects() and default_v1.exists():
+        elif (args.mock or args.execution_demo) and not engine.list_projects() and default_v1.exists():
             engine.load_project(default_v1)
 
         srv = OrchestratorHTTPServer((args.host, args.port), engine, base_dir / "frontend")

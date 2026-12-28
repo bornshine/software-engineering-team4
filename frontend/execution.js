@@ -338,46 +338,40 @@ const executionBoard = (() => {
   }
 
   async function resolvePlayWindowUrl(projectId) {
+    const cleanPid = String(projectId || "").trim();
+    if (!cleanPid) return { project: "", checkedAt: Date.now(), url: "", label: "" };
     const now = Date.now();
-    if (playPkgCache.project === projectId && now - playPkgCache.checkedAt < 8000 && playPkgCache.url) {
+    if (playPkgCache.project === cleanPid && now - playPkgCache.checkedAt < 8000 && playPkgCache.url) {
       return playPkgCache;
     }
     const prefix = "/execution";
-    // 1) 优先直连当前项目总工程实时预览（相对路径 ./styles.css、./src/main.js 全部正常解析）
+    // 严格隔离：只允许加载当前项目自己的总工程实时预览或本项目制品 HTML，严禁跨项目回退到仓库归档示例包（如西游）
     try {
-      const lpResp = await fetch(`${prefix}/api/projects/${encodeURIComponent(projectId)}/live-preview`);
+      const lpResp = await fetch(`${prefix}/api/projects/${encodeURIComponent(cleanPid)}/live-preview`);
       if (lpResp.ok) {
         const lp = await lpResp.json();
         if (lp && lp.available && lp.entry_url) {
           playPkgCache = {
-            project: projectId,
+            project: cleanPid,
             checkedAt: now,
             url: `${prefix}${lp.entry_url}`,
-            label: `${snapshot?.project_name || projectId} · 当前总工程实时试玩`,
+            label: `${snapshot?.project_name || cleanPid} · 当前总工程实时试玩`,
           };
           return playPkgCache;
         }
       }
     } catch (_) { /* ignore */ }
-    // 2) 其次匹配已归档试玩包
-    try {
-      const resp = await fetch(`${prefix}/api/playwindow/packages`);
-      if (resp.ok) {
-        const data = await resp.json();
-        const pkgs = Array.isArray(data?.packages) ? data.packages : [];
-        const match = pkgs.find((p) => String(p.id || "").includes(projectId) || String(p.title || "") === String(snapshot?.project_name || ""));
-        if (match && match.entry_url) {
-          playPkgCache = {
-            project: projectId,
-            checkedAt: now,
-            url: `${prefix}${match.entry_url}`,
-            label: `${match.title || projectId} · ${match.version_label || "可试玩"}`,
-          };
-          return playPkgCache;
-        }
-      }
-    } catch (_) { /* ignore */ }
-    playPkgCache = { project: projectId, checkedAt: now, url: "", label: "" };
+    const latestArt = snapshot?.project_id === cleanPid ? findLatestArtifactHtmlUrl() : null;
+    if (latestArt && latestArt.url) {
+      playPkgCache = {
+        project: cleanPid,
+        checkedAt: now,
+        url: latestArt.url,
+        label: `${snapshot?.project_name || cleanPid} · ${latestArt.label}`,
+      };
+      return playPkgCache;
+    }
+    playPkgCache = { project: cleanPid, checkedAt: now, url: "", label: "" };
     return playPkgCache;
   }
 
@@ -450,6 +444,11 @@ const executionBoard = (() => {
     if (liveCurrentProject !== proj) {
       liveCurrentProject = proj;
       playPkgCache = { project: "", checkedAt: 0, url: "", label: "" };
+      liveCurrentSrc = "";
+      if (liveFrame) {
+        liveFrame.src = "about:blank";
+        liveFrame.style.display = "none";
+      }
       forceReload = true;
     }
 
@@ -480,12 +479,16 @@ const executionBoard = (() => {
         nextSrc = resolved.url;
         captionText = resolved.label || "游戏画面实时预览";
       } else {
-        if (liveFrame) liveFrame.style.display = "none";
+        if (liveFrame) {
+          liveFrame.style.display = "none";
+          if (liveCurrentSrc) liveFrame.src = "about:blank";
+        }
         if (liveEmpty) {
           liveEmpty.style.display = "block";
-          liveEmpty.textContent = "当前项目尚未生成可试玩的 HTML 画面。可先切回「实时运行状态」查看制作进度，产出 index.html 后这里会自动显示可交互画面。";
+          const projLabel = snapshot?.project_name || proj;
+          liveEmpty.textContent = `当前项目「${projLabel}」尚未生成可试玩的 HTML 画面。待本项目产出并合入 index.html 后，这里会自动显示本项目实时画面。`;
         }
-        if (capEl) capEl.textContent = "暂无可试玩画面";
+        if (capEl) capEl.textContent = "等待本项目产出画面";
         liveCurrentSrc = "";
         return;
       }
