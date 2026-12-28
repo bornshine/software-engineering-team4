@@ -175,7 +175,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_error_json(self, code: int, err_code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
-        self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+        from se_contracts.error_catalog import error_payload_fields
+
+        payload = {"error_code": err_code, "message": message, "details": details or {}}
+        payload.update(error_payload_fields(err_code, message, details or {}))
+        self._send_json(code, payload)
 
     def _read_json_body(self) -> Dict[str, Any]:
         raw_length = self.headers.get("Content-Length", "0") or 0
@@ -296,6 +300,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "layer": "orchestrator_control_plane", "channel_mode": engine.channel.mode})
                 return
             if self._handle_static(path):
+                return
+            if path == "/api/error-catalog":
+                from se_contracts.error_catalog import list_error_catalog
+
+                self._send_json(200, list_error_catalog())
                 return
 
             if not request_is_authorized(self, engine):

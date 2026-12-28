@@ -1064,6 +1064,27 @@ def verify_package(
     return outcome
 
 
+_PLATFORM_MANAGED_RUNTIME_RELS = (
+    "game/tools/rule_runtime.mjs",
+    "game/tools/rule_runtime.gd",
+    "game/src/platform/rule_runtime.mjs",
+    "game/src/platform/html5_media_runtime.mjs",
+)
+
+
+def _register_managed_file(
+    workdir: Path,
+    rel: str,
+    expected_files: Dict[str, str],
+    managed_outputs: Dict[str, str],
+) -> None:
+    fp = workdir / rel
+    if fp.is_file() and not fp.is_symlink():
+        sha = compute_file_sha256(fp)
+        expected_files[rel] = sha
+        managed_outputs[rel] = sha
+
+
 def _verify_in_worktree(
     manager: WorkspaceManager,
     git: GitSandbox,
@@ -1116,9 +1137,13 @@ def _verify_in_worktree(
         workdir, (getattr(session.tech_profile, "runtime_harness", None) or {}).get("scenario_replay", "")
     )
     if refreshed:
-        sha = compute_file_sha256(workdir / refreshed)
-        expected_files[refreshed] = sha
-        managed_outputs[refreshed] = sha
+        refreshed_path = workdir / refreshed
+        _register_managed_file(workdir, refreshed, expected_files, managed_outputs)
+        for sibling_name in ("rule_runtime.mjs", "rule_runtime.gd"):
+            sibling_fp = refreshed_path.with_name(sibling_name)
+            if sibling_fp.is_file() and not sibling_fp.is_symlink():
+                sibling_rel = sibling_fp.relative_to(workdir).as_posix()
+                _register_managed_file(workdir, sibling_rel, expected_files, managed_outputs)
 
     # 2. Task-set + bindings validation.
     policies = group_entry.get("item_policies") or {}
@@ -1341,12 +1366,8 @@ def _verify_in_worktree(
     if group_kind == "bootstrap":
         manager.write_contracts_to_main(session, workspace=workdir)
         harness_files = inject_authoritative_replay_harness(session, workdir)
-        for rel in (*CONTRACT_PATHS, *harness_files):
-            fp = workdir / rel
-            if fp.is_file():
-                sha = compute_file_sha256(fp)
-                expected_files[rel] = sha
-                managed_outputs[rel] = sha
+        for rel in (*CONTRACT_PATHS, *harness_files, *_PLATFORM_MANAGED_RUNTIME_RELS):
+            _register_managed_file(workdir, rel, expected_files, managed_outputs)
     elif gdd_ref:
         if not _SAFE_GDD_RE.fullmatch(gdd_ref) or ".." in gdd_ref:
             raise IntegrationError(

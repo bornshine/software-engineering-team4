@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 from se_contracts.schemas import SAFE_IDENTIFIER_RE
+from se_contracts.error_catalog import error_payload_fields, list_error_catalog
 
 from .engine import DeliberationEngine
 from .schemas import DeliberationError, DeltaRfcInput, Step0FormInput
@@ -49,7 +50,9 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_error_json(self, code: int, err_code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
-        self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+        payload = {"error_code": err_code, "message": message, "details": details or {}}
+        payload.update(error_payload_fields(err_code, message, details or {}))
+        self._send_json(code, payload)
 
     def _read_json(self) -> Dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -205,6 +208,9 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/meta":
                 self._send_json(200, engine.get_meta())
+                return
+            if path == "/api/error-catalog":
+                self._send_json(200, list_error_catalog())
                 return
             if path == "/api/settings/agents":
                 self._send_json(200, engine.get_agent_settings())

@@ -10,6 +10,15 @@ from se_contracts.write_scope import is_seam_scenario_path
 
 from .total_verify import _blob_digest, _git_bytes, head_tree, run_git
 
+_PLATFORM_MANAGED_HARNESS_PATHS = frozenset({
+    "game/tools/scenario_replay.gd",
+    "game/tools/scenario_replay.mjs",
+    "game/tools/rule_runtime.gd",
+    "game/tools/rule_runtime.mjs",
+    "game/src/platform/rule_runtime.mjs",
+    "game/src/platform/html5_media_runtime.mjs",
+})
+
 
 def _deny(reason, **evidence):
     print(f"[release-evidence] deny reason={reason} evidence={str(evidence)[:800]}", flush=True)
@@ -161,8 +170,7 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
         # current template; accept and record all three digests.
         # Only the two harness paths qualify — producer content
         # mismatch still denies above/below.
-        if reverified_commit and path in managed_paths and path in {
-                "game/tools/scenario_replay.gd", "game/tools/scenario_replay.mjs"} \
+        if reverified_commit and path in managed_paths and path in _PLATFORM_MANAGED_HARNESS_PATHS \
                 and outcome.tree_files.get(path):
             unchanged_managed[path] = {
                 "declared_sha256": file["sha256"],
@@ -208,8 +216,8 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
         elif path.startswith("game/src/generated/"):
             # Merger-generated indexes (narrative/audio/art registries).
             change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])
-        elif path in {"game/tools/scenario_replay.gd", "game/tools/scenario_replay.mjs"}:
-            # Authoritative replay harness injected by the engine plugin.
+        elif path in _PLATFORM_MANAGED_HARNESS_PATHS:
+            # Authoritative replay harness & shared platform runtimes injected by the engine plugin.
             change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])
         elif contract and (path in (contract.scenario_files or {}) or (is_seam_scenario_path(path) and path in (contract.scenario_files or {}))):
             # Approved scenario files (incl. game/tests/scenarios/seams/*) are authored by
@@ -319,8 +327,7 @@ def verify_release_history(git, head, packages, *, extra_receipts=()):
                     used_unchanged.add(path)
                     continue
                 entry = unchanged_managed.get(path)
-                if (path in {"game/tools/scenario_replay.gd",
-                             "game/tools/scenario_replay.mjs"}
+                if (path in _PLATFORM_MANAGED_HARNESS_PATHS
                         and isinstance(entry, dict)
                         and entry.get("harness_template_drift") is True
                         and entry.get("declared_sha256") == file["sha256"]

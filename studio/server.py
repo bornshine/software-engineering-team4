@@ -184,7 +184,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         details: Optional[Dict[str, Any]] = None,
     ) -> None:
         try:
-            self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+            from se_contracts.error_catalog import error_payload_fields
+
+            payload = {"error_code": err_code, "message": message, "details": details or {}}
+            payload.update(error_payload_fields(err_code, message, details or {}))
+            self._send_json(code, payload)
         except _DISCONNECT_ERRORS as exc:
             logger.debug("studio client disconnected while sending error json: %s", exc)
 

@@ -140,6 +140,100 @@ def _is_auto_reworkable_total_rejection(
     return _extract_deterministic_rejection_code(pending_review, failure) is not None
 
 
+def _is_req_defect_suspension(grp_obj: Optional[Dict[str, Any]]) -> bool:
+    """True when a group is suspended due to a requirement defect (cannot be blindly reworked)."""
+    if not isinstance(grp_obj, dict):
+        return False
+    pr = grp_obj.get("pending_review") if isinstance(grp_obj.get("pending_review"), dict) else {}
+    deliv = grp_obj.get("delivery") if isinstance(grp_obj.get("delivery"), dict) else {}
+    last_rej = grp_obj.get("last_total_rejection") if isinstance(grp_obj.get("last_total_rejection"), dict) else {}
+    tokens = {
+        str(pr.get("stage") or "").strip().upper(),
+        str(pr.get("failure_code") or "").strip().upper(),
+        str(deliv.get("status") or "").strip().upper(),
+        str((deliv.get("failure") or {}).get("code") or "").strip().upper(),
+        str(last_rej.get("status") or "").strip().upper(),
+        str((last_rej.get("failure") or {}).get("code") or "").strip().upper(),
+    }
+    return "SUSPENDED_REQ_DEFECT" in tokens or "REQUIREMENT_DEFECT" in tokens
+
+
+def _format_rework_failure_reason(
+    pending_review: Optional[Dict[str, Any]],
+    failure: Optional[Dict[str, Any]],
+) -> str:
+    """Build actionable rework feedback from pending_review / delivery failure evidence."""
+    pr = pending_review if isinstance(pending_review, dict) else {}
+    fail = failure if isinstance(failure, dict) else {}
+    parts: List[str] = []
+    code = str(pr.get("failure_code") or fail.get("code") or "").strip()
+    if code:
+        parts.append(code)
+    reason = str(pr.get("reason") or "").strip()
+    if reason:
+        parts.append(reason)
+    detail = str(fail.get("detail") or "").strip()
+    if detail and detail not in reason:
+        parts.append(detail)
+    ev = fail.get("evidence")
+    if isinstance(ev, dict):
+        ev_reason = str(ev.get("reason") or "").strip()
+        ev_path = str(ev.get("path") or "").strip()
+        if ev_reason and ev_path:
+            parts.append(f"{ev_reason}: {ev_path}")
+        elif ev_reason:
+            parts.append(ev_reason)
+        elif ev_path:
+            parts.append(ev_path)
+    text = " | ".join(p for p in parts if p) or "总合流退回，人工触发返工重修。"
+    return f"人工触发自动返工重修：{text}"[:1900]
+
+
+def _infer_rework_target_task_ids(
+    grp_obj: Dict[str, Any],
+    pending_review: Optional[Dict[str, Any]] = None,
+    failure: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Infer offending task IDs for rework; fall back to all non-derived items in the group."""
+    items_map = grp_obj.get("items") or {}
+    cand = grp_obj.get("candidate") or {}
+    cand_items = cand.get("items") or {}
+    pool_keys = [
+        tid for tid in (cand_items if cand_items else items_map)
+        if tid in items_map
+    ]
+    non_derived = [tid for tid in pool_keys if not str(tid).upper().startswith("SYS-LND-")]
+    eligible = non_derived or pool_keys
+    if not eligible:
+        return []
+    eligible_set = set(eligible)
+
+    pr = pending_review if isinstance(pending_review, dict) else {}
+    fail = failure if isinstance(failure, dict) else {}
+    inferred: List[str] = []
+
+    def _add(raw_tid: Any) -> None:
+        if isinstance(raw_tid, str) and raw_tid in eligible_set and raw_tid not in inferred:
+            inferred.append(raw_tid)
+
+    _add(pr.get("proposed_task_id"))
+    ev = fail.get("evidence")
+    if isinstance(ev, dict):
+        _add(ev.get("task_id"))
+        _add(ev.get("item_id"))
+        for list_key in ("failed_task_ids", "failed_items"):
+            vals = ev.get(list_key)
+            if isinstance(vals, list):
+                for v in vals:
+                    _add(v)
+    reason_text = f"{pr.get('reason') or ''} {fail.get('detail') or ''}"
+    for tid in eligible:
+        if f"[{tid}]" in reason_text:
+            _add(tid)
+
+    return inferred if inferred else sorted(eligible)
+
+
 def _autorun_chain_clock() -> float:
     """单调时钟（秒）。测试可替换本函数以验证时间预算。"""
     # perf_counter() has sub-microsecond resolution on Windows, whereas
@@ -642,6 +736,7 @@ class StandaloneExecutionRuntime:
         self._snapshot_mutation_gen: Dict[str, int] = {}
         self._snapshot_global_gen: int = 0
         self._active_autoruns: Dict[str, int] = {}
+        self._active_autorun_meta: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._snapshot_cache_ttl: float = 1.5
         self._default_roster_path = self.state_root / "_default_ai_roster.json"
         self._default_roster: Optional[Dict[str, Any]] = self._load_default_roster()
@@ -1558,7 +1653,10 @@ class StandaloneExecutionRuntime:
             self._snapshot_mutation_gen = {}
             self._snapshot_global_gen = 0
             self._active_autoruns = {}
+            self._active_autorun_meta = {}
             self._snapshot_cache_ttl = 1.5
+        elif not hasattr(self, "_active_autorun_meta"):
+            self._active_autorun_meta = {}
 
     def invalidate_snapshot_cache(self, project_id: Optional[str] = None) -> None:
         self._ensure_snapshot_cache_state()
@@ -1721,7 +1819,7 @@ class StandaloneExecutionRuntime:
             project_id,
             "full_json",
             session,
-            lambda: (json.dumps(self.service.snapshot(session, bundle), ensure_ascii=False) + "\n").encode("utf-8"),
+            lambda: (json.dumps(self._attach_busy_state(project_id, self.service.snapshot(session, bundle)), ensure_ascii=False) + "\n").encode("utf-8"),
         )
 
     def get_screen(self, project_id: str) -> Dict[str, Any]:
@@ -1839,13 +1937,32 @@ class StandaloneExecutionRuntime:
                 locks[project_id] = lock
             return lock
 
-    def _autorun_enter(self, project_id: str) -> None:
+    def _autorun_enter(
+        self,
+        project_id: str,
+        group_id: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> str:
+        from uuid import uuid4
+
         self._ensure_snapshot_cache_state()
+        token = uuid4().hex
+        gid = str(group_id).strip() if group_id else ""
+        lbl = str(label).strip() if label else (f"正在执行 {gid}" if gid else "正在执行任务组")
+        started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with self._snapshot_cache_lock:
             self._active_autoruns[project_id] = self._active_autoruns.get(project_id, 0) + 1
+            runs = self._active_autorun_meta.setdefault(project_id, {})
+            runs[token] = {
+                "group_id": gid or None,
+                "label": lbl,
+                "started_at": started_at,
+                "started_monotonic": time.monotonic(),
+            }
         self.invalidate_snapshot_cache(project_id)
+        return token
 
-    def _autorun_exit(self, project_id: str) -> None:
+    def _autorun_exit(self, project_id: str, token: Optional[str] = None) -> None:
         self._ensure_snapshot_cache_state()
         with self._snapshot_cache_lock:
             cur = self._active_autoruns.get(project_id, 0)
@@ -1853,7 +1970,106 @@ class StandaloneExecutionRuntime:
                 self._active_autoruns.pop(project_id, None)
             else:
                 self._active_autoruns[project_id] = cur - 1
+            runs = self._active_autorun_meta.get(project_id)
+            if runs is not None:
+                if token is not None:
+                    runs.pop(token, None)
+                elif runs:
+                    oldest_key = next(iter(runs))
+                    runs.pop(oldest_key, None)
+                if not runs:
+                    self._active_autorun_meta.pop(project_id, None)
         self.invalidate_snapshot_cache(project_id)
+
+    def active_autoruns_for(self, project_id: str) -> List[Dict[str, Any]]:
+        self._ensure_snapshot_cache_state()
+        now_mono = time.monotonic()
+        with self._snapshot_cache_lock:
+            runs = self._active_autorun_meta.get(project_id) or {}
+            out: List[Dict[str, Any]] = []
+            for entry in runs.values():
+                started_mono = float(entry.get("started_monotonic") or now_mono)
+                out.append({
+                    "group_id": entry.get("group_id"),
+                    "label": entry.get("label") or "正在执行任务组",
+                    "started_at": entry.get("started_at"),
+                    "elapsed_sec": round(max(0.0, now_mono - started_mono), 1),
+                })
+            return out
+
+    def _attach_busy_state(self, project_id: str, snap: Dict[str, Any]) -> Dict[str, Any]:
+        active_runs = self.active_autoruns_for(project_id)
+        has_exec = any(
+            isinstance(it, dict) and str(it.get("state") or "") == "EXECUTING"
+            for g in (snap.get("groups") or {}).values() if isinstance(g, dict)
+            for it in (g.get("items") or {}).values()
+        )
+        out = dict(snap)
+        out["busy"] = bool(active_runs or has_exec)
+        out["active_autoruns"] = active_runs
+        return out
+
+    def _force_rework_group_items(
+        self,
+        project_id: str,
+        group_id: str,
+        task_ids: List[str],
+        reason: str,
+        *,
+        clear_delivery: bool = False,
+    ) -> List[str]:
+        """Resolve a rejected group into item rework, reset retry counters, and emit events."""
+        reworked: List[str] = []
+        if not task_ids and not clear_delivery:
+            return reworked
+        from contextlib import closing
+
+        with self._lock:
+            session, _bundle = self._require_project(project_id)
+            key = (session.project_id, session.spec_version)
+            with closing(self.service._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                plan = self.service._load(db, key)
+                if not plan:
+                    return reworked
+                group = (plan.get("dispatched") or {}).get(group_id)
+                if not isinstance(group, dict):
+                    return reworked
+                items_map = group.get("items") or {}
+                for tid in task_ids:
+                    item = items_map.get(tid)
+                    if not isinstance(item, dict):
+                        continue
+                    item["feedback"] = [reason[:2000]] if reason else []
+                    item["autorun_retry_count"] = 0
+                    item["machine_failure_streak"] = 0
+                    item["failure_fingerprints"] = []
+                    item.pop("last_ai_error", None)
+                    item["claim"] = None
+                    self.service._transition(
+                        db, key, group, item, "REJECTED_BY_GOD", "human_director",
+                        reason="human_triggered_rework",
+                    )
+                    self.service._invalidate_dependents(db, key, group, item)
+                    reworked.append(tid)
+                if clear_delivery:
+                    group["pending_review"] = None
+                    if group.get("candidate"):
+                        self.service._invalidate_candidate(db, key, group)
+                    if group.get("delivery"):
+                        group["delivery"] = None
+                    plan["rework_generation"] = int(plan.get("rework_generation") or 0) + 1
+                    self.service._queue_total_rework_invalidation(key, reason[:500])
+                if reworked or clear_delivery:
+                    self.service._emit(
+                        db, key, group, "human_triggered_rework",
+                        {"group_id": group_id, "task_ids": reworked, "reason": reason[:500]},
+                        actor="human_director",
+                    )
+                    group["state_revision"] = int(group.get("state_revision") or 0) + 1
+                    self.service._save(db, key, plan)
+        self.invalidate_snapshot_cache(project_id)
+        return reworked
 
     def autorun_group(
         self,
@@ -1864,6 +2080,7 @@ class StandaloneExecutionRuntime:
         allow_live: bool = True,
         max_workers: Optional[int] = None,
         reset_retries: bool = False,
+        force_rework_pending: bool = False,
     ) -> Dict[str, Any]:
         explicit_gid = str(group_id).strip() if group_id else ""
         lock = (
@@ -1871,8 +2088,9 @@ class StandaloneExecutionRuntime:
             if explicit_gid
             else self._autorun_project_lock(project_id)
         )
+        label = f"正在执行 {explicit_gid}" if explicit_gid else "正在自动推进任务组"
         with lock:
-            self._autorun_enter(project_id)
+            token = self._autorun_enter(project_id, group_id=explicit_gid or None, label=label)
             try:
                 return self._autorun_group_impl(
                     project_id,
@@ -1881,9 +2099,10 @@ class StandaloneExecutionRuntime:
                     allow_live=allow_live,
                     max_workers=max_workers,
                     reset_retries=reset_retries,
+                    force_rework_pending=force_rework_pending,
                 )
             finally:
-                self._autorun_exit(project_id)
+                self._autorun_exit(project_id, token)
 
     def autorun_wave(
         self,
@@ -2074,14 +2293,18 @@ class StandaloneExecutionRuntime:
 
         def _run_one(gid: str) -> Dict[str, Any]:
             with self._autorun_group_lock(project_id, gid):
-                return self._autorun_group_impl(
-                    project_id,
-                    group_id=gid,
-                    approve_pending=approve_pending,
-                    allow_live=allow_live,
-                    max_workers=max_workers_per_group,
-                    reset_retries=reset_retries,
-                )
+                token = self._autorun_enter(project_id, group_id=gid, label=f"正在执行 {gid}")
+                try:
+                    return self._autorun_group_impl(
+                        project_id,
+                        group_id=gid,
+                        approve_pending=approve_pending,
+                        allow_live=allow_live,
+                        max_workers=max_workers_per_group,
+                        reset_retries=reset_retries,
+                    )
+                finally:
+                    self._autorun_exit(project_id, token)
 
         raw_results: Dict[str, Any] = {}
         if to_run:
@@ -2196,7 +2419,7 @@ class StandaloneExecutionRuntime:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", "command_id 必须为非空字符串（<=200 字符）。")
             command_id = command_id.strip()
         with self._autorun_project_lock(project_id):
-            self._autorun_enter(project_id)
+            token = self._autorun_enter(project_id, group_id=None, label="正在链式推进任务组")
             try:
                 return self._autorun_chain_impl(
                     project_id,
@@ -2209,7 +2432,7 @@ class StandaloneExecutionRuntime:
                     command_id=command_id,
                 )
             finally:
-                self._autorun_exit(project_id)
+                self._autorun_exit(project_id, token)
 
     def _autorun_group_impl(
         self,
@@ -2220,6 +2443,7 @@ class StandaloneExecutionRuntime:
         allow_live: bool = True,
         max_workers: Optional[int] = None,
         reset_retries: bool = False,
+        force_rework_pending: bool = False,
         _auto_total_rework_depth: int = 0,
     ) -> Dict[str, Any]:
         """自动驱动已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver -> 总合流 receive。
@@ -2674,6 +2898,127 @@ class StandaloneExecutionRuntime:
                 stopped_reason = "总合流验证通过，等待人工批准生效（activate）。"
 
         _initial_grp = (snap.get("groups") or {}).get(target_gid) or {}
+        _initial_deliv_status = str((_initial_grp.get("delivery") or {}).get("status") or "")
+        if force_rework_pending and (
+            isinstance(_initial_grp.get("pending_review"), dict)
+            or _initial_deliv_status == "TECH_REJECTED"
+            or _is_req_defect_suspension(_initial_grp)
+        ):
+            if _is_req_defect_suspension(_initial_grp):
+                stopped_reason = (
+                    "该组因需求缺陷挂起（SUSPENDED_REQ_DEFECT），"
+                    "需修改需求或走需求变更，不能盲目自动返工。"
+                )
+                return {
+                    "snapshot": snap,
+                    "steps": steps,
+                    "group_id": target_gid,
+                    "delivered": bool(_initial_grp.get("delivery")),
+                    "errors": errors,
+                    "stopped_reason": stopped_reason,
+                }
+            pr_obj = _initial_grp.get("pending_review") if isinstance(_initial_grp.get("pending_review"), dict) else None
+            last_rej_obj = _initial_grp.get("last_total_rejection") if isinstance(_initial_grp.get("last_total_rejection"), dict) else {}
+            deliv_obj = _initial_grp.get("delivery") if isinstance(_initial_grp.get("delivery"), dict) else {}
+            failure_obj = (
+                last_rej_obj.get("failure")
+                if isinstance(last_rej_obj.get("failure"), dict)
+                else (deliv_obj.get("failure") if isinstance(deliv_obj.get("failure"), dict) else None)
+            )
+            rework_reason = _format_rework_failure_reason(pr_obj, failure_obj)
+            target_ids = _infer_rework_target_task_ids(_initial_grp, pr_obj, failure_obj)
+            if not target_ids:
+                stopped_reason = f"组 {target_gid} 没有可返工的任务子项。"
+                return {
+                    "snapshot": snap,
+                    "steps": steps,
+                    "group_id": target_gid,
+                    "delivered": bool(_initial_grp.get("delivery")),
+                    "errors": errors,
+                    "stopped_reason": stopped_reason,
+                }
+            cand_obj = _initial_grp.get("candidate") or {}
+            cand_items = cand_obj.get("items") or {}
+            can_use_resolve = bool(
+                pr_obj
+                and pr_obj.get("review_id")
+                and cand_obj.get("candidate_id")
+                and cand_obj.get("package_sha256")
+                and target_ids[0] in cand_items
+            )
+            reworked_ids: List[str] = []
+            if can_use_resolve:
+                assert pr_obj is not None
+                auth_id_val = (_initial_grp.get("manifest") or {}).get("authorization_id")
+                resolve_body: Dict[str, Any] = {
+                    "spec_version": spec_version,
+                    "group_id": target_gid,
+                    "authorization_id": auth_id_val,
+                    "expected_revision": _initial_grp["state_revision"],
+                    "review_id": pr_obj["review_id"],
+                    "candidate_id": cand_obj["candidate_id"],
+                    "package_sha256": cand_obj["package_sha256"],
+                    "scope": "item",
+                    "target_task_id": target_ids[0],
+                    "reason": rework_reason[:2000],
+                    "command_id": str(uuid4()),
+                }
+                if pr_obj.get("proposed_evidence"):
+                    resolve_body["evidence"] = pr_obj["proposed_evidence"]
+                try:
+                    snap = self.apply_command(project_id, "resolve", resolve_body, allow_live=allow_live)
+                    reworked_ids.append(target_ids[0])
+                except Exception as exc:
+                    _capture_error("human_triggered_rework", exc, target_ids[0])
+                    return {
+                        "snapshot": self.get_snapshot(project_id),
+                        "steps": steps,
+                        "group_id": target_gid,
+                        "delivered": bool((self.get_snapshot(project_id).get("groups") or {}).get(target_gid, {}).get("delivery")),
+                        "errors": errors,
+                        "stopped_reason": f"触发返工失败：{exc}",
+                    }
+                if len(target_ids) > 1:
+                    reworked_ids.extend(
+                        self._force_rework_group_items(
+                            project_id, target_gid, target_ids[1:], rework_reason, clear_delivery=False,
+                        )
+                    )
+            else:
+                reworked_ids = self._force_rework_group_items(
+                    project_id, target_gid, target_ids, rework_reason, clear_delivery=True,
+                )
+            with self._lock:
+                sess_for_reset, _ = self._require_project(project_id)
+                self.service.reset_autorun_retries(sess_for_reset, target_gid)
+            self.invalidate_snapshot_cache(project_id)
+            steps.append({
+                "action": "human_triggered_rework",
+                "group_id": target_gid,
+                "task_ids": reworked_ids,
+                "reason": rework_reason[:400],
+            })
+            sub = self._autorun_group_impl(
+                project_id,
+                group_id=target_gid,
+                approve_pending=approve_pending,
+                allow_live=allow_live,
+                max_workers=max_workers,
+                reset_retries=False,
+                force_rework_pending=False,
+                _auto_total_rework_depth=_auto_total_rework_depth + 1,
+            )
+            steps.extend(sub.get("steps") or [])
+            errors.extend(sub.get("errors") or [])
+            return {
+                "snapshot": sub["snapshot"],
+                "steps": steps,
+                "group_id": target_gid,
+                "delivered": bool(sub.get("delivered")),
+                "errors": errors,
+                "stopped_reason": sub.get("stopped_reason"),
+            }
+
         if isinstance(_initial_grp.get("pending_review"), dict):
             _maybe_auto_rework_total(lambda step: steps.append(step))
             final_grp_pr = (snap.get("groups") or {}).get(target_gid) or {}
@@ -3845,7 +4190,11 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
     def _send_error_json(self, code: int, err_code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
         try:
-            self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+            from se_contracts.error_catalog import error_payload_fields
+
+            payload = {"error_code": err_code, "message": message, "details": details or {}}
+            payload.update(error_payload_fields(err_code, message, details or {}))
+            self._send_json(code, payload)
         except _DISCONNECT_ERRORS as exc:
             logger.debug("execution client disconnected while sending error json: %s", exc)
 
@@ -4111,6 +4460,17 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 "has_rigid": has_rigid,
             })
         runnable_groups = _select_discipline_diverse_groups(runnable_candidates, 8)
+        active_autoruns = rt.active_autoruns_for(project_id) if hasattr(rt, "active_autoruns_for") else []
+        if not executing and active_autoruns:
+            for ar in active_autoruns:
+                gid_ar = str(ar.get("group_id") or "")
+                executing.append({
+                    "group_id": gid_ar,
+                    "task_id": gid_ar or "autorun",
+                    "title": str(ar.get("label") or (f"正在执行 {gid_ar}" if gid_ar else "正在执行任务组")),
+                    "discipline": _infer_group_discipline(groups_map.get(gid_ar), plan_by_gid.get(gid_ar)) if gid_ar else "",
+                    "status": "RUNNING",
+                })
 
         self._send_json(200, {
             "project_id": project_id,
@@ -4118,6 +4478,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             "spec_version": snap.get("spec_version"),
             "paused": bool(snap.get("paused")),
             "authorization_revoked": bool(snap.get("authorization_revoked")),
+            "busy": bool(active_autoruns or executing),
+            "active_autoruns": active_autoruns,
             "total_groups": total_groups,
             "merged_groups": merged_groups,
             "total_tasks": total_tasks,
@@ -4298,6 +4660,12 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/projects":
                 self._send_json(200, {"projects": rt.list_project_items()})
+                return
+
+            if path == "/api/error-catalog":
+                from se_contracts.error_catalog import list_error_catalog
+
+                self._send_json(200, list_error_catalog())
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution", path)
@@ -4557,6 +4925,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     allow_live=allow_live,
                     max_workers=body.get("max_workers"),
                     reset_retries=bool(body.get("reset_retries", False)),
+                    force_rework_pending=bool(body.get("force_rework_pending", False)),
                     _job_kind="group" if gid_str else "project",
                     _job_group_id=gid_str or None,
                 )

@@ -556,6 +556,39 @@ class TestUiBridgeAndProjections(unittest.TestCase):
         self.assertIn("rjgc_l2_view_prefs_v1", l2_js)
         self.assertIn("renderL2SyncNotice", l2_js)
 
+    def test_l3_loading_prestage_and_rework_ui_contract(self) -> None:
+        exec_js = (REPO_ROOT / "frontend" / "execution.js").read_text(encoding="utf-8")
+        l2_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+        l2_css = (REPO_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+        studio_js = (REPO_ROOT / "studio_frontend" / "app.js").read_text(encoding="utf-8")
+
+        for token in (
+            "exec-top-loading-bar",
+            "exec-loading-card",
+            "exec-working-banner",
+            "_isNotYetInL3Error",
+            "_renderPreL3GuideCard",
+            "exec-prestage-card",
+            "goto_l2",
+            "force_rework_pending",
+            "studio:refresh-execution",
+        ):
+            self.assertIn(token, exec_js)
+        # Ensure refresh() renders before awaiting refreshAux (no initial render waterfall)
+        self.assertNotIn("snapshot = data;\n        await refreshAux(current);", exec_js)
+        self.assertNotIn("snapshot = data;\r\n        await refreshAux(current);", exec_js)
+
+        for token in (".exec-prestage-card", ".exec-loading-card", ".exec-working-banner", ".exec-btn-loading"):
+            self.assertIn(token, l2_css)
+
+        for token in ("force_rework_pending: true", "reset_retries: true", "optimisticBusy", "待排程派发"):
+            self.assertIn(token, studio_js)
+
+        # EXECUTION_ENTRY fast-path opens executionBoard without waiting for loadEnginePlugins
+        boot_idx = l2_js.index("async function bootstrap()")
+        boot_block = l2_js[boot_idx : boot_idx + 2800]
+        self.assertLess(boot_block.index("if (EXECUTION_ENTRY)"), boot_block.index("loadEnginePlugins()"))
+
 
 if __name__ == "__main__":
     unittest.main()

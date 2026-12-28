@@ -115,6 +115,11 @@
     attentionDismissedKey: "",
     attentionRenderedSig: "",
     attentionBusy: false,
+    attentionBusyAction: "",
+    attentionBusyGroup: "",
+    optimisticBusy: null, // { group_id, label, startedAt }
+    _backendBusySince: 0,
+    _slsElapsedTimer: null,
     attentionFeedbacks: {},
   };
 
@@ -803,6 +808,15 @@
     renderVerificationBanner();
     const base = `/orchestrator/api/projects/${encodeURIComponent(pid)}`;
     const execUrl = `/execution/api/projects/${encodeURIComponent(pid)}/execution`;
+    const execProjects = Array.isArray(state.studioStatus?.execution?.projects)
+      ? state.studioStatus.execution.projects
+      : null;
+    const likelyInL3 = Boolean(
+      state.activeLayer === "execution" ||
+        state.l3?.project_id === pid ||
+        (execProjects && execProjects.some((p) => p && p.project_id === pid)) ||
+        (link?.l2_state && !["LOADED", "AWAITING_TECH_CONFIRM"].includes(link.l2_state))
+    );
     let evidenceRaw = null;
     let sessionRaw = null;
     let execRaw = null;
@@ -810,7 +824,7 @@
       const [evResp, seResp, exResp] = await Promise.all([
         fetch(`${base}/evidence`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch(`${base}/session`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch(execUrl).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        likelyInL3 ? fetch(execUrl).then((r) => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null),
       ]);
       evidenceRaw = evResp && typeof evResp === "object" ? evResp : null;
       sessionRaw = seResp && seResp.session && typeof seResp.session === "object" ? seResp.session : null;
@@ -1024,10 +1038,22 @@
     // L3 徽章
     const l3 = state.l3;
     const execInfo = status?.execution;
-    if (l3 && typeof l3.total === "number" && l3.total > 0) {
+    const l3MatchesActive = Boolean(l3 && (!activePid || !l3.project_id || l3.project_id === activePid));
+    const execProjectIds = Array.isArray(execInfo?.projects) ? execInfo.projects.map((p) => p?.project_id).filter(Boolean) : null;
+    const activeKnownNotInL3 = Boolean(
+      activePid &&
+        execProjectIds !== null &&
+        !execProjectIds.includes(activePid) &&
+        !(state.liveStatus && state.liveStatus.project_id === activePid)
+    );
+    if (l3MatchesActive && typeof l3.total === "number" && l3.total > 0) {
       $("l3-status-badge").textContent = `${l3.approved}/${l3.total} 通过`;
     } else if (execInfo?.connected) {
-      $("l3-status-badge").textContent = execInfo.count > 0 ? `${execInfo.count} 项目就绪` : "已连接";
+      if (activeKnownNotInL3) {
+        $("l3-status-badge").textContent = "待排程派发";
+      } else {
+        $("l3-status-badge").textContent = execInfo.count > 0 ? `${execInfo.count} 项目就绪` : "已连接";
+      }
     } else {
       $("l3-status-badge").textContent = "未连接";
     }
@@ -2624,12 +2650,51 @@
     return { pid, ls, link, items, key, urgent };
   }
 
+  function _hasActiveAutoruns(val) {
+    if (Array.isArray(val)) return val.length > 0;
+    return Number(val || 0) > 0;
+  }
+
+  function _formatElapsed(startedAt) {
+    const ms = Math.max(0, Date.now() - Number(startedAt || Date.now()));
+    const sec = Math.max(1, Math.floor(ms / 1000));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}m${s < 10 ? "0" : ""}${s}s`;
+  }
+
+  function _syncStudioElapsedTimer(active, startedAt) {
+    if (!active || !startedAt) {
+      if (state._slsElapsedTimer) {
+        clearInterval(state._slsElapsedTimer);
+        state._slsElapsedTimer = null;
+      }
+      return;
+    }
+    if (state._slsElapsedTimer) return;
+    state._slsElapsedTimer = setInterval(() => {
+      const els = typeof document !== "undefined" ? document.querySelectorAll?.("[data-sls-elapsed]") : null;
+      if (!els || !els.length) {
+        if (!state.optimisticBusy && !state._backendBusySince) {
+          clearInterval(state._slsElapsedTimer);
+          state._slsElapsedTimer = null;
+        }
+        return;
+      }
+      const base = state.optimisticBusy?.startedAt || state._backendBusySince || Date.now();
+      const label = `已运行 ${_formatElapsed(base)}`;
+      for (const el of els) el.textContent = label;
+    }, 1000);
+  }
+
   function renderStudioLiveStrip() {
     const strip = $("studio-live-strip");
     if (!strip) return;
     const bundle = buildAttentionBundle();
     const { pid, ls, link, items } = bundle;
     if (!pid || (!ls && !link?.l2_state)) {
+      _syncStudioElapsedTimer(false, 0);
       strip.classList.add("hidden");
       return;
     }
@@ -2647,23 +2712,51 @@
 
     const execList = Array.isArray(ls?.executing) ? ls.executing : [];
     const execGroupCnt = new Set(execList.map((e) => e?.group_id).filter(Boolean)).size;
+    const backendBusy = Boolean(ls?.busy) || _hasActiveAutoruns(ls?.active_autoruns) || execList.length > 0;
+    const optBusy = state.optimisticBusy || null;
+    const isWorking = Boolean(optBusy || backendBusy);
+    if (backendBusy) {
+      if (!state._backendBusySince) state._backendBusySince = Date.now();
+    } else {
+      state._backendBusySince = 0;
+    }
+    const workStartedAt = optBusy?.startedAt || state._backendBusySince || 0;
+    const elapsedText = isWorking && workStartedAt ? `已运行 ${_formatElapsed(workStartedAt)}` : "";
+    _syncStudioElapsedTimer(isWorking, workStartedAt);
+
     const humanRevCnt = items.filter((x) => x.kind === "human_review").length;
     const errCnt = items.filter((x) => x.kind === "ai_error" || x.kind === "rejected_pkg" || x.kind === "group_review").length;
     const gateCnt = items.filter((x) => x.kind === "l2_gate").length;
 
     let stripCls = "";
     let pillCls = "idle";
-    let pillText = "⚪ 当前空闲（无正在执行的任务）";
-    if (execList.length > 0) {
+    let pillText =
+      !ls && link?.l2_state && ["LOADED", "AWAITING_TECH_CONFIRM"].includes(link.l2_state)
+        ? "◎ 制作排程准备中（尚未派发到执行层）"
+        : "⚪ 当前空闲（无正在执行的任务）";
+    if (optBusy) {
+      stripCls = "is-working";
+      pillCls = "working";
+      pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>${esc(optBusy.label || "AI 正在执行任务…")}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
+    } else if (execList.length > 0) {
       stripCls = "is-working";
       pillCls = "working";
       const first = execList[0];
       const disc = DISC_ZH[first.discipline] || first.discipline || "";
       if (execGroupCnt > 1) {
-        pillText = `<span class="sls-pulse"></span>AI 正在并行推进 ${execGroupCnt} 组（${execList.length} 项）：${esc(first.title)}${disc ? `（${esc(disc)}）` : ""} 等`;
+        pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在并行推进 ${execGroupCnt} 组（${execList.length} 项）：${esc(first.title)}${disc ? `（${esc(disc)}）` : ""} 等<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
       } else {
-        pillText = `<span class="sls-pulse"></span>AI 正在做：${esc(first.title)}${disc ? `（${esc(disc)}）` : ""}${execList.length > 1 ? ` 等 ${execList.length} 项` : ""}`;
+        pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在做：${esc(first.title)}${disc ? `（${esc(disc)}）` : ""}${execList.length > 1 ? ` 等 ${execList.length} 项` : ""}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
       }
+    } else if (backendBusy) {
+      stripCls = "is-working";
+      pillCls = "working";
+      const activeRuns = Array.isArray(ls?.active_autoruns) ? ls.active_autoruns : [];
+      const firstRun = activeRuns[0];
+      const runHint = typeof firstRun === "string"
+        ? firstRun
+        : (firstRun?.group_id || firstRun?.label || "");
+      pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在后台执行${runHint ? `：${esc(runHint)}` : "任务…"}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
     } else if (humanRevCnt > 0 || gateCnt > 0) {
       stripCls = "is-attention";
       pillCls = "attention";
@@ -2681,11 +2774,13 @@
       ? `已完成 ${mergedGroups} / ${totalGroups} 组（${pct}%）${totalTasks ? ` · 任务 ${approvedTasks}/${totalTasks}` : ""}`
       : `核心进度 ${pct}%`;
 
-    const runActionHtml = execList.length === 0
+    const isWaveBusy = state.attentionBusy && state.attentionBusyAction === "run-wave";
+    const isNextBusy = state.attentionBusy && state.attentionBusyAction === "run-next";
+    const runActionHtml = !isWorking
       ? runnableGroups.length >= 2
-        ? `<button type="button" class="studio-btn" data-studio-live-act="run-wave" ${state.attentionBusy ? "disabled" : ""}>⚡ 并行推进 ${Math.min(4, runnableGroups.length)} 组</button>`
+        ? `<button type="button" class="studio-btn ${isWaveBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-wave" ${state.attentionBusy ? "disabled" : ""}>${isWaveBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在启动并行波次…` : `⚡ 并行推进 ${Math.min(4, runnableGroups.length)} 组`}</button>`
         : nextRun
-        ? `<button type="button" class="studio-btn" data-studio-live-act="run-next" data-group="${esc(nextRun.group_id)}" ${state.attentionBusy ? "disabled" : ""}>▶ 运行下一组：${esc(nextRun.title.slice(0, 14))}</button>`
+        ? `<button type="button" class="studio-btn ${isNextBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-next" data-group="${esc(nextRun.group_id)}" ${state.attentionBusy ? "disabled" : ""}>${isNextBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在推进…` : `▶ 运行下一组：${esc(nextRun.title.slice(0, 14))}`}</button>`
         : ""
       : "";
 
@@ -2714,7 +2809,7 @@
       state.attentionRenderedSig = "";
       return;
     }
-    const sig = `${bundle.key}|open=${state.attentionOpen ? 1 : 0}|busy=${state.attentionBusy ? 1 : 0}|ov=${state.activeOverlay ? 1 : 0}`;
+    const sig = `${bundle.key}|open=${state.attentionOpen ? 1 : 0}|busy=${state.attentionBusy ? 1 : 0}|ba=${state.attentionBusyAction}|bg=${state.attentionBusyGroup}|ov=${state.activeOverlay ? 1 : 0}`;
     if (!force && state.attentionRenderedSig === sig && !modal.classList.contains("hidden")) {
       return;
     }
@@ -2794,6 +2889,7 @@
       if (entry.kind === "rejected_pkg") {
         const rp = entry.data;
         const isReq = rp.status === "SUSPENDED_REQ_DEFECT";
+        const isReworkingThis = state.attentionBusy && state.attentionBusyAction === "rework-group" && state.attentionBusyGroup === rp.group_id;
         const msg = isReq
           ? "自动检查发现需求描述本身有冲突，需要你修改策划需求。"
           : rp.code === "E8_L2_QA_FAILED"
@@ -2804,17 +2900,18 @@
           <div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${esc(msg)}${rp.finding_count ? `（共 ${rp.finding_count} 条机器意见）` : ""}</div>
           ${rp.raw_detail ? `<details style="font-size:11.5px;color:var(--text-muted);"><summary style="cursor:pointer;">查看技术细节（仅工程排查用）</summary><pre style="white-space:pre-wrap;max-height:150px;overflow:auto;margin-top:6px;padding:8px;border-radius:6px;background:rgba(0,0,0,0.35);font-size:11px;">${esc(rp.raw_detail)}</pre></details>` : ""}
           <div class="studio-attn-actions">
-            <button type="button" class="sls-cta-attn" data-attn-act="rework-group" data-group="${esc(rp.group_id)}" ${state.attentionBusy ? "disabled" : ""}>↻ 让 AI 自动返工重修</button>
+            <button type="button" class="sls-cta-attn ${isReworkingThis ? "is-busy-btn" : ""}" data-attn-act="rework-group" data-group="${esc(rp.group_id)}" ${state.attentionBusy ? "disabled" : ""}>${isReworkingThis ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在返工执行中…` : `↻ 让 AI 自动返工重修`}</button>
           </div>
         </div>`;
       }
       if (entry.kind === "group_review") {
         const pg = entry.data;
+        const isReworkingThis = state.attentionBusy && state.attentionBusyAction === "rework-group" && state.attentionBusyGroup === pg.group_id;
         return `<div class="studio-attn-item">
           <div style="font-size:14px;font-weight:600;color:var(--gold-bright);">需要处理：${esc(pg.title)}</div>
           <div style="font-size:12.5px;color:var(--text-sub);">${esc(pg.reason)}</div>
           <div class="studio-attn-actions">
-            <button type="button" class="sls-cta-attn" data-attn-act="rework-group" data-group="${esc(pg.group_id)}" ${state.attentionBusy ? "disabled" : ""}>↻ 自动返工继续</button>
+            <button type="button" class="sls-cta-attn ${isReworkingThis ? "is-busy-btn" : ""}" data-attn-act="rework-group" data-group="${esc(pg.group_id)}" ${state.attentionBusy ? "disabled" : ""}>${isReworkingThis ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在返工执行中…` : `↻ 自动返工继续`}</button>
           </div>
         </div>`;
       }
@@ -2847,6 +2944,11 @@
       const resp = await fetch(`/execution/api/projects/${encodeURIComponent(pid)}/live-status`);
       if (resp.ok) {
         state.liveStatus = await resp.json();
+        state.liveStatusPid = pid;
+      } else if (resp.status === 404) {
+        if (state.liveStatusPid === pid || (state.liveStatus && state.liveStatus.project_id === pid)) {
+          state.liveStatus = null;
+        }
         state.liveStatusPid = pid;
       }
     } catch (_) {
@@ -2950,45 +3052,118 @@
     }
     if (action === "run-wave") {
       if (state.attentionBusy) return;
+      const runnableCnt = Math.min(4, Math.max(2, (state.liveStatus?.runnable_groups || []).length));
       state.attentionBusy = true;
+      state.attentionBusyAction = "run-wave";
+      state.attentionBusyGroup = "";
+      state.optimisticBusy = {
+        group_id: "",
+        label: `正在并行推进 ${runnableCnt} 组任务…`,
+        startedAt: Date.now(),
+      };
       renderStudioLiveStrip();
-      renderAttentionModal();
+      renderAttentionModal(true);
       try {
-        const runnableCnt = Math.min(4, Math.max(2, (state.liveStatus?.runnable_groups || []).length));
-        await apiPost(`/execution/api/projects/${encodeURIComponent(pid)}/execution/autorun_wave`, {
+        const res = await apiPost(`/execution/api/projects/${encodeURIComponent(pid)}/execution/autorun_wave`, {
           max_parallel_groups: 4,
           approve_pending: false,
           max_workers_per_group: 2,
         });
-        toast(`已启动并行波次（最多 ${runnableCnt} 组），AI 正在后台同步推进…`, "ok");
-        state.attentionOpen = false;
-        renderAttentionModal();
+        const errs = Array.isArray(res?.errors) ? res.errors : [];
+        const steps = Array.isArray(res?.steps) ? res.steps : [];
+        const deliv = Array.isArray(res?.delivered_groups) ? res.delivered_groups : [];
+        const pend = Array.isArray(res?.pending_review_groups) ? res.pending_review_groups : [];
+        const failed = Array.isArray(res?.failed_groups) ? res.failed_groups : [];
+        const stopReason = String(res?.stopped_reason || "").trim();
+        const isAsyncJob = res?.status === "queued" || res?.status === "running";
+        if (isAsyncJob) {
+          toast(`已提交并行波次（最多 ${runnableCnt} 组），AI 正在后台同步推进…`, "ok");
+          state.attentionOpen = false;
+          renderAttentionModal(true);
+        } else if (errs.length > 0 || (stopReason && steps.length === 0 && deliv.length === 0 && pend.length === 0)) {
+          const msg = stopReason || errs[0]?.message || errs[0]?.error_code || "并行推进未完成，请查看详情";
+          toast(msg, errs.length > 0 || failed.length > 0 ? "err" : "warn");
+        } else {
+          const parts = [];
+          if (deliv.length) parts.push(`已交付 ${deliv.length} 组`);
+          if (pend.length) parts.push(`${pend.length} 组待审核`);
+          if (failed.length) parts.push(`${failed.length} 组需处理`);
+          toast(parts.length ? `并行波次推进完成：${parts.join(" · ")}` : "已触发并行波次并推进", failed.length ? "warn" : "ok");
+          if (!failed.length) {
+            state.attentionOpen = false;
+            renderAttentionModal(true);
+          }
+        }
       } catch (err) {
         toast(err.message || "启动并行推进失败", "err");
       } finally {
+        state.optimisticBusy = null;
         state.attentionBusy = false;
+        state.attentionBusyAction = "";
+        state.attentionBusyGroup = "";
+        postToFrame("frame-execution", { type: "studio:refresh-execution" });
         void pollActiveProjectLive();
       }
       return;
     }
     if (action === "run-next" || action === "rework-group") {
       if (state.attentionBusy || !groupId) return;
+      const isRework = action === "rework-group";
       state.attentionBusy = true;
+      state.attentionBusyAction = action;
+      state.attentionBusyGroup = groupId;
+      state.optimisticBusy = {
+        group_id: groupId,
+        label: isRework ? `正在让 AI 自动返工 ${groupId}…` : `正在推进 ${groupId}…`,
+        startedAt: Date.now(),
+      };
       renderStudioLiveStrip();
-      renderAttentionModal();
+      renderAttentionModal(true);
       try {
-        await apiPost(`/execution/api/projects/${encodeURIComponent(pid)}/execution/autorun`, {
-          group_id: groupId,
-          approve_pending: false,
-          max_workers: 2,
-        });
-        toast(`已启动 ${groupId}，AI 正在后台执行…`, "ok");
-        state.attentionOpen = false;
-        renderAttentionModal();
+        const payload = isRework
+          ? {
+              group_id: groupId,
+              approve_pending: false,
+              force_rework_pending: true,
+              reset_retries: true,
+              max_workers: 2,
+            }
+          : {
+              group_id: groupId,
+              approve_pending: false,
+              max_workers: 2,
+            };
+        const res = await apiPost(`/execution/api/projects/${encodeURIComponent(pid)}/execution/autorun`, payload);
+        const errs = Array.isArray(res?.errors) ? res.errors : [];
+        const steps = Array.isArray(res?.steps) ? res.steps : [];
+        const stopReason = String(res?.stopped_reason || "").trim();
+        const isAsyncJob = res?.status === "queued" || res?.status === "running";
+        if (isAsyncJob) {
+          toast(isRework ? `已触发返工并在后台执行 ${groupId}…` : `已启动 ${groupId}，AI 正在后台执行…`, "ok");
+          state.attentionOpen = false;
+          renderAttentionModal(true);
+        } else if (errs.length > 0 || (stopReason && steps.length === 0)) {
+          const fallbackMsg = isRework ? "返工未推进，请查看详情" : "未推进任务，请查看详情";
+          const msg = stopReason || errs[0]?.message || errs[0]?.error_code || fallbackMsg;
+          toast(msg, errs.length > 0 ? "err" : "warn");
+        } else {
+          toast(
+            isRework
+              ? (steps.length > 0 ? `已完成返工推进（${steps.length} 步）` : "已触发返工并推进")
+              : (steps.length > 0 ? `已推进 ${groupId}（${steps.length} 步）` : `已启动 ${groupId} 并推进`),
+            "ok"
+          );
+          state.attentionOpen = false;
+          renderAttentionModal(true);
+        }
       } catch (err) {
-        toast(err.message || "启动失败", "err");
+        toast(err.message || (isRework ? "自动返工失败" : "启动失败"), "err");
       } finally {
+        state.optimisticBusy = null;
         state.attentionBusy = false;
+        state.attentionBusyAction = "";
+        state.attentionBusyGroup = "";
+        postToFrame("frame-execution", { type: "studio:refresh-execution" });
         void pollActiveProjectLive();
       }
       return;

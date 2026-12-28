@@ -442,6 +442,66 @@ function withApiBase(url) {
   return url;
 }
 
+let ERROR_CATALOG = {};
+const ERROR_CATALOG_FALLBACK = {
+  ERR_ARCH_PLAN_FAILED: {
+    title: "DAG 建图失败",
+    meaning: "AI 架构师多次尝试后仍没能生成可用的模块计划；系统已禁止静默回退到机械碎图。",
+    action: "请在制作排程页确认模型可用后点击「重新建图」；仍失败请把错误反馈给维护者。",
+  },
+  ERR_EXEC_CONFLICT: {
+    title: "执行层状态冲突",
+    meaning: "L2 与 L3 的项目、计划摘要或消息状态不一致，当前操作被拒绝。",
+    action: "请先在制作排程页重新同步/刷新项目状态；若提示计划变更，请重新派发。",
+  },
+  ERR_GATE_NOT_READY: {
+    title: "前置条件还没满足",
+    meaning: "例如 QA-FINAL 还没通过时，不能进行 G4 封版签字。",
+    action: "请先完成并等待前置验收/联调通过，再回来做最终确认。",
+  },
+};
+
+function extractErrorCode(text) {
+  const m = String(text || "").match(/ERR_[A-Z0-9_]+/);
+  return m ? m[0] : "";
+}
+
+function errorEntry(code) {
+  if (!code) return null;
+  return ERROR_CATALOG[code] || ERROR_CATALOG_FALLBACK[code] || null;
+}
+
+function humanizeErrorText(raw) {
+  const text = String(raw || "").trim();
+  const code = extractErrorCode(text);
+  const entry = errorEntry(code);
+  if (!entry) {
+    const cleaned = text
+      .replace(/^\[?ERR_[A-Z0-9_]+\]?\s*:?\s*/i, "")
+      .replace(/Traceback[\s\S]*$/i, "")
+      .trim();
+    return cleaned || text || "操作没有完成，请稍后重试。";
+  }
+  let out = `${entry.title}：${entry.meaning}`;
+  if (entry.action) out += ` 你可以：${entry.action}`;
+  return out;
+}
+
+async function loadErrorCatalog() {
+  try {
+    const resp = await fetch(withApiBase("/api/error-catalog"), { headers: { Accept: "application/json" } });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const map = {};
+    for (const entry of data.entries || []) {
+      if (entry && entry.code) map[entry.code] = entry;
+    }
+    ERROR_CATALOG = map;
+  } catch (_) {
+    /* 字典加载失败时继续用本地兜底与后端中文提示 */
+  }
+}
+
 function notifyStudio(type, payload = {}) {
   if (!IN_STUDIO) return;
   try {
@@ -583,7 +643,11 @@ async function apiGet(url) {
   const data = await resp.json();
   if (!resp.ok) {
     const fields = data.details?.fields?.map(({ loc, msg }) => `${loc.join(".")} ${msg}`).join(" · ");
-    const err = new Error(`[${data.error_code || resp.status}] ${data.message || "请求失败"}${fields ? ` ${fields}` : ""}`);
+    const code = data.error_code || extractErrorCode(data.message || "");
+    const raw = `[${code || resp.status}] ${data.message || "请求失败"}${fields ? ` ${fields}` : ""}`;
+    const err = new Error(data.user_message || humanizeErrorText(raw));
+    err.errorCode = code;
+    err.rawMessage = data.message || "";
     err.status = resp.status;
     err.data = data;
     throw err;
@@ -600,7 +664,11 @@ async function apiPost(url, payload = {}) {
   const data = await resp.json();
   if (!resp.ok) {
     const fields = data.details?.fields?.map(({ loc, msg }) => `${loc.join(".")} ${msg}`).join(" · ");
-    const err = new Error(`[${data.error_code || resp.status}] ${data.message || "请求失败"}${fields ? ` ${fields}` : ""}`);
+    const code = data.error_code || extractErrorCode(data.message || "");
+    const raw = `[${code || resp.status}] ${data.message || "请求失败"}${fields ? ` ${fields}` : ""}`;
+    const err = new Error(data.user_message || humanizeErrorText(raw));
+    err.errorCode = code;
+    err.rawMessage = data.message || "";
     err.status = resp.status;
     err.data = data;
     throw err;
@@ -620,7 +688,7 @@ async function waitControlJob(projectId, jobOrId, { timeoutMs = 10 * 60 * 1000, 
     if (job.status === "SUCCEEDED") return job.result || {};
     if (job.status === "FAILED") {
       const err = job.error || {};
-      throw new Error(`[${err.error_code || "ERR_JOB_FAILED"}] ${err.message || "后台任务执行失败"}`);
+      throw new Error(humanizeErrorText(`[${err.error_code || "ERR_JOB_FAILED"}] ${err.message || "后台任务执行失败"}`));
     }
     if (job.status !== lastStatus) {
       lastStatus = job.status;
@@ -698,7 +766,7 @@ async function studioPost(url, payload = {}) {
   });
   const data = await resp.json();
   if (!resp.ok) {
-    throw new Error(`[${data.error_code || resp.status}] ${data.message || "操作请求失败"}`);
+    throw new Error(humanizeErrorText(`[${data.error_code || resp.status}] ${data.message || "操作请求失败"}`));
   }
   return data;
 }
@@ -716,8 +784,6 @@ async function loadEnginePlugins() {
 
 async function bootstrap() {
   if (IN_STUDIO) document.body.classList.add("in-studio");
-  bindStaticEvents();
-  await Promise.all([refreshProjectsList(), loadEnginePlugins()]);
   const qParams = new URLSearchParams(window.location.search);
   const urlPid = qParams.get("project") || qParams.get("project_id") || "";
   const storedPid = safeReadStorage(STUDIO_PROJECT_KEY);
@@ -727,29 +793,46 @@ async function bootstrap() {
     document.title = "产出验收 · 游策工作台";
     const bt = document.querySelector(".brand-title");
     if (bt) bt.textContent = "产出验收";
-    if (preferredPid) {
-      currentProjectId = preferredPid;
-      studioExpectedProjectId = preferredPid;
-      const pSel = document.getElementById("project-select");
-      if (pSel && projectsMeta.some(({ project_id }) => project_id === preferredPid)) {
-        pSel.value = preferredPid;
-      }
-    } else if (!currentProjectId) {
-      currentProjectId = pickPreferredProjectId(projectsMeta, []);
-    }
     const execToolsEl = document.getElementById("execution-tools");
     if (execToolsEl) {
       execToolsEl.classList.remove("hidden");
       execToolsEl.hidden = false;
     }
+    bindStaticEvents();
     document.querySelector('[data-tab="execution"]')?.click();
+    if (preferredPid) {
+      currentProjectId = preferredPid;
+      studioExpectedProjectId = preferredPid;
+      // 极速首屏：直接开启执行层拉取与加载态，不阻塞在 error-catalog / project-list / engine-plugins 上
+      executionBoard.open(currentProjectId, null);
+      executionChecks.sync(currentProjectId);
+      emitL2State({ userSelected: false, fromStudio: Boolean(urlPid) });
+    }
+    void loadErrorCatalog();
+    await refreshProjectsList().catch(() => {});
+    const pSel = document.getElementById("project-select");
+    if (preferredPid) {
+      if (pSel && projectsMeta.some(({ project_id }) => project_id === preferredPid)) {
+        pSel.value = preferredPid;
+      }
+      return;
+    }
+    if (!currentProjectId) {
+      currentProjectId = pickPreferredProjectId(projectsMeta, []);
+    }
     if (currentProjectId) {
+      if (pSel && projectsMeta.some(({ project_id }) => project_id === currentProjectId)) {
+        pSel.value = currentProjectId;
+      }
       executionBoard.open(currentProjectId, null);
       executionChecks.sync(currentProjectId);
     }
     emitL2State({ userSelected: false, fromStudio: Boolean(urlPid) });
     return;
   }
+  await loadErrorCatalog();
+  bindStaticEvents();
+  await Promise.all([refreshProjectsList(), loadEnginePlugins()]);
   const execToolsEl = document.getElementById("execution-tools");
   if (execToolsEl) execToolsEl.hidden = true;
   const l2ModelsBtn = document.getElementById("btn-l2-models");
@@ -897,7 +980,7 @@ async function refreshSession() {
       apiGet(`/api/projects/${encPid}/execution`).catch(() => null),
       topologyEndpointSupported
         ? apiGet(`/api/projects/${encPid}/topology`).catch((err) => {
-            if (String((err && err.message) || "").includes("ERR_NOT_FOUND")) {
+            if (err?.errorCode === "ERR_NOT_FOUND" || String((err && err.message) || "").includes("ERR_NOT_FOUND")) {
               topologyEndpointSupported = false;
             }
             return null;
@@ -3598,7 +3681,7 @@ function renderGovernanceView() {
           ${owner !== "execution" ? `<button type="button" class="quiet-btn btn-xs" onclick="triggerLegacyQaFinal()">运行 L2 QA-FINAL</button>` : ""}
         </div>
       </div>
-      ${rt.last_error ? `<div class="gov-alert">最近运行错误：${esc(typeof rt.last_error === "string" ? rt.last_error : (rt.last_error.message || "发生未知运行错误"))}</div>` : ""}
+      ${rt.last_error ? `<div class="gov-alert">最近运行错误：${esc(humanizeErrorText(typeof rt.last_error === "string" ? rt.last_error : (rt.last_error.message || "发生未知运行错误")))}</div>` : ""}
       ${rt.qa_final_failure ? `<div class="gov-alert">最近终检失败：${esc(typeof rt.qa_final_failure === "string" ? rt.qa_final_failure : (rt.qa_final_failure.reason || rt.qa_final_failure.message || "终检未通过"))}</div>` : ""}
       ${convGroups.length ? `<div class="gov-subblock">
         <div class="gov-subtitle">返工收敛状态 (${convGroups.length} 组)</div>

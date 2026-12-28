@@ -300,6 +300,8 @@
 
   const state = {
     meta: null,
+    errorCatalog: {},
+    errorCatalogLoaded: false,
     projects: [],
     currentProjectId: null,
     session: null,
@@ -539,7 +541,15 @@
     }
     const res = await fetch(withApiBase(url), opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || `请求失败 (${res.status})`);
+    if (!res.ok) {
+      const code = data.error_code || extractErrorCode(data.message || "");
+      const raw = code ? `[${code}] ${data.message || ""}` : data.message || `请求失败 (${res.status})`;
+      const err = new Error(data.user_message || formatHumanErrorText(raw));
+      err.errorCode = code;
+      err.rawMessage = data.message || "";
+      err.details = data.details || {};
+      throw err;
+    }
     return data;
   }
 
@@ -556,6 +566,96 @@
       throw new Error([data.message || `跨层请求失败 (${res.status})`, fields].filter(Boolean).join(" · "));
     }
     return data;
+  }
+
+  /* ---------------- 报错说人话（统一错误字典） ---------------- */
+  const ERROR_CATALOG_FALLBACK = {
+    ERR_STEP2_MERGE_REWRITE_FAILED: {
+      title: "系统这边出了点技术问题（方案合稿）",
+      meaning: "主策划合稿返回的内容格式或结构没通过检查。系统已经自动重新跑了几次，你的原方案没有被改坏。",
+      action: "如果仍看到这条提示，说明自动重跑后还没成功：请再点一次「合稿」重新跑，或把项目编号和报错编号反馈给维护者。",
+      layer: "L1",
+    },
+  };
+
+  function extractErrorCode(text) {
+    const m = String(text || "").match(/ERR_[A-Z0-9_]+/);
+    return m ? m[0] : "";
+  }
+
+  function errorEntry(code) {
+    if (!code) return null;
+    return state.errorCatalog[code] || ERROR_CATALOG_FALLBACK[code] || null;
+  }
+
+  function humanizeErrorPayload(raw) {
+    const text = String(raw || "").trim();
+    const code = extractErrorCode(text);
+    const entry = errorEntry(code);
+    if (entry) {
+      return {
+        code,
+        known: true,
+        title: entry.title || "",
+        meaning: entry.meaning || "",
+        action: entry.action || "",
+        technical: text,
+      };
+    }
+    const cleaned = text
+      .replace(/^\[?ERR_[A-Z0-9_]+\]?\s*:?\s*/i, "")
+      .replace(/Traceback[\s\S]*$/i, "")
+      .trim();
+    return {
+      code,
+      known: false,
+      title: "",
+      meaning: cleaned || text || "操作没有完成，请稍后重试。",
+      action: "",
+      technical: text,
+    };
+  }
+
+  function formatHumanErrorText(raw) {
+    const h = humanizeErrorPayload(raw);
+    if (!h.known) return h.meaning || "操作没有完成，请稍后重试。";
+    let out = `${h.title}：${h.meaning}`;
+    if (h.action) out += ` 你可以：${h.action}`;
+    return out;
+  }
+
+  function renderHumanErrorBanner(raw, prefix = "") {
+    const h = humanizeErrorPayload(raw);
+    if (!h.known) {
+      return `<div class="err-banner">${prefix ? `<strong>${esc(prefix)}：</strong>` : ""}${esc(h.meaning)}</div>`;
+    }
+    const tech = h.code && !h.technical.includes(h.code) ? `[${h.code}] ${h.technical}` : h.technical;
+    return `<div class="err-banner">
+      ${prefix ? `<div style="font-weight:600;margin-bottom:4px;">${esc(prefix)}</div>` : ""}
+      <div style="font-weight:700;">${esc(h.title)}</div>
+      <div style="margin-top:4px;line-height:1.7;">${esc(h.meaning)}</div>
+      ${h.action ? `<div style="margin-top:6px;line-height:1.7;"><strong>你可以：</strong>${esc(h.action)}</div>` : ""}
+      <details style="margin-top:8px;">
+        <summary style="cursor:pointer;color:var(--text-muted);font-size:12px;">技术详情（反馈问题时附上）</summary>
+        <div style="margin-top:6px;font-family:var(--font-mono,monospace);font-size:11.5px;color:var(--text-muted);word-break:break-word;white-space:pre-wrap;">${esc(tech)}</div>
+      </details>
+    </div>`;
+  }
+
+  async function loadErrorCatalog() {
+    try {
+      const res = await fetch(withApiBase("/api/error-catalog"), { headers: { Accept: "application/json" } });
+      if (!res.ok) return;
+      const data = await res.json();
+      const map = {};
+      for (const entry of data.entries || []) {
+        if (entry && entry.code) map[entry.code] = entry;
+      }
+      state.errorCatalog = map;
+      state.errorCatalogLoaded = true;
+    } catch (_) {
+      /* 字典加载失败时继续用本地兜底与后端中文提示 */
+    }
   }
 
   function attachCardGlint(root) {
@@ -2628,7 +2728,7 @@
         <div class="game-card gold-card" style="padding:22px 24px;">
           <div class="ds-head"><span class="ds-badge">流程已保留进度</span></div>
           <p class="panel-hint" style="margin-top:10px; line-height:1.7;">各维度方向已锁定并保存，但主策划起草骨架 v0 未成功：</p>
-          <div class="err-banner" style="margin:12px 0; word-break:break-word;">${esc(err)}</div>
+          <div style="margin:12px 0;">${renderHumanErrorBanner(err)}</div>
           <button class="primary-btn" id="btn-retry-draft">重新起草大纲 v0</button>
         </div>
       </div>
@@ -3107,7 +3207,7 @@
                         <div style="display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap;">
                           <div style="flex:1; min-width:240px;">
                             <strong>${ROLE_SUIT[r] || "✦"} ${esc(ROLE_ZH[r] || r)}</strong>
-                            <div class="panel-hint" style="margin-top:4px; word-break:break-word;">${esc(reviewErrors[r] || "模型评审调用失败或超时")}</div>
+                            <div class="panel-hint" style="margin-top:4px; word-break:break-word;">${esc(formatHumanErrorText(reviewErrors[r] || "模型评审调用失败或超时"))}</div>
                           </div>
                           <button class="quiet-btn gold-outline" data-retry-review="${esc(r)}">重试该评审员</button>
                         </div>
@@ -3119,7 +3219,7 @@
             `
             : ""
         }
-        ${s2.last_error ? `<div class="err-banner" style="margin-top:12px;">最近一次流程错误：${esc(s2.last_error)}</div>` : ""}
+        ${s2.last_error ? `<div style="margin-top:12px;">${renderHumanErrorBanner(s2.last_error, "最近一次流程错误")}</div>` : ""}
 
         <div>
           <div class="section-label-row">
@@ -3853,12 +3953,9 @@
   }
 
   function humanizeStep3Error(raw) {
-    const txt = String(raw || "")
-      .replace(/Traceback[\s\S]*$/i, "")
-      .replace(/^\[?ERR_[A-Z0-9_]+\]?\s*:?\s*/i, "")
-      .trim();
-    if (!txt) return "生成详细设计时遇到中断，请稍后重试。";
-    return txt.length > 220 ? `${txt.slice(0, 220)}…` : txt;
+    const text = formatHumanErrorText(raw);
+    if (!text || text === "操作没有完成，请稍后重试。") return "生成详细设计时遇到中断，请稍后重试。";
+    return text;
   }
 
   function renderStep3ProgressHtml(prog) {
@@ -6502,6 +6599,7 @@
 
   async function boot() {
     if (IN_STUDIO) document.body.classList.add("in-studio");
+    await loadErrorCatalog();
     $("btn-close-drawer").onclick = closeDrawer;
     $("drawer-backdrop").onclick = closeDrawer;
     $("btn-close-modal").onclick = closeModal;
