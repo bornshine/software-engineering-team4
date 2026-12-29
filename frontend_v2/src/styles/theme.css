@@ -1,0 +1,140 @@
+/* ============================================================================
+   游策工作台 · 沉静卡牌桌全局视觉底座（继承 studio_frontend/theme.css）
+   ============================================================================ */
+
+:root {
+  color-scheme: dark;
+  --bg-center: #191b1f;
+  --bg-mid: #111215;
+  --bg-edge: #0c0d0f;
+  --bg-bar: #101114;
+
+  --surface: #17191d;
+  --surface-top: #1e2026;
+  --surface-elevated: #23262d;
+  --surface-well: #111216;
+
+  --border: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.165);
+  --inner-frame: rgba(255, 255, 255, 0.042);
+
+  --text: #f2efe8;
+  --text-sub: #d6d3cb;
+  --text-dim: #b4b2aa;
+  --text-muted: #a19f97;
+  --text-faint: #78766f;
+
+  --gold: #d4b475;
+  --gold-bright: #e5ca93;
+  --gold-soft: rgba(212, 180, 117, 0.13);
+  --gold-border: rgba(212, 180, 117, 0.68);
+  --gold-border-soft: rgba(212, 180, 117, 0.34);
+  --gold-frame: rgba(212, 180, 117, 0.2);
+  --gold-ink: #151412;
+
+  --ok: #6cb88c;
+  --ok-text: #96ddb3;
+  --ok-soft: rgba(108, 184, 140, 0.13);
+  --warn: #cfa058;
+  --warn-text: #f0c97e;
+  --warn-soft: rgba(207, 160, 88, 0.13);
+  --danger: #c45a45;
+  --danger-text: #f0a695;
+  --danger-soft: rgba(196, 90, 69, 0.15);
+  --steel: #7ba1b7;
+  --steel-text: #a7cce2;
+  --steel-soft: rgba(123, 161, 183, 0.14);
+  --celadon: #6ca69e;
+  --celadon-text: #a9ded6;
+  --celadon-soft: rgba(108, 166, 158, 0.14);
+  --plum: #b18eb8;
+  --plum-text: #d3b8d9;
+  --plum-soft: rgba(177, 142, 184, 0.15);
+
+  /* 四大游戏维度色标（叙事金 / 玩法青 / 美术朱红 / 音频暮紫） */
+  --p-narrative: #d4b475;
+  --p-narrative-soft: rgba(212, 180, 117, 0.13);
+  --p-narrative-border: rgba(212, 180, 117, 0.48);
+  --p-gameplay: #63b8ad;
+  --p-gameplay-soft: rgba(99, 184, 173, 0.13);
+  --p-gameplay-border: rgba(99, 184, 173, 0.5);
+  --p-art: #d6816f;
+  --p-art-soft: rgba(214, 129, 111, 0.13);
+  --p-art-border: rgba(214, 129, 111, 0.5);
+  --p-audio: #9f90db;
+  --p-audio-soft: rgba(159, 144, 219, 0.14);
+  --p-audio-border: rgba(159, 144, 219, 0.52);
+
+  --radius-card: 16px;
+  --radius-panel: 14px;
+  --radius-control: 12px;
+  --radius-btn: 10px;
+  --radius-chip: 8px;
+  --radius-pill: 999px;
+  --shadow-card: 0 14px 34px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.045) inset;
+  --shadow-modal: 0 24px 72px rgba(0, 0, 0, 0.68);
+  --bar-height: 52px;
+  --topbar-h: 54px;
+  --drawer-w: 410px;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-card: cubic-bezier(0.22, 1, 0.36, 1);
+  --font-sans: "Noto Sans SC", "PingFang SC", "DengXian", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(212, 180, 117, 0.36); }
+
+::selection {
+  background: rgba(212, 180, 117, 0.28);
+  color: #f6f3ec;
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--gold-border);
+  outline-offset: 2px;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  overflow: hidden;
+  background-color: var(--bg-edge);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+a {
+  color: inherit;
+}
+
+.hidden {
+  display: none !important;
+}

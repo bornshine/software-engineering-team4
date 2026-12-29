@@ -1,0 +1,1341 @@
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import websockets
+
+from app.models.engine import (
+    BuildVerifyCheck,
+    BuildVerifyResult,
+    EngineManifest,
+    EnvDetectionResult,
+    PreviewInfo,
+)
+from app.plugins.base import GameEnginePlugin
+from app.plugins.svg_asset import SvgAssetProvider, WavSynthAssetProvider
+
+_IGNORED_DIRS = frozenset({"node_modules", ".godot", "__pycache__", ".git"})
+_BROWSER_CANDIDATES = (
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+)
+_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_MANAGED_PATHS = [
+    "index.html",
+    "styles.css",
+    "asset_manifest.json",
+    "runtime/asset_loader.js",
+    "runtime/engine_loop.js",
+]
+
+_INDEX_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{title}</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="hud-bar">
+      <div class="hud-title">{title}</div>
+      <div class="hud-stats">
+        <span>得分 <strong id="hud-score">0</strong></span>
+        <span>状态 <strong id="hud-status">准备就绪</strong></span>
+        <span>帧数 <strong id="hud-frames">0</strong></span>
+      </div>
+    </header>
+    <main class="stage">
+      <canvas id="game-canvas" width="{width}" height="{height}"></canvas>
+    </main>
+    <footer id="hud-hint">使用方向键 / WASD 或鼠标点击画布交互</footer>
+  </div>
+  <script src="runtime/asset_loader.js"></script>
+  <script src="runtime/engine_loop.js"></script>
+</body>
+</html>
+"""
+
+_STYLES_CSS_TEMPLATE = """* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: radial-gradient(circle at top, #1f242c 0%, #111419 100%);
+  color: #f3ead8;
+  font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#app {
+  width: min(96vw, 1020px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#hud-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(28, 32, 40, 0.92);
+  border: 1px solid rgba(208, 178, 120, 0.35);
+}
+
+.hud-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #e4c98e;
+}
+
+.hud-stats {
+  display: flex;
+  gap: 16px;
+  font-size: 13px;
+  color: #d6cfc0;
+}
+
+.stage {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgba(208, 178, 120, 0.25);
+  background: #141820;
+}
+
+#game-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+#hud-hint {
+  font-size: 12px;
+  color: #a9a292;
+  text-align: center;
+}
+"""
+
+_ASSET_LOADER_JS = """(function () {
+  "use strict";
+
+  const state = {
+    manifest: { version: "1.0", assets: {} },
+    images: new Map(),
+    audioUrls: new Map(),
+    jsonData: new Map(),
+    loaded: false,
+  };
+
+  function getEntry(assetId) {
+    const assets = (state.manifest && state.manifest.assets) || {};
+    return assets[assetId] || null;
+  }
+
+  function resolvePath(assetId) {
+    const entry = getEntry(assetId);
+    if (!entry) return null;
+    if (typeof entry === "string") return entry;
+    return entry.path || entry.file || null;
+  }
+
+  async function loadManifest(url) {
+    const res = await fetch(url || "asset_manifest.json", { cache: "no-store" });
+    if (!res.ok) {
+      throw new Error("asset_manifest.json 加载失败: HTTP " + res.status);
+    }
+    state.manifest = await res.json();
+    state.loaded = true;
+    return state.manifest;
+  }
+
+  async function getImage(assetId) {
+    if (state.images.has(assetId)) return state.images.get(assetId);
+    const relPath = resolvePath(assetId);
+    if (!relPath) throw new Error("未注册的图片 asset_id: " + assetId);
+    const img = new Image();
+    img.src = relPath;
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error("图片加载失败: " + relPath));
+    });
+    state.images.set(assetId, img);
+    return img;
+  }
+
+  function playSound(assetId, volume) {
+    const relPath = resolvePath(assetId);
+    if (!relPath) return null;
+    const audio = new Audio(relPath);
+    if (typeof volume === "number") audio.volume = Math.max(0, Math.min(1, volume));
+    audio.play().catch(() => {});
+    return audio;
+  }
+
+  async function getJson(assetId) {
+    if (state.jsonData.has(assetId)) return state.jsonData.get(assetId);
+    const relPath = resolvePath(assetId);
+    if (!relPath) throw new Error("未注册的数据 asset_id: " + assetId);
+    const res = await fetch(relPath, { cache: "no-store" });
+    if (!res.ok) throw new Error("数据加载失败: " + relPath);
+    const data = await res.json();
+    state.jsonData.set(assetId, data);
+    return data;
+  }
+
+  function listIds() {
+    const assets = (state.manifest && state.manifest.assets) || {};
+    return Object.keys(assets);
+  }
+
+  window.AssetLoader = {
+    loadManifest,
+    getEntry,
+    resolvePath,
+    getImage,
+    playSound,
+    getJson,
+    listIds,
+  };
+})();
+"""
+
+_ENGINE_LOOP_JS = """(function () {
+  "use strict";
+
+  const keys = new Set();
+  const pointer = { x: 0, y: 0, down: false, clicks: 0 };
+  const telemetry = (window.__GAMECRAFT_TEST__ = window.__GAMECRAFT_TEST__ || {
+    frames: 0,
+    last_dt: 0,
+    total_dt: 0,
+    input_events: 0,
+    score: 0,
+    state: "running",
+    player_x: 0,
+    player_y: 0,
+  });
+
+  let rafId = 0;
+  let lastTs = 0;
+  let running = false;
+  let customUpdate = null;
+  let customRender = null;
+
+  function onKeyDown(ev) {
+    keys.add(ev.code || ev.key);
+    telemetry.input_events += 1;
+  }
+
+  function onKeyUp(ev) {
+    keys.delete(ev.code || ev.key);
+  }
+
+  function attachCanvasPointer(canvas) {
+    if (!canvas) return;
+    canvas.addEventListener("pointerdown", (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      pointer.x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width;
+      pointer.y = ((ev.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height;
+      pointer.down = true;
+      pointer.clicks += 1;
+      telemetry.input_events += 1;
+    });
+    canvas.addEventListener("pointermove", (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      pointer.x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width;
+      pointer.y = ((ev.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height;
+    });
+    window.addEventListener("pointerup", () => {
+      pointer.down = false;
+    });
+  }
+
+  function defaultBootstrap() {
+    const canvas = document.getElementById("game-canvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const scoreEl = document.getElementById("hud-score");
+    const statusEl = document.getElementById("hud-status");
+    const framesEl = document.getElementById("hud-frames");
+
+    const player = { x: canvas.width * 0.5, y: canvas.height * 0.5, r: 22, speed: 240 };
+    telemetry.player_x = Math.round(player.x);
+    telemetry.player_y = Math.round(player.y);
+    attachCanvasPointer(canvas);
+
+    function update(dt) {
+      let moved = false;
+      if (keys.has("ArrowLeft") || keys.has("KeyA")) {
+        player.x -= player.speed * dt;
+        moved = true;
+      }
+      if (keys.has("ArrowRight") || keys.has("KeyD")) {
+        player.x += player.speed * dt;
+        moved = true;
+      }
+      if (keys.has("ArrowUp") || keys.has("KeyW")) {
+        player.y -= player.speed * dt;
+        moved = true;
+      }
+      if (keys.has("ArrowDown") || keys.has("KeyS")) {
+        player.y += player.speed * dt;
+        moved = true;
+      }
+      if (keys.has("Space")) {
+        telemetry.score += 1;
+        moved = true;
+      }
+      if (pointer.down) {
+        player.x += (pointer.x - player.x) * Math.min(1, dt * 10);
+        player.y += (pointer.y - player.y) * Math.min(1, dt * 10);
+        moved = true;
+      }
+      player.x = Math.max(player.r, Math.min(canvas.width - player.r, player.x));
+      player.y = Math.max(player.r, Math.min(canvas.height - player.r, player.y));
+      if (moved) {
+        telemetry.score += 1;
+      }
+      telemetry.player_x = Math.round(player.x);
+      telemetry.player_y = Math.round(player.y);
+      if (scoreEl) scoreEl.textContent = String(telemetry.score);
+      if (statusEl) statusEl.textContent = moved ? "运行互动中" : "等待操作";
+      if (framesEl) framesEl.textContent = String(telemetry.frames);
+    }
+
+    function render() {
+      ctx.fillStyle = "#161b24";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.strokeStyle = "rgba(212, 178, 114, 0.14)";
+      ctx.lineWidth = 1;
+      for (let x = 0; x < canvas.width; x += 48) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, canvas.height);
+        ctx.stroke();
+      }
+      for (let y = 0; y < canvas.height; y += 48) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(canvas.width, y);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = "#d8b878";
+      ctx.beginPath();
+      ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#f7eedb";
+      ctx.font = "15px sans-serif";
+      ctx.fillText("游策工作台 · HTML5 Canvas 2D 运行底座", 24, 34);
+    }
+
+    start(update, render);
+  }
+
+  function tick(ts) {
+    if (!running) return;
+    if (!lastTs) lastTs = ts;
+    const rawDt = (ts - lastTs) / 1000;
+    lastTs = ts;
+    const dt = Math.max(0.001, Math.min(0.05, rawDt > 0 ? rawDt : 0.016));
+
+    telemetry.frames += 1;
+    telemetry.last_dt = Number(dt.toFixed(4));
+    telemetry.total_dt = Number((telemetry.total_dt + dt).toFixed(4));
+
+    if (typeof customUpdate === "function") customUpdate(dt, { keys, pointer });
+    if (typeof customRender === "function") customRender(dt, { keys, pointer });
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function start(updateFn, renderFn) {
+    customUpdate = updateFn;
+    customRender = renderFn;
+    if (running) return;
+    running = true;
+    lastTs = 0;
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function stop() {
+    running = false;
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+
+  window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("keyup", onKeyUp);
+
+  window.EngineLoop = {
+    start,
+    stop,
+    keys,
+    pointer,
+    telemetry,
+  };
+
+  window.addEventListener("DOMContentLoaded", () => {
+    if (window.AssetLoader && typeof window.AssetLoader.loadManifest === "function") {
+      window.AssetLoader.loadManifest().catch(() => {});
+    }
+    if (!running && !window.__GAMECRAFT_CUSTOM_LOOP__) {
+      defaultBootstrap();
+    }
+  });
+})();
+"""
+
+
+def _slug(value: str, fallback: str) -> str:
+    cleaned = _SLUG_RE.sub("_", (value or "").strip()).strip("_").lower()
+    return cleaned or fallback
+
+
+def _find_headless_browser() -> str:
+    for candidate in _BROWSER_CANDIDATES:
+        if os.path.exists(candidate):
+            return candidate
+    for name in ("msedge", "chrome", "chromium", "google-chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _safe_rmtree(path: Path, attempts: int = 8) -> None:
+    if not path.exists():
+        return
+    for i in range(attempts):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if i == attempts - 1:
+                shutil.rmtree(path, ignore_errors=True)
+                return
+            time.sleep(0.2 * (i + 1))
+
+
+def _terminate_process(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+        return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=3)
+    except Exception:
+        pass
+    if os.name == "nt" and proc.pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+
+
+def _workspace_hash(workspace: Path) -> str:
+    h = hashlib.sha256()
+    if not workspace.exists():
+        return ""
+    for root, dirs, files in os.walk(workspace):
+        dirs[:] = sorted(d for d in dirs if d not in _IGNORED_DIRS)
+        for name in sorted(files):
+            full = Path(root) / name
+            try:
+                st = full.stat()
+            except OSError:
+                continue
+            rel = full.relative_to(workspace).as_posix()
+            h.update(f"{rel}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _make_static_server(
+    workspace: Path,
+) -> tuple[ThreadingHTTPServer, list[str], threading.Thread]:
+    missing_paths: list[str] = []
+    lock = threading.Lock()
+
+    mimetypes.add_type("image/svg+xml", ".svg")
+    mimetypes.add_type("application/javascript", ".js")
+    mimetypes.add_type("audio/wav", ".wav")
+    mimetypes.add_type("application/json", ".json")
+
+    class QuietHandler(SimpleHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            if code == 404:
+                req_path = self.path.split("?", 1)[0]
+                if req_path != "/favicon.ico":
+                    with lock:
+                        if req_path not in missing_paths:
+                            missing_paths.append(req_path)
+            super().send_error(code, message, explain)
+
+    handler = partial(QuietHandler, directory=str(workspace))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, missing_paths, thread
+
+
+def _wait_for_cdp_ws_url(port: int, timeout_sec: float = 12.0) -> str:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + timeout_sec
+    last_error = ""
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(f"http://127.0.0.1:{port}/json", timeout=2.0) as resp:
+                targets = json.loads(resp.read().decode("utf-8"))
+            for target in targets:
+                if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
+                    return str(target["webSocketDebuggerUrl"])
+        except Exception as exc:
+            last_error = str(exc)
+        time.sleep(0.15)
+    raise RuntimeError(f"等待无头浏览器 CDP 调试端口超时：{last_error}")
+
+
+async def _run_cdp_gate(
+    ws_url: str,
+    page_url: str,
+    server_404s: list[str],
+    scenarios: list[dict[str, Any]],
+) -> dict[str, Any]:
+    console_errors: list[str] = []
+    uncaught_exceptions: list[str] = []
+    network_404s: list[str] = []
+    msg_id = 0
+    pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+
+    async with websockets.connect(
+        ws_url,
+        proxy=None,
+        open_timeout=10,
+        close_timeout=5,
+        max_size=10_000_000,
+    ) as ws:
+
+        def _is_favicon(url: str) -> bool:
+            clean = (url or "").split("?", 1)[0].rstrip("/").lower()
+            return clean.endswith("/favicon.ico")
+
+        async def _reader() -> None:
+            try:
+                async for raw in ws:
+                    data = json.loads(raw)
+                    if "id" in data:
+                        fut = pending.pop(int(data["id"]), None)
+                        if fut and not fut.done():
+                            fut.set_result(data)
+                        continue
+                    method = data.get("method", "")
+                    params = data.get("params") or {}
+                    if method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+                        parts = []
+                        for arg in params.get("args") or []:
+                            if "value" in arg:
+                                parts.append(str(arg["value"]))
+                            elif arg.get("description"):
+                                parts.append(str(arg["description"]))
+                        text = " ".join(parts).strip() or "console.error"
+                        if "favicon.ico" not in text.lower():
+                            console_errors.append(text)
+                    elif method == "Log.entryAdded":
+                        entry = params.get("entry") or {}
+                        if entry.get("level") == "error":
+                            url = str(entry.get("url") or "")
+                            text = str(entry.get("text") or "log error")
+                            if not _is_favicon(url) and "favicon.ico" not in text.lower():
+                                console_errors.append(text)
+                    elif method == "Runtime.exceptionThrown":
+                        details = params.get("exceptionDetails") or {}
+                        exc = details.get("exception") or {}
+                        desc = str(exc.get("description") or details.get("text") or "Uncaught exception")
+                        uncaught_exceptions.append(desc)
+                    elif method == "Network.responseReceived":
+                        resp = params.get("response") or {}
+                        status = int(resp.get("status") or 0)
+                        url = str(resp.get("url") or "")
+                        if status >= 400 and not _is_favicon(url):
+                            network_404s.append(f"{status} {url}")
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                for fut in list(pending.values()):
+                    if not fut.done():
+                        fut.set_result({"error": {"message": "CDP connection closed"}})
+                pending.clear()
+
+        async def _send(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            nonlocal msg_id
+            msg_id += 1
+            cid = msg_id
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            pending[cid] = fut
+            await ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
+            return await asyncio.wait_for(fut, timeout=12.0)
+
+        async def _eval_js(expression: str) -> Any:
+            resp = await _send(
+                "Runtime.evaluate",
+                {"expression": expression, "returnByValue": True, "awaitPromise": True},
+            )
+            result = (resp.get("result") or {}).get("result") or {}
+            return result.get("value")
+
+        reader_task = asyncio.create_task(_reader())
+        try:
+            await _send("Runtime.enable")
+            await _send("Log.enable")
+            await _send("Network.enable")
+            await _send("Page.enable")
+
+            await _send("Page.navigate", {"url": page_url})
+
+            # Wait for document load
+            for _ in range(40):
+                state = await _eval_js("document.readyState")
+                if state == "complete":
+                    break
+                await asyncio.sleep(0.1)
+
+            # Install non-invasive rAF dt observer
+            await _eval_js(
+                """(() => {
+                    if (!window.__GC_RAF_PROBE__) {
+                        const p = { frames: 0, max_dt: 0, last_ts: 0 };
+                        window.__GC_RAF_PROBE__ = p;
+                        const step = (ts) => {
+                            if (p.last_ts > 0) {
+                                const dt = ts - p.last_ts;
+                                if (dt > p.max_dt) p.max_dt = dt;
+                                p.frames += 1;
+                            }
+                            p.last_ts = ts;
+                            if (p.frames < 120) requestAnimationFrame(step);
+                        };
+                        requestAnimationFrame(step);
+                    }
+                    return true;
+                })()"""
+            )
+            await asyncio.sleep(0.35)
+
+            before = await _eval_js(
+                """(() => {
+                    const canvas = document.getElementById('game-canvas') || document.querySelector('canvas');
+                    let canvasSig = '';
+                    if (canvas && canvas.width > 0 && canvas.height > 0) {
+                        try {
+                            const ctx = canvas.getContext('2d');
+                            if (ctx) {
+                                const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                                let hash = 2166136261;
+                                const stride = Math.max(4, Math.floor(d.length / 4096) * 4);
+                                for (let i = 0; i < d.length; i += stride) {
+                                    hash ^= d[i];
+                                    hash = Math.imul(hash, 16777619);
+                                }
+                                canvasSig = String(hash >>> 0);
+                            }
+                        } catch (e) {
+                            canvasSig = 'ERR:' + String(e);
+                        }
+                    }
+                    const rect = canvas ? canvas.getBoundingClientRect() : null;
+                    return {
+                        canvasRect: rect ? { x: rect.left, y: rect.top, w: rect.width, h: rect.height } : null,
+                        canvasSig,
+                        hudText: (document.body && document.body.innerText ? document.body.innerText : '').trim(),
+                        telemetry: window.__GAMECRAFT_TEST__ ? JSON.parse(JSON.stringify(window.__GAMECRAFT_TEST__)) : null,
+                    };
+                })()"""
+            )
+
+            # Dispatch real CDP mouse click and keyboard inputs
+            rect = (before or {}).get("canvasRect") or {"x": 200, "y": 200, "w": 300, "h": 200}
+            cx = float(rect["x"]) + float(rect["w"]) * 0.5
+            cy = float(rect["y"]) + float(rect["h"]) * 0.5
+            await _send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy})
+            await _send(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+            )
+            await asyncio.sleep(0.08)
+            await _send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+            )
+
+            key_list = [("ArrowRight", "ArrowRight", 39), ("KeyD", "d", 68), ("Space", " ", 32)]
+            for scenario in scenarios:
+                for raw_key in scenario.get("keys") or []:
+                    if isinstance(raw_key, str) and raw_key.strip():
+                        k = raw_key.strip()
+                        key_list.append((k, k, 0))
+
+            for code, key_val, vk in key_list[:8]:
+                await _send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyDown", "code": code, "key": key_val, "windowsVirtualKeyCode": vk},
+                )
+                await asyncio.sleep(0.06)
+                await _send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyUp", "code": code, "key": key_val, "windowsVirtualKeyCode": vk},
+                )
+
+            await asyncio.sleep(0.45)
+
+            after = await _eval_js(
+                """(() => {
+                    const canvas = document.getElementById('game-canvas') || document.querySelector('canvas');
+                    let canvasInfo = { found: false, width: 0, height: 0, distinctColors: 0, sig: '', err: '' };
+                    if (canvas) {
+                        canvasInfo.found = true;
+                        canvasInfo.width = canvas.width || 0;
+                        canvasInfo.height = canvas.height || 0;
+                        if (canvas.width > 0 && canvas.height > 0) {
+                            try {
+                                const ctx = canvas.getContext('2d');
+                                if (ctx) {
+                                    const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                                    const seen = new Set();
+                                    // Scan full buffer until >= 2 distinct RGBA pixels found
+                                    for (let i = 0; i < d.length; i += 4) {
+                                        const key = (d[i] << 24) | (d[i+1] << 16) | (d[i+2] << 8) | d[i+3];
+                                        seen.add(key >>> 0);
+                                        if (seen.size >= 2) break;
+                                    }
+                                    canvasInfo.distinctColors = seen.size;
+                                    let hash = 2166136261;
+                                    const stride = Math.max(4, Math.floor(d.length / 4096) * 4);
+                                    for (let i = 0; i < d.length; i += stride) {
+                                        hash ^= d[i];
+                                        hash = Math.imul(hash, 16777619);
+                                    }
+                                    canvasInfo.sig = String(hash >>> 0);
+                                }
+                            } catch (e) {
+                                canvasInfo.err = String(e);
+                            }
+                        }
+                    }
+
+                    const visibleTexts = [];
+                    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+                    let node;
+                    while ((node = walker.nextNode())) {
+                        const txt = (node.nodeValue || '').trim();
+                        if (!txt) continue;
+                        const el = node.parentElement;
+                        if (!el) continue;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0) {
+                            continue;
+                        }
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {
+                            visibleTexts.push(txt);
+                        }
+                    }
+
+                    return {
+                        canvas: canvasInfo,
+                        hudText: (document.body && document.body.innerText ? document.body.innerText : '').trim(),
+                        visibleTextCount: visibleTexts.length,
+                        visibleTextJoined: visibleTexts.join(' ').trim(),
+                        rafProbe: window.__GC_RAF_PROBE__ || { frames: 0, max_dt: 0 },
+                        telemetry: window.__GAMECRAFT_TEST__ ? JSON.parse(JSON.stringify(window.__GAMECRAFT_TEST__)) : null,
+                    };
+                })()"""
+            )
+        finally:
+            reader_task.cancel()
+            try:
+                await reader_task
+            except Exception:
+                pass
+
+    all_404s = list(dict.fromkeys(server_404s + network_404s))
+    return {
+        "console_errors": console_errors,
+        "uncaught_exceptions": uncaught_exceptions,
+        "static_404s": all_404s,
+        "before": before or {},
+        "after": after or {},
+    }
+
+
+def _check_numeric_integrity(hud_text: str, telemetry: Any) -> tuple[bool, str]:
+    issues: list[str] = []
+    bad_tokens = (
+        (r"\bNaN\b", "NaN"),
+        (r"\bundefined\b", "undefined"),
+        (r"\bInfinity\b", "Infinity"),
+        (r"\[object Object\]", "[object Object]"),
+    )
+    for pattern, label in bad_tokens:
+        if re.search(pattern, hud_text or ""):
+            issues.append(f"HUD 可见文本出现异常值 {label}")
+
+    numeric_key_re = re.compile(
+        r"(score|hp|health|lives|level|coin|point|count|frame|dt|player_x|player_y|damage|ammo)",
+        re.IGNORECASE,
+    )
+
+    def _walk(obj: Any, path: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                key = str(k)
+                child = f"{path}.{key}" if path else key
+                if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+                    issues.append(f"遥测字段 {child} 为非法浮点数 {v}")
+                elif isinstance(v, str):
+                    for pattern, label in bad_tokens:
+                        if re.search(pattern, v):
+                            issues.append(f"遥测字段 {child} 出现异常文本 {label}")
+                    if numeric_key_re.search(key) and re.fullmatch(r"0\d+", v.strip()):
+                        issues.append(f"遥测数值字段 {child} 疑似字符串拼接: '{v}'")
+                elif isinstance(v, (dict, list)):
+                    _walk(v, child)
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+
+    if telemetry is not None:
+        _walk(telemetry, "telemetry")
+
+    # Detect obvious HUD accidental concatenation like "得分 010" or "Score: 015"
+    if re.search(r"(?:得分|分数|生命|Score|SCORE|HP)\s*[:：]?\s*0\d+", hud_text or ""):
+        issues.append("HUD 数值疑似发生字符串拼接（出现前导 0 组合数字）")
+
+    if issues:
+        return False, "；".join(issues)
+    return True, "HUD 与遥测数值完整，无 NaN/undefined/异常字符串拼接。"
+
+
+class Html5CanvasPlugin(GameEnginePlugin):
+    """Built-in default HTML5 Web (Canvas 2D) game engine plugin."""
+
+    def __init__(self) -> None:
+        self._svg = SvgAssetProvider()
+        self._wav = WavSynthAssetProvider()
+
+    def manifest(self) -> EngineManifest:
+        return EngineManifest(
+            plugin_id="html5_canvas",
+            display_name="HTML5 Web (Canvas 2D)",
+            platform="Web",
+            language="JavaScript",
+            renderer="Canvas 2D",
+            supported_assets=["svg", "wav", "json"],
+            requires_mcp=False,
+            source="builtin",
+            description="内置默认轻量级 Web 游戏载体，浏览器即开即玩，内置无头浏览器 7 项硬门验收。",
+        )
+
+    def platform_managed_paths(self) -> list[str]:
+        return list(_MANAGED_PATHS)
+
+    def detect_environment(self) -> EnvDetectionResult:
+        node_path = shutil.which("node") or ""
+        node_version = ""
+        issues: list[str] = []
+        if node_path:
+            try:
+                proc = subprocess.run(
+                    [node_path, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                node_version = (proc.stdout or proc.stderr).strip()
+            except Exception as exc:
+                issues.append(f"无法读取 Node.js 版本：{exc}")
+        else:
+            issues.append("未在 PATH 中检测到 node，无法执行 JS 语法校验。")
+
+        browser_path = _find_headless_browser()
+        if not browser_path:
+            issues.append("未检测到 Edge 或 Chrome 浏览器，无法执行无头浏览器 7 项硬门。")
+
+        return EnvDetectionResult(
+            plugin_id="html5_canvas",
+            ready=bool(node_path and browser_path),
+            cli_found=bool(node_path),
+            cli_path=node_path,
+            cli_version=node_version,
+            headless_browser_found=bool(browser_path),
+            headless_browser_path=browser_path,
+            mcp_required=False,
+            mcp_connected=False,
+            mcp_note="HTML5 Web 载体无需 MCP 连接。",
+            issues=issues,
+        )
+
+    def scaffold_project(self, workspace: Path, profile: dict[str, Any]) -> list[str]:
+        workspace.mkdir(parents=True, exist_ok=True)
+        title = str(profile.get("title") or profile.get("project_name") or "游策工作台游戏")
+        width = int(profile.get("width") or 960)
+        height = int(profile.get("height") or 540)
+
+        files: dict[str, str] = {
+            "index.html": _INDEX_HTML_TEMPLATE.format(title=title, width=width, height=height),
+            "styles.css": _STYLES_CSS_TEMPLATE,
+            "runtime/asset_loader.js": _ASSET_LOADER_JS,
+            "runtime/engine_loop.js": _ENGINE_LOOP_JS,
+        }
+
+        created: list[str] = []
+        for rel, content in files.items():
+            target = workspace / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            created.append(rel)
+
+        manifest_path = workspace / "asset_manifest.json"
+        if not manifest_path.exists():
+            manifest_path.write_text(
+                json.dumps({"version": "1.0", "assets": {}}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        created.append("asset_manifest.json")
+        return created
+
+    def get_write_scopes(self, kind: str, req_id: str, module_id: str) -> list[str]:
+        discipline = (kind or "").strip().lower()
+        mod = _slug(module_id, "core")
+        req = _slug(req_id, mod)
+
+        if discipline == "foundation":
+            return self.platform_managed_paths()
+        if discipline == "system":
+            return [f"src/modules/{mod}/{req}.js"]
+        if discipline == "art":
+            return [f"assets/svg/{mod}/{req}.svg"]
+        if discipline == "audio":
+            return [f"assets/audio/{mod}/{req}.wav"]
+        if discipline == "narrative":
+            return [f"assets/data/{mod}/{req}.json"]
+        return [f"src/ext/{mod}/{req}.js"]
+
+    def _validate_manifest_assets(self, workspace: Path) -> tuple[bool, list[str], int]:
+        manifest_path = workspace / "asset_manifest.json"
+        if not manifest_path.exists():
+            return False, ["缺少 asset_manifest.json。"], 0
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return False, [f"asset_manifest.json JSON 解析失败：{exc}"], 0
+
+        assets = data.get("assets") if isinstance(data, dict) else None
+        if not isinstance(assets, dict):
+            return False, ["asset_manifest.json 缺少有效的 assets 对象。"], 0
+
+        ws_resolved = workspace.resolve()
+        errors: list[str] = []
+        checked = 0
+        for asset_id, entry in assets.items():
+            rel = entry if isinstance(entry, str) else (entry or {}).get("path") or (entry or {}).get("file")
+            if not rel or not isinstance(rel, str):
+                errors.append(f"资产 {asset_id} 缺少有效 path。")
+                continue
+            target = (workspace / rel).resolve()
+            try:
+                target.relative_to(ws_resolved)
+            except ValueError:
+                errors.append(f"资产 {asset_id} 路径越界：{rel}")
+                continue
+            if not target.exists():
+                errors.append(f"资产 {asset_id} 指向的文件不存在：{rel}")
+                continue
+            suffix = target.suffix.lower()
+            if suffix == ".svg":
+                ok, errs = self._svg.validate_asset(target)
+                if not ok:
+                    errors.extend(f"[{asset_id}] {e}" for e in errs)
+            elif suffix == ".wav":
+                ok, errs = self._wav.validate_asset(target)
+                if not ok:
+                    errors.extend(f"[{asset_id}] {e}" for e in errs)
+            elif suffix == ".json":
+                try:
+                    json.loads(target.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    errors.append(f"[{asset_id}] JSON 解析失败：{exc}")
+            checked += 1
+
+        return (len(errors) == 0), errors, checked
+
+    def _check_js_syntax(self, workspace: Path) -> tuple[bool, list[str], int]:
+        node_path = shutil.which("node")
+        if not node_path:
+            return False, ["未在 PATH 中找到 node，无法执行 JS 语法校验。"], 0
+
+        js_files: list[Path] = []
+        for root, dirs, files in os.walk(workspace):
+            dirs[:] = sorted(d for d in dirs if d not in _IGNORED_DIRS)
+            for name in sorted(files):
+                if name.lower().endswith(".js"):
+                    js_files.append(Path(root) / name)
+
+        errors: list[str] = []
+        for js_file in js_files:
+            proc = subprocess.run(
+                [node_path, "--check", str(js_file)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode != 0:
+                rel = js_file.relative_to(workspace).as_posix()
+                detail = (proc.stderr or proc.stdout).strip().splitlines()[:3]
+                errors.append(f"{rel}: {' | '.join(detail)}")
+        return (len(errors) == 0), errors, len(js_files)
+
+    def verify_build_and_replay(
+        self, workspace: Path, scenarios: list[dict[str, Any]]
+    ) -> BuildVerifyResult:
+        checks: list[BuildVerifyCheck] = []
+        errors: list[str] = []
+
+        index_path = workspace / "index.html"
+        entry_ok = index_path.exists() and index_path.is_file()
+        checks.append(
+            BuildVerifyCheck(
+                name="static_entry_exists",
+                passed=entry_ok,
+                detail="index.html 已就绪。" if entry_ok else "缺少 index.html 入口文件。",
+            )
+        )
+        if not entry_ok:
+            msg = "缺少 index.html 入口文件。"
+            errors.append(msg)
+            return BuildVerifyResult(
+                plugin_id="html5_canvas",
+                passed=False,
+                mode="fail_closed",
+                checks=checks,
+                errors=errors,
+            )
+
+        manifest_ok, manifest_errs, asset_count = self._validate_manifest_assets(workspace)
+        checks.append(
+            BuildVerifyCheck(
+                name="asset_manifest_closure",
+                passed=manifest_ok,
+                detail=(
+                    f"已校验 {asset_count} 项资产，全部闭合有效。"
+                    if manifest_ok
+                    else "；".join(manifest_errs[:5])
+                ),
+            )
+        )
+        if not manifest_ok:
+            errors.extend(manifest_errs)
+
+        js_ok, js_errs, js_count = self._check_js_syntax(workspace)
+        checks.append(
+            BuildVerifyCheck(
+                name="js_syntax_check",
+                passed=js_ok,
+                detail=(
+                    f"node --check 通过（共 {js_count} 个 JS 文件）。"
+                    if js_ok
+                    else "；".join(js_errs[:5])
+                ),
+            )
+        )
+        if not js_ok:
+            errors.extend(js_errs)
+
+        browser_path = _find_headless_browser()
+        if not browser_path:
+            checks.append(
+                BuildVerifyCheck(
+                    name="headless_browser_available",
+                    passed=False,
+                    detail="未检测到 Edge/Chrome，无法运行无头浏览器 7 项硬门。",
+                )
+            )
+            errors.append("未检测到可用的无头浏览器。")
+            return BuildVerifyResult(
+                plugin_id="html5_canvas",
+                passed=False,
+                mode="static_only",
+                checks=checks,
+                errors=errors,
+            )
+
+        # Real Headless Browser 7-Point Hard Gate
+        server, server_404s, _thread = _make_static_server(workspace)
+        port = server.server_address[1]
+        page_url = f"http://127.0.0.1:{port}/index.html"
+        debug_port = _free_port()
+        user_data_dir = Path(tempfile.mkdtemp(prefix="gamecraft_edge_"))
+        proc: subprocess.Popen[Any] | None = None
+        gate_data: dict[str, Any] = {}
+        try:
+            proc = subprocess.Popen(
+                [
+                    browser_path,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-sync",
+                    "--mute-audio",
+                    "--window-size=1280,800",
+                    f"--remote-debugging-port={debug_port}",
+                    "--remote-allow-origins=*",
+                    f"--user-data-dir={user_data_dir}",
+                    "about:blank",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            ws_url = _wait_for_cdp_ws_url(debug_port, timeout_sec=12.0)
+            try:
+                asyncio.get_running_loop()
+                has_running_loop = True
+            except RuntimeError:
+                has_running_loop = False
+            if has_running_loop:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    gate_data = pool.submit(
+                        lambda: asyncio.run(_run_cdp_gate(ws_url, page_url, server_404s, scenarios))
+                    ).result()
+            else:
+                gate_data = asyncio.run(_run_cdp_gate(ws_url, page_url, server_404s, scenarios))
+        except Exception as exc:
+            err_msg = f"无头浏览器执行失败：{exc}"
+            errors.append(err_msg)
+            checks.append(
+                BuildVerifyCheck(name="headless_browser_run", passed=False, detail=err_msg)
+            )
+            return BuildVerifyResult(
+                plugin_id="html5_canvas",
+                passed=False,
+                mode="real_headless",
+                checks=checks,
+                errors=errors,
+                metadata={"browser_path": browser_path},
+            )
+        finally:
+            if proc is not None:
+                _terminate_process(proc)
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+            _safe_rmtree(user_data_dir)
+
+        console_errors: list[str] = gate_data.get("console_errors") or []
+        uncaught_exceptions: list[str] = gate_data.get("uncaught_exceptions") or []
+        static_404s: list[str] = gate_data.get("static_404s") or []
+        before = gate_data.get("before") or {}
+        after = gate_data.get("after") or {}
+        canvas = after.get("canvas") or {}
+        raf_probe = after.get("rafProbe") or {}
+        before_tel = before.get("telemetry")
+        after_tel = after.get("telemetry")
+        hud_text = str(after.get("hudText") or "")
+        visible_text_count = int(after.get("visibleTextCount") or 0)
+
+        # 1. zero_console_errors
+        c1 = len(console_errors) == 0
+        checks.append(
+            BuildVerifyCheck(
+                name="zero_console_errors",
+                passed=c1,
+                detail="零控制台错误。" if c1 else f"控制台报错：{'; '.join(console_errors[:3])}",
+            )
+        )
+        if not c1:
+            errors.append(f"控制台存在 {len(console_errors)} 条报错。")
+
+        # 2. zero_uncaught_exceptions
+        c2 = len(uncaught_exceptions) == 0
+        checks.append(
+            BuildVerifyCheck(
+                name="zero_uncaught_exceptions",
+                passed=c2,
+                detail=(
+                    "零未捕获异常。"
+                    if c2
+                    else f"未捕获异常：{'; '.join(uncaught_exceptions[:3])}"
+                ),
+            )
+        )
+        if not c2:
+            errors.append(f"存在 {len(uncaught_exceptions)} 条未捕获异常。")
+
+        # 3. canvas_non_blank
+        c3 = (
+            bool(canvas.get("found"))
+            and int(canvas.get("width") or 0) > 0
+            and int(canvas.get("height") or 0) > 0
+            and int(canvas.get("distinctColors") or 0) >= 2
+        )
+        if not canvas.get("found"):
+            c3_detail = "页面未找到 <canvas> 元素。"
+        elif int(canvas.get("width") or 0) <= 0 or int(canvas.get("height") or 0) <= 0:
+            c3_detail = "画布尺寸为 0。"
+        elif canvas.get("err"):
+            c3_detail = f"读取画布像素失败：{canvas['err']}"
+        elif int(canvas.get("distinctColors") or 0) < 2:
+            c3_detail = "画布为纯色空白（distinctColors < 2）。"
+        else:
+            c3_detail = f"画布有效（{canvas['width']}x{canvas['height']}，非纯色空白）。"
+        checks.append(BuildVerifyCheck(name="canvas_non_blank", passed=c3, detail=c3_detail))
+        if not c3:
+            errors.append(c3_detail)
+
+        # 4. dt_and_input_progress
+        raf_frames = int(raf_probe.get("frames") or 0)
+        raf_max_dt = float(raf_probe.get("max_dt") or 0.0)
+        tel_frames = int((after_tel or {}).get("frames") or 0) if isinstance(after_tel, dict) else 0
+        tel_dt = float((after_tel or {}).get("total_dt") or 0.0) if isinstance(after_tel, dict) else 0.0
+        has_real_dt = (raf_frames >= 2 and raf_max_dt > 0.0) or (tel_frames >= 2 and tel_dt > 0.0)
+
+        canvas_changed = bool(after.get("sig") or canvas.get("sig")) and (
+            str(before.get("canvasSig") or "") != str(canvas.get("sig") or "")
+        )
+        hud_changed = str(before.get("hudText") or "") != hud_text
+        tel_changed = json.dumps(before_tel, sort_keys=True) != json.dumps(after_tel, sort_keys=True)
+        has_input_progress = canvas_changed or hud_changed or tel_changed
+
+        c4 = has_real_dt and has_input_progress
+        c4_detail = (
+            f"真实帧驱动正常（raf={raf_frames}, max_dt={raf_max_dt:.1f}ms），输入后状态已推进。"
+            if c4
+            else (
+                f"帧驱动或输入响应不足（has_real_dt={has_real_dt}, raf={raf_frames}, "
+                f"has_input_progress={has_input_progress}）。"
+            )
+        )
+        checks.append(BuildVerifyCheck(name="dt_and_input_progress", passed=c4, detail=c4_detail))
+        if not c4:
+            errors.append(c4_detail)
+
+        # 5. zero_static_404
+        c5 = len(static_404s) == 0
+        checks.append(
+            BuildVerifyCheck(
+                name="zero_static_404",
+                passed=c5,
+                detail="零静态资源 404。" if c5 else f"静态资源 404：{'; '.join(static_404s[:4])}",
+            )
+        )
+        if not c5:
+            errors.append(f"存在 {len(static_404s)} 项静态资源缺失/404。")
+
+        # 6. hud_text_visible
+        c6 = visible_text_count > 0 and len(hud_text) > 0
+        checks.append(
+            BuildVerifyCheck(
+                name="hud_text_visible",
+                passed=c6,
+                detail=(
+                    f"界面可见文字正常（{visible_text_count} 段）。"
+                    if c6
+                    else "页面未检测到可见 HUD 文字。"
+                ),
+            )
+        )
+        if not c6:
+            errors.append("页面未检测到可见 HUD 文字。")
+
+        # 7. numeric_integrity
+        c7, c7_detail = _check_numeric_integrity(hud_text, after_tel)
+        checks.append(BuildVerifyCheck(name="numeric_integrity", passed=c7, detail=c7_detail))
+        if not c7:
+            errors.append(c7_detail)
+
+        all_passed = all(ch.passed for ch in checks)
+        return BuildVerifyResult(
+            plugin_id="html5_canvas",
+            passed=all_passed,
+            mode="real_headless",
+            checks=checks,
+            errors=errors,
+            metadata={
+                "browser_path": browser_path,
+                "asset_count": asset_count,
+                "js_file_count": js_count,
+                "raf_frames": raf_frames,
+            },
+        )
+
+    def prepare_preview(self, workspace: Path, project_id: str = "") -> PreviewInfo:
+        entry = workspace / "index.html"
+        if not entry.exists() or not entry.is_file():
+            return PreviewInfo(ready=False, note="工作区尚未生成 index.html 试玩入口。")
+        preview_key = _workspace_hash(workspace)
+        preview_url = f"/api/v1/projects/{project_id}/l3/preview/index.html" if project_id else ""
+        return PreviewInfo(
+            ready=True,
+            entry_rel_path="index.html",
+            preview_url=preview_url,
+            preview_key=preview_key,
+            note="HTML5 试玩入口已就绪。",
+        )

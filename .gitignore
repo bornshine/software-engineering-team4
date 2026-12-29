@@ -30,8 +30,13 @@ desktop.ini
 *.tmp
 *.bak
 
-# 运行期沙箱 Git
+# 运行期沙箱与本地状态库
+.data/
 .sandbox_git/
+
+# 前端依赖与打包产物
+node_modules/
+frontend_v2/dist/
 
 # 编排器与讨论层运行态及输出目录
 .orchestrator/

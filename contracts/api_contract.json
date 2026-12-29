@@ -1,0 +1,94 @@
+{
+  "version": "1.0.0",
+  "api_prefix": "/api/v1",
+  "sse_frame_types": [
+    "overview",
+    "layer_sync",
+    "event",
+    "stream_delta"
+  ],
+  "capability_slots": [
+    "architect",
+    "creative_review",
+    "system_code",
+    "content_design",
+    "independent_qa",
+    "fast_utility"
+  ],
+  "reserved_slots": [
+    "image_gen"
+  ],
+  "routing_strategies": [
+    "balanced_cross_family",
+    "quality_first",
+    "fast_budget",
+    "single_model"
+  ],
+  "routes": [
+    { "group": "system", "method": "GET", "path": "/api/v1/health", "summary": "系统健康检查" },
+    { "group": "system", "method": "GET", "path": "/api/v1/error-catalog", "summary": "统一中文错误目录" },
+
+    { "group": "models", "method": "GET", "path": "/api/v1/models/pool", "summary": "获取多厂商动态模型池与槽位绑定" },
+    { "group": "models", "method": "PUT", "path": "/api/v1/models/pool", "summary": "更新模型池配置与槽位绑定" },
+    { "group": "models", "method": "POST", "path": "/api/v1/models/entries", "summary": "新增或更新单个模型条目" },
+    { "group": "models", "method": "DELETE", "path": "/api/v1/models/entries/{model_id}", "summary": "删除模型条目" },
+    { "group": "models", "method": "POST", "path": "/api/v1/models/strategy", "summary": "应用一键路由策略" },
+    { "group": "models", "method": "POST", "path": "/api/v1/models/scan", "summary": "显式刷新扫描可用本地/环境模型" },
+    { "group": "models", "method": "POST", "path": "/api/v1/models/probe", "summary": "显式测通当前模型列表或指定模型" },
+    { "group": "models", "method": "GET", "path": "/api/v1/models/stats", "summary": "查询各模型滚动耗时与一次通过率统计" },
+
+    { "group": "engines", "method": "GET", "path": "/api/v1/engines", "summary": "列出已注册游戏引擎插件与资产插件" },
+    { "group": "engines", "method": "POST", "path": "/api/v1/engines/reload", "summary": "热重新加载全部引擎插件" },
+    { "group": "engines", "method": "POST", "path": "/api/v1/engines/scaffold", "summary": "生成外部引擎插件脚手架" },
+    { "group": "engines", "method": "GET", "path": "/api/v1/engines/{plugin_id}/detect", "summary": "探测指定引擎插件本机环境" },
+
+    { "group": "projects", "method": "GET", "path": "/api/v1/projects", "summary": "列出全部项目" },
+    { "group": "projects", "method": "POST", "path": "/api/v1/projects", "summary": "创建新游戏项目" },
+    { "group": "projects", "method": "GET", "path": "/api/v1/projects/{project_id}", "summary": "获取项目总览与待处理项" },
+    { "group": "projects", "method": "DELETE", "path": "/api/v1/projects/{project_id}", "summary": "删除项目及运行态数据" },
+    { "group": "projects", "method": "GET", "path": "/api/v1/projects/{project_id}/events", "summary": "查询项目持久化协作事件日志" },
+    { "group": "projects", "method": "GET", "path": "/api/v1/projects/{project_id}/stream", "summary": "单项目唯一 SSE 实时流" },
+    { "group": "projects", "method": "GET", "path": "/api/v1/projects/{project_id}/screen", "summary": "获取实时执行大屏只读快照" },
+    { "group": "projects", "method": "POST", "path": "/api/v1/projects/{project_id}/attention/{item_id}/retry-model", "summary": "弹窗一键探活切模并重试失败操作" },
+
+    { "group": "l1", "method": "GET", "path": "/api/v1/projects/{project_id}/l1/state", "summary": "获取 L1 策划构思完整状态" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/boundary", "summary": "Step 0 定界确认与生成初始白板图" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/notes", "summary": "新增「我想说」定向想法注记" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/ideation/deal", "summary": "Step 1 按支柱发牌与可行性初筛" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/ideation/tray", "summary": "Step 1 更新持久选牌托盘" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/ideation/fuse", "summary": "Step 1 托盘卡片两两融合兼容检验" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/ideation/lock", "summary": "Step 1 锁定当前支柱并推进下一柱" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/ideation/unlock", "summary": "Step 1 解锁上游支柱回溯重选" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/skeleton/draft", "summary": "Step 2 主策起草唯一骨架 v0 与亮点锚点" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/skeleton/review", "summary": "Step 2 四方圆桌并行盲评与堆 A/B 分拣" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/skeleton/resolve", "summary": "Step 2 批复堆 A / 裁决堆 B 硬冲突" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/skeleton/merge", "summary": "Step 2 主策合稿冻结骨架 v1 并刷新白板图" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/detail/fill", "summary": "Step 3 并行展开四类详设、文案与理解复述" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/audit/run", "summary": "Step 4 运行写后双轨体检 (4A+4B)" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/audit/repair", "summary": "Step 4 定向单节点修补或人工豁免" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/freeze", "summary": "Step 5 导演终审签字冻结策划包" },
+    { "group": "l1", "method": "POST", "path": "/api/v1/projects/{project_id}/l1/revisions/apply", "summary": "按 L2 受控改案单升版策划包 (v1.x)" },
+
+    { "group": "l2", "method": "GET", "path": "/api/v1/projects/{project_id}/l2/state", "summary": "获取 L2 制作排程、切片与裁决状态" },
+    { "group": "l2", "method": "POST", "path": "/api/v1/projects/{project_id}/l2/handshake", "summary": "接收 L1 冻结策划包并执行交接安检" },
+    { "group": "l2", "method": "POST", "path": "/api/v1/projects/{project_id}/l2/gate/engine", "summary": "门禁 1 选定交付引擎载体" },
+    { "group": "l2", "method": "POST", "path": "/api/v1/projects/{project_id}/l2/plan", "summary": "生成垂直切片任务图、真实时间 CPM 排期与验收场景" },
+    { "group": "l2", "method": "POST", "path": "/api/v1/projects/{project_id}/l2/gate/plan", "summary": "门禁 2 批准排期与切片检验模式" },
+    { "group": "l2", "method": "POST", "path": "/api/v1/projects/{project_id}/l2/control", "summary": "暂停 / 恢复 L2 调度或切换切片检验模式" },
+    { "group": "l2", "method": "POST", "path": "/api/v1/projects/{project_id}/l2/slices/{group_id}/inspect", "summary": "大粒度亮点切片人工检验（通过/跳过/切免检/限域微调）" },
+    { "group": "l2", "method": "POST", "path": "/api/v1/projects/{project_id}/l2/adjudication/open", "summary": "手动发起 L2 紧急裁决（改策划案或减重）" },
+    { "group": "l2", "method": "POST", "path": "/api/v1/projects/{project_id}/l2/adjudication/{case_id}/decide", "summary": "拍板 L2 紧急裁决 3 套时间账单方案" },
+    { "group": "l2", "method": "POST", "path": "/api/v1/projects/{project_id}/l2/smoke-verify", "summary": "触发当前工作区构建与冒烟校验" },
+
+    { "group": "l3", "method": "GET", "path": "/api/v1/projects/{project_id}/l3/state", "summary": "获取 L3 执行产出、实物与试玩状态" },
+    { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/waves/run", "summary": "执行当前就绪波次（支持单波或连续推进至停靠/终验）" },
+    { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/groups/{group_id}/rerun", "summary": "重跑指定任务组或局部热微调" },
+    { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/tasks/{task_id}/review", "summary": "L3 人工实物审阅（批准或退回重做）" },
+    { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/tasks/{task_id}/rollback", "summary": "将单任务产出回滚到指定历史快照版本" },
+    { "group": "l3", "method": "GET", "path": "/api/v1/projects/{project_id}/l3/artifacts", "summary": "列出项目主工作区 SVG/WAV/代码实物与历史版本" },
+    { "group": "l3", "method": "GET", "path": "/api/v1/projects/{project_id}/l3/artifacts/content", "summary": "读取工作区指定文本/SVG 实物内容" },
+    { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/final-verify", "summary": "执行总终验与真实引擎无头运行硬门" },
+    { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/gate/release", "summary": "门禁 4 人类试玩封版或打回指定模块返工" },
+    { "group": "l3", "method": "GET", "path": "/api/v1/projects/{project_id}/l3/preview/{file_path:path}", "summary": "同源托管项目试玩入口与 Range-206 媒体文件" }
+  ]
+}
