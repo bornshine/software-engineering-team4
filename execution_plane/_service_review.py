@@ -98,40 +98,64 @@ def _model_pool_store_path(state_root=None, base_dir=None) -> Path:
     env_path = str(os.environ.get("SE_MODEL_POOL_PATH") or "").strip()
     if env_path:
         return Path(env_path).expanduser()
-    from se_contracts.model_pool import resolve_model_pool_store_path
-
     sr = Path(state_root) if state_root else Path.cwd()
     base = Path(base_dir) if base_dir else sr.parent
-    return resolve_model_pool_store_path(sr, base)
+    # 2) state root's own pool file (explicit isolated operator state).
+    own = sr / "_model_pool.json"
+    if own.is_file():
+        return own
+    # 3) --runtime-root sibling layout:
+    #    <rt>/execution/state -> <rt>/deliberation/state/_model_pool.json
+    if sr.name == "state" and sr.parent.name == "execution":
+        sibling = sr.parent.parent / "deliberation" / "state" / "_model_pool.json"
+        if sibling.is_file():
+            return sibling
+    # 4) default repo layouts: <repo>/.deliberation or <repo>/.execution_plane.
+    from se_contracts.model_pool import find_model_pool_path
+
+    try:
+        sr_resolved = sr.resolve()
+        default_dirs = {
+            (base / ".deliberation").resolve(),
+            (base / ".execution_plane").resolve(),
+        }
+    except OSError:
+        sr_resolved = sr
+        default_dirs = set()
+    if sr_resolved in default_dirs:
+        found = find_model_pool_path(base, sr)
+        legacy = base / ".deliberation" / "_model_pool.json"
+        # Isolated/temp bases stay self-contained (never polluted by the
+        # operator's machine-local pool); the real repo keeps the canonical
+        # find_model_pool_path preference.
+        try:
+            repo_root = Path(__file__).resolve().parents[1]
+            is_repo_base = base.resolve() == repo_root.resolve()
+        except OSError:
+            is_repo_base = False
+        if legacy.is_file() and not is_repo_base:
+            return legacy
+        if found is not None and Path(found).is_file():
+            return Path(found)
+        if legacy.is_file():
+            return legacy
+    # 5) other isolated/temp roots: caller checks is_file and returns [].
+    return sr / "_model_pool.json"
 
 
 def load_local_model_pool_entries(*, state_root=None, base_dir=None) -> list:
     """Read-only load of local ModelPoolStore entries.
 
-    Isolated state roots never fall back to the operator's machine-local pool
-    (only an explicit ``SE_MODEL_POOL_PATH`` override or the default
-    ``<base>/.deliberation`` layout may use the machine-local file).
+    Resolution priority: explicit ``SE_MODEL_POOL_PATH`` > ``<state_root>/_model_pool.json``
+    > ``--runtime-root`` sibling ``<rt>/deliberation/state/_model_pool.json`` >
+    default repo layouts (``<base>/.deliberation`` / ``<base>/.execution_plane``) via
+    ``find_model_pool_path``. Random isolated temp roots still return ``[]`` and never
+    leak the operator's machine-local pool into unit tests.
     """
     try:
-        env_path = str(os.environ.get("SE_MODEL_POOL_PATH") or "").strip()
         path = _model_pool_store_path(state_root=state_root, base_dir=base_dir)
         if not path.is_file():
-            if env_path:
-                return []
-            sr = Path(state_root) if state_root else Path.cwd()
-            base = Path(base_dir) if base_dir else sr.parent
-            try:
-                default_layout = sr.resolve() == (base / ".deliberation").resolve()
-            except OSError:
-                default_layout = False
-            if not default_layout:
-                return []
-            from se_contracts.model_pool import find_model_pool_path
-
-            found = find_model_pool_path(base, sr)
-            if found is None or not Path(found).is_file():
-                return []
-            path = Path(found)
+            return []
         from model_library import ModelPoolStore
 
         store = ModelPoolStore(path, auto_discover=False)

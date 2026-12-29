@@ -397,6 +397,71 @@ function loadStudio() {
   assert.ok(!htmlNoModel.includes("data-override-model="), "无合格备选模型时必须诚实隐藏换模下拉");
   assert.ok(htmlNoModel.includes("前往 02 制作排程核对场景"), "保留提示中的 前往 02 制作排程核对场景 文案");
   assert.ok(htmlNoModel.includes('data-exec-action="goto_l2_scenario"'), "独立 03 页也应渲染 前往 02 核对场景 按钮");
+  // P1 #2: convergence_gate 型 WAITING_DISPOSITION 不得渲染 reset_autorun_retries（后端明确拒绝并返 409）
+  assert.ok(
+    !htmlWithModel.includes('data-exec-action="reset_autorun_retries"'),
+    "convergence_gate 型 WAITING_DISPOSITION 不得渲染 reset_autorun_retries 按钮"
+  );
+
+  // 2c. P1 #2 正向校验：no_verdict 与 retry_exhausted 型 WAITING_DISPOSITION 正常渲染 reset_autorun_retries；
+  //     同时验证后端 5 类 diagnostic_summary（contract_or_scope / repair_exhausted）与 next_round_model_override 回显徽标
+  const snapMultiKind = {
+    project_id: "proj-cust",
+    spec_version: "v1.0.0",
+    remote_role: "execution",
+    autorun_max_item_retries: 2,
+    groups: {
+      "TG-M02": {
+        group_id: "TG-M02",
+        state_revision: 5,
+        mutable: true,
+        items: {
+          "SYS-NV": {
+            task_id: "SYS-NV",
+            title: "模型超时挂起任务",
+            discipline: "system",
+            state: "WAITING_DISPOSITION",
+            autorun_retry_count: 2,
+            blocking: { block_id: "BLK-NV", kind: "no_verdict", reason: "连续未裁定" },
+            diagnostic_summary: {
+              category: "contract_or_scope",
+              headline_zh: "产物触发写域或契约校验拦截",
+              failed_highlights: ["禁止修改 game/tools/"],
+              recommended_action: "请在授权写域内修正后重做",
+            },
+            next_round_model_override: { model_id: "magpie::auto/kimi-k3", label: "Kimi K3" },
+          },
+          "SYS-RE": {
+            task_id: "SYS-RE",
+            title: "重试耗尽挂起任务",
+            discipline: "system",
+            state: "WAITING_DISPOSITION",
+            autorun_retry_count: 3,
+            blocking: { block_id: "BLK-RE", kind: "retry_exhausted", reason: "自动重试耗尽" },
+            diagnostic_summary: {
+              category: "repair_exhausted",
+              headline_zh: "受限自动修复达到轮次上限",
+              failed_highlights: ["repair_limit_reached"],
+              recommended_action: "请补充指导并开启新一轮重做",
+            },
+            next_round_model_override: "magpie::auto/deepseek-v4.1",
+          },
+        },
+      },
+    },
+  };
+  const htmlMultiKind = exec.buildInlineDispositionHtml(snapMultiKind, {
+    inStudio: false,
+    busy: false,
+    skipModelFetch: true,
+  });
+  assert.ok(htmlMultiKind.includes('data-exec-action="reset_autorun_retries"'), "no_verdict / retry_exhausted 型 WAITING_DISPOSITION 应渲染 reset_autorun_retries");
+  assert.ok(htmlMultiKind.includes('data-fault-category="contract_or_scope"'), "应优先消费后端 diagnostic_summary.category=contract_or_scope");
+  assert.ok(htmlMultiKind.includes('data-fault-category="repair_exhausted"'), "应优先消费后端 diagnostic_summary.category=repair_exhausted");
+  assert.ok(htmlMultiKind.includes("严格限制在授权写域内修改文件"), "contract_or_scope 应匹配对应快捷指导芯片");
+  assert.ok(htmlMultiKind.includes("放弃局部微调"), "repair_exhausted 应匹配对应快捷指导芯片");
+  assert.ok(htmlMultiKind.includes("下轮换模：Kimi K3"), "对象型 next_round_model_override 应渲染 label 回显徽标");
+  assert.ok(htmlMultiKind.includes("下轮换模：magpie::auto/deepseek-v4.1"), "字符串型 next_round_model_override 应渲染 model_id 回显徽标");
 }
 
 /* ------------------------------------------------------------------ *
@@ -534,10 +599,21 @@ function loadStudio() {
   assert.ok(execSrc.includes("repairInfo.rounds") && execSrc.includes("repairInfo.escalation"), "repairInfo 应优先读取后端真实字段 rounds/outcome/escalation/stop_reason");
   assert.ok(execSrc.includes("前往 02 制作排程核对场景"), "execution.js 必须保留 前往 02 制作排程核对场景 文案");
   const l2Html = fs.readFileSync(path.join(REPO_ROOT, "frontend", "index.html"), "utf8");
-  assert.ok(l2Html.includes("execution.js?v=7.6.9"), "frontend/index.html 应递增 execution.js 版本号");
-  assert.ok(l2Html.includes("app.js?v=7.6.14"), "frontend/index.html 应递增 app.js 版本号");
+  assert.ok(l2Html.includes("execution.js?v=7.6.10"), "frontend/index.html 应递增 execution.js 版本号");
+  assert.ok(l2Html.includes("app.js?v=7.6.15"), "frontend/index.html 应递增 app.js 版本号");
   const studioHtml = fs.readFileSync(path.join(REPO_ROOT, "studio_frontend", "index.html"), "utf8");
   assert.ok(studioHtml.includes("app.js?v=7.6.17"), "studio_frontend/index.html 应递增 app.js 版本号");
+
+  // P1 #3 静态+逻辑校验：frontend/app.js bootstrap() 解析 URL query task_id / req_id / group_id 并触发 focusTaskAndScenarioFromL3
+  const appJsSrc = fs.readFileSync(path.join(REPO_ROOT, "frontend", "app.js"), "utf8");
+  const bootStart = appJsSrc.indexOf("async function bootstrap()");
+  const bootEnd = appJsSrc.indexOf("function setL2LoadingBar(", bootStart);
+  assert.ok(bootStart > 0 && bootEnd > bootStart);
+  const bootBlock = appJsSrc.slice(bootStart, bootEnd);
+  assert.ok(bootBlock.includes('qParams.get("task_id")'), "bootstrap 必须解析 URL 中的 task_id");
+  assert.ok(bootBlock.includes('qParams.get("req_id")'), "bootstrap 必须解析 URL 中的 req_id");
+  assert.ok(bootBlock.includes('qParams.get("group_id")'), "bootstrap 必须解析 URL 中的 group_id");
+  assert.ok(bootBlock.includes("focusTaskAndScenarioFromL3("), "bootstrap 收到 URL 聚焦参数时必须调用 focusTaskAndScenarioFromL3");
 
   // 验证 frontend/app.js 的 buildL3TaskLiveSummaryHtml 提取真实失败场景而非「共享编排 L1 确定性检查」
   const appSandbox = {

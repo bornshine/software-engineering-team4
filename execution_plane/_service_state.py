@@ -864,6 +864,8 @@ class _ServiceStateMixin:
                             "model": ae.get("model"),
                             "message": ae.get("message"),
                             "error_code": ae.get("error_code"),
+                            "retryable": bool(ae.get("retryable")),
+                            **({"verdict": ae.get("verdict")} if ae.get("verdict") is not None else {}),
                             **({"details": {"model": ae_details.get("model")}} if isinstance(ae_details, dict) else {}),
                         }
                     blocking_raw = item.get("blocking")
@@ -882,7 +884,12 @@ class _ServiceStateMixin:
                             "blocked_since": blk_src.get("blocked_since"),
                         }
                     diag_summary = None
-                    if item_state in ("WAITING_DISPOSITION", "SCREEN_REJECTED") or blocking_out or ae_out:
+                    if (
+                        item_state in (
+                            "WAITING_DISPOSITION", "SCREEN_REJECTED", "QUEUED", "REJECTED_BY_GOD",
+                        )
+                        or blocking_out or ae_out
+                    ):
                         from ._service_review import build_item_diagnostic_summary
 
                         diag_view = dict(item)
@@ -998,6 +1005,23 @@ class _ServiceStateMixin:
                                      and not item["capacity_wait"]
                                      and not (plan or {}).get("paused_by_orchestrator")
                                      and not (plan or {}).get("revoked"))
+                item_state = str(item.get("state") or "")
+                blocking_raw = item.get("blocking")
+                has_blocking = (
+                    isinstance(blocking_raw, dict) and bool(blocking_raw)
+                    and not blocking_raw.get("resolved_at")
+                )
+                ae_raw = item.get("last_ai_error")
+                if (
+                    item_state in (
+                        "WAITING_DISPOSITION", "SCREEN_REJECTED", "QUEUED", "REJECTED_BY_GOD",
+                    )
+                    or has_blocking
+                    or isinstance(ae_raw, dict)
+                ):
+                    from ._service_review import build_item_diagnostic_summary
+
+                    item["diagnostic_summary"] = build_item_diagnostic_summary(item, max_highlights=3)
                 del item["versions"]
             group["timeline"] = [
                 {"seq": seq, **json.loads(event)}

@@ -1573,6 +1573,16 @@ async function bootstrap() {
     if (pSel) pSel.value = currentProjectId;
     await refreshSession();
     connectSSE(currentProjectId);
+    const urlTaskId = qParams.get("task_id") || "";
+    const urlReqId = qParams.get("req_id") || "";
+    const urlGroupId = qParams.get("group_id") || qParams.get("group") || "";
+    if (urlTaskId || urlReqId || urlGroupId) {
+      await focusTaskAndScenarioFromL3({
+        task_id: urlTaskId,
+        req_id: urlReqId,
+        group_id: urlGroupId,
+      });
+    }
   }
   startL2FallbackPolling();
 }
@@ -6190,12 +6200,12 @@ function bindStaticEvents() {
     });
   }
 
-async function focusTaskAndScenarioFromL3({ taskId = "", reqId = "", groupId = "" } = {}) {
+async function focusTaskAndScenarioFromL3(params = {}) {
   if (EXECUTION_ENTRY || !sessionData || !sessionData.tasks) return false;
   const tasks = sessionData.tasks;
-  const cleanTid = String(taskId || "").trim();
-  const cleanReq = String(reqId || "").trim();
-  const cleanGid = String(groupId || "").trim();
+  const cleanTid = String(params.taskId ?? params.task_id ?? "").trim();
+  const cleanReq = String(params.reqId ?? params.req_id ?? "").trim();
+  const cleanGid = String(params.groupId ?? params.group_id ?? "").trim();
   let resolvedTid = "";
   if (cleanTid && tasks[cleanTid]) {
     resolvedTid = cleanTid;

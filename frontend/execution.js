@@ -1258,7 +1258,28 @@ const executionBoard = (() => {
     });
   }
 
+  const BACKEND_DIAG_CATEGORIES = new Set([
+    "scenario_replay",
+    "contract_or_scope",
+    "model_or_format",
+    "repair_exhausted",
+    "other",
+  ]);
+
+  function _extractPendingModelOverrideLabel(it) {
+    const raw = it?.next_round_model_override;
+    if (typeof raw === "string") return raw.trim();
+    if (raw && typeof raw === "object") {
+      return String(raw.label || raw.model_id || raw.model || "").trim();
+    }
+    return "";
+  }
+
   function _classifyDispositionFault(it, kind, parsedChecks) {
+    const backendCat = String(it?.diagnostic_summary?.category || "").trim();
+    if (backendCat && BACKEND_DIAG_CATEGORIES.has(backendCat)) {
+      return backendCat;
+    }
     const block = it?.blocking && !it.blocking.resolved_at ? it.blocking : null;
     const blockKind = String(block?.kind || "");
     const blockReason = String(block?.reason || "");
@@ -1273,24 +1294,36 @@ const executionBoard = (() => {
     const hasScenario = parsedChecks.some((p) => p.scenarioStats && p.scenarioStats.failed > 0)
       || hasScenarioOrL1ScenarioFailure(it)
       || /SCENARIO|SCN-|场景|回放/i.test(blockReason);
+    const hasContractOrScope = /INTEG\.RUNTIME\.STATIC|FILE\.MANIFEST|CONTRACT|SCOPE|LANDING\.REF|XINTEG|SEAM|写域|越界|契约|未声明/i.test(allText);
     const hasModelOrFormat = Boolean(lastAiErr)
       || blockKind === "no_verdict"
-      || /REPAIR\.PATCH|truncat|max_tokens|\blength\b|429|401|502|503|timeout|超时|限流|格式/i.test(allText);
-    if (hasModelOrFormat && !parsedChecks.some((p) => p.scenarioStats && p.scenarioStats.failed > 0)) {
-      return "model_or_format";
-    }
+      || /truncat|max_tokens|\blength\b|429|401|502|503|timeout|超时|限流|格式/i.test(allText);
+    const hasRepairExhausted = /REPAIR\.PATCH|repair_limit_reached|受限修复/i.test(allText);
     if (hasScenario) return "scenario_replay";
+    if (hasContractOrScope) return "contract_or_scope";
     if (hasModelOrFormat) return "model_or_format";
-    return "generic_check";
+    if (hasRepairExhausted) return "repair_exhausted";
+    return "other";
   }
 
-  function _humanBlockSummary(kind, blockKind, blockReason, category, parsedChecks) {
+  function _humanBlockSummary(kind, blockKind, blockReason, category, parsedChecks, it = null) {
     const firstScen = parsedChecks.find((p) => p.scenarioSummaryZh);
     if (firstScen) {
       return `${firstScen.scenarioSummaryZh}。确认原因后可补充修改指导重做，或前往 02 核对冻结场景。`;
     }
+    const diagHead = String(it?.diagnostic_summary?.headline_zh || "").trim();
+    const diagRec = String(it?.diagnostic_summary?.recommended_action || "").trim();
+    if (diagHead) {
+      return diagRec ? `${diagHead}。${diagRec}` : diagHead;
+    }
     if (blockKind === "no_verdict") {
       return "AI 模型连续未返回有效结果（可能超时、限流或接口异常），任务已暂停；建议切换健康备选模型或稍后重做。";
+    }
+    if (category === "contract_or_scope") {
+      return "产物触发了契约或写域校验拦截（如修改了未授权路径或缺少声明符号），请核对下方失败明细后补充指导重做。";
+    }
+    if (category === "repair_exhausted") {
+      return "自动受限修复已达最大轮次但仍有未通过检查，任务已暂停；建议补充关键修复方向或换模型开启新一轮重做。";
     }
     if (/same_failure_fingerprint/i.test(blockReason) || blockKind === "convergence_gate") {
       return category === "model_or_format"
@@ -1311,10 +1344,22 @@ const executionBoard = (() => {
         "简化实现逻辑，确保全部冻结验收场景一次通过",
       ];
     }
+    if (category === "contract_or_scope") {
+      return [
+        "严格限制在授权写域内修改文件，不要改动越界或受管路径",
+        "逐项核对暴露的状态/事件/输入符号与契约清单保持完全一致",
+      ];
+    }
     if (category === "model_or_format") {
       return [
         "简化实现结构，避免输出超长导致截断或补丁格式出错",
         "只针对失败检查做最小必要修改，不要重写无关文件",
+      ];
+    }
+    if (category === "repair_exhausted") {
+      return [
+        "放弃局部微调，基于需求与失败明细重新梳理清晰实现",
+        "优先修复核心阻塞检查，减少无关复杂逻辑",
       ];
     }
     return [
@@ -1544,7 +1589,7 @@ const executionBoard = (() => {
               const blockKind = String(block?.kind || "");
               const blockReason = String(block?.reason || "");
               const category = _classifyDispositionFault(it, kind, parsedChecks);
-              const plainSummary = _humanBlockSummary(kind, blockKind, blockReason, category, parsedChecks);
+              const plainSummary = _humanBlockSummary(kind, blockKind, blockReason, category, parsedChecks, it);
               const isRetryExhausted = kind === "retry_exhausted";
               const stateZh = labels[it.state] || it.state || "待修正";
               const pillText = isRetryExhausted
@@ -1555,8 +1600,9 @@ const executionBoard = (() => {
               const enabled = isRetryExhausted
                 ? Boolean(gObj.mutable && snap.remote_role !== "orchestrator" && !isBusyNow)
                 : Boolean(gObj.mutable && snap.remote_role !== "orchestrator");
-              const noVerdictParked = blockKind === "no_verdict";
-              const canResetRetries = Boolean(!it.claim && (noVerdictParked || retryCnt > 0 || machineStreak > 0));
+              // 严格对齐后端 _reset_autorun_retries：WAITING_DISPOSITION 仅 no_verdict / retry_exhausted 允许重置，convergence_gate 走 retryround
+              const canResetRetries = Boolean(!it.claim && (blockKind === "no_verdict" || blockKind === "retry_exhausted"));
+              const pendingOverrideLabel = _extractPendingModelOverrideLabel(it);
               const quickChips = _quickGuidanceChips(category);
 
               // 条件渲染「换一个健康模型重做」下拉（仅在后端返回 available && options.length > 0 时渲染）
@@ -1663,6 +1709,7 @@ const executionBoard = (() => {
                   </div>
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                     <span class="exec-state-pill ${pillClass}">${esc(pillText)}</span>
+                    ${pendingOverrideLabel ? `<span class="exec-badge-mono" data-pending-model-override="1" style="border-color:rgba(212,180,117,0.65);color:var(--gold-bright,#e7c987);background:rgba(212,180,117,0.14);">下轮换模：${esc(pendingOverrideLabel)}</span>` : ""}
                     <button type="button" class="quiet-btn btn-xs" data-exec-action="copy_diagnostic" data-task="${esc(tid)}" data-group="${esc(gid)}" title="复制纯文本故障诊断摘要">复制诊断摘要</button>
                     <button type="button" class="quiet-btn btn-xs" data-exec-action="export_diagnostic" data-task="${esc(tid)}" data-group="${esc(gid)}" title="导出脱敏 JSON 诊断包">导出诊断 JSON</button>
                   </div>
@@ -2397,11 +2444,14 @@ const executionBoard = (() => {
     const isPendingHuman = item.state === "PENDING_GOD";
     const retryCnt = Number(item.autorun_retry_count || 0);
     const machineStreak = Number(item.machine_failure_streak || 0);
-    const noVerdictParked = Boolean(item.state === "WAITING_DISPOSITION" && block?.kind === "no_verdict");
+    const resettableParked = Boolean(
+      item.state === "WAITING_DISPOSITION"
+      && (block?.kind === "no_verdict" || block?.kind === "retry_exhausted")
+    );
     const canResetRetries = Boolean(
       enabled && !item.claim
-      && (["QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"].includes(item.state) || noVerdictParked)
-      && (retryCnt > 0 || machineStreak > 0 || noVerdictParked)
+      && (["QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"].includes(item.state) || resettableParked)
+      && (retryCnt > 0 || machineStreak > 0 || resettableParked)
     );
     const canRestoreVersion = Boolean(
       enabled && !group.candidate && !item.claim
@@ -2413,6 +2463,7 @@ const executionBoard = (() => {
       snapshot.remote_role === "execution" && enabled && artifact && failedChecks.length > 0 && !item.derived
     );
     const modelEsc = artifact?.model_escalation || item.model_escalation || null;
+    const pendingOverrideLabel = _extractPendingModelOverrideLabel(item);
     const repairInfo = artifact?.repair || null;
     const lastAiErr = item.last_ai_error || null;
     const freezeText = block?.freeze_due_at ? ` · 冻结截止 ${new Date(block.freeze_due_at * 1000).toLocaleString()}` : "";
@@ -2426,6 +2477,7 @@ const executionBoard = (() => {
         <span>${item.rigidity === "RIGID" ? "主观人工检验（画面/音频）" : "自动校验通过"}</span>
         ${retryCnt > 0 ? `<span style="color:var(--warn)">自动重试 ${retryCnt} 次</span>` : ""}
         ${machineStreak > 0 ? `<span style="color:var(--warn)">连续机器异常 ${machineStreak} 次</span>` : ""}
+        ${pendingOverrideLabel ? `<span class="exec-badge-mono" data-pending-model-override="1" style="border-color:rgba(212,180,117,0.65);color:var(--gold-bright,#e7c987);background:rgba(212,180,117,0.14);">下轮换模：${esc(pendingOverrideLabel)}</span>` : ""}
         ${modelEsc ? `<span style="color:var(--gold-bright)">模型升级：${esc(typeof modelEsc === "string" ? modelEsc : (modelEsc.to_model || modelEsc.model || JSON.stringify(modelEsc)))}</span>` : ""}
         ${waiting.length ? `<span>等待前置：${esc(waiting.join("、"))}</span>` : ""}
       </div>

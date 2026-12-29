@@ -166,6 +166,25 @@ def _pool_file(tmp: Path) -> Path:
     return path
 
 
+def _write_pool_at(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "strategy": "free_diverse",
+        "single_model_id": "",
+        "overrides": {},
+        "custom_endpoints": [],
+        "models": [
+            _pool_entry("magpie::auto/kimi-k3", "auto/kimi-k3", label="Kimi K3"),
+        ],
+        "discovery_filter_prefs": {
+            "allow_cli": False,
+            "exclude_expensive": False,
+            "allow_non_magpie": False,
+        },
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
 class _RuntimeFixture(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="se-customer-disp-")
@@ -402,6 +421,66 @@ class LightSnapshotBlockingAndLiveStatusTest(_RuntimeFixture):
         self.assertTrue(any("模型调用失败" in h or "429" in h or "截断" in h
                             for h in summary["failed_highlights"]))
 
+    def test_live_status_includes_queued_and_rejected_by_god_retry_exhausted(self) -> None:
+        for state in ("QUEUED", "REJECTED_BY_GOD"):
+            with self.subTest(state=state):
+                rt, project = self._runtime()
+                self._dispatch_boot(rt)
+
+                def _mut(plan, target_state=state):
+                    grp = plan["dispatched"][BOOT]
+                    item = grp["items"][TASK]
+                    item["state"] = target_state
+                    item["claim"] = None
+                    item["autorun_retry_count"] = 5
+                    item["machine_failure_streak"] = 0
+                    item["last_ai_error"] = {
+                        "error_code": "ERR_EXEC_AI_PROVIDER",
+                        "message": "模型调用超时 120s",
+                        "model": "qwen3.8-max",
+                        "retryable": True,
+                        "verdict": "REJECT",
+                        "details": {"reason": "timeout", "model": "qwen3.8-max"},
+                    }
+                    item["state_revision"] = int(item.get("state_revision") or 0) + 1
+                    grp["state_revision"] = int(grp.get("state_revision") or 0) + 1
+                self._mutate_plan(rt, project, _mut)
+
+                status, data, _raw = _http_request(
+                    rt, "GET", f"/api/projects/{project}/live-status",
+                )
+                self.assertEqual(status, 200, data)
+                entries = [e for e in data["waiting_dispositions"] if e["task_id"] == TASK]
+                self.assertEqual(len(entries), 1)
+                entry = entries[0]
+                self.assertEqual(entry["disposition_kind"], "retry_exhausted")
+                self.assertEqual(entry["kind"], "retry_exhausted")
+                self.assertEqual(entry["diagnostic_summary"]["category"], "model_or_format")
+
+                session, bundle = rt._require_project(project)
+                light = rt.service.snapshot(session, bundle, include_heavy=False)
+                light_item = light["groups"][BOOT]["items"][TASK]
+                self.assertTrue(light_item["last_ai_error"]["retryable"])
+                full = rt.get_snapshot(project)
+                full_rt = SimpleNamespace(
+                    service=rt.service, guard=rt.guard,
+                    get_snapshot=lambda _pid: full,
+                    active_autoruns_for=lambda _pid: [],
+                )
+                light_rt = SimpleNamespace(
+                    service=rt.service, guard=rt.guard,
+                    get_live_status_snapshot=lambda _pid: light,
+                    active_autoruns_for=lambda _pid: [],
+                )
+                fs, full_data, _ = _http_request(
+                    full_rt, "GET", f"/api/projects/{project}/live-status",
+                )
+                ls, light_data, _ = _http_request(
+                    light_rt, "GET", f"/api/projects/{project}/live-status",
+                )
+                self.assertEqual((fs, ls), (200, 200))
+                self.assertEqual(full_data, light_data)
+
 
 class DispositionGuidanceAndOverrideTest(_RuntimeFixture):
     def test_retryround_guidance_preserves_existing_feedback_and_validates(self) -> None:
@@ -498,6 +577,81 @@ class DispositionGuidanceAndOverrideTest(_RuntimeFixture):
         item = data["groups"][BOOT]["items"][TASK]
         self.assertEqual(item["state"], "REJECTED_BY_GOD")
         self.assertIn("[人工补充指导] 测试 action 别名", item["feedback"])
+
+    def test_execution_action_abandongroup_and_item_id_alias(self) -> None:
+        # 1) abandongroup via /execution/action with item_id only.
+        rt, project = self._runtime()
+        self._dispatch_boot(rt)
+        snap = self._seed_waiting_item(rt, project)
+        grp = snap["groups"][BOOT]
+        item = grp["items"][TASK]
+        body = {
+            "spec_version": snap["spec_version"],
+            "group_id": BOOT,
+            "authorization_id": grp["manifest"]["authorization_id"],
+            "expected_revision": grp["state_revision"],
+            "block_id": item["blocking"]["block_id"],
+            "reason": "确认放弃本组",
+            "item_id": TASK,
+            "action": "abandongroup",
+            "command_id": str(uuid4()),
+        }
+        status, data, _raw = _http_request(
+            rt, "POST", f"/api/projects/{project}/execution/action", body,
+        )
+        self.assertEqual(status, 200, data)
+        abandoned = data["groups"][BOOT]["items"][TASK]
+        self.assertEqual(abandoned["state"], "ABANDONED")
+        self.assertEqual(data["groups"][BOOT]["abandoned"]["task_id"], TASK)
+
+        # 2) item_id-only retryround via generic /execution/<action> route.
+        rt2, project2 = self._runtime()
+        self._dispatch_boot(rt2)
+        snap2 = self._seed_waiting_item(rt2, project2)
+        body2 = self._retryround_body(snap2, guidance="仅传 item_id 的 retryround")
+        body2.pop("task_id", None)
+        body2["item_id"] = TASK
+        status2, data2, _raw2 = _http_request(
+            rt2, "POST", f"/api/projects/{project2}/execution/retryround", body2,
+        )
+        self.assertEqual(status2, 200, data2)
+        item2 = data2["groups"][BOOT]["items"][TASK]
+        self.assertEqual(item2["state"], "REJECTED_BY_GOD")
+        self.assertIn("[人工补充指导] 仅传 item_id 的 retryround", item2["feedback"])
+
+        # 3) item_id-only reset_autorun_retries via /execution/action.
+        rt3, project3 = self._runtime()
+        self._dispatch_boot(rt3)
+        snap3 = self._seed_waiting_item(
+            rt3, project3, kind="retry_exhausted", reason="自动重试耗尽挂起",
+        )
+
+        def _mut(plan):
+            grp3 = plan["dispatched"][BOOT]
+            it3 = grp3["items"][TASK]
+            it3["autorun_retry_count"] = 3
+            it3["machine_failure_streak"] = 1
+            it3["state_revision"] = int(it3.get("state_revision") or 0) + 1
+            grp3["state_revision"] = int(grp3.get("state_revision") or 0) + 1
+        snap3 = self._mutate_plan(rt3, project3, _mut)
+        grp3 = snap3["groups"][BOOT]
+        body3 = {
+            "spec_version": snap3["spec_version"],
+            "group_id": BOOT,
+            "authorization_id": grp3["manifest"]["authorization_id"],
+            "expected_revision": grp3["state_revision"],
+            "reason": "仅传 item_id 的重置",
+            "item_id": TASK,
+            "action": "reset_autorun_retries",
+            "command_id": str(uuid4()),
+        }
+        status3, data3, _raw3 = _http_request(
+            rt3, "POST", f"/api/projects/{project3}/execution/action", body3,
+        )
+        self.assertEqual(status3, 200, data3)
+        item3 = data3["groups"][BOOT]["items"][TASK]
+        self.assertEqual(item3["state"], "QUEUED")
+        self.assertEqual(item3["autorun_retry_count"], 0)
 
     def test_reset_autorun_retries_guidance_and_validation(self) -> None:
         rt, project = self._runtime()
@@ -809,6 +963,227 @@ class ModelOptionsAndOverrideTest(_RuntimeFixture):
                          "magpie::auto/kimi-k3")
         self.assertEqual(roster.model_dump(mode="json"), captured["roster_before"])
         self.assertIsNone(result["model_escalation"])
+
+    def test_run_prepared_uses_default_execution_plane_pool_without_env(self) -> None:
+        base = self.tmp / "runtime_repo"
+        sr = base / ".execution_plane"
+        sr.mkdir(parents=True)
+        _write_pool_at(base / ".deliberation" / "_model_pool.json")
+        roster = Roster.model_validate(_roster_payload())
+        item = {
+            "task_id": TASK,
+            "discipline": "system",
+            "next_round_model_override": "magpie::auto/kimi-k3",
+            "machine_gap_count": 5,
+            "god_reject_count": 5,
+            "versions": [],
+        }
+        captured = {}
+
+        def fake_produce(session, bundle, group, it, budget, *, agent=None, reviewer=None,
+                         calls=None, review_lock=None):
+            captured["agent"] = agent
+            return {"version": 1, "children": []}
+
+        prepared = {
+            "roster": roster,
+            "item": item,
+            "group": {"group_id": BOOT, "dispatch_ai": {"assignments": {}}},
+            "budget": {},
+            "input_sha256": "y" * 64,
+            "state_root": str(sr),
+        }
+        runner = ExecutionAiRunner(BudgetGuard())
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SE_MODEL_POOL_PATH", None)
+            result = runner.run_prepared(
+                fake_produce,
+                SimpleNamespace(project_id=PROJECT),
+                None,
+                "submit",
+                prepared,
+                SimpleNamespace(roster=None),
+            )
+        self.assertEqual(captured["agent"].model, "auto/kimi-k3")
+        self.assertEqual(result["artifact"]["model_override"]["model_id"],
+                         "magpie::auto/kimi-k3")
+
+
+class ModelPoolPathResolutionNoEnvTest(_RuntimeFixture):
+    def test_default_execution_plane_layout_loads_base_deliberation_pool_without_env(self) -> None:
+        from execution_plane._service_review import (
+            build_model_options_payload,
+            load_local_model_pool_entries,
+        )
+
+        base = self.tmp / "repo"
+        sr = base / ".execution_plane"
+        sr.mkdir(parents=True)
+        _write_pool_at(base / ".deliberation" / "_model_pool.json")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SE_MODEL_POOL_PATH", None)
+            entries = load_local_model_pool_entries(state_root=sr, base_dir=base)
+        self.assertEqual([e.get("id") for e in entries], ["magpie::auto/kimi-k3"])
+        payload = build_model_options_payload(
+            Roster.model_validate(_roster_payload()),
+            "system", "qwen3.8-max",
+            mock_mode=False, pool_entries=entries,
+        )
+        self.assertTrue(payload["available"], payload)
+        self.assertEqual(payload["options"][0]["model_id"], "magpie::auto/kimi-k3")
+
+    def test_runtime_root_sibling_layout_loads_deliberation_state_pool_without_env(self) -> None:
+        from execution_plane._service_review import load_local_model_pool_entries
+
+        rt_dir = self.tmp / "runtime_root"
+        sr = rt_dir / "execution" / "state"
+        sr.mkdir(parents=True)
+        _write_pool_at(rt_dir / "deliberation" / "state" / "_model_pool.json")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SE_MODEL_POOL_PATH", None)
+            entries = load_local_model_pool_entries(state_root=sr, base_dir=rt_dir)
+            entries_no_base = load_local_model_pool_entries(state_root=sr)
+        self.assertEqual([e.get("id") for e in entries], ["magpie::auto/kimi-k3"])
+        self.assertEqual([e.get("id") for e in entries_no_base], ["magpie::auto/kimi-k3"])
+
+    def test_isolated_temp_root_returns_empty_without_env_but_own_pool_wins(self) -> None:
+        from execution_plane._service_review import load_local_model_pool_entries
+
+        iso = self.tmp / "random_isolated_xyz" / "nested_state"
+        iso.mkdir(parents=True)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SE_MODEL_POOL_PATH", None)
+            self.assertEqual(
+                load_local_model_pool_entries(state_root=iso, base_dir=self.tmp / "repo"),
+                [],
+            )
+            self.assertEqual(load_local_model_pool_entries(state_root=iso), [])
+            # Explicit state-root pool file still loads.
+            _write_pool_at(iso / "_model_pool.json")
+            entries = load_local_model_pool_entries(state_root=iso)
+        self.assertEqual([e.get("id") for e in entries], ["magpie::auto/kimi-k3"])
+
+    def test_explicit_env_override_has_highest_priority(self) -> None:
+        from execution_plane._service_review import load_local_model_pool_entries
+
+        base = self.tmp / "repo_env"
+        sr = base / ".execution_plane"
+        sr.mkdir(parents=True)
+        _write_pool_at(base / ".deliberation" / "_model_pool.json")
+        env_pool = _write_pool_at(self.tmp / "custom_env_pool.json")
+        data = json.loads(env_pool.read_text(encoding="utf-8"))
+        data["models"] = [_pool_entry("magpie::auto/minimax-m4", "auto/minimax-m4")]
+        env_pool.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        with patch.dict(os.environ, {"SE_MODEL_POOL_PATH": str(env_pool)}, clear=False):
+            entries = load_local_model_pool_entries(state_root=sr, base_dir=base)
+        self.assertEqual([e.get("id") for e in entries], ["magpie::auto/minimax-m4"])
+        missing = self.tmp / "missing_env_pool.json"
+        with patch.dict(os.environ, {"SE_MODEL_POOL_PATH": str(missing)}, clear=False):
+            self.assertEqual(
+                load_local_model_pool_entries(state_root=sr, base_dir=base), [],
+            )
+
+
+class FullSnapshotDiagnosticSummaryTest(_RuntimeFixture):
+    def test_full_snapshot_carries_five_diagnostic_categories_and_override(self) -> None:
+        scenario_checks = [{
+            "check_id": "SYS.SCENARIO.REPLAY", "result": "FAIL",
+            "detail": "场景回放失败",
+            "evidence": {
+                "run_mode": "REAL",
+                "per_scenario_results": [{
+                    "scenario_id": "SC-01", "passed": False,
+                    "errors": ["SC-01: 期望 x 实际 y"],
+                }],
+                "errors": ["SC-01: 期望 x 实际 y"],
+            },
+        }]
+        contract_checks = [{
+            "check_id": "INTEG.RUNTIME.STATIC.v1", "result": "FAIL",
+            "detail": "联调静态门失败",
+            "evidence": {
+                "violations": [{"reason": "path_out_of_scope", "path": "game/src/x.js"}],
+                "warnings": [],
+            },
+        }]
+        repair_checks = [{
+            "check_id": "REPAIR.PATCH.v1", "result": "FAIL",
+            "detail": "受限修复未完成",
+            "evidence": {
+                "outcome": "escalated",
+                "stop_reason": "repair_limit_reached",
+                "last_detail": "patch too large",
+            },
+        }]
+        model_error = {
+            "error_code": "ERR_EXEC_AI_PROVIDER",
+            "message": "模型调用失败：输出截断",
+            "model": "qwen3.8-max",
+            "retryable": True,
+            "verdict": "REJECT",
+            "details": {"reason": "output_truncated", "model": "qwen3.8-max"},
+        }
+        cases = [
+            ("scenario_replay", {"checks": scenario_checks}),
+            ("model_or_format", {"last_ai_error": model_error}),
+            ("contract_or_scope", {"checks": contract_checks}),
+            ("repair_exhausted", {"checks": repair_checks}),
+            ("other", {"reason": "等待负责人确认后续处理"}),
+        ]
+        for expected, seed_kwargs in cases:
+            with self.subTest(category=expected):
+                rt, project = self._runtime()
+                self._dispatch_boot(rt)
+                self._seed_waiting_item(rt, project, **seed_kwargs)
+                self._mutate_plan(
+                    rt, project,
+                    lambda plan: plan["dispatched"][BOOT]["items"][TASK].__setitem__(
+                        "next_round_model_override", "magpie::auto/kimi-k3",
+                    ),
+                )
+                full = rt.get_snapshot(project)
+                item = full["groups"][BOOT]["items"][TASK]
+                self.assertIn("diagnostic_summary", item)
+                self.assertEqual(item["diagnostic_summary"]["category"], expected)
+                self.assertEqual(
+                    item["next_round_model_override"], "magpie::auto/kimi-k3",
+                )
+                self.assertNotIn("api_key", json.dumps(item, ensure_ascii=False))
+                session, bundle = rt._require_project(project)
+                light_item = rt.service.snapshot(
+                    session, bundle, include_heavy=False,
+                )["groups"][BOOT]["items"][TASK]
+                self.assertEqual(
+                    light_item.get("diagnostic_summary"), item["diagnostic_summary"],
+                )
+
+    def test_full_snapshot_retry_exhausted_state_carries_diagnostic_summary(self) -> None:
+        rt, project = self._runtime()
+        self._dispatch_boot(rt)
+
+        def _mut(plan):
+            grp = plan["dispatched"][BOOT]
+            item = grp["items"][TASK]
+            item["state"] = "QUEUED"
+            item["claim"] = None
+            item["autorun_retry_count"] = 5
+            item["last_ai_error"] = {
+                "error_code": "ERR_EXEC_AI_PROVIDER",
+                "message": "模型调用超时 120s",
+                "model": "qwen3.8-max",
+                "retryable": True,
+                "verdict": "REJECT",
+                "details": {"reason": "timeout", "model": "qwen3.8-max"},
+            }
+            item["next_round_model_override"] = "magpie::auto/kimi-k3"
+            item["state_revision"] = int(item.get("state_revision") or 0) + 1
+            grp["state_revision"] = int(grp.get("state_revision") or 0) + 1
+        self._mutate_plan(rt, project, _mut)
+        item = rt.get_snapshot(project)["groups"][BOOT]["items"][TASK]
+        self.assertIn("diagnostic_summary", item)
+        self.assertEqual(item["diagnostic_summary"]["category"], "model_or_format")
+        self.assertEqual(item["next_round_model_override"], "magpie::auto/kimi-k3")
+        self.assertNotIn("api_key", json.dumps(item, ensure_ascii=False))
 
 
 class DiagnosticEndpointTest(_RuntimeFixture):

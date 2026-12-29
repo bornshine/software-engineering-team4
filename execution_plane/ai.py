@@ -3377,15 +3377,21 @@ class ExecutionAiRunner:
             override_used = None
             if override_id:
                 from ._service_review import (
-                    _model_pool_entry_for_id,
+                    load_local_model_pool_entries,
                     validate_override_model_for_item,
                 )
                 from model_library import _to_execution_model_spec
 
-                override_entry = _model_pool_entry_for_id(
-                    override_id,
-                    state_root=prepared.get("state_root") or None,
-                    base_dir=prepared.get("base_dir") or None,
+                override_entry = next(
+                    (
+                        entry
+                        for entry in load_local_model_pool_entries(
+                            state_root=prepared.get("state_root") or None,
+                            base_dir=prepared.get("base_dir") or None,
+                        )
+                        if str(entry.get("id") or "").strip() == override_id
+                    ),
+                    None,
                 )
                 validate_override_model_for_item(roster, kind, override_id, override_entry)
                 override_spec = _to_execution_model_spec(dict(override_entry))

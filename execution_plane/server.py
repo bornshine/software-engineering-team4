@@ -5277,7 +5277,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                         "diagnostic_summary": _diagnostic_summary_for(it),
                     })
                 elif (
-                    st == "SCREEN_REJECTED"
+                    st in {"SCREEN_REJECTED", "QUEUED", "REJECTED_BY_GOD"}
                     and not deliv
                     and not pr
                     and _is_item_retry_exhausted(it, live_max_retries)
@@ -6038,9 +6038,15 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 if (
                     action_name == "action"
                     and isinstance(body, dict)
-                    and body.get("action") in {"retryround", "reset_autorun_retries"}
+                    and body.get("action") in {"retryround", "reset_autorun_retries", "abandongroup"}
                 ):
                     action_name = str(body["action"])
+                if (
+                    isinstance(body, dict)
+                    and not body.get("task_id")
+                    and body.get("item_id")
+                ):
+                    body["task_id"] = body["item_id"]
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
                 if action_name in {"dead_letters", "replay_dead_letter"} and not allow_live:
                     self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求。")
