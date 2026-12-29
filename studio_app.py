@@ -182,6 +182,17 @@ def serve(args, base_dir, d_cfg, o_cfg):
             "shared_blob_dir": o_cfg.get("shared_blob_dir") or str((base_dir / ".shared_artifacts").resolve()),
             "execution_demo": bool(args.execution_demo),
         }
+        if o_cfg.get("handoff_root"):
+            # 嵌入式 L3 必须与 L2 使用同一 handoff 根目录白名单，否则 runtime-root 等隔离目录内的
+            # 交接包会在 /api/projects/load 被 ERR_PATH_NOT_ALLOWED 拒绝。
+            exec_cfg["handoff_root"] = o_cfg["handoff_root"]
+        _o_server_cfg = o_cfg.get("server") if isinstance(o_cfg.get("server"), dict) else {}
+        _allowed_handoff_roots = _o_server_cfg.get("allowed_handoff_roots") or o_cfg.get("allowed_handoff_roots")
+        if _allowed_handoff_roots:
+            exec_cfg["server"] = {
+                **(exec_cfg.get("server") if isinstance(exec_cfg.get("server"), dict) else {}),
+                "allowed_handoff_roots": list(_allowed_handoff_roots),
+            }
         if args.execution_template:
             exec_cfg["execution_templates"] = [str(Path(p).resolve()) for p in args.execution_template]
         exec_rt = StandaloneExecutionRuntime(exec_cfg, base_dir=base_dir, force_mock=args.mock)

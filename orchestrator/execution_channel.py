@@ -569,9 +569,18 @@ class HttpExecutionChannel(ExecutionChannel):
                 return obj
             except HTTPError as exc:
                 retry_after = exc.headers.get("Retry-After") if getattr(exc, "headers", None) is not None else None
+                upstream_error_code = None
                 try:
                     detail = json.loads(read_body(exc, 5, 65536).decode("utf-8"))
-                    message = detail.get("message") if isinstance(detail, dict) else None
+                    if isinstance(detail, dict):
+                        message = detail.get("message")
+                        raw_code = detail.get("error_code")
+                        if not raw_code and isinstance(detail.get("error"), dict):
+                            raw_code = detail["error"].get("error_code")
+                        if isinstance(raw_code, str) and raw_code.strip():
+                            upstream_error_code = raw_code.strip()
+                    else:
+                        message = None
                 except Exception:
                     message = None
                 finally:
@@ -590,9 +599,12 @@ class HttpExecutionChannel(ExecutionChannel):
                     if delay > 0:
                         time.sleep(delay)
                     continue
+                details: Dict[str, Any] = {"http_status": exc.code}
+                if upstream_error_code:
+                    details["upstream_error_code"] = upstream_error_code
                 if isinstance(message, str) and message:
-                    raise OrchestratorError("ERR_EXEC_CONFLICT", message, {"http_status": exc.code}) from exc
-                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行层 HTTP 请求失败: {exc.code}", {"http_status": exc.code}) from exc
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", message, details) from exc
+                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行层 HTTP 请求失败: {exc.code}", details) from exc
             except (URLError, TimeoutError, ConnectionError) as exc:
                 last_exc = exc
                 if attempt < self.request_attempts - 1:

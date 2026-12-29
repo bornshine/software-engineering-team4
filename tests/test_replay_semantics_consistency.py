@@ -341,6 +341,26 @@ class TestReplaySemanticsFixtures(unittest.TestCase):
         self.assertFalse(result["passed"], result)
         self.assertTrue(result.get("errors"), result)
 
+    def test_three_engines_comparator_and_range_regex_strictly_aligned(self) -> None:
+        """Pin literal comparator/range regex parity across Python, HTML5 MJS, and Godot 4."""
+        from se_contracts.scenario_runner import _CMP_EXPR_RE, _NUM_LITERAL_RE, _RANGE_EXPR_RE
+
+        mjs_src = MJS_TEMPLATE.read_text(encoding="utf-8")
+        gd_src = _load_replay_template()
+
+        py_num = _NUM_LITERAL_RE.pattern
+        py_cmp = _CMP_EXPR_RE.pattern
+        py_rng = _RANGE_EXPR_RE.pattern
+
+        self.assertIn(f"/{py_num}/", mjs_src)
+        self.assertIn(f"/{py_cmp}/", mjs_src)
+        self.assertIn(f"/{py_rng}/", mjs_src)
+
+        gd_escape = lambda pat: pat.replace("\\", "\\\\")
+        self.assertIn(f'num_re.compile("{gd_escape(py_num)}")', gd_src)
+        self.assertIn(f'cmp_re.compile("{gd_escape(py_cmp)}")', gd_src)
+        self.assertIn(f'rng_re.compile("{gd_escape(py_rng)}")', gd_src)
+
 
 if __name__ == "__main__":
     unittest.main()

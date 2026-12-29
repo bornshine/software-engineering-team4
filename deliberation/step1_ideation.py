@@ -8,7 +8,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
-from .plain_language import HUMAN_DIRECTIVES_PROMPT_RULE
+from .plain_language import (
+    HUMAN_DIRECTIVES_PROMPT_RULE,
+    MICRO_2D_IDEATION_EXEMPTION_RULE,
+    MICRO_2D_SCOPE_GUARD_RULE,
+    micro_2d_rule,
+)
 from .schemas import (
     AngleCard,
     DeliberationError,
@@ -405,6 +410,10 @@ def draw_and_screen_pillar_cards(
         if boundary.ideation_mode == "refine"
         else ""
     )
+    micro_rule = micro_2d_rule(
+        boundary.scope_tier,
+        f"{MICRO_2D_SCOPE_GUARD_RULE}{MICRO_2D_IDEATION_EXEMPTION_RULE}",
+    )
 
     def _draw_one(idx: int, angle: AngleCard, refine_variant: Optional[str]) -> IdeaCard:
         adapter = pool[idx % len(pool)]
@@ -422,6 +431,7 @@ def draw_and_screen_pillar_cards(
             f"{locked_art_rule}"
             f"{locked_duration_rule}"
             f"{refine_angle_rule}"
+            f"{micro_rule}"
             f"若本维度融合区（tray_cards）里已有挑好的同维候选牌，可与之形成同维度互补，但绝不雷同。"
             "严格返回 JSON：{title, pitch, card_role_hint, core_verb, tension_tradeoff, angle_hook"
             + (", feasibility, screen_note, yellow_shrink_plan" if use_inline_screen else "")
@@ -451,6 +461,7 @@ def draw_and_screen_pillar_cards(
             "angle": angle.model_dump(mode="json"),
             "reroll_count": reroll_count,
             "refine_variant": refine_variant,
+            **({"scope_tier": boundary.scope_tier} if micro_rule else {}),
         }
         resp = adapter.invoke("step1_draw_card", sys_prompt, payload)
         if not resp.ok:
@@ -481,6 +492,7 @@ def draw_and_screen_pillar_cards(
             f"{locked_art_rule}"
             f"{locked_duration_rule}"
             f"{refine_angle_rule}"
+            f"{micro_rule}"
             f"请严格按输入 angles 列表的顺序，一次性产出 {n_cards} 张彼此气质迥异、绝不雷同的【{p_zh}】卡片。"
             '严格只输出一个合法 JSON 对象：{"cards": [{"angle_id": str, "title": str, "pitch": str, '
             '"card_role_hint": "main"|"rule_mutator"|"flavor_plugin", "core_verb": str, '
@@ -635,6 +647,7 @@ def draw_and_screen_pillar_cards(
             (
                 f"你是{profile['judge_role']}，当前只审核【{p_zh} ({pillar})】维度的卡片。"
                 f"{profile['judge_criteria']}"
+                f"{micro_rule}"
                 '严格只输出一个合法 JSON 对象：{"screen_results": [{"card_id": str, "feasibility": "GREEN"|"YELLOW"|"RED", '
                 '"target_audience": str, "ten_sec_hook": str, "screen_note": str, "yellow_shrink_plan": str|null}]}。'
                 "card_id 必须原样保留输入卡片的 card_id。"
@@ -795,6 +808,7 @@ def _run_fusion_over_cards(
     locked_session_duration: str = "",
     reference_games: Optional[Sequence[str]] = None,
     ideation_mode: str = "",
+    scope_tier: str = "",
     emit: Optional[LiveEmitter] = None,
 ) -> FusionCheckResult:
     """四维度专属融合检验（玩法主次挂载 / 叙事切面编织 / 美术基底+表现 / 音频底色+点缀）并输出融合定调预览。"""
@@ -865,6 +879,7 @@ def _run_fusion_over_cards(
         "locked_session_duration": locked_session_duration,
         "reference_games": list(reference_games or []),
         "ideation_mode": ideation_mode,
+        **({"scope_tier": scope_tier} if scope_tier else {}),
     }
     fusion_anchor_rule = ""
     if pillar_label == "art" and locked_art_style:
@@ -878,12 +893,17 @@ def _run_fusion_over_cards(
     if f_rule["requires_primary"]:
         fusion_payload["primary_card"] = ordered_cards[0].model_dump(mode="json")
         fusion_payload["secondary_cards"] = [c.model_dump(mode="json") for c in ordered_cards[1:]]
+    micro_fusion_rule = micro_2d_rule(
+        scope_tier,
+        f"{MICRO_2D_SCOPE_GUARD_RULE}{MICRO_2D_IDEATION_EXEMPTION_RULE}",
+    )
 
     resp = judge.invoke(
         "step1_fusion_check",
         (
             f"你是【{f_zh} ({pillar_label})】同维度融合判官与定调合稿专家。{f_rule['judge_instruction']}"
             f"{fusion_anchor_rule}"
+            f"{micro_fusion_rule}"
             f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
             f"遍历全部 C(N,2) 组「{f_zh}」卡片组合（严禁混入其他维度视角，仅把前置锁定维度作为气质背景参考），对每一对给出 verdict："
             "COMPATIBLE | ADAPTABLE（附 1 句同维度融合边界约束 adaptation_constraint）| INCOMPATIBLE。"
@@ -995,6 +1015,7 @@ def run_step1_fusion_check(
     locked_session_duration: str = "",
     reference_games: Optional[Sequence[str]] = None,
     ideation_mode: str = "",
+    scope_tier: str = "",
 ) -> FusionCheckResult:
     """兼容单柱主+副融合接口。"""
     clean_subs = [cid for cid in dict.fromkeys(sub_card_ids) if cid != main_card_id]
@@ -1021,6 +1042,7 @@ def run_step1_fusion_check(
         locked_session_duration=locked_session_duration,
         reference_games=reference_games,
         ideation_mode=ideation_mode,
+        scope_tier=scope_tier,
     )
 
 
@@ -1037,6 +1059,7 @@ def run_step1_tray_fusion_check(
     locked_session_duration: str = "",
     reference_games: Optional[Sequence[str]] = None,
     ideation_mode: str = "",
+    scope_tier: str = "",
     emit: Optional[LiveEmitter] = None,
 ) -> FusionCheckResult:
     """本维度融合区检验（按玩法/叙事/美术/音频各自融合规则校验并合成定调预览）。"""
@@ -1062,5 +1085,6 @@ def run_step1_tray_fusion_check(
         locked_session_duration=locked_session_duration,
         reference_games=reference_games,
         ideation_mode=ideation_mode,
+        scope_tier=scope_tier,
         emit=emit,
     )

@@ -8,11 +8,13 @@ from .live_chat import LiveEmitter, safe_emit
 from .plain_language import (
     EXIT_TYPE_ZH,
     HUMAN_DIRECTIVES_PROMPT_RULE,
+    MICRO_2D_SKELETON_RULE,
     PITCH_WRITING_RULES,
     PLAIN_WRITING_RULES,
     REVIEWER_ROLE_ZH,
     ROLE_ZH,
     UI_SIMPLICITY_HARD_RULE,
+    micro_2d_rule,
     role_zh,
     short_text,
     strip_legacy_merge_note,
@@ -227,10 +229,15 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
             "audio_global_constraints",
         },
     )
+    is_micro = boundary is not None and str(getattr(boundary, "scope_tier", "") or "").strip() == "micro_2d"
     if boundary is not None:
         root.setdefault(
             "commercial_positioning",
-            f"2D 风格化独立切片（{boundary.project_name or boundary.project_id}）",
+            (
+                f"极简 2D 最小可玩原型（{boundary.project_name or boundary.project_id}）"
+                if is_micro
+                else f"2D 风格化独立切片（{boundary.project_name or boundary.project_id}）"
+            ),
         )
         root.setdefault("ten_sec_store_pitch", boundary.seed_idea[:80])
         root.setdefault("core_experience_promise", boundary.seed_idea[:80])
@@ -362,8 +369,8 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
             item["concept_count"] = max(1, int(item.get("concept_count") or 1))
         except (TypeError, ValueError):
             item["concept_count"] = 1
-        item["needs_common_ui_art"] = bool(item.get("needs_common_ui_art", True))
-        item["needs_common_sfx"] = bool(item.get("needs_common_sfx", True))
+        item["needs_common_ui_art"] = bool(item.get("needs_common_ui_art", not is_micro))
+        item["needs_common_sfx"] = bool(item.get("needs_common_sfx", not is_micro))
         item["brief_goal"] = str(item.get("brief_goal") or "").strip()
         clean_systems.append(item)
     out["systems"] = clean_systems
@@ -491,10 +498,18 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
                 l_item["onboarding_phase"] = "first_5min"
             l_item["linked_gdd_refs"] = [str(x) for x in _as_list(l_item.get("linked_gdd_refs"))]
             needs_raw = l_item.get("needs") if isinstance(l_item.get("needs"), dict) else {}
-            l_item["needs"] = {
-                d: bool(needs_raw.get(d, True))
-                for d in ("system", "narrative", "art", "audio")
-            }
+            if is_micro:
+                # 极简模式默认关闭叙事/音频场景交付，允许零对白、零音效；显式 true 时仍尊重。
+                micro_needs_default = {"system": True, "narrative": False, "art": True, "audio": False}
+                l_item["needs"] = {
+                    d: bool(needs_raw.get(d, micro_needs_default[d]))
+                    for d in ("system", "narrative", "art", "audio")
+                }
+            else:
+                l_item["needs"] = {
+                    d: bool(needs_raw.get(d, True))
+                    for d in ("system", "narrative", "art", "audio")
+                }
             l_item["delta_brief"] = str(l_item.get("delta_brief") or "")
             clean_leaves.append(l_item)
         r_item["leaves"] = clean_leaves
@@ -558,11 +573,13 @@ def _review_instruction(role: ReviewerRole, boundary: Step0Boundary, skeleton_ve
             if boundary.narrative_weight_tier == "NARRATIVE_HEAVY"
             else "（当前 narrative_weight_tier=LORE_LIGHT_ATMOSPHERE，严禁硬塞长过场和复杂对话树！）"
         )
+    micro_rule = micro_2d_rule(boundary.scope_tier, MICRO_2D_SKELETON_RULE)
     return (
         f"你是常驻圆桌评委（{role_zh(role)}）{extra_rule}。独立盲审骨架 {skeleton_version}，无真问题直接签 PASS；"
         "有意见必须交带级别和替代方案的结构化修改单。"
         f"{PLAIN_WRITING_RULES}"
         f"{UI_SIMPLICITY_HARD_RULE}"
+        f"{micro_rule}"
         "failure_reason 用 1~2 句直白中文（建议 25~70 字）讲清问题与坏结果；"
         "proposed_alternative 用 1~2 句直白中文（建议 25~90 字）讲清改成什么、改完和现在有什么区别；"
         "要改哪个节点只填在 target_tree_paths 里，不要把路径或编号写进正文。"
@@ -904,6 +921,7 @@ def draft_skeleton_and_run_roundtable(
         "systems 至少 1 个、world_regions 至少 1 个且至少包含 1 个 leaves 场景、core_loop_overview 必须非空。"
         f"{PITCH_WRITING_RULES}"
         f"{UI_SIMPLICITY_HARD_RULE}"
+        f"{micro_2d_rule(boundary.scope_tier, MICRO_2D_SKELETON_RULE)}"
         f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
         '严格只输出一个合法 JSON 对象（严禁额外未知字段）：'
         '{"milestone_scope": str, "core_loop_overview": str, '
@@ -1358,6 +1376,7 @@ def _build_merge_rewrite_prompt(
     to_version: str,
     alignment_feedback: str = "",
     human_directives: Optional[List[str]] = None,
+    scope_tier: str = "",
 ) -> str:
     feedback_rule = ""
     if str(alignment_feedback or "").strip():
@@ -1379,6 +1398,7 @@ def _build_merge_rewrite_prompt(
         f"{PLAIN_WRITING_RULES}"
         f"{PITCH_WRITING_RULES}"
         f"{UI_SIMPLICITY_HARD_RULE}"
+        f"{micro_2d_rule(scope_tier, MICRO_2D_SKELETON_RULE)}"
         f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
         "硬性要求：\n"
         "1. 只输出一个合法 JSON 对象，顶层与旧骨架保持相同结构与字段名"
@@ -1507,7 +1527,12 @@ def _revise_skeleton_with_lead(
             for c in conflicts
         ],
     }
-    base_prompt = _build_merge_rewrite_prompt(to_version, alignment_feedback, human_directives)
+    base_prompt = _build_merge_rewrite_prompt(
+        to_version,
+        alignment_feedback,
+        human_directives,
+        scope_tier=(boundary.scope_tier if boundary is not None else ""),
+    )
     max_repair_attempts = 3
     last_error = ""
     for attempt in range(1, max_repair_attempts + 1):

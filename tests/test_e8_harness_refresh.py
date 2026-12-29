@@ -119,7 +119,7 @@ class TestRefreshHelper(unittest.TestCase):
             runtime_text = (work / "game" / "tools" / "rule_runtime.mjs").read_text(encoding="utf-8")
             self.assertEqual(runtime_text, RULE_RUNTIME_TEMPLATE.read_text(encoding="utf-8"))
             combined = refreshed + "\n" + runtime_text
-            self.assertIn("rule.mode && action.mode", combined)
+            self.assertIn("ruleMode !== actMode", combined)
             self.assertIn("whenStateConditionMatches", combined)
             self.assertIn('op === "eq"', combined)
             self.assertEqual(sibling.read_text(encoding="utf-8"), "// keep me\n")
@@ -265,7 +265,7 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
         runtime_template = RULE_RUNTIME_TEMPLATE.read_text(encoding="utf-8")
         self.assertEqual(observed.get("rule_runtime_during_l1"), runtime_template)
         self.assertIn('from "./rule_runtime.mjs"', observed["harness_during_l1"])
-        self.assertIn("rule.mode && action.mode", runtime_template)
+        self.assertIn("ruleMode !== actMode", runtime_template)
         self.assertIn("whenStateConditionMatches", runtime_template)
         self.assertIn('op === "eq"', runtime_template)
 

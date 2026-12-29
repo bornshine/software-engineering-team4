@@ -176,6 +176,22 @@ def is_foreign_provider_default_env(provider: Any, api_key_env: Any) -> bool:
 
 _ENDPOINT_PARAM_CAPS_LOCK = threading.Lock()
 _ENDPOINT_PARAM_CAPS: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+_ENDPOINT_PARAM_CAP_ALIASES: Tuple[Tuple[str, str], ...] = (
+    ("no_rf", "no_response_format"),
+    ("no_temp", "no_temperature"),
+    ("no_reasoning", "no_reasoning_effort"),
+)
+
+
+def _expand_endpoint_cap_aliases(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Mirror short/long capability flag aliases so L1/L2/L3 share 400-discovered caps."""
+    out = dict(data)
+    for short_key, long_key in _ENDPOINT_PARAM_CAP_ALIASES:
+        if short_key in out and long_key not in out:
+            out[long_key] = out[short_key]
+        elif long_key in out and short_key not in out:
+            out[short_key] = out[long_key]
+    return out
 
 
 def _stream_options_cap_key(provider: Any, api_base: Any, model: Any) -> Tuple[str, str, str]:
@@ -191,7 +207,7 @@ def get_endpoint_param_caps(provider: Any, api_base: Any = "", model: Any = "") 
     key = _stream_options_cap_key(provider, api_base, model)
     with _ENDPOINT_PARAM_CAPS_LOCK:
         entry = _ENDPOINT_PARAM_CAPS.get(key)
-        return dict(entry) if entry else {}
+        return _expand_endpoint_cap_aliases(entry) if entry else {}
 
 
 def update_endpoint_param_caps(
@@ -203,11 +219,12 @@ def update_endpoint_param_caps(
     """Update cached parameter capability flags/limits for an endpoint and return the copy."""
     if not updates:
         return get_endpoint_param_caps(provider, api_base, model)
+    expanded = _expand_endpoint_cap_aliases(updates)
     key = _stream_options_cap_key(provider, api_base, model)
     with _ENDPOINT_PARAM_CAPS_LOCK:
         entry = _ENDPOINT_PARAM_CAPS.setdefault(key, {})
-        entry.update(updates)
-        return dict(entry)
+        entry.update(expanded)
+        return _expand_endpoint_cap_aliases(entry)
 
 
 def reset_endpoint_param_caps() -> None:
@@ -532,6 +549,14 @@ def read_openai_stream(
             return min(idle_sec, stall_sec)
         return idle_sec
 
+    cls_readline = getattr(type(resp), "readline", None)
+    inst_dict = getattr(resp, "__dict__", {})
+    is_mock_obj = type(resp).__module__.startswith("unittest.mock")
+    has_readline = (
+        ("readline" in inst_dict and callable(inst_dict["readline"]))
+        or (not is_mock_obj and callable(cls_readline))
+    )
+
     def _consume_line(raw_line: Any, *, allow_truncated_tail: bool, can_peek_eof: bool) -> bool:
         nonlocal total_bytes, is_plain, model_name, usage, finish_reason
         nonlocal reasoning_started, last_chunk_at, reasoning_chars_seen, last_heartbeat
@@ -565,7 +590,7 @@ def read_openai_stream(
             if strict_mid_stream_json:
                 if allow_truncated_tail and content_parts:
                     return True
-                if content_parts and can_peek_eof and hasattr(resp, "readline"):
+                if content_parts and can_peek_eof and has_readline:
                     nxt = resp.readline(max_bytes + 1)
                     if not nxt:
                         return True
@@ -641,7 +666,6 @@ def read_openai_stream(
                     pass
         return False
 
-    has_readline = hasattr(resp, "readline")
     if has_readline:
         _arm_socket(_window_timeout(False, False))
         while True:
@@ -685,9 +709,17 @@ def read_openai_stream(
                 if not allow_incomplete_read:
                     raise
                 if exc.partial:
-                    for part in exc.partial.splitlines(keepends=True):
-                        if _consume_line(part, allow_truncated_tail=True, can_peek_eof=False):
+                    parts = exc.partial.splitlines(keepends=True)
+                    last_idx = len(parts) - 1
+                    for idx, part in enumerate(parts):
+                        if _consume_line(
+                            part,
+                            allow_truncated_tail=(idx == last_idx),
+                            can_peek_eof=False,
+                        ):
                             break
+                elif not content_parts and not reasoning_parts and not plain_parts:
+                    raise
                 break
             except (OSError, HTTPException):
                 break
@@ -708,11 +740,24 @@ def read_openai_stream(
             if _consume_line(line, allow_truncated_tail=False, can_peek_eof=True):
                 break
     else:
-        raw_bytes = read_body(resp, idle_sec, max_bytes)
+        salvaged_incomplete = False
+        try:
+            raw_bytes = read_body(resp, idle_sec, max_bytes)
+        except IncompleteRead as exc:
+            if not allow_incomplete_read or not exc.partial:
+                raise
+            raw_bytes = exc.partial
+            salvaged_incomplete = True
         if not raw_bytes:
             return outcome
-        for part in raw_bytes.splitlines(keepends=True):
-            if _consume_line(part, allow_truncated_tail=False, can_peek_eof=False):
+        parts = raw_bytes.splitlines(keepends=True)
+        last_idx = len(parts) - 1
+        for idx, part in enumerate(parts):
+            if _consume_line(
+                part,
+                allow_truncated_tail=(salvaged_incomplete and idx == last_idx),
+                can_peek_eof=False,
+            ):
                 break
 
     if is_plain:
@@ -752,12 +797,12 @@ def read_openai_stream(
     outcome.content_chars = len(content)
     outcome.reasoning_chars = len(reasoning)
     outcome.finish_reason = finish_reason
+    msg_obj: Dict[str, Any] = {"content": content}
+    if reasoning:
+        msg_obj["reasoning_content"] = reasoning
     choice_obj: Dict[str, Any] = {
         "finish_reason": finish_reason or "stop",
-        "message": {
-            "content": content,
-            "reasoning_content": reasoning,
-        },
+        "message": msg_obj,
     }
     if reasoning:
         choice_obj["reasoning_len"] = len(reasoning)

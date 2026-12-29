@@ -44,6 +44,7 @@ var frame_policy: Dictionary = {}
 var eval_mode: String = "sequential"
 var diagnostics: Array = []
 var saved_states: Dictionary = {}
+var _input_mode_profiles: Dictionary = {}
 var _rule_index: int = 0
 
 static func canon_input(value: String) -> String:
@@ -117,11 +118,35 @@ static func _is_numeric_delta_expr(expr: String) -> bool:
 		return false
 	return re.search(expr) != null
 
+static func _build_input_mode_profiles(rules: Array) -> Dictionary:
+	var profiles: Dictionary = {}
+	for rule in rules:
+		if typeof(rule) != TYPE_DICTIONARY:
+			continue
+		if _is_tick_only(rule):
+			continue
+		var raw_inp = rule.get("on_input", null)
+		var inp_text := str(raw_inp).strip_edges() if raw_inp != null else ""
+		if inp_text == "":
+			continue
+		var inp := canon_input(inp_text)
+		if not profiles.has(inp):
+			profiles[inp] = {"has_unmoded": false, "modes": {}}
+		var entry: Dictionary = profiles[inp]
+		var raw_mode = rule.get("mode", null)
+		var rmode := str(raw_mode).strip_edges() if raw_mode != null else ""
+		if rmode != "":
+			entry["modes"][rmode] = true
+		else:
+			entry["has_unmoded"] = true
+	return profiles
+
 func create_runtime(spec: Dictionary, params: Dictionary = {}) -> RefCounted:
 	var rt = get_script().new()
 	var raw_transitions = spec.get("transitions", [])
 	if typeof(raw_transitions) == TYPE_ARRAY:
 		rt.transitions = raw_transitions
+	rt._input_mode_profiles = _build_input_mode_profiles(rt.transitions)
 	var raw_initial = params.get("initial_state", spec.get("initial_state", {}))
 	if typeof(raw_initial) == TYPE_DICTIONARY:
 		rt.initial_state = raw_initial.duplicate(true)
@@ -159,11 +184,21 @@ func _rule_matches(rule: Dictionary, match_state: Dictionary, action: Dictionary
 	var rule_event := str(raw_rule_event).strip_edges() if raw_rule_event != null else ""
 	if rule_event != "" and rule_event != act_event:
 		return false
-	# mode 缺省语义对齐：仅当规则与动作都声明非空 mode 时才要求相等。
-	var rule_mode := str(rule.get("mode", "")) if rule.has("mode") and rule.get("mode") != null else ""
-	var act_mode := str(action.get("mode", "")) if action.has("mode") and action.get("mode") != null else ""
-	if rule_mode != "" and act_mode != "" and rule_mode != act_mode:
-		return false
+	# mode 语义三端对齐：
+	# 1) action.mode 非空时，带 rule.mode 的规则须严格相等；
+	# 2) action.mode 为空时，同 on_input 同时存在无 mode 与带 mode 规则，或存在 >=2 个不同 mode 时，
+	#    不触发带 rule.mode 的互斥分支；仅单一 mode 时保持向后兼容匹配。
+	var rule_mode := str(rule.get("mode", "")).strip_edges() if rule.has("mode") and rule.get("mode") != null else ""
+	var act_mode := str(action.get("mode", "")).strip_edges() if action.has("mode") and action.get("mode") != null else ""
+	if rule_mode != "":
+		if act_mode != "":
+			if rule_mode != act_mode:
+				return false
+		elif rule_input != "" and _input_mode_profiles.has(rule_input):
+			var profile: Dictionary = _input_mode_profiles[rule_input]
+			var modes_map: Dictionary = profile.get("modes", {})
+			if bool(profile.get("has_unmoded", false)) or modes_map.size() >= 2:
+				return false
 	var when_st = rule.get("when_state", {})
 	if typeof(when_st) == TYPE_DICTIONARY:
 		for k in when_st.keys():
@@ -908,17 +943,30 @@ def _no_window_kwargs() -> Dict[str, Any]:
 
 
 def _console_sibling(path: Path) -> Path:
-    """Windows 下优先使用 *_console.exe，确保无头命令的 stdout 能被稳定捕获。"""
+    """Windows 下优先使用 *_console.exe，确保无头命令的 stdout 能被稳定捕获。
+
+    同时检查原路径目录与 ``resolve()`` 后的真实目录，兼容 WinGet/Scoop 等
+    通过软链接/重解析点暴露 Godot 主程序、而 ``*_console.exe`` 位于真实
+    安装目录中的情况。
+    """
     if not _is_windows() or path.name.lower().endswith("_console.exe"):
         return path
     if not path.name.lower().endswith(".exe"):
         return path
-    sibling = path.with_name(path.name[:-4] + "_console.exe")
+    bases: List[Path] = [path]
     try:
-        if sibling.is_file():
-            return sibling
+        resolved = path.resolve()
+        if resolved != path:
+            bases.append(resolved)
     except OSError:
         pass
+    for base in bases:
+        sibling = base.with_name(base.name[:-4] + "_console.exe")
+        try:
+            if sibling.is_file():
+                return sibling
+        except OSError:
+            continue
     return path
 
 
@@ -944,7 +992,13 @@ def _looks_like_godot_exe(path: Path, *, from_which: bool = False) -> bool:
         return False
     name = path.name.lower()
     if _is_windows():
-        return name.endswith(".exe") and "godot" in name
+        if not name.endswith(".exe") or "godot" not in name:
+            return False
+        # 排除安装包、卸载器、崩溃处理与 MCP 伴生程序等非引擎 .exe
+        return not any(
+            token in name
+            for token in ("uninstall", "setup", "installer", "crashhandler", "mcp")
+        )
     if from_which:
         return "godot" in name
     return "godot" in name and os.access(str(path), os.X_OK)
@@ -1281,7 +1335,12 @@ def _select_godot_install(env_override: Optional[Path], candidates: List[Path]) 
 
     entries = [describe(c) for c in candidates]
     entries.sort(
-        key=lambda e: (e["key"], 1 if e["verified"] else 0, len(e["exe"])),
+        key=lambda e: (
+            e["key"],
+            1 if e["verified"] else 0,
+            1 if str(e["exe"]).lower().endswith("_console.exe") else 0,
+            len(e["exe"]),
+        ),
         reverse=True,
     )
     v4 = [e for e in entries if e["key"][0] == 4]

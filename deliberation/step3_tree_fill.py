@@ -7,7 +7,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
-from .plain_language import HUMAN_DIRECTIVES_PROMPT_RULE, UI_SIMPLICITY_HARD_RULE, short_text
+from .plain_language import (
+    HUMAN_DIRECTIVES_PROMPT_RULE,
+    MICRO_2D_COPYWRITING_RULE,
+    MICRO_2D_SCOPE_GUARD_RULE,
+    UI_SIMPLICITY_HARD_RULE,
+    micro_2d_rule,
+    short_text,
+)
 from .schemas import (
     CanonFactEntry,
     DeliberationError,
@@ -550,6 +557,7 @@ def run_step3_tree_fill(
         s.id: {"value_type": s.value_type or "number", "meaning": s.meaning, "owner_sys": s.owner_sys}
         for s in skeleton.symbol_registry.states
     }
+    micro_step3_rule = micro_2d_rule(boundary.scope_tier, MICRO_2D_SCOPE_GUARD_RULE)
     event_meta = {
         e.id: {"meaning": e.meaning, "owner_sys": e.owner_sys}
         for e in skeleton.symbol_registry.events
@@ -566,6 +574,7 @@ def run_step3_tree_fill(
                 f"{ACCEPTANCE_INTENT_RULE}"
                 f"{CANONICAL_TREE_PATH_RULE}"
                 f"{UI_SIMPLICITY_HARD_RULE}"
+                f"{micro_step3_rule}"
                 f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
                 f"{FROZEN_CANONICAL_RULE}"
                 "一次性产出本系统的 5 槽位、系统需求卡与跨场景通用表现需求（不得重复拆分具体场景资产）。"
@@ -677,6 +686,7 @@ def run_step3_tree_fill(
             "step3_scene_beats",
             '你是本场景内容牵头方。在唤醒其他工种前，先写 5 行极简场景情绪节拍卡（起承转合与静默/高潮拐点），供其余工种同步对齐。'
             f"{UI_SIMPLICITY_HARD_RULE}"
+            f"{micro_step3_rule}"
             f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
             f"{FROZEN_CANONICAL_RULE}"
             '严格只输出一个合法 JSON 对象：{"emotion_beats": [str, str, str, str, str]}。',
@@ -711,6 +721,7 @@ def run_step3_tree_fill(
                     f"{ACCEPTANCE_INTENT_RULE}"
                     f"{CANONICAL_TREE_PATH_RULE}"
                     f"{UI_SIMPLICITY_HARD_RULE}"
+                    f"{micro_step3_rule}"
                     f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
                     f"{FROZEN_CANONICAL_RULE}"
                     "严格依据本场景 5 行情绪节拍卡与冻结符号表产出场景绑定需求，绝不越界重写全局系统或已冻结设定。"
@@ -976,13 +987,22 @@ def generate_copywriting_pack(
     """
     adp = registry.get("specialist:narrative")
     directives = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
+    is_micro = str(getattr(boundary, "scope_tier", "") or "").strip() == "micro_2d"
+    micro_copy_rule = micro_2d_rule(
+        boundary.scope_tier,
+        f"{MICRO_2D_SCOPE_GUARD_RULE}{MICRO_2D_COPYWRITING_RULE}",
+    )
     safe_emit(
         emit,
         "specialist:narrative",
         adp,
         kind="typing",
         step="step3",
-        text="玩法、美术与音频已经定稿，正在为每个场景撰写角色对白与界面文案…",
+        text=(
+            "玩法、美术与音频已经定稿，正在为极简原型撰写标题/按钮/状态提示 HUD 文案…"
+            if is_micro
+            else "玩法、美术与音频已经定稿，正在为每个场景撰写角色对白与界面文案…"
+        ),
     )
     sys_title_by_gdd = {s.gdd_id: s.title for s in skeleton.systems}
     scenes_payload: List[Dict[str, Any]] = []
@@ -1028,7 +1048,12 @@ def generate_copywriting_pack(
     ]
     resp = adp.invoke(
         "step3_copywriting",
-        COPYWRITING_PROMPT + "\n" + HUMAN_DIRECTIVES_PROMPT_RULE + "\n" + FROZEN_CANONICAL_RULE,
+        COPYWRITING_PROMPT
+        + "\n"
+        + micro_copy_rule
+        + HUMAN_DIRECTIVES_PROMPT_RULE
+        + "\n"
+        + FROZEN_CANONICAL_RULE,
         {
             "project_id": boundary.project_id,
             "project_name": boundary.project_name,
@@ -1146,31 +1171,56 @@ def generate_copywriting_pack(
                 if d["speaker"] not in names and d["speaker"] != "旁白":
                     names.add(d["speaker"])
                     characters.append({"name": d["speaker"], "role": "场景角色", "voice": "与场景基调一致"})
-            spec_lines = [
-                f"【场景标题】{heading}",
-                f"【开场简报／旁白】{narration}",
-                "【角色对白】（单句 ≤20 字）",
-            ]
-            if dialogue:
-                spec_lines.extend(f"- {d['speaker']}：{d['line']}" for d in dialogue)
+            if is_micro:
+                spec_lines = [
+                    f"【场景标题】{heading}",
+                    "【极简 HUD 文案】仅保留标题、按钮与状态提示，无角色名册与剧情对白。",
+                ]
+                if dialogue:
+                    spec_lines.append("【可选极短提示/对白】")
+                    spec_lines.extend(f"- {d['speaker']}：{d['line']}" for d in dialogue)
+                spec_lines.append("【界面与提示文案】")
+                spec_lines.extend(f"- {u['where']}：{u['text']}" for u in ui_copy)
+                if style_guide:
+                    spec_lines.append(f"【口吻提示】{short_text(style_guide, 120)}")
+                base_acc = [
+                    "[HARD] 本场仅产出极简 HUD 文案（标题、按钮与状态提示），短小直白、可直接用于界面实现。",
+                    "[HARD] 玩家可见文案是可直接实现的具体中文，不出现系统代号、事件/状态符号、现代术语或占位词。",
+                    "[HARD] 界面与提示文案标明出现位置，可直接用于界面实现与验收。",
+                    "[HARD] 本场界面与提示文案只保留玩家当下判断/行动必需的信息，不堆叠无来源、无用途或玩家看不懂的内容。",
+                ]
+                if dialogue:
+                    base_acc.insert(1, "[HARD] 对白（如有）均标注说话人，单句不超过 20 个汉字，角色口吻与全局名册一致。")
             else:
-                spec_lines.append("- （本场以旁白与界面文案承担表达，不设角色对白）")
-            spec_lines.append("【界面与提示文案】")
-            spec_lines.extend(f"- {u['where']}：{u['text']}" for u in ui_copy)
-            if style_guide:
-                spec_lines.append(f"【口吻提示】{short_text(style_guide, 120)}")
-            base_acc = [
-                "[HARD] 本场对白均标注说话人，单句不超过 20 个汉字，角色口吻与全局名册一致。",
-                "[HARD] 玩家可见文案是可直接实现的具体中文台词与界面文字，不出现系统代号、事件/状态符号、现代术语或占位词。",
-                "[HARD] 界面与提示文案标明出现位置，可直接用于界面实现与验收。",
-                "[HARD] 本场界面与提示文案只保留玩家当下判断/行动必需的信息，不堆叠无来源、无用途或玩家看不懂的内容。",
-            ]
+                spec_lines = [
+                    f"【场景标题】{heading}",
+                    f"【开场简报／旁白】{narration}",
+                    "【角色对白】（单句 ≤20 字）",
+                ]
+                if dialogue:
+                    spec_lines.extend(f"- {d['speaker']}：{d['line']}" for d in dialogue)
+                else:
+                    spec_lines.append("- （本场以旁白与界面文案承担表达，不设角色对白）")
+                spec_lines.append("【界面与提示文案】")
+                spec_lines.extend(f"- {u['where']}：{u['text']}" for u in ui_copy)
+                if style_guide:
+                    spec_lines.append(f"【口吻提示】{short_text(style_guide, 120)}")
+                base_acc = [
+                    "[HARD] 本场对白均标注说话人，单句不超过 20 个汉字，角色口吻与全局名册一致。",
+                    "[HARD] 玩家可见文案是可直接实现的具体中文台词与界面文字，不出现系统代号、事件/状态符号、现代术语或占位词。",
+                    "[HARD] 界面与提示文案标明出现位置，可直接用于界面实现与验收。",
+                    "[HARD] 本场界面与提示文案只保留玩家当下判断/行动必需的信息，不堆叠无来源、无用途或玩家看不懂的内容。",
+                ]
             acc_clean = list(dict.fromkeys(acc + base_acc))[:6]
             linked_ref = leaf.linked_gdd_refs[0] if leaf.linked_gdd_refs else default_gdd_ref
             if linked_ref not in sys_title_by_gdd and sys_title_by_gdd:
                 linked_ref = default_gdd_ref
             copy_req_id = _add_req_id(f"NAR-COPY-{leaf.scene_id}")
-            copy_title = f"「{leaf.title}」角色对白与界面文案"
+            copy_title = (
+                f"「{leaf.title}」极简 HUD 文案"
+                if is_micro
+                else f"「{leaf.title}」角色对白与界面文案"
+            )
             wf.deliverables.append(
                 DeliverableDraft(
                     req_id=copy_req_id,
@@ -1195,24 +1245,46 @@ def generate_copywriting_pack(
             )
             scene_count += 1
 
-    if not characters:
+    if not characters and not is_micro:
         characters = [
             {"name": "主角", "role": "玩家角色", "voice": "克制、短句、行动优先"},
             {"name": "同伴", "role": "同行角色", "voice": "沉稳、口语化"},
         ]
     if anchor_sys is not None and step3.system_fills.get(anchor_sys.sys_id):
         sf_anchor = step3.system_fills[anchor_sys.sys_id]
-        guide_lines = [
-            f"【整体文案基调】{style_guide or '短促、克制、有画面感的中文，口吻统一。'}",
-            "【角色名册】",
-        ]
-        for c in characters:
-            role = c.get("role") or "角色"
-            voice = c.get("voice") or "口吻与全局基调一致"
-            guide_lines.append(f"- {c['name']}（{role}）：{voice}")
-        guide_lines.append("【使用说明】各场景角色对白与界面文案必须沿用本名册中的角色名与口吻；新登场角色需在本总则内登记。")
+        if is_micro:
+            guide_lines = [
+                f"【整体文案基调】{style_guide or '短促、克制、直白的中文 HUD 文案，口吻统一。'}",
+                "【极简 HUD 文案约定】仅保留极简标题、按钮与状态提示；不设角色名册、不写剧情对白，"
+                "不扩写角色关系、剧情分支、多关卡对白或额外音效说明。",
+            ]
+            guide_acc = [
+                "[HARD] 仅保留极简标题、按钮与状态提示等 HUD 文案，不出现角色名册、剧情对白或额外文案扩写。",
+                "[HARD] 玩家可见文案不出现系统代号、事件/状态符号、现代术语或占位词。",
+                "[HARD] 界面与提示文案精简可读，只保留玩家当下必需的信息，不堆叠无来源或看不懂的解释。",
+            ]
+        else:
+            guide_lines = [
+                f"【整体文案基调】{style_guide or '短促、克制、有画面感的中文，口吻统一。'}",
+                "【角色名册】",
+            ]
+            for c in characters:
+                role = c.get("role") or "角色"
+                voice = c.get("voice") or "口吻与全局基调一致"
+                guide_lines.append(f"- {c['name']}（{role}）：{voice}")
+            guide_lines.append("【使用说明】各场景角色对白与界面文案必须沿用本名册中的角色名与口吻；新登场角色需在本总则内登记。")
+            guide_acc = [
+                "[HARD] 各场景对白与界面文案中的角色名、身份与口吻与本名册一致，不出现未登记的主要角色名。",
+                "[HARD] 玩家可见文案不出现系统代号、事件/状态符号、现代术语或占位词。",
+                "[ADVISORY] 角色台词短促有画面感，不把规则说明写成台词。",
+                "[HARD] 界面与提示文案精简可读，只保留玩家当下必需的信息，不堆叠无来源或看不懂的解释。",
+            ]
         guide_req_id = _add_req_id("NAR-COPY-GUIDE")
-        guide_title = "全局角色名册与文案风格（文案总则）"
+        guide_title = (
+            "极简 HUD 文案总则（标题/按钮/状态提示）"
+            if is_micro
+            else "全局角色名册与文案风格（文案总则）"
+        )
         sf_anchor.common_deliverables.append(
             DeliverableDraft(
                 req_id=guide_req_id,
@@ -1232,12 +1304,7 @@ def generate_copywriting_pack(
                 trigger_event_ids=[],
                 canon_refs=[],
                 deliverable_spec="\n".join(guide_lines),
-                acceptance_criteria=[
-                    "[HARD] 各场景对白与界面文案中的角色名、身份与口吻与本名册一致，不出现未登记的主要角色名。",
-                    "[HARD] 玩家可见文案不出现系统代号、事件/状态符号、现代术语或占位词。",
-                    "[ADVISORY] 角色台词短促有画面感，不把规则说明写成台词。",
-                    "[HARD] 界面与提示文案精简可读，只保留玩家当下必需的信息，不堆叠无来源或看不懂的解释。",
-                ],
+                acceptance_criteria=guide_acc,
             )
         )
 
@@ -1247,7 +1314,11 @@ def generate_copywriting_pack(
         adp,
         kind="message",
         step="step3",
-        text=f"已按定稿的系统与美术写出 {len(characters)} 位角色名册，以及 {scene_count} 个场景的角色对白与界面文案。",
+        text=(
+            f"已写出 {scene_count} 个场景的极简 HUD 文案（无角色名册/无剧情对白）。"
+            if is_micro
+            else f"已按定稿的系统与美术写出 {len(characters)} 位角色名册，以及 {scene_count} 个场景的角色对白与界面文案。"
+        ),
         tag="文案定稿",
     )
 

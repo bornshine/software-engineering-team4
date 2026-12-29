@@ -1166,10 +1166,12 @@ class OrchestratorEngine(
                 return {"project_state": session.project_state.value}
 
             if action == "cancel_running":
+                # 停止当前仅回收在途 claim 并写入可恢复暂停标记（CANCEL_INFLIGHT），
+                # 绝不误发永久作废同版本的 REVOKE_SPEC（后者仅供 Delta 升版 v1→v2 使用）。
                 self._send_execution_control(
                     project_id,
                     session.spec_version,
-                    action="REVOKE_SPEC",
+                    action="CANCEL_INFLIGHT",
                     reason="取消所有在途执行任务",
                     decided_by=actor,
                 )

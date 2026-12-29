@@ -490,11 +490,37 @@ class _ServiceRemoteMixin:
             elif ctrl_action == "PAUSE":
                 plan["paused_by_orchestrator"] = True
                 plan["pause_reason"] = str(payload.get("reason") or "编排器暂停派单")
+                plan.pop("paused_by_cancel_inflight", None)
             elif ctrl_action == "RESUME":
                 plan["paused_by_orchestrator"] = False
                 plan.pop("pause_reason", None)
+                plan.pop("paused_by_cancel_inflight", None)
+                for g in plan["dispatched"].values():
+                    g.pop("cancelled_inflight", None)
+            elif ctrl_action == "CANCEL_INFLIGHT":
+                # 可恢复的在途取消（由 L2 cancel_running 触发）：回收全部在途 EXECUTING claim，
+                # 递增 authorization_generation 令旧 lease 失效，并写入可恢复暂停标记
+                # paused_by_orchestrator=True（绝不设置永久 plan["revoked"]=True）。
+                plan["paused_by_orchestrator"] = True
+                plan["pause_reason"] = str(payload.get("reason") or "已取消当前在途执行任务")
+                plan["paused_by_cancel_inflight"] = True
+                plan["authorization_generation"] = (
+                    int(plan.get("authorization_generation") or 0) + 1)
+                for g in plan["dispatched"].values():
+                    had_inflight = False
+                    for item in g["items"].values():
+                        if item.get("claim") is not None or item.get("state") == "EXECUTING":
+                            had_inflight = True
+                        item["claim"] = None
+                        if item["state"] == "EXECUTING":
+                            item["state"] = "QUEUED"
+                            item["state_revision"] += 1
+                    if had_inflight and not g.get("delivery"):
+                        g["cancelled_inflight"] = True
+                    g["state_revision"] += 1
             elif ctrl_action == "REVOKE_SPEC":
                 plan["revoked"] = True
+                plan.pop("paused_by_cancel_inflight", None)
                 # New authorization generation: claims stamped with the old
                 # generation can neither be re-claimed nor submitted.
                 plan["authorization_generation"] = (
@@ -554,6 +580,16 @@ class _ServiceRemoteMixin:
         group = plan["dispatched"].get(gid)
         active = self._confirmed_active(session, plan)
         if kind == "group_dispatched":
+            # 若仅因 CANCEL_INFLIGHT 暂停（非永久 REVOKE_SPEC、非显式 PAUSE），同版本收到
+            # 合法新一轮派单时自动解除暂停并继续接单。
+            if (
+                not plan.get("revoked")
+                and plan.get("paused_by_cancel_inflight")
+                and event.get("emitted_by") == "orchestrator"
+            ):
+                plan["paused_by_orchestrator"] = False
+                plan.pop("pause_reason", None)
+                plan.pop("paused_by_cancel_inflight", None)
             # 接单 gate (item 4): a paused/revoked plan takes no new grants.
             self._require_not_paused_or_revoked(plan, "接单")
             replaced_group = group

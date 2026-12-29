@@ -213,8 +213,11 @@ function _hydrateL3ItemArtifact(pid, gid, tid, state) {
             const art = fitem.artifact && typeof fitem.artifact === "object" ? fitem.artifact : null;
             _l3TaskArtifactCache.set(fkey, art);
             const liveTarget = l3LiveSnapshot?.groups?.[fgid]?.items?.[ftid];
-            if (liveTarget && art && !liveTarget.artifact) {
-              liveTarget.artifact = art;
+            if (liveTarget) {
+              if (art && !liveTarget.artifact) liveTarget.artifact = art;
+              for (const k of ["autorun_retry_count", "machine_failure_streak", "last_ai_error", "blocking", "title", "discipline"]) {
+                if (liveTarget[k] === undefined && fitem[k] !== undefined) liveTarget[k] = fitem[k];
+              }
             }
           }
         }
@@ -329,6 +332,171 @@ function _adaptL3LiveStatus(raw) {
     ...(finalDelivery ? { final_delivery: finalDelivery } : {}),
     ...(headCommitShort ? { head_commit_short: headCommitShort } : {}),
   };
+}
+
+/* ------------------------------------------------------------------ *
+ * Batch 4（日志 #7b）：L3 人工关注项单一聚合 helper
+ * 统一统计：待人工裁决（含存量重试耗尽 SCREEN_REJECTED）、待你审核(PENDING_GOD)、
+ * 待人工处理组(pending_review)、总合流退回包(rejected_packages)。
+ * ------------------------------------------------------------------ */
+function _normalizeL3AttentionMaxRetries(raw) {
+  if (raw === undefined || raw === null || raw === "") return 3;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 3;
+}
+
+function isL3RetryExhaustedItem(it, maxRetries) {
+  if (!it || typeof it !== "object") return false;
+  const state = String(it.state || "");
+  if (!["SCREEN_REJECTED", "QUEUED", "REJECTED_BY_GOD"].includes(state)) return false;
+  const retryCnt = Number(it.autorun_retry_count || 0);
+  const tid = String(it.task_id || "");
+  const isNonLndSys = tid.startsWith("SYS-") && !tid.startsWith("SYS-LND-");
+  const base = _normalizeL3AttentionMaxRetries(maxRetries);
+  const threshold = isNonLndSys ? base + 1 : base;
+  return retryCnt >= threshold;
+}
+
+function countL3HumanAttention(l3Snapshot) {
+  const out = {
+    waitingDispositions: 0,
+    pendingReviews: 0,
+    pendingGroupReviews: 0,
+    rejectedPackages: 0,
+    total: 0,
+    items: [],
+  };
+  const snap = l3Snapshot && typeof l3Snapshot === "object" ? l3Snapshot : null;
+  if (!snap) return out;
+  const maxRetries = _normalizeL3AttentionMaxRetries(snap.autorun_max_item_retries ?? 3);
+  const seen = new Set();
+  const add = (kind, entry) => {
+    const key = entry.key || `${kind}:${entry.group_id || ""}:${entry.task_id || ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.items.push({ kind, ...entry });
+    if (kind === "waiting_disposition" || kind === "retry_exhausted") out.waitingDispositions += 1;
+    else if (kind === "pending_review") out.pendingReviews += 1;
+    else if (kind === "group_review") out.pendingGroupReviews += 1;
+    else if (kind === "rejected_package") out.rejectedPackages += 1;
+  };
+
+  const groups = snap.groups && typeof snap.groups === "object" ? snap.groups : null;
+  if (groups && Object.keys(groups).length > 0) {
+    for (const [gid, gObj] of Object.entries(groups)) {
+      if (!gObj || typeof gObj !== "object") continue;
+      const items = gObj.items && typeof gObj.items === "object" ? gObj.items : {};
+      const pr = gObj.pending_review;
+      if (pr) {
+        const prReason = typeof pr === "object" && pr ? (pr.reason || "需要人工裁决") : (typeof pr === "string" ? pr : "需要人工裁决");
+        const prStage = typeof pr === "object" && pr ? (pr.stage || "") : "";
+        add("group_review", {
+          group_id: gid,
+          task_id: "",
+          title: gObj.title || gid,
+          reason: prReason,
+          stage: prStage,
+          key: `group_review:${gid}`,
+        });
+      }
+      if (gObj.delivery || pr) continue;
+      for (const [tid, it] of Object.entries(items)) {
+        if (!it || typeof it !== "object") continue;
+        const state = String(it.state || "");
+        const title = it.title || tid;
+        if (state === "WAITING_DISPOSITION") {
+          const block = it.blocking && typeof it.blocking === "object" ? it.blocking : {};
+          add("waiting_disposition", {
+            group_id: gid,
+            task_id: tid,
+            title,
+            discipline: it.discipline || "",
+            reason: block.reason || "",
+            block_kind: block.kind || "",
+            state,
+            retry_count: Number(it.autorun_retry_count || 0),
+            key: `waiting_disposition:${gid}:${tid}`,
+          });
+        } else if (isL3RetryExhaustedItem({ ...it, task_id: it.task_id || tid }, maxRetries)) {
+          add("retry_exhausted", {
+            group_id: gid,
+            task_id: tid,
+            title,
+            discipline: it.discipline || "",
+            reason: `自动重试已达上限（已重试 ${Number(it.autorun_retry_count || 0)} 次），等待人工处理`,
+            state,
+            retry_count: Number(it.autorun_retry_count || 0),
+            key: `retry_exhausted:${gid}:${tid}`,
+          });
+        } else if (state === "PENDING_GOD") {
+          add("pending_review", {
+            group_id: gid,
+            task_id: tid,
+            title,
+            discipline: it.discipline || "",
+            reason: "画面/音频待你审核",
+            state,
+            key: `pending_review:${gid}:${tid}`,
+          });
+        }
+      }
+    }
+  } else {
+    for (const wd of Array.isArray(snap.waiting_dispositions) ? snap.waiting_dispositions : []) {
+      if (!wd || typeof wd !== "object") continue;
+      const gid = wd.group_id || "";
+      const tid = wd.task_id || "";
+      const isRetry = String(wd.kind || "") === "retry_exhausted";
+      add(isRetry ? "retry_exhausted" : "waiting_disposition", {
+        group_id: gid,
+        task_id: tid,
+        title: wd.title || tid || gid,
+        discipline: wd.discipline || "",
+        reason: wd.reason || "",
+        block_kind: wd.kind || "",
+        state: "WAITING_DISPOSITION",
+        retry_count: Number(wd.autorun_retry_count || 0),
+        key: `${isRetry ? "retry_exhausted" : "waiting_disposition"}:${gid}:${tid}`,
+      });
+    }
+    for (const pr of Array.isArray(snap.pending_reviews) ? snap.pending_reviews : []) {
+      if (!pr || typeof pr !== "object") continue;
+      add("pending_review", {
+        group_id: pr.group_id || "",
+        task_id: pr.task_id || "",
+        title: pr.title || pr.task_id || "",
+        discipline: pr.discipline || "",
+        reason: "画面/音频待你审核",
+        state: "PENDING_GOD",
+        key: `pending_review:${pr.group_id || ""}:${pr.task_id || ""}`,
+      });
+    }
+  }
+  for (const pg of Array.isArray(snap.pending_group_reviews) ? snap.pending_group_reviews : []) {
+    if (!pg || typeof pg !== "object") continue;
+    add("group_review", {
+      group_id: pg.group_id || "",
+      task_id: "",
+      title: pg.title || pg.group_id || "",
+      reason: pg.reason || "需要人工裁决",
+      stage: pg.stage || "",
+      key: `group_review:${pg.group_id || pg.title || ""}`,
+    });
+  }
+  for (const rp of Array.isArray(snap.rejected_packages) ? snap.rejected_packages : []) {
+    if (!rp || typeof rp !== "object") continue;
+    add("rejected_package", {
+      group_id: rp.group_id || "",
+      task_id: "",
+      title: rp.title || rp.group_id || "",
+      reason: `${rp.code || rp.status || "REJECTED"}${rp.raw_detail ? `：${String(rp.raw_detail).slice(0, 160)}` : ""}`,
+      status: rp.status || "",
+      code: rp.code || "",
+      key: `rejected_package:${rp.group_id || ""}:${rp.code || rp.status || ""}`,
+    });
+  }
+  out.total = out.waitingDispositions + out.pendingReviews + out.pendingGroupReviews + out.rejectedPackages;
+  return out;
 }
 
 let l3LiveSnapshot = null;
@@ -629,30 +797,217 @@ function esc(val) {
     .replace(/"/g, "&quot;");
 }
 
-function showToast(msg, kind = "ok") {
+/* Batch 4（日志 #7d）：Toast 去重合并 ×N + 同屏上限 3 条 + 错误常驻与一键全部关闭 */
+const TOAST_MAX_VISIBLE = 3;
+const toastItems = [];
+let toastAllBtn = null;
+
+function _toastIsErrorKind(kind) {
+  const k = String(kind || "").toLowerCase();
+  return k === "error" || k === "err";
+}
+
+function _toastIsPersistent(kind) {
+  const k = String(kind || "").toLowerCase();
+  return k === "error" || k === "err" || k === "warn";
+}
+
+function _removeToastItem(item) {
+  const idx = toastItems.indexOf(item);
+  if (idx < 0) return;
+  toastItems.splice(idx, 1);
+  if (item.timer) {
+    clearTimeout(item.timer);
+    item.timer = null;
+  }
+  try {
+    item.el?.remove?.();
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function _refreshToastItem(item) {
+  if (item.badgeEl) item.badgeEl.textContent = item.count >= 2 ? `×${item.count}` : "";
+  if (item.timer) {
+    clearTimeout(item.timer);
+    item.timer = null;
+  }
+  if (!item.persistent) {
+    item.timer = setTimeout(() => {
+      _removeToastItem(item);
+      _syncToastAllBtn();
+    }, 4500);
+  }
+}
+
+function _syncToastAllBtn() {
+  if (typeof document === "undefined") return;
   const box = document.getElementById("toast-container");
   if (!box) return;
-  const el = document.createElement("div");
-  const isPersistent = kind === "error" || kind === "warn" || kind === "err";
-  el.className = `toast toast-${kind}`;
-  el.setAttribute("role", isPersistent ? "alert" : "status");
-  if (isPersistent) {
-    const span = document.createElement("span");
-    span.textContent = msg;
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.className = "quiet-btn btn-xs";
-    closeBtn.textContent = "×";
-    closeBtn.setAttribute("aria-label", "关闭提示");
-    closeBtn.style.marginLeft = "8px";
-    closeBtn.onclick = () => el.remove();
-    el.appendChild(span);
-    el.appendChild(closeBtn);
-  } else {
-    el.textContent = msg;
-    setTimeout(() => el.remove(), 4500);
+  const need = toastItems.length >= 2 || toastItems.some((x) => _toastIsErrorKind(x.kind));
+  if (!toastAllBtn && need) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "toast-all-close";
+    btn.className = "quiet-btn btn-xs toast-all-close";
+    btn.textContent = "全部关闭";
+    try {
+      btn.style.pointerEvents = "auto";
+      btn.style.alignSelf = "flex-end";
+      btn.style.padding = "4px 10px";
+      btn.style.borderRadius = "999px";
+      btn.style.border = "1px solid rgba(255,255,255,0.22)";
+      btn.style.background = "rgba(20,22,27,0.92)";
+      btn.style.color = "var(--text, #f2efe8)";
+      btn.style.fontSize = "11.5px";
+      btn.style.cursor = "pointer";
+    } catch (_) {
+      /* ignore */
+    }
+    btn.onclick = () => dismissAllToasts();
+    toastAllBtn = btn;
   }
+  if (!toastAllBtn) return;
+  if (need) {
+    if (toastAllBtn.parentNode !== box) box.appendChild(toastAllBtn);
+    toastAllBtn.classList?.remove?.("hidden");
+  } else {
+    try {
+      toastAllBtn.remove?.();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+}
+
+function dismissAllToasts() {
+  for (const item of [...toastItems]) _removeToastItem(item);
+  _syncToastAllBtn();
+}
+
+function getToastSnapshot() {
+  return toastItems.map((it) => ({ key: it.key, kind: it.kind, msg: it.msg, count: it.count, persistent: it.persistent }));
+}
+
+function showToast(msg, kind = "ok") {
+  if (typeof document === "undefined") return null;
+  const box = document.getElementById("toast-container");
+  if (!box) return null;
+  try {
+    // 容器固定右下角，避免占用/遮挡顶部核心操作按钮区
+    if (box.style) {
+      box.style.top = "auto";
+      if (!box.style.bottom) box.style.bottom = "24px";
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  const text = String(msg ?? "");
+  const k = String(kind || "ok");
+  const key = `${k}::${text}`;
+  const existing = toastItems.find((x) => x.key === key);
+  if (existing) {
+    existing.count += 1;
+    _refreshToastItem(existing);
+    _syncToastAllBtn();
+    return existing;
+  }
+  const persistent = _toastIsPersistent(k);
+  const el = document.createElement("div");
+  el.className = `toast toast-${k}`;
+  el.setAttribute("role", persistent ? "alert" : "status");
+  try {
+    if (el.style) el.style.pointerEvents = "auto";
+  } catch (_) {
+    /* ignore */
+  }
+  const span = document.createElement("span");
+  span.className = "toast-msg";
+  span.textContent = text;
+  const badgeEl = document.createElement("span");
+  badgeEl.className = "toast-count";
+  badgeEl.textContent = "";
+  try {
+    if (badgeEl.style) badgeEl.style.marginLeft = "6px";
+  } catch (_) {
+    /* ignore */
+  }
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "quiet-btn btn-xs toast-close";
+  closeBtn.textContent = "×";
+  closeBtn.setAttribute("aria-label", "关闭提示");
+  try {
+    if (closeBtn.style) closeBtn.style.marginLeft = "8px";
+  } catch (_) {
+    /* ignore */
+  }
+  let created = null;
+  closeBtn.onclick = () => {
+    if (created) _removeToastItem(created);
+    _syncToastAllBtn();
+  };
+  el.appendChild(span);
+  el.appendChild(badgeEl);
+  el.appendChild(closeBtn);
+  created = { key, kind: k, msg: text, count: 1, persistent, el, span, badgeEl, timer: null };
+  while (toastItems.length >= TOAST_MAX_VISIBLE) {
+    _removeToastItem(toastItems[0]);
+  }
+  toastItems.push(created);
   box.appendChild(el);
+  _refreshToastItem(created);
+  _syncToastAllBtn();
+  return created;
+}
+
+function gotoL3Group(groupId) {
+  const gid = String(groupId || "").trim();
+  const pid = sessionData?.project_id || currentProjectId || "";
+  if (IN_STUDIO) {
+    notifyStudio("studio:switch-layer", { layer: "execution", project_id: pid, group_id: gid });
+    return;
+  }
+  showToast(gid ? `请前往 03 执行产出查看组 ${gid}` : "请前往 03 执行产出查看", "warn");
+}
+window.gotoL3Group = gotoL3Group;
+
+function buildL3AttentionCardsHtml(l3Snapshot) {
+  const attn = countL3HumanAttention(l3Snapshot);
+  if (!attn.total) return "";
+  const kindZh = {
+    waiting_disposition: "待人工裁决",
+    retry_exhausted: "自动重试耗尽",
+    pending_review: "待你审核",
+    group_review: "执行组待人工处理",
+    rejected_package: "总合流退回",
+  };
+  const summaryParts = [];
+  if (attn.waitingDispositions) summaryParts.push(`${attn.waitingDispositions} 项待人工裁决/重试耗尽`);
+  if (attn.pendingReviews) summaryParts.push(`${attn.pendingReviews} 项待你审核`);
+  if (attn.pendingGroupReviews) summaryParts.push(`${attn.pendingGroupReviews} 组待人工处理`);
+  if (attn.rejectedPackages) summaryParts.push(`${attn.rejectedPackages} 组总合流退回`);
+  return `<div class="gate-card l3-attention-card" data-l3-attention-total="${attn.total}">
+    <h4>第三层执行产出 · 待你处理 (${attn.total})</h4>
+    <div style="color:var(--text-sub)">${esc(summaryParts.join(" · "))}</div>
+    <div class="l3-attn-list" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+      ${attn.items.slice(0, 8).map((it) => {
+        const gid = it.group_id || "";
+        return `<div class="l3-attn-item" data-l3-kind="${esc(it.kind)}" data-l3-group="${esc(gid)}" style="padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.03);display:flex;flex-direction:column;gap:6px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:12.5px;color:var(--text);">${esc(it.title || it.task_id || gid)}</strong>
+            <span class="gov-chip" style="font-size:11px;">${esc(kindZh[it.kind] || it.kind)}</span>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);">${esc([gid, it.task_id, it.discipline].filter(Boolean).join(" · "))}${it.reason ? ` · ${esc(it.reason)}` : ""}</div>
+          <div>
+            <button type="button" class="quiet-btn btn-xs" data-goto-l3-group="${esc(gid)}" onclick="gotoL3Group('${esc(gid)}')">前往 03 处理 →</button>
+          </div>
+        </div>`;
+      }).join("")}
+      ${attn.items.length > 8 ? `<div class="gov-note">另有 ${attn.items.length - 8} 项，请前往 03 执行产出查看。</div>` : ""}
+    </div>
+  </div>`;
 }
 
 const EXECUTION_ENTRY = window.location.pathname.startsWith("/execution/");
@@ -968,12 +1323,18 @@ function emitL2State(opts = {}) {
   const tasks = Object.values(s?.tasks || {});
   const waitingTasks = tasks.filter((t) => t.state === "WAITING_DECISION").length;
   const projGate = s && (s.project_state === "AWAITING_TECH_CONFIRM" || s.project_state === "AWAITING_RELEASE") ? 1 : 0;
+  const l3Attn = countL3HumanAttention(l3LiveSnapshot);
   notifyStudio("studio:l2-state", {
     project_id: s?.project_id || currentProjectId || null,
     spec_version: s?.spec_version || null,
     project_state: s?.project_state || null,
     progress_cp: s?.cpm?.progress_cp ?? 0,
-    pending_gates: waitingTasks + projGate,
+    pending_gates: waitingTasks + projGate + l3Attn.total,
+    l3_human_attention_total: l3Attn.total,
+    l3_waiting_dispositions: l3Attn.waitingDispositions,
+    l3_pending_reviews: l3Attn.pendingReviews,
+    l3_pending_group_reviews: l3Attn.pendingGroupReviews,
+    l3_rejected_packages: l3Attn.rejectedPackages,
     change_requests_count: (s?.change_requests || []).length,
     projects_count: projectsMeta.length,
     user_selected: userSelected,
@@ -1906,21 +2267,21 @@ function renderL2ActionBar() {
         </div>`;
     } else if (activeJobForProj || dispatchedKeys.length > 0) {
       const l3Groups = l3LiveSnapshot?.groups && typeof l3LiveSnapshot.groups === "object" ? Object.values(l3LiveSnapshot.groups) : [];
+      const l3Attn = countL3HumanAttention(l3LiveSnapshot);
       const l3Executing = [];
-      let l3PendingHuman = 0;
-      let l3WaitingDisposition = 0;
+      const l3PendingHuman = l3Attn.pendingReviews;
+      const l3WaitingDisposition = l3Attn.waitingDispositions;
+      const l3PendingGroupReviews = l3Attn.pendingGroupReviews;
       let l3QueuedOrRunnable = 0;
       for (const gObj of l3Groups) {
         for (const it of Object.values(gObj?.items || {})) {
           if (!it) continue;
           if (it.state === "EXECUTING") l3Executing.push(it.title || it.task_id);
-          else if (it.state === "WAITING_DISPOSITION") l3WaitingDisposition += 1;
-          else if (it.state === "PENDING_GOD") l3PendingHuman += 1;
           else if (it.state === "QUEUED" || it.state === "RUNNABLE") l3QueuedOrRunnable += 1;
         }
       }
       const l3Merged = Number(l3LiveSnapshot?.integration?.counts?.merged || 0);
-      const l3Rejected = Number(l3LiveSnapshot?.integration?.counts?.rejected || 0);
+      const l3Rejected = Math.max(Number(l3LiveSnapshot?.integration?.counts?.rejected || 0), l3Attn.rejectedPackages);
       const realCompletedGrp = Math.max(completedGrpCount, l3Merged);
       const l2StateUpper = String(s.project_state || "").toUpperCase();
       const isNonTerminalL2 = !["RELEASED", "PAUSED"].includes(l2StateUpper);
@@ -1959,12 +2320,14 @@ function renderL2ActionBar() {
         const notFinished = l3StateRaw !== "RELEASED" && (totalGrpPlanCount === 0 || realCompletedGrp < totalGrpPlanCount || l3QueuedOrRunnable > 0 || l3Executing.length > 0 || l3WaitingDisposition > 0 || l3PendingHuman > 0);
         if (dispatchedKeys.length > 0 && notFinished) {
           const totalLabel = totalGrpPlanCount > 0 ? String(totalGrpPlanCount) : String(dispatchedKeys.length);
-          const hasHumanAlert = l3WaitingDisposition > 0 || l3PendingHuman > 0;
+          const hasHumanAlert = l3WaitingDisposition > 0 || l3PendingHuman > 0 || l3PendingGroupReviews > 0;
           const handoffCardCls = hasHumanAlert ? "is-warn" : "is-gold";
           const handoffBadge = l3WaitingDisposition > 0
             ? `<span class="l2-ab-badge warn">⚠ 待人工裁决 ${esc(l3WaitingDisposition)} 项</span>`
             : l3PendingHuman > 0
               ? `<span class="l2-ab-badge warn">◈ 待你审核 ${esc(l3PendingHuman)} 项</span>`
+              : l3PendingGroupReviews > 0
+                ? `<span class="l2-ab-badge warn">⚠ ${esc(l3PendingGroupReviews)} 组待人工处理</span>`
               : l3Executing.length > 0
                 ? `<span class="l2-ab-badge live"><span class="l2-pulse-dot"></span>执行中</span>`
                 : `<span class="l2-ab-badge gold">已派发</span>`;
@@ -2006,11 +2369,12 @@ function renderL2ActionBar() {
         const alertParts = [];
         if (l3WaitingDisposition > 0) alertParts.push(`⚠ 待人工裁决 ${l3WaitingDisposition} 项`);
         if (l3PendingHuman > 0) alertParts.push(`◈ 待你审核 ${l3PendingHuman} 项`);
+        if (l3PendingGroupReviews > 0) alertParts.push(`⚠ ${l3PendingGroupReviews} 组待人工处理`);
         if (l3Rejected > 0) alertParts.push(`↻ ${l3Rejected} 组待返工`);
         else if (pendingReviewGrpCount > 0) alertParts.push(`⚠ ${pendingReviewGrpCount} 组待核验`);
         const alertBit = alertParts.length ? ` · ${alertParts.join(" · ")}` : "";
-        const cardCls = (l3WaitingDisposition > 0 || l3PendingHuman > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "is-warn" : isTrulyWorking ? "is-live" : "is-idle";
-        const badgeCls = (l3WaitingDisposition > 0 || l3PendingHuman > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "warn" : isTrulyWorking ? "live" : "idle";
+        const cardCls = (l3WaitingDisposition > 0 || l3PendingHuman > 0 || l3PendingGroupReviews > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "is-warn" : isTrulyWorking ? "is-live" : "is-idle";
+        const badgeCls = (l3WaitingDisposition > 0 || l3PendingHuman > 0 || l3PendingGroupReviews > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "warn" : isTrulyWorking ? "live" : "idle";
         html += `
           <div class="l2-ab-card ${cardCls}">
             <div class="l2-ab-main">
@@ -2409,13 +2773,15 @@ function renderKpis() {
     ? (executionOverview?.pending_deliveries || []).length
       + Object.values(executionOverview?.dispatched || {}).filter((r) => r && r.status === "TECH_ACCEPTED").length
     : 0;
+  const l3Attn = countL3HumanAttention(l3LiveSnapshot);
   const totalGates =
     waitingTasks.length
     + pendingProjectGates
     + (needScenarioApproval ? 1 : 0)
     + govPending.pendingL3Ccrs
     + govPending.pendingDesc
-    + legacyPending;
+    + legacyPending
+    + l3Attn.total;
 
   document.getElementById("kpi-cp-pct").textContent = `${cpm.progress_cp ?? 0}%`;
   document.getElementById("kpi-cp-bar").style.width = `${Math.min(100, cpm.progress_cp ?? 0)}%`;
@@ -4738,6 +5104,9 @@ function renderSideGates() {
     </div>`;
   }
 
+  // 第三层执行产出 · 待人工裁决/审核/重试耗尽卡片（单一聚合 helper，与 KPI/L2 行动条/L3 徽章同源）
+  html += buildL3AttentionCardsHtml(l3LiveSnapshot);
+
   if (!html) {
     html = `<div style="color:var(--text-muted)">当前没有需要你确认的事项。</div>`;
   }
@@ -4748,6 +5117,65 @@ function _l2ArtifactUrl(projectId, groupId, taskId, relPath, version) {
   const qs = new URLSearchParams({ group_id: groupId, task_id: taskId, path: relPath });
   if (version != null) qs.set("version", String(version));
   return `/execution/api/projects/${encodeURIComponent(projectId)}/execution/artifact-file?${qs.toString()}`;
+}
+
+const L3_TASK_STATE_ZH = {
+  QUEUED: "待开始",
+  READY: "可开始",
+  WAITING_DEPS: "等待前置",
+  PENDING: "待开始",
+  EXECUTING: "制作中",
+  CLAIMED: "已认领",
+  SUBMITTED: "已提交",
+  SCREENING: "审核中",
+  SCREEN_REJECTED: "待修正",
+  PENDING_GOD: "待你审核",
+  APPROVED: "已通过",
+  REJECTED_BY_GOD: "已退回",
+  BLOCKED: "等待前置",
+  FROZEN: "已暂停",
+  WAITING_DISPOSITION: "待人工处置",
+  ABANDONED: "已放弃",
+};
+
+function buildL3TaskLiveSummaryHtml(l3Item, groupId) {
+  const gid = String(groupId || "").trim();
+  const actionBtn = gid
+    ? `<button type="button" class="quiet-btn btn-xs" data-l3-goto-group="${esc(gid)}" onclick="gotoL3Group('${esc(gid)}')">前往 03 处理此组 →</button>`
+    : "";
+  if (!l3Item || typeof l3Item !== "object") {
+    return `<div class="detail-section" data-l3-live-summary="1" style="grid-column:1 / -1;">
+      <h4>执行层实时状态</h4>
+      <div style="font-size:12px;color:var(--text-muted);">尚未获取到该任务在执行层的实时状态。</div>
+      ${actionBtn ? `<div style="margin-top:8px;">${actionBtn}</div>` : ""}
+    </div>`;
+  }
+  const state = String(l3Item.state || "");
+  const stateZh = L3_TASK_STATE_ZH[state] || state || "未知";
+  const retryCnt = Number(l3Item.autorun_retry_count || 0);
+  const maxRetries = l3LiveSnapshot?.autorun_max_item_retries ?? 3;
+  const exhausted = isL3RetryExhaustedItem({ ...l3Item, task_id: l3Item.task_id || selectedTaskId || "" }, maxRetries);
+  const checks = Array.isArray(l3Item.artifact?.checks) ? l3Item.artifact.checks : [];
+  const failedChecks = checks.filter((c) => c && String(c.result || "").toUpperCase() === "FAIL").slice(0, 3);
+  const lastAiErr = l3Item.last_ai_error && typeof l3Item.last_ai_error === "object" ? l3Item.last_ai_error : null;
+  const block = l3Item.blocking && typeof l3Item.blocking === "object" && !l3Item.blocking.resolved_at ? l3Item.blocking : null;
+  return `<div class="detail-section" data-l3-live-summary="1" data-l3-state="${esc(state)}" data-route-count="${exhausted ? "retry-exhausted" : "normal"}" style="grid-column:1 / -1;">
+    <h4>执行层实时状态</h4>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span class="state-pill st-${esc(state)}">${esc(stateZh)}${state ? `（${esc(state)}）` : ""}</span>
+      ${retryCnt > 0 ? `<span style="font-size:11.5px;color:var(--warn);">自动重试计数：${retryCnt} 次</span>` : ""}
+      ${exhausted ? `<span style="font-size:11.5px;color:#ffb4a4;">自动重试已耗尽，等待人工处理</span>` : ""}
+    </div>
+    ${block?.reason ? `<div style="margin-top:6px;font-size:12px;color:#ffd3c9;">${esc(block.reason)}</div>` : ""}
+    ${failedChecks.length ? `<div style="margin-top:6px;font-size:12px;color:var(--text-sub);">
+      <strong>最近失败检查（前 3 条）：</strong>
+      <ul style="margin:4px 0 0 18px;padding:0;line-height:1.5;">
+        ${failedChecks.map((c) => `<li><strong>${esc(c.check_id || "CHECK")}</strong>：${esc(String(c.detail || c.message || "").slice(0, 220))}</li>`).join("")}
+      </ul>
+    </div>` : ""}
+    ${lastAiErr ? `<div class="exec-banner-warn" style="margin-top:6px;">最近 AI 调用异常：${esc(humanizeErrorText(`[${lastAiErr.error_code || lastAiErr.code || "AI_ERROR"}] ${lastAiErr.message || lastAiErr.detail || ""}`))}</div>` : ""}
+    ${actionBtn ? `<div style="margin-top:8px;">${actionBtn}</div>` : ""}
+  </div>`;
 }
 
 function renderTaskDetail() {
@@ -4784,6 +5212,7 @@ function renderTaskDetail() {
   const imgFiles = l3Files.filter((f) => /\.(svg|png|jpe?g|webp|gif)$/i.test(String(f.path || "")));
   const audioFiles = l3Files.filter((f) => /\.(wav|mp3|ogg|flac|m4a)$/i.test(String(f.path || "")));
   const otherFiles = l3Files.filter((f) => !/\.(svg|png|jpe?g|webp|gif|wav|mp3|ogg|flac|m4a)$/i.test(String(f.path || "")));
+  const l3LiveHtml = buildL3TaskLiveSummaryHtml(l3Item, ownerGid);
 
   let mediaHtml = "";
   if (l3Art && (imgFiles.length || audioFiles.length)) {
@@ -4844,7 +5273,7 @@ function renderTaskDetail() {
     </div>
   </details>`;
 
-  box.innerHTML = `<div class="l2-detail-compact">${headHtml}${mediaHtml}${techDetailsHtml}</div>`;
+  box.innerHTML = `<div class="l2-detail-compact">${headHtml}${l3LiveHtml}${mediaHtml}${techDetailsHtml}</div>`;
   box.querySelectorAll(".dep-link").forEach((el) => {
     const tid = el.getAttribute("data-task-id");
     el.addEventListener("click", () => selectTask(tid));
@@ -5430,16 +5859,6 @@ function bindStaticEvents() {
     btn.addEventListener("click", () => {
       edgeMode = btn.getAttribute("data-edge-mode");
       document.querySelectorAll(".edge-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      renderDagView();
-    });
-  });
-
-  document.querySelectorAll(".dag-view-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const view = btn.getAttribute("data-dag-view");
-      dagViewMode = view === "swimlane" ? "swimlane" : "architecture";
-      document.querySelectorAll(".dag-view-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      saveL2ViewPrefs();
       renderDagView();
     });
   });
@@ -8200,6 +8619,119 @@ function wfScrollToNode(wrap, nodeId) {
   });
 }
 
+const WORKFLOW_SUMMARY_NODE_TYPES = new Set(["module_merge", "xintegr", "runtime_merge", "deliverable"]);
+
+function _workflowNodeTypeZh(nodeType) {
+  if (nodeType === "module_merge") return "模块合并/联调节点";
+  if (nodeType === "xintegr") return "跨模块联调检查点";
+  if (nodeType === "runtime_merge") return "全局运行时总合流";
+  if (nodeType === "deliverable") return "最终可玩交付产物";
+  if (nodeType === "module") return "模块";
+  if (nodeType === "bootstrap") return "基础工程";
+  return nodeType || "节点";
+}
+
+function buildWorkflowNodeSummaryHtml(node) {
+  if (!node || typeof node !== "object") {
+    return `<div class="empty-tip">点击上方流程图中的合并/联调/交付节点查看结构化摘要。</div>`;
+  }
+  const nodeType = String(node.node_type || node.kind || "");
+  const title = node.title || node.id || "节点";
+  const stateLabel = node.state_label || node.status_bucket_label || node.state || "未知状态";
+  const bucketLabel = node.status_bucket_label || "";
+  const modules = [];
+  const seen = new Set();
+  const pushMod = (id, titleText) => {
+    const cleanId = String(id || titleText || "").trim();
+    if (!cleanId || seen.has(cleanId)) return;
+    seen.add(cleanId);
+    modules.push({ id: cleanId, title: String(titleText || cleanId) });
+  };
+  for (const c of Array.isArray(node.constituents) ? node.constituents : []) {
+    if (typeof c === "string") pushMod(c, c);
+    else if (c && typeof c === "object") pushMod(c.id || c.module_id, c.title || c.id || c.module_id);
+  }
+  for (const sm of Array.isArray(node.source_modules) ? node.source_modules : []) {
+    if (typeof sm === "string") pushMod(sm, sm);
+    else if (sm && typeof sm === "object") pushMod(sm.id || sm.module_id, sm.title || sm.id || sm.module_id);
+  }
+  for (const mid of Array.isArray(node.source_module_ids) ? node.source_module_ids : []) pushMod(mid, mid);
+  for (const cf of Array.isArray(node.combines_from) ? node.combines_from : []) {
+    if (typeof cf === "string") pushMod(cf, cf);
+    else if (cf && typeof cf === "object") pushMod(cf.id || cf.module_id, cf.title || cf.id || cf.module_id);
+  }
+  for (const mid of Array.isArray(node.module_ids) ? node.module_ids : []) pushMod(mid, mid);
+  const moduleChips = modules.length
+    ? `<div style="margin-top:8px;font-size:12px;color:var(--text-sub);">
+        <strong>来源/合并模块（${modules.length}）：</strong>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;">
+          ${modules.map((m) => `<span class="gov-chip" style="font-size:11.5px;">${esc(m.title && m.title !== m.id ? `${m.id} · ${m.title}` : m.id)}</span>`).join("")}
+        </div>
+      </div>`
+    : "";
+  const detailRows = [];
+  if (nodeType === "module_merge") {
+    if (node.done_modules != null || node.total_modules != null) {
+      detailRows.push(`来源模块完成：${node.done_modules ?? 0}/${node.total_modules ?? modules.length}`);
+    }
+  }
+  if (nodeType === "runtime_merge") {
+    if (node.merged_groups != null || node.total_groups != null) {
+      detailRows.push(`已合流生产组：${node.merged_groups ?? 0}/${node.total_groups ?? 0}`);
+    }
+    if (node.head_commit_short) detailRows.push(`总工程提交：${node.head_commit_short}`);
+  }
+  if (nodeType === "xintegr") {
+    const checks = Array.isArray(node.checks) ? node.checks.map((x) => String(x || "")).filter(Boolean) : [];
+    if (checks.length) detailRows.push(`联调检查：${checks.join("、")}`);
+    const symbols = Array.isArray(node.symbols) ? node.symbols.map((x) => String(x || "")).filter(Boolean) : [];
+    if (symbols.length) detailRows.push(`涉及符号：${symbols.join("、")}`);
+  }
+  if (nodeType === "deliverable") {
+    if (node.project_name) detailRows.push(`项目：${node.project_name}`);
+    if (node.engine_label) detailRows.push(`引擎：${node.engine_label}`);
+    if (node.artifact_summary) detailRows.push(`交付摘要：${node.artifact_summary}`);
+    if (node.release_tag) detailRows.push(`发布标签：${node.release_tag}`);
+    if (node.verification_mode) detailRows.push(`验收模式：${node.verification_mode}`);
+    if (node.merged_groups != null || node.total_groups != null) {
+      detailRows.push(`合流进度：${node.merged_groups ?? 0}/${node.total_groups ?? 0}`);
+    }
+  }
+  const gid = nodeType === "deliverable"
+    ? ""
+    : String(node.group_id || node.id || node.task_id || "");
+  const actionLabel = nodeType === "deliverable" ? "前往 03 终验/试玩 →" : "前往 03 处理此组 →";
+  const actionBtn = `<button type="button" class="quiet-btn btn-xs" data-l3-goto-group="${esc(gid)}" onclick="gotoL3Group('${esc(gid)}')">${actionLabel}</button>`;
+  const archHref = currentProjectId
+    ? `architecture.html?project=${encodeURIComponent(currentProjectId)}`
+    : "architecture.html";
+  const hint = (nodeType === "module_merge" || nodeType === "xintegr")
+    ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px;">该节点为合并/联调聚合节点（无单一任务映射），可前往 03 查看该组执行进度，或打开全屏画布查看完整依赖。</div>`
+    : "";
+  return `<div class="detail-section" data-wf-node-summary="${esc(node.id || "")}" data-wf-node-type="${esc(nodeType)}" style="grid-column:1 / -1;">
+    <h4 style="margin-bottom:6px;">${esc(title)}</h4>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--text-sub);">
+      <span class="gov-chip">${esc(_workflowNodeTypeZh(nodeType))}</span>
+      <span class="state-pill st-${esc(node.state || node.status_bucket || "")}">${esc(stateLabel)}${bucketLabel && bucketLabel !== stateLabel ? ` · ${esc(bucketLabel)}` : ""}</span>
+    </div>
+    ${moduleChips}
+    ${detailRows.length ? `<div style="margin-top:8px;font-size:12px;color:var(--text-sub);line-height:1.55;">${detailRows.map((r) => `<div>${esc(r)}</div>`).join("")}</div>` : ""}
+    ${hint}
+    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+      ${actionBtn}
+      <a class="quiet-btn btn-xs" href="${esc(archHref)}" target="_blank" rel="noopener">全屏画布 ↗</a>
+    </div>
+  </div>`;
+}
+
+function renderWorkflowNodeSummary(node) {
+  const box = document.getElementById("task-detail-box");
+  if (!box) return "";
+  const html = buildWorkflowNodeSummaryHtml(node);
+  box.innerHTML = html;
+  return html;
+}
+
 function renderUnifiedWorkflowDag() {
   if (typeof document === "undefined" || typeof WorkflowDag === "undefined" || !sessionData || !topologyMeta) return false;
   const wrap = document.getElementById("dag-canvas-wrap");
@@ -8319,7 +8851,14 @@ function renderUnifiedWorkflowDag() {
           workflowUiState.focus = { type: "node", id: nid };
           const nodeObj = model.nodeById && model.nodeById.get(nid);
           const targetTid = nodeObj && (nodeObj.task_id || (nodeObj.tasks && nodeObj.tasks[0] && nodeObj.tasks[0].task_id));
-          if (targetTid && sessionData && sessionData.tasks && sessionData.tasks[targetTid] && typeof selectTask === "function") {
+          const nt = nodeObj ? String(nodeObj.node_type || nodeObj.kind || "") : "";
+          const hasTaskRows = Boolean(nodeObj && Array.isArray(nodeObj.tasks) && nodeObj.tasks.length > 0);
+          if (nodeObj && ((WORKFLOW_SUMMARY_NODE_TYPES.has(nt) && !hasTaskRows) || !(targetTid && sessionData && sessionData.tasks && sessionData.tasks[targetTid]))) {
+            selectedTaskId = null;
+            selectedTaskDetail = null;
+            renderWorkflowNodeSummary(nodeObj);
+            renderUnifiedWorkflowDag();
+          } else if (targetTid && sessionData && sessionData.tasks && sessionData.tasks[targetTid] && typeof selectTask === "function") {
             selectTask(targetTid);
           } else {
             renderUnifiedWorkflowDag();
@@ -8363,10 +8902,22 @@ function renderUnifiedWorkflowDag() {
         const nodeObj = model.nodeById && model.nodeById.get(nid);
         if (!same && nodeObj) {
           const targetTid = nodeObj.task_id || (nodeObj.tasks && nodeObj.tasks[0] && nodeObj.tasks[0].task_id);
+          const nt = String(nodeObj.node_type || nodeObj.kind || "");
+          const hasTaskRows = Array.isArray(nodeObj.tasks) && nodeObj.tasks.length > 0;
+          if (WORKFLOW_SUMMARY_NODE_TYPES.has(nt) && !hasTaskRows) {
+            selectedTaskId = null;
+            selectedTaskDetail = null;
+            renderWorkflowNodeSummary(nodeObj);
+            renderUnifiedWorkflowDag();
+            return;
+          }
           if (targetTid && sessionData && sessionData.tasks && sessionData.tasks[targetTid] && typeof selectTask === "function") {
             selectTask(targetTid);
             return;
           }
+          selectedTaskId = null;
+          selectedTaskDetail = null;
+          renderWorkflowNodeSummary(nodeObj);
         }
         renderUnifiedWorkflowDag();
         return;
@@ -8670,6 +9221,17 @@ function bindArchitectureEvents() {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    // Batch 4：Toast / L3 人工关注聚合 / 02 页节点摘要与 03 定位
+    showToast,
+    dismissAllToasts,
+    getToastSnapshot,
+    countL3HumanAttention,
+    isL3RetryExhaustedItem,
+    buildL3AttentionCardsHtml,
+    gotoL3Group,
+    buildL3TaskLiveSummaryHtml,
+    buildWorkflowNodeSummaryHtml,
+    renderWorkflowNodeSummary,
     defaultBaseForProvider,
     defaultEnvForProvider,
     resolveProviderSwitch,

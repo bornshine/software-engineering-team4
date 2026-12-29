@@ -103,9 +103,10 @@ def _mock_sys_transitions(
                 }
             )
     if not rules and first_event:
-        # 通用项目：契约输入驱动实现发出其声明的首个业务事件（与确定性验收场景一致）。
+        # 通用项目：契约输入驱动实现发出其声明的首个业务事件（mode=normal 兼容正向无 mode 场景，
+        # 同时让单事件离线反向场景以 mode=inhibited 精准验证事件抑制）。
         for inp in inputs:
-            rules.append({"on_input": inp, "emit_events": [first_event]})
+            rules.append({"on_input": inp, "mode": "normal", "emit_events": [first_event]})
     return rules
 
 

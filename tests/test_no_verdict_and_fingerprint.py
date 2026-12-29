@@ -270,7 +270,10 @@ class TestF9ReadOnlyDecoupled(unittest.TestCase):
         finally:
             release.set()
             t.join(5)
-        self.assertEqual(rt.get_snapshot("p1"), {"ok": True})
+        snap = rt.get_snapshot("p1")
+        self.assertTrue(snap.get("ok"))
+        self.assertFalse(snap.get("busy"))
+        self.assertEqual(snap.get("active_autoruns"), [])
 
 
 class TestF10BaselineStoredSource(unittest.TestCase):

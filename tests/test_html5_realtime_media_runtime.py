@@ -210,13 +210,14 @@ const spec = {{
   ],
 }};
 
-// 默认关闭 live_single_mode：100% 保持历史回放语义（两条 mode 分支均匹配）
+// 默认关闭 live_single_mode：同 on_input 同时存在无 mode 默认规则与具名 mode 分支时，
+// 无 action.mode 仅执行无 mode 默认规则，不再误触发互斥的 on_beat / off_beat 分支。
 const legacy = createRuntime(spec);
 const legacyOut = legacy.step(legacy.init(), {{ input: "IN_HAMMER" }}, 0);
-assert.equal(legacyOut.state.hits, 1);
-assert.equal(legacyOut.state.misses, 1);
+assert.equal(legacyOut.state.hits, 0);
+assert.equal(legacyOut.state.misses, 0);
 assert.equal(legacyOut.state.clicks, 1);
-assert.deepEqual(legacyOut.emitted, ["EVT_HIT", "EVT_MISS"]);
+assert.deepEqual(legacyOut.emitted, []);
 
 // 开启 live_single_mode：mode 缺失的单次实时点击仅执行首个匹配 mode 分组
 const live = createRuntime(spec, {{ live_single_mode: true }});
@@ -240,7 +241,7 @@ console.log(JSON.stringify({{
 }}));
 """
         )
-        self.assertEqual(out["legacyEmitted"], ["EVT_HIT", "EVT_MISS"])
+        self.assertEqual(out["legacyEmitted"], [])
         self.assertEqual(out["liveEmitted"], ["EVT_HIT"])
         self.assertEqual(out["explicitMissEmitted"], ["EVT_MISS"])
 

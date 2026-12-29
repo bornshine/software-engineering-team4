@@ -40,6 +40,7 @@ from .schemas import (
 from .write_scope import get_scenario_dir, is_path_allowed
 from .scenario_runner import (
     find_tautological_scenarios,
+    load_frozen_scenario_modes,
     load_scenarios_from_dir,
     run_scenarios_replay_with_evidence,
 )
@@ -335,7 +336,9 @@ def run_level1_checks(
         # 旧会话可能保存了二次派生的 IN_IN_*。仅沿用仍匹配的描述性输入映射。
         effective_contract = sys_contract_for_checks(session, bundle)
         allowed_contract_ids = flatten_contract_ids(contract_id_whitelist(effective_contract))
+        frozen_scenario_modes = load_frozen_scenario_modes(workdir, [task.req_id]) - allowed_contract_ids
         unknown_idents: List[Dict[str, str]] = []
+        exempt_hits: Set[str] = set()
         for rel in changed_files:
             p = workdir / rel
             if p.exists() and p.suffix.lower() in {".json", ".ts", ".js", ".py", ".gd", ".cs", ".yaml", ".yml"}:
@@ -343,6 +346,9 @@ def run_level1_checks(
                 # 与提示/审校共用同一套契约符号识别（ASCII 边界，中文紧邻也命中），
                 # 不再用本文件独立的 \b 正则漏掉紧贴中文的幽灵 ID。
                 for ident in sorted(set(find_unknown_contract_ids(content, allowed_contract_ids))):
+                    if ident in frozen_scenario_modes:
+                        exempt_hits.add(ident)
+                        continue
                     failed.append(f"代码使用了契约外标识符 {ident} ({rel})")
                     unknown_idents.append({"path": rel, "identifier": ident})
         check_records.append(
@@ -354,6 +360,7 @@ def run_level1_checks(
                     "contract_sha256": effective_contract.contract_sha256,
                     "namespaces": ["ST_", "EVT_", "IN_"],
                     "unknown_ids": unknown_idents,
+                    "exempt_scenario_modes": sorted(exempt_hits),
                 },
                 run_mode="REAL",
             )

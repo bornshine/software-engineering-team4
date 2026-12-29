@@ -1192,6 +1192,7 @@ class DeliberationEngine:
                 tray_copy = [c.model_copy(deep=True) for c in cur.tray_cards]
                 pillar_label = cur.pillar
                 human_directives = self._open_human_note_texts(session)
+                scope_tier = session.boundary.scope_tier if session.boundary is not None else ""
             # 锁外执行融合检验模型调用
             res = run_step1_tray_fusion_check(
                 tray_copy,
@@ -1201,6 +1202,7 @@ class DeliberationEngine:
                 upstream_locked_pillars=upstream_list,
                 primary_card_id=primary_card_id,
                 human_directives=human_directives,
+                scope_tier=scope_tier,
                 emit=emit,
             )
             with self._lock:
@@ -1249,6 +1251,7 @@ class DeliberationEngine:
             chosen_copy: List[Any] = []
             fusion_pillar_label = ""
             fusion_primary = primary_card_id
+            fusion_scope_tier = ""
             next_state: Optional[PillarIdeationState] = None
             with self._lock:
                 session = self.get_session(project_id)
@@ -1278,6 +1281,7 @@ class DeliberationEngine:
                 if needs_fusion:
                     chosen_copy = [c.model_copy(deep=True) for c in chosen_cards]
                     fusion_pillar_label = cur.pillar
+                    fusion_scope_tier = session.boundary.scope_tier if session.boundary is not None else ""
 
             if needs_fusion:
                 # 锁外执行融合检验模型调用
@@ -1289,6 +1293,7 @@ class DeliberationEngine:
                     upstream_locked_pillars=upstream_list,
                     primary_card_id=fusion_primary,
                     human_directives=human_directives,
+                    scope_tier=fusion_scope_tier,
                     emit=emit,
                 )
 
@@ -1522,6 +1527,7 @@ class DeliberationEngine:
             base_token = self._session_token(session)
             cur_copy = cur.model_copy(deep=True)
             human_directives = self._open_human_note_texts(session)
+            scope_tier = session.boundary.scope_tier if session.boundary is not None else ""
         # 锁外执行融合检验模型调用
         result = run_step1_fusion_check(
             cur_copy,
@@ -1529,6 +1535,7 @@ class DeliberationEngine:
             sub_card_ids=sub_card_ids,
             registry=self.registry,
             human_directives=human_directives,
+            scope_tier=scope_tier,
         )
         with self._lock:
             session = self.get_session(project_id)

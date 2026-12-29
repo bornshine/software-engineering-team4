@@ -316,7 +316,10 @@ const toastRoot = {
   style: {},
   dataset: {},
   appendChild(el) {
-    toasts.push({ msg: String(el.textContent || ""), kind: String(el.className || "") });
+    const childText = Array.isArray(el._children)
+      ? el._children.map((c) => String(c.textContent || "")).join("")
+      : "";
+    toasts.push({ msg: String(el.textContent || "") || childText, kind: String(el.className || "") });
   },
 };
 const elements = new Map([
@@ -330,7 +333,18 @@ const doc = {
   getElementById: (id) => elements.get(id) || null,
   querySelector: () => null,
   querySelectorAll: () => [],
-  createElement: () => ({ classList: makeClassList(), style: {}, dataset: {}, appendChild() {}, addEventListener() {}, remove() {} }),
+  createElement: () => ({
+    classList: makeClassList(),
+    style: {},
+    dataset: {},
+    _children: [],
+    textContent: "",
+    className: "",
+    setAttribute() {},
+    appendChild(child) { this._children.push(child); },
+    addEventListener() {},
+    remove() {},
+  }),
   addEventListener() {},
 };
 

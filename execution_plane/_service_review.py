@@ -6,6 +6,7 @@ import copy
 import hashlib
 import logging
 import time
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -407,6 +408,62 @@ class _ServiceReviewMixin:
         self._emit(db, key, group, "item_parked_for_human", dict(block))
         return block
 
+    def park_retry_exhausted_item(
+        self,
+        session,
+        group_id: str,
+        task_id: str,
+        *,
+        max_item_retries: int,
+        reason: str,
+    ) -> bool:
+        """将连续自动重试耗尽的子项正式落库挂起为 WAITING_DISPOSITION（kind=retry_exhausted）。
+
+        幂等：若子项已处于 WAITING_DISPOSITION / APPROVED / ABANDONED 或存在有效领取，返回 False。
+        人工可通过 retryround / abandongroup / reset_autorun_retries 解挂。
+        """
+        key = (session.project_id, session.spec_version)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = self._load(db, key)
+            if not plan:
+                return False
+            group = (plan.get("dispatched") or {}).get(group_id)
+            if (
+                not isinstance(group, dict)
+                or group.get("delivery")
+                or group.get("pending_review")
+                or group.get("abandoned")
+            ):
+                return False
+            item = (group.get("items") or {}).get(task_id)
+            if not isinstance(item, dict):
+                return False
+            if item.get("state") not in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}:
+                return False
+            if self._claim_live(item, time.time()):
+                return False
+            retries_used = int(item.get("autorun_retry_count") or 0)
+            self._park_item_for_human(
+                db,
+                key,
+                group,
+                item,
+                kind="retry_exhausted",
+                verdict=VERDICT_REJECT,
+                reason=(
+                    str(reason or "").strip()[:2000]
+                    or f"子项 {task_id} 连续失败已达自动重试上限 {max_item_retries}，已挂起等待人工裁决。"
+                ),
+                extra={
+                    "max_item_retries": int(max_item_retries),
+                    "autorun_retry_count": retries_used,
+                },
+            )
+            group["state_revision"] = int(group.get("state_revision") or 0) + 1
+            self._save(db, key, plan)
+            return True
+
     def _record_human_reject(self, db, key, plan, group, session, item):
         item["round_rejects"] = item.get("round_rejects", item["god_reject_count"]) + 1
         item["god_reject_count"] += 1
@@ -494,18 +551,20 @@ class _ServiceReviewMixin:
         require(item is not None, "执行子项不存在。")
         require(not group.get("delivery") and not group.get("pending_review"),
                 "任务包已交付或有待裁决打回，请先走 resolve/返工通道。")
-        # NO_VERDICT 挂起（WAITING_DISPOSITION + blocking.kind=no_verdict）
-        # 同样以本命令为人工出口：服务商恢复后操作方显式重置解挂。
+        # NO_VERDICT / 重试耗尽挂起（WAITING_DISPOSITION + blocking.kind in (no_verdict, retry_exhausted)）
+        # 同样以本命令为人工出口：服务商恢复或问题修复后由操作方显式重置解挂。
         blocking = item.get("blocking") if isinstance(item.get("blocking"), dict) else {}
-        no_verdict_parked = (item.get("state") == "WAITING_DISPOSITION"
-                             and blocking.get("kind") == "no_verdict")
+        resettable_parked = (
+            item.get("state") == "WAITING_DISPOSITION"
+            and blocking.get("kind") in ("no_verdict", "retry_exhausted")
+        )
         require((item.get("state") in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}
-                 or no_verdict_parked)
+                 or resettable_parked)
                 and not item.get("claim"),
                 "只有未被领取的可重试子项可重置 autorun 计数。")
         previous = int(item.get("autorun_retry_count") or 0)
         previous_streak = int(item.get("machine_failure_streak") or 0)
-        require(previous > 0 or previous_streak > 0 or no_verdict_parked,
+        require(previous > 0 or previous_streak > 0 or resettable_parked,
                 "该子项 autorun 重试计数为 0，无需重置。")
         record = {
             "at": _svc().utc_now_iso(), "previous_count": previous,
@@ -514,7 +573,7 @@ class _ServiceReviewMixin:
         }
         item["autorun_retry_count"] = 0
         item["machine_failure_streak"] = 0
-        if no_verdict_parked:
+        if resettable_parked:
             item["state"] = "QUEUED"
             item.pop("blocking", None)
         item.pop("last_ai_error", None)
@@ -952,11 +1011,11 @@ class _ServiceReviewMixin:
             # retryround 可经显式授权自动重开（actor=auto_approver 并记录
             # 授权来源）；abandongroup 是人工裁决，auto 在此被拒绝。
             approval_mode, approval_source, approval_actor = self._approval_audit(body, action)
-            # 收敛硬闸 / NO_VERDICT 挂起只能人工裁决：approve_pending 的
+            # 收敛硬闸 / NO_VERDICT / 重试耗尽挂起只能人工裁决：approve_pending 的
             # auto retryround 不得自动重开，否则硬停车形同虚设、继续烧轮次。
             require(not (approval_mode == "auto"
-                         and block.get("kind") in ("convergence_gate", "no_verdict")),
-                    "收敛硬闸/NO_VERDICT 挂起须人工裁决，自动审批不得重开。")
+                         and block.get("kind") in ("convergence_gate", "no_verdict", "retry_exhausted")),
+                    "收敛硬闸/NO_VERDICT/重试耗尽挂起须人工裁决，自动审批不得重开。")
             block.update(resolved_at=_svc().utc_now_iso(), disposition="RETRY_ORIGINAL" if action == "retryround" else "ABANDON_TASK",
                          disposition_reason=reason, approval_mode=approval_mode,
                          approval_source=approval_source, disposition_by=approval_actor)

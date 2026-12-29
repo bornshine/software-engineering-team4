@@ -5,6 +5,7 @@ from typing import List, Literal, Optional, Sequence, Tuple
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
+from .plain_language import MICRO_2D_SCOPE_GUARD_RULE
 from .schemas import (
     DeliberationError,
     ExplicitAnchor,
@@ -17,6 +18,100 @@ from .schemas import (
 ALL_PILLARS: List[PillarName] = ["narrative", "gameplay", "art", "audio"]
 FORBIDDEN_3A_RE = re.compile(r"(3A|写实\s*3D|重\s*3D|次时代写实|UE5\s*开放世界|开放大世界\s*3D)", re.IGNORECASE)
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+
+MICRO_2D_OPEN_SLOTS: List[str] = ["核心单点交互闭环", "最小界面与即时反馈"]
+
+_MICRO_2D_KEYWORD_RE = re.compile(
+    r"(极简|最简|点击变色|单屏|单键|(?<![A-Za-z])MVP(?![A-Za-z])|"
+    r"不超过\s*[3三]\s*(?:个|种|步|键|按钮|系统|机制|屏|操作|场景|角色)?|"
+    r"不要(?:额外)?扩展|禁止(?:额外)?扩展|不(?:要)?(?:额外)?扩(?:展|写)|最小可玩)",
+    re.IGNORECASE,
+)
+_MICRO_2D_COMPLEX_TERMS = (
+    "多关卡",
+    "关卡序列",
+    "关卡系统",
+    "复杂系统",
+    "剧情",
+    "故事线",
+    "多结局",
+    "多支线",
+    "支线",
+    "联机",
+    "多人",
+    "开放世界",
+    "技能树",
+    "装备系统",
+    "背包系统",
+    "养成",
+    "章节",
+    "boss",
+    "角色成长",
+    "经济系统",
+    "合成系统",
+    "爬塔",
+)
+_MICRO_2D_NEG_MARKERS = (
+    "不要",
+    "不要有",
+    "不许",
+    "不能",
+    "禁止",
+    "无需",
+    "没有",
+    "不含",
+    "别",
+    "不",
+    "非",
+    "拒绝",
+    "去掉",
+    "去除",
+)
+
+
+def _has_positive_complex_requirement(text: str) -> bool:
+    """判断种子是否正面要求多关卡/剧情/复杂系统（否定语境如“不要多关卡/无剧情”不算）。"""
+    lower = str(text or "").lower()
+    for term in _MICRO_2D_COMPLEX_TERMS:
+        needle = term.lower()
+        start = 0
+        while True:
+            idx = lower.find(needle, start)
+            if idx < 0:
+                break
+            prefix = lower[max(0, idx - 8) : idx]
+            if not any(neg in prefix for neg in _MICRO_2D_NEG_MARKERS):
+                return True
+            start = idx + len(needle)
+    return False
+
+
+def detect_micro_2d_scope(text: str, *, requested_scope: str = "indie_stylized_2d") -> bool:
+    """自动识别极简原型种子。
+
+    - 显式传入 ``scope_tier="micro_2d"`` 时始终尊重；
+    - 显式传入 ``indie_light_25d`` 时保持原档位；
+    - 仅在默认 ``indie_stylized_2d`` 下，且种子命中明确极简关键词、且未同时要求多关卡/剧情/复杂系统时，
+      自动升级为 ``micro_2d``；普通种子与既有测试夹具仍保持 ``indie_stylized_2d``。
+    """
+    scope = str(requested_scope or "indie_stylized_2d")
+    if scope == "micro_2d":
+        return True
+    if scope != "indie_stylized_2d":
+        return False
+    blob = str(text or "")
+    if not blob.strip():
+        return False
+    if not _MICRO_2D_KEYWORD_RE.search(blob):
+        return False
+    if _has_positive_complex_requirement(blob):
+        return False
+    return True
+
+
+def micro_2d_boundary_hint(scope_tier: str) -> str:
+    """极简档位的边界防扩写提示；非极简档位返回空串，保持既有边界提示不变。"""
+    return MICRO_2D_SCOPE_GUARD_RULE if str(scope_tier or "").strip() == "micro_2d" else ""
 
 
 def sanitize_project_id(raw: str) -> str:
@@ -490,6 +585,9 @@ def run_step0_boundary(
     raw_para = form.raw_paragraph.strip()
     seed = form.seed_idea.strip()
     combined_source = raw_para or seed
+    resolved_scope_tier: str = form.scope_tier
+    if detect_micro_2d_scope(combined_source, requested_scope=form.scope_tier):
+        resolved_scope_tier = "micro_2d"
 
     # 先保留用户是否显式手选了主导维度；未手选时自然语言模式优先由 AI 从灵感中判断最适合的 1~2 个维度
     user_picked_pillars: List[PillarName] = []
@@ -536,7 +634,7 @@ def run_step0_boundary(
                 '"recommended_lead_pillars": ["gameplay"|"narrative"|"art"|"audio"]}。'
                 "注意：explicit_anchors 与 reference_games 中每条 source_quote 必须是 raw_paragraph 的原封不动逐字子串（若无则传 []）。"
             ),
-            {"raw_paragraph": raw_para, "scope_tier": form.scope_tier, "lead_pillars": user_picked_pillars or None},
+            {"raw_paragraph": raw_para, "scope_tier": resolved_scope_tier, "lead_pillars": user_picked_pillars or None},
         )
         if not resp.ok:
             raise DeliberationError("ERR_ADAPTER_FAILED", resp.error_message)
@@ -639,6 +737,8 @@ def run_step0_boundary(
                 and any(bad in str(x) for bad in ("具体含义", "是什么", "指的是"))
             )
         ]
+        if resolved_scope_tier == "micro_2d":
+            open_slots = list(MICRO_2D_OPEN_SLOTS)
         rec_mode = parsed.get("recommended_ideation_mode")
         _check_hard_flaws(seed, negatives, raw_para)
     else:
@@ -652,7 +752,11 @@ def run_step0_boundary(
             explicit_anchors.append(
                 ExplicitAnchor(key="对标参考游戏", value=r_name, source_quote=r_quote)
             )
-        open_slots = ["核心操作动词", "博弈代价曲线", "视觉与叙事抓手"]
+        open_slots = (
+            list(MICRO_2D_OPEN_SLOTS)
+            if resolved_scope_tier == "micro_2d"
+            else ["核心操作动词", "博弈代价曲线", "视觉与叙事抓手"]
+        )
 
     # 无论表单模式还是自然语言模式，确定性锁定显式「美术风格」与「单局时长」锚点
     existing_ref_values = [
@@ -720,13 +824,14 @@ def run_step0_boundary(
     project_name = raw_name or (seed[:10] if seed else project_id)
     pillar_zh_map = {"gameplay": "玩法", "narrative": "叙事", "art": "美术", "audio": "音频"}
     hours_note = f"（规定工期：{target_dev_hours:g} 小时）" if target_dev_hours is not None else ""
+    micro_note = f"\n{micro_2d_boundary_hint(resolved_scope_tier)}" if resolved_scope_tier == "micro_2d" else ""
     safe_emit(
         emit,
         "lead_designer",
         registry.get("lead_designer"),
         kind="message",
         step="step0",
-        text=f"立项明确「{project_name}」：{seed}{hours_note}。我们将按「{' > '.join(pillar_zh_map.get(p, p) for p in lead_pillars)}」逐轮头脑风暴定调。",
+        text=f"立项明确「{project_name}」：{seed}{hours_note}。我们将按「{' > '.join(pillar_zh_map.get(p, p) for p in lead_pillars)}」逐轮头脑风暴定调。{micro_note}",
         tag="立项定位",
     )
 
@@ -736,7 +841,7 @@ def run_step0_boundary(
         input_mode=form.input_mode,
         seed_idea=seed,
         negatives=negatives,
-        scope_tier=form.scope_tier,
+        scope_tier=resolved_scope_tier,  # type: ignore[arg-type]
         lead_pillars=lead_pillars,
         derived_pillars=derived_pillars,
         narrative_weight_tier=narrative_tier,

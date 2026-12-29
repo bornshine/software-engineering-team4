@@ -55,7 +55,11 @@ from .context import (
 from .entry_contract import check_godot_entry_contract, check_html_entry_contract
 from .hashing import compute_file_sha256
 from .protocol import ArtifactBlobStore
-from .scenario_runner import load_seam_scenarios_from_paths, run_seam_scenarios_replay
+from .scenario_runner import (
+    load_frozen_scenario_modes,
+    load_seam_scenarios_from_paths,
+    run_seam_scenarios_replay,
+)
 
 _SKIP_DIR_PARTS = {"node_modules", ".godot", "__pycache__", "tests", "test", ".git"}
 _SCAN_SUFFIXES = {".json", ".ts", ".js", ".mjs", ".py", ".gd", ".cs", ".yaml", ".yml"}
@@ -154,12 +158,18 @@ def run_seam_symbol_closure(
         if item.req_id in (pending_reqs or ()):
             pending_ids.update(d.id for d in item.exposed_state_ids + item.emitted_event_ids)
             pending_ids.update(i for i in item.inputs if i.startswith("IN_"))
+    effective_allowed = allowed_ids | pending_ids
+    frozen_scenario_modes = load_frozen_scenario_modes(workdir) - effective_allowed
     unknown_ids: List[Dict[str, str]] = []
+    exempt_hits: set[str] = set()
     files = _iter_merged_code_files(workdir, engine_id)
     for p in files:
         rel = p.relative_to(workdir).as_posix()
         content = p.read_text(encoding="utf-8", errors="ignore")
-        for ident in sorted(set(find_unknown_contract_ids(content, allowed_ids | pending_ids))):
+        for ident in sorted(set(find_unknown_contract_ids(content, effective_allowed))):
+            if ident in frozen_scenario_modes:
+                exempt_hits.add(ident)
+                continue
             unknown_ids.append({"path": rel, "identifier": ident})
 
     contract_conflicts = _check_generated_contract_conflicts(workdir)
@@ -175,6 +185,7 @@ def run_seam_symbol_closure(
             "namespaces": ["ST_", "EVT_", "IN_"],
             "checked_files": len(files),
             "unknown_ids": unknown_ids,
+            "exempt_scenario_modes": sorted(exempt_hits),
             **({"pending": sorted(pending_ids)} if pending_reqs else {}),
             "contract_conflicts": contract_conflicts,
         },

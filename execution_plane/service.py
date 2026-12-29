@@ -235,7 +235,7 @@ class ExecutionService(
                  total_merger=None, integration_owner=INTEGRATION_OWNER_EXECUTION,
                  total_merge_require_human_approval=False,
                  delegation_target_branch=None, schedule_available_hours=None,
-                 repair_policy=None):
+                 repair_policy=None, autorun_max_item_retries=3):
         state_root.mkdir(parents=True, exist_ok=True)
         self.state_root = Path(state_root)
         self.database = state_root / "execution.sqlite3"
@@ -292,6 +292,7 @@ class ExecutionService(
         # R-03 受限修复回合：策略（运行时配置 execution_repair）缺省开启，显式 enabled=false 可关；
         # 非法配置在构造期 fail fast，避免带着拼错的策略静默禁用修复。
         self.repair_policy = normalize_repair_policy(repair_policy)
+        self.autorun_max_item_retries = max(0, int(autorun_max_item_retries))
         # E12 调度压力：可用工时配置。优先级 显式参数 > 环境变量
         # SE_SCHEDULE_AVAILABLE_HOURS > 未配置（None）。未配置时状态报告
         # 只发旧字段（capacity/paused/active_freezes），不带压力字段，
@@ -702,6 +703,10 @@ class ExecutionService(
                 db.execute("INSERT INTO execution_commands(project_id,spec_version,command_id,fingerprint) VALUES (?,?,?,?)", (*key, command_id, signature))
                 return {**self._snapshot(db, key, session, bundle), "replayed": False}
             if action == "dispatch":
+                if plan and not plan.get("revoked") and plan.get("paused_by_cancel_inflight"):
+                    plan["paused_by_orchestrator"] = False
+                    plan.pop("pause_reason", None)
+                    plan.pop("paused_by_cancel_inflight", None)
                 self._require_not_paused_or_revoked(plan, "派发/接单")
                 entry_hint = draft["groups"].get(body.get("group_id")) if body.get("group_id") else None
                 dispatched_now = (plan or {}).get("dispatched", {})

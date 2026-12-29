@@ -29,6 +29,7 @@ from orchestrator.verifier.qa_client import QaModelRegistry
 from se_contracts.handoff import load_handoff_bundle
 from se_contracts.integration_workspace import _format_smoke_failure_summary
 from se_contracts.level2_qa import _ENDPOINT_PARAM_CAPS, _call_l2_qa_model
+from se_llm.http_client import reset_endpoint_param_caps
 from se_contracts.scenario_runner import _author_one_seam_scenario_via_llm, _scenario_profile
 from se_contracts.schemas import (
     EventContractItem,
@@ -397,6 +398,12 @@ class TestModelLibraryCompatibility(unittest.TestCase):
 
 
 class TestApiAdapterResilience(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_endpoint_param_caps()
+
+    def tearDown(self) -> None:
+        reset_endpoint_param_caps()
+
     def test_400_unsupported_unrelated_does_not_disable_stream_or_consume_attempts(self) -> None:
         adapter = ApiRuntimeAdapter(
             "lead_designer",

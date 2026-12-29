@@ -63,6 +63,92 @@ from ._service_prompts import (
 logger = logging.getLogger("execution_plane.service")
 
 
+def _supports_incremental_rework(task_kind, is_integ_runtime: bool, item: dict) -> bool:
+    """判断本轮返工是否允许增量提交（仅返回修改文件，未改写域文件自动继承）。
+
+    - INTEG-RUNTIME：任意历史版本返工均开启（非 rebuild_sys）。
+    - 多文件 SYS / ART：上一版在写域内至少包含 2 个文件且非 rebuild_sys 时开启，
+      防止单文件微调返工整包重抄撞 max_tokens。
+    """
+    versions = item.get("versions") or []
+    if not versions:
+        return False
+    if (item.get("claim") or {}).get("strategy") == "rebuild_sys":
+        return False
+    if is_integ_runtime:
+        return True
+    if task_kind not in (TaskKind.SYS, TaskKind.ART):
+        return False
+    write_scope = item.get("write_scope") or []
+    prev_files = versions[-1].get("files") or []
+    allowed_prev = [
+        pf for pf in prev_files
+        if isinstance(pf, dict) and isinstance(pf.get("path"), str)
+        and is_path_allowed(str(pf["path"]).replace("\\", "/").lstrip("./"), write_scope)
+    ]
+    return len(allowed_prev) >= 2
+
+
+def _merge_incremental_rework_files(
+    result: dict,
+    prev_files: list,
+    write_scope: list,
+    *,
+    blob_store=None,
+    label: str = "返工",
+) -> dict:
+    """将 AI 增量返工返回的修改文件与上一版未改动写域文件合并。"""
+    if not isinstance(result, dict):
+        return result
+    returned_files = list(result.get("files") or [])
+    returned_paths = {
+        str(e.get("path") or "").replace("\\", "/").lstrip("./")
+        for e in returned_files
+        if isinstance(e, dict) and isinstance(e.get("path"), str)
+    }
+    delete_paths = {
+        str(p).replace("\\", "/").lstrip("./")
+        for p in (result.get("delete_paths") or [])
+        if isinstance(p, str)
+    }
+    carried = []
+    for pf in (prev_files or []):
+        if not isinstance(pf, dict) or not pf.get("path"):
+            continue
+        norm_p = str(pf["path"]).replace("\\", "/").lstrip("./")
+        if norm_p in returned_paths or norm_p in delete_paths:
+            continue
+        if not is_path_allowed(norm_p, write_scope):
+            continue
+        try:
+            raw_b = _svc().artifact_bytes(pf, blob_store=blob_store)
+        except Exception:
+            continue
+        try:
+            text_val = raw_b.decode("utf-8")
+            if "\x00" in text_val:
+                raise UnicodeDecodeError("utf-8", raw_b, 0, 1, "nul")
+            carried.append({"path": norm_p, "content": text_val})
+        except UnicodeDecodeError:
+            import base64 as _b64
+            carried.append({
+                "path": norm_p,
+                "base64": _b64.b64encode(raw_b).decode("ascii"),
+            })
+        returned_paths.add(norm_p)
+    if not carried:
+        return result
+    merged = dict(result)
+    merged["files"] = returned_files + carried
+    logger.info(
+        "%s增量合并：AI 返回 %d 个修改文件，自动继承上一版 %d 个未改动文件。",
+        label,
+        len(returned_files),
+        len(carried),
+    )
+    return merged
+
+
 def _lean_verify_enabled() -> bool:
     return str(os.environ.get("SE_EXEC_LEAN_VERIFY") or "").strip().lower() in (
         "1", "true", "yes", "on",
@@ -670,19 +756,38 @@ class _ServiceProduceMixin:
                                 "编码验收场景 expect 的状态变化与事件触发，语义方向以场景原文为准）"
                                 "及写域内测试文件。"
                             )
-                        integ_incremental_rework = bool(
-                            is_integ_runtime
-                            and item.get("versions")
-                            and (item.get("claim") or {}).get("strategy") != "rebuild_sys"
+                        incremental_rework = _supports_incremental_rework(
+                            task.kind, is_integ_runtime, item
                         )
-                        integ_rework_patch_prompt = (
-                            "【返工增量修补模式】integ_reference 中标有 source=\"previous_rejected_version\" "
-                            "的条目即是你上一版完整提交原文。本轮返工只需在 files 中返回**需要修改或新增的文件**"
-                            "（例如只返回被 QA 点名有缺陷的那 1~2 个文件），未列出的上一版写域文件将由平台自动"
-                            "原样保留合并（如需显式删除旧文件可附加 \"delete_paths\":[\"...\"]），严禁整包重抄"
-                            "未改动文件以免触发输出长度截断。"
-                            if integ_incremental_rework else ""
-                        )
+                        rework_patch_prompt = ""
+                        if incremental_rework:
+                            if is_integ_runtime:
+                                rework_patch_prompt = (
+                                    "【返工增量修补模式】integ_reference 中标有 source=\"previous_rejected_version\" "
+                                    "的条目即是你上一版完整提交原文。本轮返工只需在 files 中返回**需要修改或新增的文件**"
+                                    "（例如只返回被 QA 点名有缺陷的那 1~2 个文件），未列出的上一版写域文件将由平台自动"
+                                    "原样保留合并（如需显式删除旧文件可附加 \"delete_paths\":[\"...\"]），严禁整包重抄"
+                                    "未改动文件以免触发输出长度截断。"
+                                )
+                            else:
+                                prev_scope_paths = [
+                                    str(pf["path"]).replace("\\", "/").lstrip("./")
+                                    for pf in (item["versions"][-1].get("files") or [])
+                                    if isinstance(pf, dict) and isinstance(pf.get("path"), str)
+                                    and is_path_allowed(
+                                        str(pf["path"]).replace("\\", "/").lstrip("./"),
+                                        item["write_scope"],
+                                    )
+                                ]
+                                ctx["previous_version_paths"] = prev_scope_paths
+                                rework_patch_prompt = (
+                                    "【返工增量修补模式】你上一版已提交写域文件："
+                                    f"{'、'.join(prev_scope_paths)}。"
+                                    "本轮返工只需在 files 中返回**需要修改或新增的文件**（须为该文件的完整新内容），"
+                                    "未列出的上一版未改动写域文件将由平台自动原样保留合并"
+                                    "（如需显式删除旧文件可附加 \"delete_paths\":[\"...\"]），"
+                                    "严禁整包重抄未改动文件以免触发输出长度截断。"
+                                )
                         result = calls.call(agent,
                             '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                             '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
@@ -691,7 +796,7 @@ class _ServiceProduceMixin:
                             '不要写场景验收文件或以模拟证明替代实际产物。'
                             + ("" if is_bootstrap_tech else _svc().contract_acceptance_prompt(ctx))
                             + replay_rules
-                            + integ_rework_patch_prompt
+                            + rework_patch_prompt
                             # 有验收回放场景时把场景原文显式写进提示并要求逐条自检
                             # （与 ctx["scenarios_readonly"] 同源；无场景为空串，提示不变）。
                             + sys_prompt
@@ -703,54 +808,16 @@ class _ServiceProduceMixin:
                             + ("若覆盖总工程中的现有文件，files 条目必须明确声明从 "
                                "total_write_scope_base_sha256 读取的 base_sha256。"
                                if ctx.get("total_write_scope_base_sha256") else ""), ctx)
-                        # INTEG-RUNTIME 返工自动继承上一版未改动写域文件：允许 AI 只输出需修改的
-                        # 1~2 个文件，避免 8 文件整包重抄撞 max_tokens / 超长 reasoning 超时。
-                        if integ_incremental_rework and isinstance(result, dict):
-                            returned_files = list(result.get("files") or [])
-                            returned_paths = {
-                                str(e.get("path") or "").replace("\\", "/").lstrip("./")
-                                for e in returned_files
-                                if isinstance(e, dict) and isinstance(e.get("path"), str)
-                            }
-                            delete_paths = {
-                                str(p).replace("\\", "/").lstrip("./")
-                                for p in (result.get("delete_paths") or [])
-                                if isinstance(p, str)
-                            }
-                            blob_store = getattr(self.remote, "blob_store", None)
-                            carried = []
-                            for pf in (item["versions"][-1].get("files") or []):
-                                if not isinstance(pf, dict) or not pf.get("path"):
-                                    continue
-                                norm_p = str(pf["path"]).replace("\\", "/").lstrip("./")
-                                if norm_p in returned_paths or norm_p in delete_paths:
-                                    continue
-                                if not is_path_allowed(norm_p, item["write_scope"]):
-                                    continue
-                                try:
-                                    raw_b = _svc().artifact_bytes(pf, blob_store=blob_store)
-                                except Exception:
-                                    continue
-                                try:
-                                    text_val = raw_b.decode("utf-8")
-                                    if "\x00" in text_val:
-                                        raise UnicodeDecodeError("utf-8", raw_b, 0, 1, "nul")
-                                    carried.append({"path": norm_p, "content": text_val})
-                                except UnicodeDecodeError:
-                                    import base64 as _b64
-                                    carried.append({
-                                        "path": norm_p,
-                                        "base64": _b64.b64encode(raw_b).decode("ascii"),
-                                    })
-                                returned_paths.add(norm_p)
-                            if carried:
-                                result = dict(result)
-                                result["files"] = returned_files + carried
-                                logger.info(
-                                    "INTEG-RUNTIME 返工增量合并：AI 返回 %d 个修改文件，自动继承上一版 %d 个未改动文件。",
-                                    len(returned_files),
-                                    len(carried),
-                                )
+                        # 通用返工增量合并（覆盖 INTEG-RUNTIME 及多文件 SYS / ART 非 rebuild 返工）：
+                        # 允许 AI 只输出需修改的文件，未改动写域文件自动继承，合并后仍过完整校验门。
+                        if incremental_rework and isinstance(result, dict):
+                            result = _merge_incremental_rework_files(
+                                result,
+                                item["versions"][-1].get("files") or [],
+                                item["write_scope"],
+                                blob_store=getattr(self.remote, "blob_store", None),
+                                label="INTEG-RUNTIME 返工" if is_integ_runtime else f"{task.task_id} 返工",
+                            )
                         if is_godot_tech:
                             _svc()._add_godot_metadata(result, ctx, session.project_id)
                         if sys_inputs is not None:
@@ -1170,6 +1237,7 @@ class _ServiceProduceMixin:
                 localized = _svc().localize_repair_scope(
                     current_files, current_checks, item.get("acceptance_criteria"),
                     max_files=repair_policy["max_files"],
+                    write_scope=item.get("write_scope"),
                 )
                 authorized_files = list(localized["authorized_files"])
                 record = {
@@ -1278,15 +1346,35 @@ class _ServiceProduceMixin:
                             logical_used=retry_logical_used,
                             actual_used=retry_actual_used,
                             round_cost=_svc().repair_round_cost(live_reviewer=has_live_reviewer),
+                            format_correction=(rejected_exc.reason == "invalid_patch"),
                         )
                         if retry_budget_stop is not None:
                             break
                         expected_by_path = dict(repair_input["expected_base_sha256_by_path"])
+                        returned_keys = (
+                            sorted(str(k) for k in repair_result.keys())
+                            if isinstance(repair_result, dict)
+                            else []
+                        )
+                        key_hint = ""
+                        if returned_keys:
+                            key_hint = f"\n- 你上一次返回的顶层键为：{returned_keys}；"
+                            if "files" in returned_keys and "patches" not in returned_keys:
+                                key_hint += (
+                                    "你误用了 files 键！REPAIR.PATCH.v1 必须使用顶层 patches 数组"
+                                    '（格式 {"base_artifact_sha256":"...","patches":[{"path":"...","base_sha256":"...","content":"..."}]}），'
+                                    "严禁返回 files 键。"
+                                )
+                            elif "patches" not in returned_keys:
+                                key_hint += (
+                                    "缺少顶层 patches 数组，必须返回包含 base_artifact_sha256 与 patches 数组的 JSON 对象。"
+                                )
                         correction_prompt = (
                             REPAIR_INSTRUCTIONS + sys_prompt
                             + "\n\n【格式/摘要纠错重投】你上一次返回的 REPAIR.PATCH.v1 补丁被严格校验拒绝，"
                             f"原因代码：{rejected_exc.reason}；详情：{rejected_exc.message}。"
-                            "\n请严格修正后重新返回完整 JSON 对象："
+                            + key_hint
+                            + "\n请严格修正后重新返回完整 JSON 对象："
                             f"\n- base_artifact_sha256 必须逐字等于：{base_artifact_sha256}"
                             f"\n- expected_base_sha256_by_path 映射：{json.dumps(expected_by_path, ensure_ascii=False)}"
                             "\n- 严禁返回空 patches 数组或未实际改动任何内容的文件；"
@@ -1297,6 +1385,7 @@ class _ServiceProduceMixin:
                             "stop_reason": rejected_exc.reason,
                             "detail": rejected_exc.message,
                             "violations": rejected_exc.violations,
+                            "returned_keys": returned_keys,
                             "expected_base_artifact_sha256": base_artifact_sha256,
                             "expected_base_sha256_by_path": expected_by_path,
                         }

@@ -300,11 +300,57 @@ def _infer_group_discipline(
     return "system"
 
 
+_HARD_PARKED_KINDS = ("convergence_gate", "no_verdict", "retry_exhausted")
+
+
+def _is_item_retryable_failure(item: Dict[str, Any]) -> bool:
+    """按 retryable 决定是否自动重试（清单第 11 项）：机器初审打回或 retryable AI 失败。"""
+    state = item.get("state")
+    if state == "SCREEN_REJECTED":
+        return True
+    last_error = item.get("last_ai_error")
+    return (
+        state in {"QUEUED", "REJECTED_BY_GOD"}
+        and isinstance(last_error, dict)
+        and bool(last_error.get("retryable"))
+    )
+
+
+def _item_eligible_for_rebuild_sys(item: Dict[str, Any], retries_used: int, max_item_retries: int) -> bool:
+    """非 LND 的 SYS-* 子项在首次触达重试上限时保留 1 次 rebuild_sys 策略切换。"""
+    task_id = str(item.get("task_id") or "")
+    return (
+        max_item_retries > 0
+        and retries_used == max_item_retries
+        and item.get("state") == "SCREEN_REJECTED"
+        and item.get("discipline") == "system"
+        and task_id.startswith("SYS-")
+        and not task_id.startswith("SYS-LND-")
+    )
+
+
+def _is_item_retry_exhausted(item: Dict[str, Any], max_item_retries: int) -> bool:
+    """判断子项是否已因硬挂起或自动重试耗尽而不可再由自动波次继续 claim。"""
+    if not isinstance(item, dict):
+        return False
+    state = str(item.get("state") or "")
+    if state == "WAITING_DISPOSITION":
+        blk = item.get("blocking") if isinstance(item.get("blocking"), dict) else {}
+        return blk.get("kind") in _HARD_PARKED_KINDS
+    if not _is_item_retryable_failure(item):
+        return False
+    retries_used = int(item.get("autorun_retry_count") or 0)
+    return retries_used >= max_item_retries and not _item_eligible_for_rebuild_sys(
+        item, retries_used, max_item_retries
+    )
+
+
 def _is_dispatched_group_runnable(
     grp: Optional[Dict[str, Any]],
     approve_pending: bool = False,
+    max_item_retries: int = 3,
 ) -> bool:
-    """判断已派发组当前是否可继续自动推进（不把纯待人工审组纳入自动波次）。"""
+    """判断已派发组当前是否可继续自动推进（不把纯待人工审/硬挂起/重试耗尽组纳入自动波次）。"""
     if not isinstance(grp, dict) or not grp.get("mutable"):
         return False
     if isinstance(grp.get("pending_review"), dict):
@@ -319,15 +365,21 @@ def _is_dispatched_group_runnable(
     if approve_pending:
         for it in items:
             st = str(it.get("state") or "")
-            if it.get("can_claim") or st in ("EXECUTING", "PENDING_GOD"):
+            if st in ("EXECUTING", "PENDING_GOD"):
+                return True
+            if it.get("can_claim") and not _is_item_retry_exhausted(it, max_item_retries):
                 return True
             if st == "WAITING_DISPOSITION":
                 blk = it.get("blocking") or {}
-                if blk and blk.get("kind") not in ("convergence_gate", "no_verdict"):
+                if blk and blk.get("kind") not in _HARD_PARKED_KINDS:
                     return True
         return all(str(it.get("state") or "") == "APPROVED" for it in items)
-    if any(it.get("can_claim") or str(it.get("state") or "") == "EXECUTING" for it in items):
-        return True
+    for it in items:
+        st = str(it.get("state") or "")
+        if st == "EXECUTING":
+            return True
+        if it.get("can_claim") and not _is_item_retry_exhausted(it, max_item_retries):
+            return True
     return all(str(it.get("state") or "") == "APPROVED" for it in items)
 
 
@@ -734,6 +786,7 @@ class StandaloneExecutionRuntime:
             # 缺省 None 时 service 再看 SE_SCHEDULE_AVAILABLE_HOURS，
             # 都没有则状态报告保持旧式无压力字段）。
             schedule_available_hours=self.config.get("schedule_available_hours"),
+            autorun_max_item_retries=self._autorun_max_item_retries(),
         )
         for event_args, event_kwargs in self._pending_total_events:
             self.service.record_total_event(*event_args, **event_kwargs)
@@ -755,6 +808,8 @@ class StandaloneExecutionRuntime:
         self._snapshot_global_gen: int = 0
         self._active_autoruns: Dict[str, int] = {}
         self._active_autorun_meta: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        from .autorun_jobs import AutorunJobs
+        self.autorun_jobs = AutorunJobs()
         self._snapshot_cache_ttl: float = 1.5
         self._default_roster_path = self.state_root / "_default_ai_roster.json"
         self._default_roster: Optional[Dict[str, Any]] = self._load_default_roster()
@@ -1101,7 +1156,8 @@ class StandaloneExecutionRuntime:
 
     def _autorun_max_item_retries(self) -> int:
         """读取 autorun 对同一子项连续失败的自动重试上限（默认 3，可用配置覆盖）。"""
-        cfg = self.config if isinstance(self.config, dict) else {}
+        raw_cfg = getattr(self, "config", None)
+        cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
         candidates: List[Any] = []
         for key in ("execution_autorun", "autorun"):
             section = cfg.get(key)
@@ -1845,7 +1901,7 @@ class StandaloneExecutionRuntime:
 
     def get_snapshot(self, project_id: str) -> Dict[str, Any]:
         session, bundle = self._project_refs(project_id)
-        return self.service.snapshot(session, bundle)
+        return self._attach_busy_state(project_id, self.service.snapshot(session, bundle))
 
     def get_live_status_snapshot(self, project_id: str) -> Dict[str, Any]:
         session, bundle = self._project_refs(project_id)
@@ -2047,15 +2103,37 @@ class StandaloneExecutionRuntime:
         with self._snapshot_cache_lock:
             runs = self._active_autorun_meta.get(project_id) or {}
             out: List[Dict[str, Any]] = []
+            seen_group_ids: set[str] = set()
+            has_project_level_run = False
             for entry in runs.values():
                 started_mono = float(entry.get("started_monotonic") or now_mono)
+                gid = entry.get("group_id")
+                if gid:
+                    seen_group_ids.add(str(gid))
+                else:
+                    has_project_level_run = True
                 out.append({
-                    "group_id": entry.get("group_id"),
+                    "group_id": gid,
                     "label": entry.get("label") or "正在执行任务组",
                     "started_at": entry.get("started_at"),
                     "elapsed_sec": round(max(0.0, now_mono - started_mono), 1),
                 })
-            return out
+        jobs_reg = getattr(self, "autorun_jobs", None)
+        if jobs_reg is not None and hasattr(jobs_reg, "active_jobs_for"):
+            seen_job_ids: set[str] = set()
+            for j in jobs_reg.active_jobs_for(project_id):
+                jid = str(j.get("job_id") or "")
+                if jid and jid in seen_job_ids:
+                    continue
+                if jid:
+                    seen_job_ids.add(jid)
+                gid = j.get("group_id")
+                if gid and str(gid) in seen_group_ids:
+                    continue
+                if not gid and has_project_level_run:
+                    continue
+                out.append(j)
+        return out
 
     def _attach_busy_state(self, project_id: str, snap: Dict[str, Any]) -> Dict[str, Any]:
         active_runs = self.active_autoruns_for(project_id)
@@ -2067,7 +2145,34 @@ class StandaloneExecutionRuntime:
         out = dict(snap)
         out["busy"] = bool(active_runs or has_exec)
         out["active_autoruns"] = active_runs
+        out["autorun_max_item_retries"] = self._autorun_max_item_retries()
         return out
+
+    def _park_retry_exhausted(
+        self,
+        project_id: str,
+        group_id: str,
+        task_id: str,
+        *,
+        max_item_retries: int,
+        reason: str,
+    ) -> bool:
+        """将自动重试耗尽子项正式落库挂起为 WAITING_DISPOSITION（kind=retry_exhausted）。"""
+        service = getattr(self, "service", None)
+        if service is None or not hasattr(service, "park_retry_exhausted_item"):
+            return False
+        with self._lock:
+            session, _bundle = self._require_project(project_id)
+            parked = service.park_retry_exhausted_item(
+                session,
+                group_id,
+                task_id,
+                max_item_retries=max_item_retries,
+                reason=reason,
+            )
+        if parked:
+            self.invalidate_snapshot_cache(project_id)
+        return parked
 
     def _force_rework_group_items(
         self,
@@ -2105,6 +2210,7 @@ class StandaloneExecutionRuntime:
                     item["machine_failure_streak"] = 0
                     item["failure_fingerprints"] = []
                     item.pop("last_ai_error", None)
+                    item.pop("blocking", None)
                     item["claim"] = None
                     self.service._transition(
                         db, key, group, item, "REJECTED_BY_GOD", "human_director",
@@ -2176,6 +2282,31 @@ class StandaloneExecutionRuntime:
         reset_retries: bool = False,
     ) -> Dict[str, Any]:
         """并行推进一批互不依赖的可运行组（按工种轮询挑选，总合流与派发按项目串行）。"""
+        wave_token = self._autorun_enter(project_id, group_id=None, label="正在并行推进任务波次")
+        try:
+            return self._autorun_wave_impl(
+                project_id,
+                group_ids=group_ids,
+                max_parallel_groups=max_parallel_groups,
+                approve_pending=approve_pending,
+                allow_live=allow_live,
+                max_workers_per_group=max_workers_per_group,
+                reset_retries=reset_retries,
+            )
+        finally:
+            self._autorun_exit(project_id, wave_token)
+
+    def _autorun_wave_impl(
+        self,
+        project_id: str,
+        *,
+        group_ids: Optional[List[str]] = None,
+        max_parallel_groups: int = 4,
+        approve_pending: Optional[bool] = None,
+        allow_live: bool = True,
+        max_workers_per_group: int = 2,
+        reset_retries: bool = False,
+    ) -> Dict[str, Any]:
         from uuid import uuid4
 
         approve_resolved, _approval_source = self._autorun_auto_approve(approve_pending)
@@ -2192,6 +2323,7 @@ class StandaloneExecutionRuntime:
                 "errors": [],
                 "delivered": False,
                 "paused_for_human": False,
+                "stop_category": "noop",
                 "stopped_reason": "paused",
                 "snapshot": snap,
             }
@@ -2207,6 +2339,7 @@ class StandaloneExecutionRuntime:
                 "errors": [],
                 "delivered": False,
                 "paused_for_human": False,
+                "stop_category": "noop",
                 "stopped_reason": "authorization_revoked",
                 "snapshot": snap,
             }
@@ -2230,8 +2363,11 @@ class StandaloneExecutionRuntime:
         else:
             candidates: List[Dict[str, Any]] = []
             seen_cands: set[str] = set()
+            wave_max_retries = self._autorun_max_item_retries()
             for gid, grp in groups_map.items():
-                if not _is_dispatched_group_runnable(grp, approve_resolved):
+                if not _is_dispatched_group_runnable(
+                    grp, approve_resolved, max_item_retries=wave_max_retries
+                ):
                     continue
                 if gid in seen_cands:
                     continue
@@ -2272,6 +2408,7 @@ class StandaloneExecutionRuntime:
                 "errors": [],
                 "delivered": False,
                 "paused_for_human": False,
+                "stop_category": "noop",
                 "stopped_reason": "no_runnable_groups",
                 "snapshot": snap,
             }
@@ -2422,7 +2559,11 @@ class StandaloneExecutionRuntime:
                 failed_groups.append(gid)
             elif compact.get("delivered") or deliv_status in ("MILESTONE_ACTIVE", "TECH_ACCEPTED", "DELIVERED"):
                 delivered_groups.append(gid)
-            elif has_pending_human or any(k in stop_txt for k in ("待人工", "PENDING_GOD", "WAITING_DISPOSITION", "待审批", "人工裁决")):
+            elif (
+                compact.get("paused_for_human")
+                or has_pending_human
+                or any(k in stop_txt for k in ("待人工", "PENDING_GOD", "WAITING_DISPOSITION", "待审批", "人工裁决"))
+            ):
                 pending_review_groups.append(gid)
             else:
                 failed_groups.append(gid)
@@ -2435,6 +2576,23 @@ class StandaloneExecutionRuntime:
         elif pending_review_groups:
             stopped_reason = "pending_review"
 
+        wave_stop_category = "delivered"
+        if all_errors or (failed_groups and not delivered_groups and not pending_review_groups):
+            wave_stop_category = "error"
+        elif pending_review_groups:
+            pending_cats = {
+                str((results.get(g) or {}).get("stop_category") or "")
+                for g in pending_review_groups
+            }
+            if "retry_exhausted" in pending_cats:
+                wave_stop_category = "retry_exhausted"
+            elif "human_disposition" in pending_cats:
+                wave_stop_category = "human_disposition"
+            else:
+                wave_stop_category = "human_review"
+        elif not delivered_groups:
+            wave_stop_category = "noop"
+
         return {
             "project_id": project_id,
             "wave_groups": selected_gids,
@@ -2446,6 +2604,7 @@ class StandaloneExecutionRuntime:
             "errors": all_errors,
             "delivered": bool(delivered_groups),
             "paused_for_human": bool(pending_review_groups),
+            "stop_category": wave_stop_category,
             "stopped_reason": stopped_reason,
             "snapshot": final_snap,
         }
@@ -2525,7 +2684,6 @@ class StandaloneExecutionRuntime:
         workers = self._autorun_max_workers(max_workers)
         errors: List[Dict[str, Any]] = []
         failed_tasks: set[str] = set()
-        retry_blocked_tasks: set[str] = set()
         stopped_reason: Optional[str] = None
         max_item_retries = self._autorun_max_item_retries()
         state_lock = threading.RLock()
@@ -2596,26 +2754,10 @@ class StandaloneExecutionRuntime:
                     return False
 
         def _rebuild_sys(item, retries_used):
-            # One bounded strategy change after ordinary retries, including resumed groups.
-            task_id = str(item.get("task_id") or "")
-            return (max_item_retries > 0 and retries_used == max_item_retries
-                    and item.get("state") == "SCREEN_REJECTED"
-                    and item.get("discipline") == "system"
-                    and task_id.startswith("SYS-") and not task_id.startswith("SYS-LND-"))
+            return _item_eligible_for_rebuild_sys(item, retries_used, max_item_retries)
 
         def _is_retryable_failure(item: Dict[str, Any]) -> bool:
-            # 按 retryable 决定是否自动重试（清单第 11 项）：机器初审
-            # 打回可重做；AI 调用失败只在 last_ai_error.retryable 时
-            # 才算可重试，不可重试错误不消耗 autorun 重试次数。
-            state = item.get("state")
-            if state == "SCREEN_REJECTED":
-                return True
-            last_error = item.get("last_ai_error")
-            return (
-                state in {"QUEUED", "REJECTED_BY_GOD"}
-                and isinstance(last_error, dict)
-                and bool(last_error.get("retryable"))
-            )
+            return _is_item_retryable_failure(item)
 
         def _capture_error(action_name: str, exc: BaseException, task_id: Optional[str] = None) -> None:
             error_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
@@ -2641,13 +2783,15 @@ class StandaloneExecutionRuntime:
         spec_version = snap["spec_version"]
         target_gid = group_id
         if not target_gid:
-            # 优先选取尚未交付且可变的已授权组
+            # 优先选取尚未交付且当前可自动推进的已授权组（排除已挂起/重试耗尽/纯待人工审组）
             for gid, grp in (snap.get("groups") or {}).items():
-                if grp.get("mutable") and not grp.get("delivery"):
+                if _is_dispatched_group_runnable(
+                    grp, approve_pending, max_item_retries=max_item_retries
+                ):
                     target_gid = gid
                     break
         if not target_gid:
-            # 若暂无已授权组但有可本地派发的组，尝试先 dispatch（按项目串行化 plan.revision_seq）
+            # 若暂无可推进的已授权组但有可本地派发的组，尝试先 dispatch（按项目串行化 plan.revision_seq）
             with self._dispatch_lock(project_id):
                 snap = self.get_snapshot(project_id)
                 ready_entry = next((g for g in (snap.get("plan", {}).get("groups") or []) if g.get("can_dispatch")), None)
@@ -2672,12 +2816,28 @@ class StandaloneExecutionRuntime:
                             "group_id": ready_entry["group_id"],
                             "delivered": False,
                             "errors": errors,
+                            "paused_for_human": False,
+                            "stop_category": "error",
                             "stopped_reason": stopped_reason,
                         }
                     target_gid = ready_entry["group_id"]
+        if not target_gid:
+            # 最后兜底：若存在未交付且可变的已授权组（如待人工审批或已挂起），回传其精确 stopped_reason
+            for gid, grp in (snap.get("groups") or {}).items():
+                if grp.get("mutable") and not grp.get("delivery"):
+                    target_gid = gid
+                    break
         if not target_gid or target_gid not in (snap.get("groups") or {}):
-            return {"snapshot": snap, "steps": [], "group_id": target_gid, "delivered": False, "errors": errors,
-                    "stopped_reason": stopped_reason}
+            return {
+                "snapshot": snap,
+                "steps": [],
+                "group_id": target_gid,
+                "delivered": False,
+                "errors": errors,
+                "paused_for_human": False,
+                "stop_category": "noop",
+                "stopped_reason": stopped_reason,
+            }
 
         if reset_retries:
             with self._lock:
@@ -3076,6 +3236,10 @@ class StandaloneExecutionRuntime:
                 "group_id": target_gid,
                 "delivered": bool(sub.get("delivered")),
                 "errors": errors,
+                "paused_for_human": bool(sub.get("paused_for_human")),
+                "stop_category": sub.get("stop_category") or ("error" if errors else ("delivered" if sub.get("delivered") else "noop")),
+                "pending_review_tasks": list(sub.get("pending_review_tasks") or []),
+                "waiting_disposition_tasks": list(sub.get("waiting_disposition_tasks") or []),
                 "stopped_reason": sub.get("stopped_reason"),
             }
 
@@ -3091,14 +3255,19 @@ class StandaloneExecutionRuntime:
                     "group_id": target_gid,
                     "delivered": bool(final_grp_pr.get("delivery")),
                     "errors": errors,
+                    "paused_for_human": not bool(errors),
+                    "stop_category": "error" if errors else "human_disposition",
                     "stopped_reason": stopped_reason,
                 }
+            pr_delivered = bool(final_grp_pr.get("delivery"))
             return {
                 "snapshot": snap,
                 "steps": steps,
                 "group_id": target_gid,
-                "delivered": bool(final_grp_pr.get("delivery")),
+                "delivered": pr_delivered,
                 "errors": errors,
+                "paused_for_human": False,
+                "stop_category": "error" if errors else ("delivered" if pr_delivered else "noop"),
                 "stopped_reason": stopped_reason,
             }
         if (_initial_grp.get("delivery") or {}).get("status") in ("DELIVERED", "MILESTONE_ACTIVE"):
@@ -3110,6 +3279,8 @@ class StandaloneExecutionRuntime:
                 "group_id": target_gid,
                 "delivered": delivered,
                 "errors": errors,
+                "paused_for_human": False,
+                "stop_category": "error" if errors else ("delivered" if delivered else "noop"),
                 "stopped_reason": stopped_reason,
             }
         def _submit_with_discipline_limit(
@@ -3207,10 +3378,10 @@ class StandaloneExecutionRuntime:
                 progressed = False
 
                 for tid, item in grp["items"].items():
-                    if tid in failed_tasks or tid in retry_blocked_tasks:
+                    if tid in failed_tasks:
                         continue
                     if approve_pending and item.get("state") == "WAITING_DISPOSITION" and item.get("blocking") \
-                            and item["blocking"].get("kind") not in ("convergence_gate", "no_verdict"):
+                            and item["blocking"].get("kind") not in _HARD_PARKED_KINDS:
                         try:
                             snap = self.apply_command(
                                 project_id,
@@ -3240,15 +3411,32 @@ class StandaloneExecutionRuntime:
                         retry_failure = _is_retryable_failure(item)
                         retries_used = int(item.get("autorun_retry_count") or 0)
                         if retry_failure and retries_used >= max_item_retries and not _rebuild_sys(item, retries_used):
-                            retry_blocked_tasks.add(tid)
-                            stopped_reason = (
+                            park_reason = (
                                 f"子项 {tid} 连续失败已达自动重试上限 {max_item_retries}，"
-                                "已停止自动 claim，等待人工/G2 介入。"
+                                "已正式挂起为待人工裁决（WAITING_DISPOSITION），停止自动 claim。"
                             )
+                            stopped_reason = park_reason
+                            parked = False
+                            if max_item_retries > 0:
+                                parked = self._park_retry_exhausted(
+                                    project_id,
+                                    target_gid,
+                                    tid,
+                                    max_item_retries=max_item_retries,
+                                    reason=park_reason,
+                                )
+                            if parked:
+                                steps.append({"action": "park_retry_exhausted", "task_id": tid})
+                                snap = self.get_snapshot(project_id)
+                            else:
+                                failed_tasks.add(tid)
                             logger.warning(
-                                "L3 autorun stopped retrying item [project=%s group=%s task=%s retries=%s]",
-                                project_id, target_gid, tid, retries_used,
+                                "L3 autorun parked retry-exhausted item [project=%s group=%s task=%s retries=%s parked=%s]",
+                                project_id, target_gid, tid, retries_used, parked,
                             )
+                            if parked:
+                                progressed = True
+                                break
                             continue
                         claim_body: Dict[str, Any] = {
                             "spec_version": spec_version,
@@ -3482,7 +3670,6 @@ class StandaloneExecutionRuntime:
                     auth_id = grp["manifest"]["authorization_id"]
                     with state_lock:
                         failed_now = set(failed_tasks)
-                        blocked_now = set(retry_blocked_tasks)
 
                     # 1) 待批件快速 approve / WAITING_DISPOSITION 自动开启新轮（不触发模型调用，主线程串行即可）
                     approved_any = False
@@ -3491,7 +3678,7 @@ class StandaloneExecutionRuntime:
                             if tid in in_flight or tid in failed_now:
                                 continue
                             if item.get("state") == "WAITING_DISPOSITION" and item.get("blocking") \
-                                    and item["blocking"].get("kind") not in ("convergence_gate", "no_verdict"):
+                                    and item["blocking"].get("kind") not in _HARD_PARKED_KINDS:
                                 try:
                                     self.apply_command(
                                         project_id,
@@ -3549,7 +3736,7 @@ class StandaloneExecutionRuntime:
                     for tid, item in list(grp["items"].items()):
                         if len(in_flight) >= workers:
                             break
-                        if tid in in_flight or tid in failed_now or tid in blocked_now:
+                        if tid in in_flight or tid in failed_now:
                             continue
                         discipline = str(item.get("discipline") or "system")
                         slot = self._autorun_slot_key(discipline, discipline_caps)
@@ -3560,15 +3747,28 @@ class StandaloneExecutionRuntime:
                             retry_failure = _is_retryable_failure(item)
                             retries_used = int(item.get("autorun_retry_count") or 0)
                             if retry_failure and retries_used >= max_item_retries and not _rebuild_sys(item, retries_used):
-                                with state_lock:
-                                    retry_blocked_tasks.add(tid)
-                                    stopped_reason = (
-                                        f"子项 {tid} 连续失败已达自动重试上限 {max_item_retries}，"
-                                        "已停止自动 claim，等待人工/G2 介入。"
+                                park_reason = (
+                                    f"子项 {tid} 连续失败已达自动重试上限 {max_item_retries}，"
+                                    "已正式挂起为待人工裁决（WAITING_DISPOSITION），停止自动 claim。"
+                                )
+                                parked = False
+                                if max_item_retries > 0:
+                                    parked = self._park_retry_exhausted(
+                                        project_id,
+                                        target_gid,
+                                        tid,
+                                        max_item_retries=max_item_retries,
+                                        reason=park_reason,
                                     )
+                                with state_lock:
+                                    stopped_reason = park_reason
+                                    if parked:
+                                        steps.append({"action": "park_retry_exhausted", "task_id": tid})
+                                    else:
+                                        failed_tasks.add(tid)
                                 logger.warning(
-                                    "L3 autorun stopped retrying item [project=%s group=%s task=%s retries=%s]",
-                                    project_id, target_gid, tid, retries_used,
+                                    "L3 autorun parked retry-exhausted item [project=%s group=%s task=%s retries=%s parked=%s]",
+                                    project_id, target_gid, tid, retries_used, parked,
                                 )
                                 continue
                             claim_body: Dict[str, Any] = {
@@ -3642,37 +3842,70 @@ class StandaloneExecutionRuntime:
 
             snap = self.get_snapshot(project_id)
 
+        final_grp_end = (snap.get("groups") or {}).get(target_gid) or {}
+        final_items_end = final_grp_end.get("items") or {}
+        pending_god_ids = sorted(
+            tid for tid, it in final_items_end.items()
+            if isinstance(it, dict) and it.get("state") == "PENDING_GOD"
+        )
+        waiting_disp_pairs = sorted(
+            (tid, str((it.get("blocking") or {}).get("kind") or ""))
+            for tid, it in final_items_end.items()
+            if isinstance(it, dict) and it.get("state") == "WAITING_DISPOSITION" and it.get("blocking")
+        )
+        waiting_disp_ids = [tid for tid, _ in waiting_disp_pairs]
+        has_retry_exhausted_park = any(kind == "retry_exhausted" for _, kind in waiting_disp_pairs)
+        has_group_pending_review = isinstance(final_grp_end.get("pending_review"), dict)
+
         if stopped_reason is None:
-            final_grp0 = (snap.get("groups") or {}).get(target_gid) or {}
             parked = [
-                tid for tid, item in (final_grp0.get("items") or {}).items()
-                if item.get("state") == "WAITING_DISPOSITION"
-                and (item.get("blocking") or {}).get("kind") in ("convergence_gate", "no_verdict")
+                tid for tid, kind in waiting_disp_pairs
+                if kind in _HARD_PARKED_KINDS
             ]
             if parked:
                 stopped_reason = (
-                    f"收敛硬闸/NO_VERDICT 挂起待人工裁决：{', '.join(sorted(parked))}"
+                    f"收敛硬闸/NO_VERDICT/重试耗尽挂起待人工裁决：{', '.join(parked)}"
                     "（自动审批不得重开，已停止自动推进该子项）。"
                 )
         if not approve_pending and stopped_reason is None:
-            final_grp = (snap.get("groups") or {}).get(target_gid) or {}
-            pending = [
-                tid for tid, item in (final_grp.get("items") or {}).items()
-                if item.get("state") == "PENDING_GOD"
-                or (item.get("state") == "WAITING_DISPOSITION" and item.get("blocking"))
-            ]
+            pending = sorted(set(pending_god_ids) | set(waiting_disp_ids))
             if pending:
                 stopped_reason = (
-                    f"待人工审批/处置：{', '.join(sorted(pending))}"
+                    f"待人工审批/处置：{', '.join(pending)}"
                     "（自动审批未显式开启，approve_pending/config 均未授权）。"
                 )
-        delivered = bool((snap.get("groups") or {}).get(target_gid, {}).get("delivery"))
+        delivered = bool(final_grp_end.get("delivery"))
+        if errors:
+            stop_category = "error"
+            paused_for_human = False
+        elif delivered:
+            stop_category = "delivered"
+            paused_for_human = False
+        elif has_retry_exhausted_park:
+            stop_category = "retry_exhausted"
+            paused_for_human = True
+        elif waiting_disp_ids or has_group_pending_review:
+            stop_category = "human_disposition"
+            paused_for_human = True
+        elif pending_god_ids:
+            stop_category = "human_review"
+            paused_for_human = True
+        elif not steps:
+            stop_category = "noop"
+            paused_for_human = False
+        else:
+            stop_category = "error"
+            paused_for_human = False
         return {
             "snapshot": snap,
             "steps": steps,
             "group_id": target_gid,
             "delivered": delivered,
             "errors": errors,
+            "paused_for_human": paused_for_human,
+            "stop_category": stop_category,
+            "pending_review_tasks": pending_god_ids,
+            "waiting_disposition_tasks": waiting_disp_ids,
             "stopped_reason": stopped_reason,
         }
 
@@ -4113,11 +4346,34 @@ class StandaloneExecutionRuntime:
 
         finished_wall = time.time()
         elapsed = max(0.0, _autorun_chain_clock() - started_clock)
+        chain_paused_for_human = stop_code in {
+            "waiting_manual_approval",
+            "awaiting_human_review",
+            "awaiting_review",
+            "waiting_human_review",
+            "manual_gate",
+            "approval_required",
+            "paused_for_review",
+            "waiting_activation",
+        }
+        if stop_code == "completed":
+            chain_stop_category = "delivered"
+        elif chain_paused_for_human:
+            chain_stop_category = "human_review"
+        elif stop_code in {
+            "no_ready_groups", "no_runnable_groups", "dependency_blocked",
+            "paused", "authorization_revoked",
+        }:
+            chain_stop_category = "noop"
+        else:
+            chain_stop_category = "error"
         result: Dict[str, Any] = {
             "project_id": project_id,
             "command_id": command_id,
             "status": stop_code,
             "completed": stop_code == "completed",
+            "paused_for_human": chain_paused_for_human,
+            "stop_category": chain_stop_category,
             "stopped_reason": stop_code,
             "stop_detail": stop_detail,
             "policy": policy,
@@ -4234,6 +4490,41 @@ class StandaloneExecutionRuntime:
             finally:
                 self.invalidate_snapshot_cache(project_id)
 
+    def resolve_allowed_handoff_dir(
+        self,
+        raw_hdir: str,
+        *,
+        error_message: str = "handoff_dir 超出允许的根目录范围。",
+    ) -> Path:
+        """解析 handoff 目录并强制校验根目录白名单。
+
+        统一收敛 receive_protocol（E1 派单附件）与 HTTP /api/projects/load、
+        /api/projects/<id>/reload-binding 三处重复的路径拼接与越界拦截逻辑。
+        任何不在 <base_dir>/handoff、<base_dir>/fixtures/handoff、
+        config.handoff_root、config.server.allowed_handoff_roots 内或其子目录
+        的路径都会抛出 ERR_PATH_NOT_ALLOWED。
+        """
+        hpath = Path(str(raw_hdir)).expanduser()
+        if not hpath.is_absolute():
+            hpath = self.base_dir / hpath
+        hpath = hpath.resolve()
+        allowed_roots = [
+            (self.base_dir / "handoff").resolve(),
+            (self.base_dir / "fixtures" / "handoff").resolve(),
+        ]
+        cfg = self.config if isinstance(self.config, dict) else {}
+        server_cfg = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
+        for raw_root in [cfg.get("handoff_root"), *(server_cfg.get("allowed_handoff_roots") or [])]:
+            if not raw_root:
+                continue
+            root_path = Path(str(raw_root)).expanduser()
+            if not root_path.is_absolute():
+                root_path = self.base_dir / root_path
+            allowed_roots.append(root_path.resolve())
+        if not any(hpath.is_relative_to(root) for root in allowed_roots):
+            raise OrchestratorError("ERR_PATH_NOT_ALLOWED", error_message)
+        return hpath
+
     def receive_protocol(self, project_id: str, event: Any, attachment: Any) -> Dict[str, Any]:
         with self._lock:
             existing = self._sessions.get(project_id)
@@ -4241,24 +4532,10 @@ class StandaloneExecutionRuntime:
             if (existing is None or (ev_spec and existing.spec_version != ev_spec)) and isinstance(attachment, dict):
                 raw_hdir = attachment.get("handoff_dir")
                 if isinstance(raw_hdir, str) and raw_hdir.strip():
-                    hpath = Path(raw_hdir).expanduser()
-                    if not hpath.is_absolute():
-                        hpath = self.base_dir / hpath
-                    hpath = hpath.resolve()
-                    allowed_roots = [
-                        (self.base_dir / "handoff").resolve(),
-                        (self.base_dir / "fixtures" / "handoff").resolve(),
-                    ]
-                    cfg = self.config if isinstance(self.config, dict) else {}
-                    for raw_root in [cfg.get("handoff_root"), *((cfg.get("server") or {}).get("allowed_handoff_roots") or [])]:
-                        if not raw_root:
-                            continue
-                        root_path = Path(str(raw_root)).expanduser()
-                        if not root_path.is_absolute():
-                            root_path = self.base_dir / root_path
-                        allowed_roots.append(root_path.resolve())
-                    if not any(hpath.is_relative_to(root) for root in allowed_roots):
-                        raise OrchestratorError("ERR_PATH_NOT_ALLOWED", "E1 派单附件 handoff_dir 超出允许的根目录范围。")
+                    hpath = self.resolve_allowed_handoff_dir(
+                        raw_hdir,
+                        error_message="E1 派单附件 handoff_dir 超出允许的根目录范围。",
+                    )
                     if hpath.is_dir() and (hpath / "manifest.json").is_file():
                         loaded = self.load_handoff(
                             hpath,
@@ -4304,7 +4581,11 @@ class ExecutionHTTPServer(ThreadingHTTPServer):
         frontend_dir: Path,
     ) -> None:
         from .autorun_jobs import AutorunJobs
-        self.autorun_jobs = AutorunJobs()
+        existing_jobs = getattr(runtime, "autorun_jobs", None)
+        if existing_jobs is None:
+            existing_jobs = AutorunJobs()
+            runtime.autorun_jobs = existing_jobs
+        self.autorun_jobs = existing_jobs
         self.runtime = runtime
         self.frontend_dir = frontend_dir.resolve()
         super().__init__(server_address, ExecutionRequestHandler)
@@ -4450,6 +4731,11 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         ai_errors: List[Dict[str, Any]] = []
         item_states: Dict[str, Dict[str, str]] = {}
         next_runnable: Optional[Dict[str, Any]] = None
+        live_max_retries = (
+            rt._autorun_max_item_retries()
+            if hasattr(rt, "_autorun_max_item_retries")
+            else int(snap.get("autorun_max_item_retries") or 3)
+        )
 
         for gid, g in groups_map.items():
             if not isinstance(g, dict):
@@ -4467,7 +4753,9 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     "reason": str(pr.get("reason") or "需要人工裁决"),
                     "stage": str(pr.get("stage") or ""),
                 })
-            if not deliv and g.get("mutable") and next_runnable is None:
+            if next_runnable is None and _is_dispatched_group_runnable(
+                g, approve_pending=False, max_item_retries=live_max_retries
+            ):
                 has_rigid = any(
                     isinstance(it, dict) and (it.get("rigidity") == "RIGID" or it.get("sampled"))
                     for it in items_map.values()
@@ -4597,7 +4885,9 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 continue
             items_map = g.get("items") or {}
             first_title = next((str(it.get("title") or "") for it in items_map.values() if isinstance(it, dict) and it.get("title")), gid)
-            if _is_dispatched_group_runnable(g, approve_pending=False) and gid not in seen_runnable:
+            if _is_dispatched_group_runnable(
+                g, approve_pending=False, max_item_retries=live_max_retries
+            ) and gid not in seen_runnable:
                 seen_runnable.add(gid)
                 has_rigid = any(
                     isinstance(it, dict) and (it.get("rigidity") == "RIGID" or it.get("sampled"))
@@ -4693,6 +4983,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             "spec_version": snap.get("spec_version"),
             "paused": bool(snap.get("paused")),
             "authorization_revoked": bool(snap.get("authorization_revoked")),
+            "autorun_max_item_retries": live_max_retries,
             "busy": bool(active_autoruns or executing),
             "active_autoruns": active_autoruns,
             "total_groups": total_groups,
@@ -5082,25 +5373,10 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 hdir = body.get("handoff_dir")
                 if not hdir or not isinstance(hdir, str):
                     raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
-                target = Path(hdir).expanduser()
-                if not target.is_absolute():
-                    target = rt.base_dir / target
-                target = target.resolve()
-                allowed_roots = [
-                    (rt.base_dir / "handoff").resolve(),
-                    (rt.base_dir / "fixtures" / "handoff").resolve(),
-                ]
-                cfg = rt.config if isinstance(rt.config, dict) else {}
-                for raw_root in [cfg.get("handoff_root"), *((cfg.get("server") or {}).get("allowed_handoff_roots") or [])]:
-                    if not raw_root:
-                        continue
-                    root_path = Path(str(raw_root)).expanduser()
-                    if not root_path.is_absolute():
-                        root_path = rt.base_dir / root_path
-                    allowed_roots.append(root_path.resolve())
-                if not any(target.is_relative_to(root) for root in allowed_roots):
-                    self._send_error_json(403, "ERR_PATH_NOT_ALLOWED", "handoff_dir 超出允许的根目录范围。")
-                    return
+                target = rt.resolve_allowed_handoff_dir(
+                    hdir,
+                    error_message="handoff_dir 超出允许的根目录范围。",
+                )
                 if not target.is_dir() or not (target / "manifest.json").is_file():
                     raise OrchestratorError("ERR_HANDOFF_NOT_FOUND", "handoff_dir 不存在或缺少 manifest.json。")
                 req_engine = str(body.get("engine_plugin_id") or "").strip().lower() or None
@@ -5129,25 +5405,10 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 hdir = body.get("handoff_dir")
                 if not hdir or not isinstance(hdir, str):
                     raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
-                target = Path(hdir).expanduser()
-                if not target.is_absolute():
-                    target = rt.base_dir / target
-                target = target.resolve()
-                allowed_roots = [
-                    (rt.base_dir / "handoff").resolve(),
-                    (rt.base_dir / "fixtures" / "handoff").resolve(),
-                ]
-                cfg = rt.config if isinstance(rt.config, dict) else {}
-                for raw_root in [cfg.get("handoff_root"), *((cfg.get("server") or {}).get("allowed_handoff_roots") or [])]:
-                    if not raw_root:
-                        continue
-                    root_path = Path(str(raw_root)).expanduser()
-                    if not root_path.is_absolute():
-                        root_path = rt.base_dir / root_path
-                    allowed_roots.append(root_path.resolve())
-                if not any(target.is_relative_to(root) for root in allowed_roots):
-                    self._send_error_json(403, "ERR_PATH_NOT_ALLOWED", "handoff_dir 超出允许的根目录范围。")
-                    return
+                target = rt.resolve_allowed_handoff_dir(
+                    hdir,
+                    error_message="handoff_dir 超出允许的根目录范围。",
+                )
                 req_engine = str(body.get("engine_plugin_id") or "").strip().lower()
                 res = rt.reload_project_binding(
                     m.group(1),
@@ -5175,6 +5436,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     _job_kind="group" if gid_str else "project",
                     _job_group_id=gid_str or None,
                 )
+                if status == 202:
+                    rt.invalidate_snapshot_cache(m.group(1))
                 self._send_json(status, res)
                 return
 
@@ -5192,6 +5455,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     reset_retries=bool(body.get("reset_retries", False)),
                     _job_kind="wave",
                 )
+                if status == 202:
+                    rt.invalidate_snapshot_cache(m.group(1))
                 self._send_json(status, res)
                 return
 
@@ -5210,6 +5475,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     command_id=body.get("command_id"),
                     _job_kind="chain",
                 )
+                if status == 202:
+                    rt.invalidate_snapshot_cache(m.group(1))
                 self._send_json(status, res)
                 return
 

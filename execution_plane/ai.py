@@ -1715,9 +1715,20 @@ class Calls:
         reasoning_only_retried = False
         reasoning_runaway_retried = False
         reasoning_timeout_retried = False
+        truncated_retried = False
         used_stream = False
+        cached_max_tokens_cap: int | None = None
+        if caps.get("max_tokens_cap") is not None:
+            try:
+                _parsed_cap = int(caps["max_tokens_cap"])
+                if _parsed_cap > 0:
+                    cached_max_tokens_cap = _parsed_cap
+            except (TypeError, ValueError):
+                cached_max_tokens_cap = None
         while attempt < total_attempts:
             attempt += 1
+            raw_bytes = b""
+            raw = None
             request, protocol = client.build_request(
                 secret,
                 instructions,
@@ -1985,6 +1996,65 @@ class Calls:
                                             probe_diag.get("finish_reason") or "stop",
                                         )
                                         continue
+                # 检查带正文的 length/max_tokens 截断：首次在循环内按需阶梯升预算至 32768
+                # 并追加紧凑恢复指令重试 1 次；纯 reasoning（content=0）与二次仍截断立即外抛走切模。
+                trunc_probe = raw
+                if trunc_probe is None and raw_bytes and len(raw_bytes) <= MAX_RESPONSE_BYTES:
+                    try:
+                        _parsed_probe = json.loads(raw_bytes)
+                        if isinstance(_parsed_probe, dict):
+                            trunc_probe = _parsed_probe
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        trunc_probe = None
+                if isinstance(trunc_probe, dict) and is_truncated_finish_reason(
+                    extract_llm_finish_reason(trunc_probe, protocol)
+                ):
+                    trunc_diag = _message_diagnostics(trunc_probe, protocol)
+                    if (
+                        not truncated_retried
+                        and attempt < total_attempts
+                        and int(trunc_diag.get("content_chars") or 0) > 0
+                    ):
+                        truncated_retried = True
+                        target_tokens = min(32768, cached_max_tokens_cap or 32768)
+                        if include_max_tokens and max_tokens < target_tokens:
+                            max_tokens = target_tokens
+                        elif not include_max_tokens and not bool(caps.get("no_max_tokens")):
+                            max_tokens = target_tokens
+                            include_max_tokens = True
+                        compact_recovery_hint = (
+                            "\n\n【输出截断紧凑恢复指令】你上一次输出在 "
+                            f"{trunc_diag.get('content_chars')} 字符处因 finish_reason="
+                            f"{trunc_diag.get('finish_reason') or 'length'} 被截断导致 JSON 未闭合。"
+                            "请立即精简输出并确保完整闭合 JSON："
+                            "1) 精简代码注释与空白，禁止输出冗长说明文字或重复测试样板；"
+                            "2) *_system.json 使用通用 when_state 条件算子与增量表达式（'+1'/'-1'），"
+                            "严禁穷举状态阶梯或膨胀内联大数据；"
+                            "3) 仅交付必要文件并确保全部引号与括号严格闭合。"
+                        )
+                        if "【输出截断紧凑恢复指令】" not in prompt_user:
+                            prompt_user = prompt_user + compact_recovery_hint
+                        try:
+                            _, _, trunc_cost = extract_usage_and_cost(
+                                trunc_probe,
+                                protocol,
+                                spec.model,
+                                provider=spec.provider,
+                                api_base=base or "",
+                                request_text=f"{instructions}\n{prompt_user}",
+                            )
+                            self.cost += trunc_cost
+                        except (ValueError, TypeError, AttributeError, OverflowError):
+                            pass
+                        logger.warning(
+                            "执行 AI 输出截断触发单次升预算紧凑恢复 [model=%s attempt=%s/%s content=%s chars max_tokens=%s]。",
+                            spec.model,
+                            attempt,
+                            total_attempts,
+                            trunc_diag.get("content_chars"),
+                            max_tokens,
+                        )
+                        continue
                 break
             except HTTPError as exc:
                 self.last_upstream_status = int(exc.code)
@@ -3047,11 +3117,37 @@ def apply_repair_patch(
     ``artifact_sha256`` 为按路径排序后的声明摘要，可直接与版本管理/``claim`` 对账。
     """
     if not isinstance(result, dict):
-        raise RepairPatchRejected("invalid_patch", "修复模型必须返回 JSON 对象。")
-    patches = result.get("patches")
-    if not isinstance(patches, list) or not patches:
         raise RepairPatchRejected(
-            "invalid_patch", "patches 必须是非空数组，只包含被修改文件的完整新内容。"
+            "invalid_patch",
+            "修复模型必须返回 JSON 对象。",
+            violations=[{"path": None, "reason": "non_object_response"}],
+        )
+    if "patches" not in result:
+        returned_keys = sorted(str(k) for k in result.keys())[:20]
+        if "files" in result:
+            raise RepairPatchRejected(
+                "invalid_patch",
+                f"修复响应误用了 files 键而非 patches 数组（实际顶层键：{returned_keys}）；"
+                "必须返回含 base_artifact_sha256 与非空 patches 数组的 JSON 对象。",
+                violations=[{"path": None, "reason": "returned_files_instead_of_patches", "returned_keys": returned_keys}],
+            )
+        raise RepairPatchRejected(
+            "invalid_patch",
+            f"修复响应缺少 patches 数组键（实际顶层键：{returned_keys}）。",
+            violations=[{"path": None, "reason": "missing_patches_key", "returned_keys": returned_keys}],
+        )
+    patches = result.get("patches")
+    if not isinstance(patches, list):
+        raise RepairPatchRejected(
+            "invalid_patch",
+            f"patches 必须是数组，实际类型为 {type(patches).__name__}。",
+            violations=[{"path": None, "reason": "patches_not_list"}],
+        )
+    if not patches:
+        raise RepairPatchRejected(
+            "invalid_patch",
+            "patches 为空数组，必须包含至少一个被修改文件的完整新内容。",
+            violations=[{"path": None, "reason": "empty_patches"}],
         )
     if len(patches) > max_files:
         raise RepairPatchRejected(
@@ -3064,10 +3160,18 @@ def apply_repair_patch(
             or not isinstance(entry.get("path"), str)
             or not isinstance(entry.get("sha256"), str)
         ):
-            raise RepairPatchRejected("invalid_patch", "基版本文件条目缺少 path/sha256，无法校验补丁。")
+            raise RepairPatchRejected(
+                "invalid_patch",
+                "基版本文件条目缺少 path/sha256，无法校验补丁。",
+                violations=[{"path": None, "reason": "invalid_base_files"}],
+            )
         base_by_path[entry["path"]] = entry
     if not base_by_path:
-        raise RepairPatchRejected("invalid_patch", "基版本无文件，无法应用局部修复。")
+        raise RepairPatchRejected(
+            "invalid_patch",
+            "基版本无文件，无法应用局部修复。",
+            violations=[{"path": None, "reason": "invalid_base_files"}],
+        )
     echoed = result.get("base_artifact_sha256")
     expected_art_sha = str(base_artifact_sha256).strip().lower()
     if not isinstance(echoed, str) or echoed.strip().lower() != expected_art_sha:

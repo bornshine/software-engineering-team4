@@ -137,11 +137,42 @@ function applySetState(state, rule) {
   }
 }
 
-function ruleMatches(rule, matchState, action, ruleIndex, diagnostics) {
-  if (rule.on_input && canonInput(rule.on_input) !== canonInput(action.input)) return false;
+function buildInputModeProfiles(transitions) {
+  const profiles = new Map();
+  for (const rule of Array.isArray(transitions) ? transitions : []) {
+    if (!isPlainObject(rule) || isTickOnlyRule(rule)) continue;
+    const rawInput = rule.on_input;
+    if (rawInput == null || String(rawInput).trim() === "") continue;
+    const inp = canonInput(rawInput);
+    let entry = profiles.get(inp);
+    if (!entry) {
+      entry = { hasUnmoded: false, modes: new Set() };
+      profiles.set(inp, entry);
+    }
+    const rmode = rule.mode != null ? String(rule.mode).trim() : "";
+    if (rmode) entry.modes.add(rmode);
+    else entry.hasUnmoded = true;
+  }
+  return profiles;
+}
+
+function ruleMatches(rule, matchState, action, ruleIndex, diagnostics, ctx = null) {
+  const rawRuleInput = rule.on_input;
+  const ruleInput = rawRuleInput != null && String(rawRuleInput).trim() !== "" ? canonInput(rawRuleInput) : "";
+  if (ruleInput && ruleInput !== canonInput(action.input)) return false;
   if (rule.on_event && rule.on_event !== action.inject_event) return false;
-  // action 未声明 mode 时不约束规则；双方都声明时才要求一致（与 Python/Godot 对齐）。
-  if (rule.mode && action.mode && rule.mode !== action.mode) return false;
+  const ruleMode = rule.mode != null ? String(rule.mode).trim() : "";
+  const actMode = action.mode != null ? String(action.mode).trim() : "";
+  if (ruleMode) {
+    if (actMode) {
+      if (ruleMode !== actMode) return false;
+    } else if (!(ctx && ctx.liveSingleMode) && ruleInput && ctx && ctx.inputModeProfiles) {
+      const profile = ctx.inputModeProfiles.get(ruleInput);
+      if (profile && (profile.hasUnmoded || profile.modes.size >= 2)) {
+        return false;
+      }
+    }
+  }
   const whenSt = isPlainObject(rule.when_state) ? rule.when_state : {};
   for (const [k, v] of Object.entries(whenSt)) {
     if (!whenStateConditionMatches(matchState[k], v, k, ruleIndex, diagnostics)) {
@@ -244,7 +275,7 @@ function applyPostThresholdRules(state, transitions, ctx) {
     ctx.ruleIndex += 1;
     if (!isPlainObject(rule) || isTickRule(rule)) continue;
     if (!isPostRule(rule) && hasTrigger(rule)) continue;
-    if (!ruleMatches(rule, postSnapshot, dummyAction, ctx.ruleIndex, ctx.diagnostics)) continue;
+    if (!ruleMatches(rule, postSnapshot, dummyAction, ctx.ruleIndex, ctx.diagnostics, ctx)) continue;
     applySetState(state, rule);
     emitted.push(...ruleEvents(rule));
   }
@@ -258,7 +289,7 @@ function applyRulesSequential(state, transitions, action, ctx) {
   for (const rule of transitions) {
     ctx.ruleIndex += 1;
     if (!isPlainObject(rule) || isTickOnlyRule(rule)) continue;
-    if (!ruleMatches(rule, state, action, ctx.ruleIndex, ctx.diagnostics)) continue;
+    if (!ruleMatches(rule, state, action, ctx.ruleIndex, ctx.diagnostics, ctx)) continue;
     if (enforceSingleMode && rule.on_input && rule.mode) {
       const ruleMode = String(rule.mode);
       if (chosenMode === null) {
@@ -282,7 +313,7 @@ function applyRulesStaged(state, transitions, action, ctx) {
   for (const rule of transitions) {
     ctx.ruleIndex += 1;
     if (!isPlainObject(rule) || isTickOnlyRule(rule) || isPostRule(rule) || !hasTrigger(rule)) continue;
-    if (!ruleMatches(rule, inputSnapshot, action, ctx.ruleIndex, ctx.diagnostics)) continue;
+    if (!ruleMatches(rule, inputSnapshot, action, ctx.ruleIndex, ctx.diagnostics, ctx)) continue;
     if (enforceSingleMode && rule.on_input && rule.mode) {
       const ruleMode = String(rule.mode);
       if (chosenMode === null) {
@@ -300,7 +331,7 @@ function applyRulesStaged(state, transitions, action, ctx) {
     ctx.ruleIndex += 1;
     if (!isPlainObject(rule) || isTickOnlyRule(rule)) continue;
     if (!isPostRule(rule) && hasTrigger(rule)) continue;
-    if (!ruleMatches(rule, postSnapshot, action, ctx.ruleIndex, ctx.diagnostics)) continue;
+    if (!ruleMatches(rule, postSnapshot, action, ctx.ruleIndex, ctx.diagnostics, ctx)) continue;
     applySetState(state, rule);
     emitted.push(...ruleEvents(rule));
   }
@@ -342,7 +373,8 @@ export function createRuntime(spec = {}, params = {}) {
       : []
   );
   const savedStates = new Map();
-  const ctx = { ruleIndex: 0, diagnostics, liveSingleMode };
+  const inputModeProfiles = buildInputModeProfiles(transitions);
+  const ctx = { ruleIndex: 0, diagnostics, liveSingleMode, inputModeProfiles };
   const applyRules = evalMode === EVAL_MODE_STAGED ? applyRulesStaged : applyRulesSequential;
 
   // 系统 initial_state 给出状态默认值（含实现内部锁标记等），调用方覆盖优先。

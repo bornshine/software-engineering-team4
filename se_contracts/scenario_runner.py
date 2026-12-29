@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import yaml
 
-from .context import task_owned_contract_symbols
+from .context import CONTRACT_ID_PATTERN, task_owned_contract_symbols
 from .hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
 from .integration_workspace import _format_smoke_failure_summary
 from .level2_qa import (
@@ -27,6 +27,9 @@ from .seam_governance import SEAM_SCENARIO_SCHEMA_VERSION, SeamScenarioSpec
 from .scenario_policy import (
     SCENARIO_BUNDLE_SCHEMA,
     SCENARIO_POLICY_VERSION,
+    _NEGATIVE_HINTS,
+    _is_negative,
+    _literal_state_equal,
     assert_scenario_coverage,
     state_bounds,
     build_coverage,
@@ -44,7 +47,7 @@ from .schemas import (
     StateEventsContract,
     SystemDeliverable,
 )
-from .write_scope import get_scenario_dir, get_seam_scenario_dir, get_seam_scenario_dir
+from .write_scope import get_scenario_dir, get_seam_scenario_dir
 from se_llm import (
     DEFAULT_MAGPIE_API_BASE,
     clamp_http_timeout,
@@ -530,15 +533,6 @@ def _scenario_has_input_action(sc: ScenarioSpec) -> bool:
     )
 
 
-def _literal_state_equal(a: Any, b: Any) -> bool:
-    """状态初值/终值字面比较：严格区分 bool 与数值，数值容差 1e-9。"""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return math.isfinite(a) and math.isfinite(b) and abs(a - b) < 1e-9
-    return a == b
-
-
 def _scenario_tautology_reason(sc: ScenarioSpec) -> Optional[str]:
     """返回恒真/空跑/空步原因；返回 None 表示场景具备可被实现证伪的可执行正向断言。"""
     exp = sc.expect
@@ -704,7 +698,7 @@ def _sanitize_authored_scenarios(
                     next_idx += 1
                     scen_id = f"{req_id}-S{next_idx:02d}"
                 seen_ids.add(scen_id)
-                padded = _generic_nontrivial_scenario(
+                padded = _input_driven_scenario(
                     req_id, ac_id, scen_id, sys_item, contract
                 )
                 if padded is None:
@@ -712,17 +706,6 @@ def _sanitize_authored_scenarios(
                     continue
                 cleaned.append(padded)
     return cleaned
-
-
-def _generic_nontrivial_scenario(
-    req_id: str,
-    ac_id: str,
-    scen_id: str,
-    sys_item: SystemDeliverable,
-    contract: StateEventsContract,
-) -> Optional[ScenarioSpec]:
-    """为缺失 AC 生成带真实断言的兜底场景；无法构造可证伪断言时返回 None（拒绝恒真空跑）。"""
-    return _input_driven_scenario(req_id, ac_id, scen_id, sys_item, contract)
 
 
 def _input_driven_scenario(
@@ -923,6 +906,221 @@ def _try_pool_failover_qa_config(
     return updated
 
 
+_NUM_LITERAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_CMP_EXPR_RE = re.compile(
+    r"^(>=|<=|!=|==|>|<)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$"
+)
+_RANGE_EXPR_RE = re.compile(
+    r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:~|\.\.)\s*"
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$"
+)
+_LEADING_CMP_RE = re.compile(r"^(>=|<=|!=|==|>|<)")
+_RANGE_LIKE_RE = re.compile(
+    r"^(?P<lo>[+-]?[A-Za-z0-9_.\u4e00-\u9fff]+)\s*(?:~|\.\.)\s*(?P<hi>[+-]?[A-Za-z0-9_.\u4e00-\u9fff]+)$"
+)
+_NUMERIC_VALUE_TYPE_RE = re.compile(
+    r"^(?:int(?:eger)?|float|double|number|numeric|decimal|scalar)\b",
+    re.IGNORECASE,
+)
+_NON_PURE_NUMERIC_TYPE_RE = re.compile(r"\b(?:enum|str|string|bool|boolean)\b|\|", re.IGNORECASE)
+
+
+def _to_finite_number(value: Any) -> Optional[float]:
+    if type(value) in (int, float):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        s = value.strip()
+        if _NUM_LITERAL_RE.match(s):
+            try:
+                num = float(s)
+            except ValueError:
+                return None
+            return num if math.isfinite(num) else None
+    return None
+
+
+def validate_expected_state_expression(state_id: str, value: Any) -> Optional[str]:
+    """Validate an ``expect.final_state`` value expression with the single-source replay regexes.
+
+    Rejects non-numeric comparator RHS (e.g. ``<FULL``, ``>INIT``, ``<=MAX``) and
+    non-numeric or inverted range expressions (e.g. ``0~FULL``, ``10~2``).
+    """
+    if not isinstance(value, str):
+        return None
+    expr = value.strip()
+    if not expr:
+        return None
+    if _LEADING_CMP_RE.match(expr):
+        m_cmp = _CMP_EXPR_RE.match(expr)
+        if not m_cmp:
+            return (
+                f"expect.final_state.{state_id}={value!r} 含非法比较表达式："
+                "比较运算符（>, >=, <, <=, ==, !=）右侧必须为具体有限数值（如 '>0'、'<5.0'），"
+                "严禁引用非数值符号（如 '<FULL'、'>INIT'、'<=MAX'）。"
+            )
+        try:
+            rhs = float(m_cmp.group(2))
+        except ValueError:
+            rhs = float("nan")
+        if not math.isfinite(rhs):
+            return f"expect.final_state.{state_id}={value!r} 的比较右侧不是有限数值。"
+        return None
+    m_rng = _RANGE_EXPR_RE.match(expr)
+    if m_rng:
+        try:
+            lo = float(m_rng.group(1))
+            hi = float(m_rng.group(2))
+        except ValueError:
+            lo = hi = float("nan")
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+            return f"expect.final_state.{state_id}={value!r} 的数值区间无效（需有限数值且下界 <= 上界）。"
+        return None
+    if _RANGE_LIKE_RE.match(expr):
+        return (
+            f"expect.final_state.{state_id}={value!r} 含非法区间表达式："
+            "区间（'~' 或 '..'）两端必须为具体有限数值（如 '0~10'、'0.1~0.5'），"
+            "严禁引用非数值符号（如 '0~FULL'、'MIN..MAX'）。"
+        )
+    return None
+
+
+def _is_declared_numeric_state(value_type: Any) -> bool:
+    vt = str(value_type or "").strip()
+    if not vt or _NON_PURE_NUMERIC_TYPE_RE.search(vt):
+        return False
+    return bool(_NUMERIC_VALUE_TYPE_RE.match(vt))
+
+
+def _is_valid_numeric_final_value(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if _to_finite_number(value) is not None:
+        return True
+    if isinstance(value, str):
+        expr = value.strip()
+        m_cmp = _CMP_EXPR_RE.match(expr)
+        if m_cmp:
+            try:
+                return math.isfinite(float(m_cmp.group(2)))
+            except ValueError:
+                return False
+        m_rng = _RANGE_EXPR_RE.match(expr)
+        if m_rng:
+            try:
+                lo, hi = float(m_rng.group(1)), float(m_rng.group(2))
+                return math.isfinite(lo) and math.isfinite(hi) and lo <= hi
+            except ValueError:
+                return False
+    return False
+
+
+def _collect_numeric_state_ids(
+    scenarios: Sequence[ScenarioSpec],
+    sys_item: SystemDeliverable,
+    contract: StateEventsContract,
+) -> Set[str]:
+    numeric_states: Set[str] = set(state_bounds(sys_item).keys())
+    for st in contract.states:
+        if _is_declared_numeric_state(getattr(st, "value_type", "")):
+            numeric_states.add(st.id)
+    for st in (sys_item.exposed_state_ids or []):
+        if _is_declared_numeric_state(getattr(st, "value_type", "")):
+            numeric_states.add(st.id)
+    for sc in scenarios:
+        for k, v in (sc.initial_state or {}).items():
+            if type(v) in (int, float) and math.isfinite(float(v)):
+                numeric_states.add(str(k))
+        for k, v in (sc.expect.final_state or {}).items():
+            if type(v) in (int, float) and math.isfinite(float(v)):
+                numeric_states.add(str(k))
+            elif isinstance(v, str):
+                expr = v.strip()
+                if _CMP_EXPR_RE.match(expr) or _RANGE_EXPR_RE.match(expr):
+                    numeric_states.add(str(k))
+    return numeric_states
+
+
+def collect_scenario_action_modes(scenarios: Sequence[Any]) -> Set[str]:
+    """Extract CONTRACT_ID_PATTERN-shaped ``steps[].actions[].mode`` literals from frozen scenarios."""
+    modes: Set[str] = set()
+    for sc in scenarios or []:
+        steps = sc.steps if hasattr(sc, "steps") else (sc.get("steps") if isinstance(sc, dict) else None)
+        for step in steps or []:
+            actions = (
+                step.actions
+                if hasattr(step, "actions")
+                else (step.get("actions") if isinstance(step, dict) else None)
+            )
+            for act in actions or []:
+                if not isinstance(act, dict):
+                    continue
+                raw_mode = act.get("mode")
+                if not isinstance(raw_mode, str):
+                    continue
+                mode_str = raw_mode.strip()
+                if mode_str and CONTRACT_ID_PATTERN.fullmatch(mode_str):
+                    modes.add(mode_str)
+    return modes
+
+
+def load_frozen_scenario_modes(
+    workdir: Path,
+    req_ids: Optional[Sequence[str]] = None,
+) -> Set[str]:
+    """Load CONTRACT_ID_PATTERN-shaped action ``mode`` values from frozen scenario files on disk.
+
+    Provides scoped context exemption for ``CONTRACT.ID.CLOSED`` and
+    ``SEAM.CONTRACT.SYMBOL_CLOSURE`` without maintaining a static global allowlist.
+    """
+    workdir = Path(workdir)
+    modes: Set[str] = set()
+    yaml_files: List[Path] = []
+    if req_ids is not None:
+        for rid in req_ids:
+            if not rid:
+                continue
+            idx = workdir / get_scenario_dir(str(rid)) / "index.yaml"
+            if idx.is_file():
+                yaml_files.append(idx)
+    else:
+        scen_root = workdir / "game" / "tests" / "scenarios"
+        if scen_root.is_dir():
+            for suffix in ("*.yaml", "*.yml"):
+                for p in sorted(scen_root.rglob(suffix)):
+                    if p.is_file():
+                        yaml_files.append(p)
+    for yf in yaml_files:
+        try:
+            data = yaml.safe_load(yf.read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("scenarios"), list):
+            modes.update(collect_scenario_action_modes(data["scenarios"]))
+        elif isinstance(data, dict) and isinstance(data.get("steps"), list):
+            modes.update(collect_scenario_action_modes([data]))
+    return modes
+
+
+def _validate_scenario_action_mode(
+    scenario_id: str,
+    raw_mode: Any,
+    declared_inputs: Set[str],
+) -> Optional[str]:
+    if raw_mode in (None, ""):
+        return None
+    mode_str = str(raw_mode).strip()
+    if not mode_str:
+        return None
+    if CONTRACT_ID_PATTERN.search(mode_str) and mode_str not in declared_inputs:
+        suggested = mode_str.lower()
+        return (
+            f"场景 {scenario_id} 的 actions[].mode={mode_str!r} 命中契约符号命名空间"
+            f"（ST_*/EVT_*/IN_*），与 CONTRACT.ID.CLOSED 冲突；请改为小写蛇形命名（如 {suggested!r}）。"
+        )
+    return None
+
+
 def _collect_scenario_validation_issues(
     scenarios: List[ScenarioSpec],
     sys_item: SystemDeliverable,
@@ -940,6 +1138,7 @@ def _collect_scenario_validation_issues(
     allowed_input_set = set(allowed_inputs)
     allowed_state_set = set(allowed_states)
     allowed_event_set = set(allowed_events)
+    numeric_states = _collect_numeric_state_ids(scenarios, sys_item, contract)
     expected_acs = {f"{sys_item.req_id}-AC{idx}" for idx in range(1, len(sys_item.acceptance_criteria) + 1)}
     covered_acs: Set[str] = set()
 
@@ -957,6 +1156,21 @@ def _collect_scenario_validation_issues(
             issues.append(
                 f"场景 {sc.scenario_id} expect.final_state 含非本系统归属状态 {foreign_final}（仅允许 {allowed_states}）"
             )
+        for st_id, val in (sc.initial_state or {}).items():
+            if st_id in numeric_states and (isinstance(val, bool) or _to_finite_number(val) is None):
+                issues.append(
+                    f"场景 {sc.scenario_id} 的 initial_state.{st_id}={val!r} 与数值型状态不一致："
+                    "请统一使用具体有限数值（严禁混用 'FULL'/'MAX' 等非数值符号）。"
+                )
+        for st_id, val in (sc.expect.final_state or {}).items():
+            expr_err = validate_expected_state_expression(st_id, val)
+            if expr_err:
+                issues.append(f"场景 {sc.scenario_id} {expr_err}")
+            elif st_id in numeric_states and not _is_valid_numeric_final_value(val):
+                issues.append(
+                    f"场景 {sc.scenario_id} 的 expect.final_state.{st_id}={val!r} 与数值型状态不一致："
+                    "请统一使用具体有限数值或数值比较/区间串（严禁混用 'FULL'/'MAX' 等非数值符号）。"
+                )
         bad_events = [ev for ev in sc.expect.events_include + sc.expect.events_exclude if ev not in declared_events]
         if bad_events:
             issues.append(f"场景 {sc.scenario_id} 引用了契约外事件 {sorted(set(bad_events))}")
@@ -978,6 +1192,9 @@ def _collect_scenario_validation_issues(
                         issues.append(f"场景 {sc.scenario_id} 使用了契约外输入 {inp_id}")
                     elif inp_id not in allowed_input_set and inp_id not in foreign_inputs:
                         foreign_inputs.append(inp_id)
+                mode_err = _validate_scenario_action_mode(sc.scenario_id, act.get("mode"), declared_inputs)
+                if mode_err:
+                    issues.append(mode_err)
         if foreign_inputs:
             issues.append(
                 f"场景 {sc.scenario_id} 使用了非本系统归属输入 {foreign_inputs}（仅允许 {allowed_inputs}）"
@@ -1127,7 +1344,13 @@ def _author_scenarios_via_llm(
         "渐进、持续或累积规则须按动作逐步推进，不得把一次普通输入等同于瞬间达边界；"
         "数值与阈值单一事实源（与生产者共享，契约驱动）：数值、阈值与终值边界一律取自 requirement 与 acceptance_criteria 的声明；"
         "需求未给数值时禁止发明任意常量或照抄其他题材常量；验收条款声明 TARGET range 时预期值须落在其数值上下限内；"
-        "同一输入存在多分支时必须用 actions.mode 区分，mode 语义须与需求/验收条款约定一致且模式匹配以回放器语义为准（规则与动作双方都声明 mode 时才要求一致）；"
+        "同一输入存在多分支时必须用 actions.mode 区分，mode 语义须与需求/验收条款约定一致且模式匹配以回放器语义为准；"
+        "【actions.mode 与数值比较表达式硬约束（违反将被确定性校验拦截）】"
+        "1) steps[].actions[].mode 必须使用小写蛇形命名（如 in_window、out_of_window、valid_proof、similar、finish），"
+        "严禁使用 ST_*/EVT_*/IN_* 全大写形式（避免与契约符号闭合检查 CONTRACT.ID.CLOSED 冲突）；"
+        "2) 数值型状态在 initial_state 与 expect.final_state 中必须统一使用具体有限数值（严禁混用 'FULL'/'MAX'/'INIT' 等非数值符号）；"
+        "3) expect.final_state 使用比较串（'>', '>=', '<', '<=', '==', '!='）或区间串（'a~b', 'a..b'）时，"
+        "右侧与区间两端必须为具体有限数值（如 '>0'、'<5.0'、'0.1~0.5'），严禁写 '<FULL'、'>INIT'、'0~FULL' 等无法数值求值的符号表达式。"
         "frame 间隔不表达时长，禁止靠 frame 差区分分支。期望值只能由上述约定与需求数值推出。"
         "【同帧顺序与当帧屏蔽硬约束】"
         "同一 step（同一 frame）的 actions 代表同帧按序发生，不同 frame（如 frame: 1 → frame: 2）代表跨帧；"
@@ -1446,11 +1669,6 @@ def _author_scenarios_via_llm(
 #: 遗留题材确定性场景生成白名单：仅对已识别的旧西游/开门项目启用其专属
 #: 场景模板；其他题材统一走契约驱动的通用场景生成器（不假设游戏专属状态名）。
 LEGACY_XIYOU_SCENARIO_PROFILE = "legacy-xiyou-scenario-profile/v1"
-_LEGACY_PROFILE_STATES = {"ST_WATER_CURSE_STAGE", "ST_COURT_SUSPICION",
-                          "door_progress", "door_resistance"}
-_LEGACY_PROFILE_INPUTS = {"IN_PRESS", "IN_RELEASE", "se_drive", "IN_SUBMIT_EVIDENCE",
-                          "IN_CHOOSE_CONCEAL", "IN_SPRING_SAMPLE_SAMPLE",
-                          "IN_ADVANCE_PHASE_SWITCH_PHASE"}
 
 
 def _scenario_profile(item: SystemDeliverable, contract: StateEventsContract) -> str:
@@ -1864,6 +2082,8 @@ def author_scenarios_for_sys(
                             "expect.events_include 只能使用本系统 owned_events（无自有事件时必须为空 []）；"
                             "跨系统禁忌事件仅允许写在 expect.events_exclude。"
                             "每个场景的 steps 必须非空且至少包含 1 个合法动作（严禁 steps=[] 或使用未声明输入导致清洗后为空步）；"
+                            "steps[].actions[].mode 必须使用小写蛇形命名（如 in_window、out_of_window），严禁使用 ST_*/EVT_*/IN_* 全大写形式；"
+                            "数值型状态在 initial_state/expect.final_state 必须统一使用具体有限数值，比较串与区间串右侧/两端必须为具体数字（严禁 '<FULL'、'0~FULL' 或混用 'FULL' 与 0.0）；"
                             "每个场景必须断言状态变化（expect.final_state 与 initial_state 不同）、实现发出的非注入事件，"
                             "或带本系统 owned_inputs input 动作且断言非空 events_exclude 的负向/抑制场景；"
                             "严禁把 inject_event 注入的事件放进 expect.events_include（禁止回显）；"
@@ -2061,6 +2281,48 @@ def author_scenarios_for_sys(
                 ),
             ])
 
+        # 离线确定性兜底负向场景补齐：当需求声明禁止/抑制/不触发规则且尚无合法反向场景时，
+        # 构造带本系统 owned_inputs 与 events_exclude 的反向场景（单事件系统附加 mode=inhibited，
+        # 与 MockWorker 规则的 mode=normal 协同通过三端回放）。
+        cov_reqs = derive_coverage_requirements(sys_item, contract)
+        if cov_reqs.get("negative_required") and not any(_is_negative(sc) for sc in scenarios):
+            owned_inputs = list(task_owned_contract_symbols(sys_item, contract).get("inputs") or [])
+            contract_event_ids = [e.id for e in contract.events]
+            if owned_inputs and contract_event_ids:
+                first_emitted = emitted_events[0] if emitted_events else None
+                other_events = [ev for ev in contract_event_ids if ev != first_emitted]
+                if other_events:
+                    excluded_ev = other_events[0]
+                    neg_action: Dict[str, str] = {"input": owned_inputs[0]}
+                else:
+                    excluded_ev = contract_event_ids[0]
+                    neg_action = {"input": owned_inputs[0], "mode": "inhibited"}
+                neg_ac = f"{req_id}-AC1"
+                for ac_idx, ac_txt in enumerate(sys_item.acceptance_criteria, start=1):
+                    if any(h in str(ac_txt or "") for h in _NEGATIVE_HINTS):
+                        neg_ac = f"{req_id}-AC{ac_idx}"
+                        break
+                existing_ids = {sc.scenario_id for sc in scenarios}
+                next_num = len(scenarios) + 1
+                neg_scen_id = f"{req_id}-S{next_num:02d}"
+                while neg_scen_id in existing_ids:
+                    next_num += 1
+                    neg_scen_id = f"{req_id}-S{next_num:02d}"
+                scenarios.append(
+                    ScenarioSpec(
+                        scenario_id=neg_scen_id,
+                        req_id=req_id,
+                        covers=[neg_ac],
+                        initial_state={st: 0 for st in exposed_states},
+                        steps=[ScenarioStep(frame=1, actions=[neg_action])],
+                        expect=ScenarioExpect(
+                            final_state={},
+                            events_include=[],
+                            events_exclude=[excluded_ev],
+                        ),
+                    )
+                )
+
     validate_scenarios(scenarios, sys_item, contract)
     coverage = assert_scenario_coverage(scenarios, sys_item, contract)
 
@@ -2098,6 +2360,7 @@ def validate_scenarios(
     allowed_input_set = set(allowed_inputs)
     allowed_state_set = set(allowed_states)
     allowed_event_set = set(allowed_events)
+    numeric_states = _collect_numeric_state_ids(scenarios, sys_item, contract)
     expected_acs = {f"{sys_item.req_id}-AC{idx}" for idx in range(1, len(sys_item.acceptance_criteria) + 1)}
     covered_acs: Set[str] = set()
 
@@ -2126,6 +2389,29 @@ def validate_scenarios(
                     "allowed_states": allowed_states,
                 },
             )
+        for st_id, val in (sc.initial_state or {}).items():
+            if st_id in numeric_states and (isinstance(val, bool) or _to_finite_number(val) is None):
+                raise OrchestratorError(
+                    "ERR_SCENARIO_INVALID",
+                    f"场景 {sc.scenario_id} 的 initial_state.{st_id}={val!r} 与数值型状态不一致："
+                    "请统一使用具体有限数值（严禁混用 'FULL'/'MAX' 等非数值符号）。",
+                    {"scenario_id": sc.scenario_id, "state_id": st_id, "value": val},
+                )
+        for st_id, val in (sc.expect.final_state or {}).items():
+            expr_err = validate_expected_state_expression(st_id, val)
+            if expr_err:
+                raise OrchestratorError(
+                    "ERR_SCENARIO_INVALID",
+                    f"场景 {sc.scenario_id} {expr_err}",
+                    {"scenario_id": sc.scenario_id, "state_id": st_id, "value": val},
+                )
+            if st_id in numeric_states and not _is_valid_numeric_final_value(val):
+                raise OrchestratorError(
+                    "ERR_SCENARIO_INVALID",
+                    f"场景 {sc.scenario_id} 的 expect.final_state.{st_id}={val!r} 与数值型状态不一致："
+                    "请统一使用具体有限数值或数值比较/区间串（严禁混用 'FULL'/'MAX' 等非数值符号）。",
+                    {"scenario_id": sc.scenario_id, "state_id": st_id, "value": val},
+                )
         for ev_id in sc.expect.events_include + sc.expect.events_exclude:
             if ev_id not in declared_events:
                 raise OrchestratorError(
@@ -2171,6 +2457,13 @@ def validate_scenarios(
                         )
                     if inp_id not in allowed_input_set and inp_id not in foreign_inputs:
                         foreign_inputs.append(inp_id)
+                mode_err = _validate_scenario_action_mode(sc.scenario_id, act.get("mode"), declared_inputs)
+                if mode_err:
+                    raise OrchestratorError(
+                        "ERR_SCENARIO_INVALID",
+                        mode_err,
+                        {"scenario_id": sc.scenario_id, "mode": act.get("mode")},
+                    )
         if foreign_inputs:
             raise OrchestratorError(
                 "ERR_SCENARIO_INVALID",
@@ -2385,6 +2678,27 @@ def _apply_generic_transition_rules(
         {str(ev) for ev in raw_suppressed if isinstance(ev, str) and ev}
         if isinstance(raw_suppressed, (list, tuple, set)) else set()
     )
+    # 预统计每个 on_input 下的无 mode 默认规则与具名 mode 分支集合（三端对齐）：
+    # - 同时存在无 mode 与带 mode 规则时，无 action.mode 仅命中无 mode 默认规则；
+    # - 全部带 mode 且存在 >=2 个不同 mode 时，无 action.mode 不触发互斥多分支；
+    # - 全部只带单一 mode 时，无 action.mode 仍向后兼容匹配。
+    input_mode_profiles: Dict[str, Tuple[bool, Set[str]]] = {}
+    for _r in transitions or []:
+        if not isinstance(_r, dict):
+            continue
+        if bool(_r.get("on_tick")) and not (_r.get("on_input") or _r.get("on_event")):
+            continue
+        _raw_inp = _r.get("on_input")
+        if not _raw_inp or not str(_raw_inp).strip():
+            continue
+        _canon_inp = _canonical_input_id(_raw_inp)
+        _has_unmoded, _modes = input_mode_profiles.get(_canon_inp, (False, set()))
+        _rmode = str(_r.get("mode") or "").strip()
+        if _rmode:
+            _modes.add(_rmode)
+        else:
+            _has_unmoded = True
+        input_mode_profiles[_canon_inp] = (_has_unmoded, _modes)
     for step in sc.steps:
         frame_emitted: List[str] = []
         for act in step.actions:
@@ -2401,6 +2715,7 @@ def _apply_generic_transition_rules(
                 continue
             act_input = act.get("input")
             act_event = act.get("inject_event")
+            act_mode = str(act.get("mode") or "").strip()
             for rule, view in _transition_views(transitions, state, staged):
                 rule_index += 1
                 # 模型可能把规则写成字符串/列表：非对象规则直接忽略，不让确定性检查崩。
@@ -2408,13 +2723,21 @@ def _apply_generic_transition_rules(
                     continue
                 if bool(rule.get("on_tick")) and not (rule.get("on_input") or rule.get("on_event")):
                     continue
-                if rule.get("on_input") and _canonical_input_id(rule.get("on_input")) != _canonical_input_id(act_input):
+                rule_inp_raw = rule.get("on_input")
+                rule_inp = _canonical_input_id(rule_inp_raw) if (rule_inp_raw and str(rule_inp_raw).strip()) else ""
+                if rule_inp and rule_inp != _canonical_input_id(act_input):
                     continue
                 if rule.get("on_event") and rule.get("on_event") != act_event:
                     continue
-                # action 未声明 mode 时不约束规则；双方都声明时才要求一致。
-                if rule.get("mode") and act.get("mode") and rule.get("mode") != act.get("mode"):
-                    continue
+                rule_mode = str(rule.get("mode") or "").strip()
+                if rule_mode:
+                    if act_mode:
+                        if rule_mode != act_mode:
+                            continue
+                    elif rule_inp and rule_inp in input_mode_profiles:
+                        _has_unmoded, _modes = input_mode_profiles[rule_inp]
+                        if _has_unmoded or len(_modes) >= 2:
+                            continue
                 # 检查前置条件 when_state
                 when_st = _as_rule_mapping(rule.get("when_state"))
                 if any(
@@ -2530,31 +2853,6 @@ def _apply_builtin_demo_rules(sc: ScenarioSpec) -> Tuple[Dict[str, Any], List[st
         for ev in sorted(produced):
             emitted.append(ev)
     return state, emitted
-
-
-_NUM_LITERAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
-_CMP_EXPR_RE = re.compile(
-    r"^(>=|<=|!=|==|>|<)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$"
-)
-_RANGE_EXPR_RE = re.compile(
-    r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:~|\.\.)\s*"
-    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$"
-)
-
-
-def _to_finite_number(value: Any) -> Optional[float]:
-    if type(value) in (int, float):
-        num = float(value)
-        return num if math.isfinite(num) else None
-    if isinstance(value, str):
-        s = value.strip()
-        if _NUM_LITERAL_RE.match(s):
-            try:
-                num = float(s)
-            except ValueError:
-                return None
-            return num if math.isfinite(num) else None
-    return None
 
 
 def _expected_state_matches(actual: Any, expected_v: Any) -> bool:

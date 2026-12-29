@@ -154,6 +154,51 @@ def _load_base_yaml(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def build_runtime_configs(
+    base_dir: Path,
+    *,
+    mock: bool,
+    l2_state: Path | None,
+    l2_workspace: Path | None,
+    l3_state: Path | None,
+    handoff_root: Path | None,
+    template_cfg: dict | None = None,
+) -> tuple[dict, dict]:
+    """构建 run_all 临时 L2 / L3 运行配置（纯函数，便于防回归单测）。
+
+    安全约束：
+    - ``--runtime-root`` 下 L3 与 L2 共享同一 ``handoff_root``，否则 L3 会以
+      仓库默认白名单拒绝 runtime-root 内生成的交接包；
+    - 仅 ``--mock`` 时允许写入 ``allow_mock_verification_for_tests``，非 mock
+      模式即使原始 yaml 残留该测试开关也必须强制剥离。
+    """
+    l2_cfg = _load_base_yaml(base_dir / "orchestrator_runtime.yaml")
+    if l2_state is not None:
+        l2_cfg["state_root"] = str(l2_state)
+        l2_cfg["workspace_root"] = str(l2_workspace)
+        l2_cfg["handoff_root"] = str(handoff_root)
+    if mock:
+        test_mode = l2_cfg.get("test_mode")
+        if not isinstance(test_mode, dict):
+            test_mode = {}
+            l2_cfg["test_mode"] = test_mode
+        test_mode["allow_mock_verification_for_tests"] = True
+    else:
+        test_mode = l2_cfg.get("test_mode")
+        if isinstance(test_mode, dict):
+            test_mode.pop("allow_mock_verification_for_tests", None)
+    l2_cfg.update(dict(template_cfg or {}))
+    l2_cfg.pop("execution_remote", None)
+
+    l3_cfg: dict = {
+        "state_root": str(l3_state) if l3_state is not None else ".execution_plane/",
+        **dict(template_cfg or {}),
+    }
+    if handoff_root is not None:
+        l3_cfg["handoff_root"] = str(handoff_root)
+    return l2_cfg, l3_cfg
+
+
 def configure_execution_integration(l2_cfg: dict, l3_cfg: dict, base_dir: Path) -> None:
     from orchestrator.integration_contract import resolve_integration_owner
 
@@ -429,19 +474,15 @@ def main() -> None:
             "receive_key_env": KEY_ENV_SEND,
         }
 
-    l2_cfg = _load_base_yaml(base_dir / "orchestrator_runtime.yaml")
-    if l2_state is not None:
-        l2_cfg["state_root"] = str(l2_state)
-        l2_cfg["workspace_root"] = str(l2_workspace)
-        l2_cfg["handoff_root"] = str(handoff_root)
-    l2_cfg.update(template_cfg)
-    l2_cfg.pop("execution_remote", None)
-
-    l3_cfg: dict = {
-        "state_root": str(l3_state) if l3_state is not None else ".execution_plane/",
-        **template_cfg,
-    }
-
+    l2_cfg, l3_cfg = build_runtime_configs(
+        base_dir,
+        mock=bool(args.mock),
+        l2_state=l2_state,
+        l2_workspace=l2_workspace,
+        l3_state=l3_state,
+        handoff_root=handoff_root,
+        template_cfg=template_cfg,
+    )
     configure_execution_integration(l2_cfg, l3_cfg, base_dir)
 
     if args.transport == "spool":

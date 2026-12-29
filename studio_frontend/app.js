@@ -722,6 +722,9 @@
     const pid = String(projectId || "").trim();
     if (!pid) return;
     state.activeProjectId = pid;
+    if (state.optimisticBusy && state.optimisticBusy.projectId && state.optimisticBusy.projectId !== pid) {
+      state.optimisticBusy = null;
+    }
     if (state.liveStatus && state.liveStatus.project_id !== pid) {
       state.liveStatus = null;
       state.liveStatusPid = "";
@@ -891,12 +894,150 @@
     }
   }
 
+  /* Batch 4（日志 #7d）：Toast 去重合并 ×N + 同屏上限 3 条 + 一键全部关闭 */
+  const STUDIO_TOAST_MAX = 3;
+  const STUDIO_TOAST_TTL_MS = 4200;
+  const studioToastItems = [];
+  let studioToastAllBtn = null;
+
+  function _studioToastIsErr(kind) {
+    const k = String(kind || "").toLowerCase();
+    return k === "err" || k === "error";
+  }
+
+  function _removeStudioToastItem(item) {
+    const idx = studioToastItems.indexOf(item);
+    if (idx < 0) return;
+    studioToastItems.splice(idx, 1);
+    if (item.timer) {
+      clearTimeout(item.timer);
+      item.timer = null;
+    }
+    try {
+      item.el?.remove?.();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function _refreshStudioToastItem(item) {
+    if (item.badgeEl) item.badgeEl.textContent = item.count >= 2 ? `×${item.count}` : "";
+    if (item.timer) clearTimeout(item.timer);
+    const ttl = _studioToastIsErr(item.kind) ? 6000 : STUDIO_TOAST_TTL_MS;
+    item.timer = setTimeout(() => {
+      _removeStudioToastItem(item);
+      _syncStudioToastAllBtn();
+    }, ttl);
+  }
+
+  function _syncStudioToastAllBtn() {
+    if (typeof document === "undefined") return;
+    const root = $("studio-toast-root");
+    if (!root) return;
+    const need = studioToastItems.length >= 2 || studioToastItems.some((x) => _studioToastIsErr(x.kind));
+    if (!studioToastAllBtn && need) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "studio-toast-all-close";
+      btn.className = "studio-toast-all";
+      btn.textContent = "全部关闭";
+      try {
+        btn.style.pointerEvents = "auto";
+        btn.style.alignSelf = "flex-end";
+        btn.style.padding = "4px 10px";
+        btn.style.borderRadius = "999px";
+        btn.style.border = "1px solid rgba(255,255,255,0.22)";
+        btn.style.background = "rgba(20,22,27,0.92)";
+        btn.style.color = "var(--text, #f2efe8)";
+        btn.style.fontSize = "11.5px";
+        btn.style.cursor = "pointer";
+      } catch (_) {
+        /* ignore */
+      }
+      btn.onclick = () => dismissAllStudioToasts();
+      studioToastAllBtn = btn;
+    }
+    if (!studioToastAllBtn) return;
+    if (need) {
+      if (studioToastAllBtn.parentNode !== root) root.appendChild(studioToastAllBtn);
+      studioToastAllBtn.classList?.remove?.("hidden");
+    } else {
+      try {
+        studioToastAllBtn.remove?.();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
+  function dismissAllStudioToasts() {
+    for (const item of [...studioToastItems]) _removeStudioToastItem(item);
+    _syncStudioToastAllBtn();
+  }
+
+  function getStudioToastSnapshot() {
+    return studioToastItems.map((it) => ({ key: it.key, kind: it.kind, msg: it.msg, count: it.count }));
+  }
+
   function toast(msg, kind = "ok") {
+    if (typeof document === "undefined") return null;
+    const root = $("studio-toast-root");
+    if (!root) return null;
+    try {
+      // 定位兜底在右下角，绝不遮挡顶部核心操作按钮区
+      if (root.style) {
+        root.style.top = "auto";
+        if (!root.style.bottom) root.style.bottom = "72px";
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    const text = String(msg ?? "");
+    const k = String(kind || "ok");
+    const key = `${k}::${text}`;
+    const existing = studioToastItems.find((x) => x.key === key);
+    if (existing) {
+      existing.count += 1;
+      _refreshStudioToastItem(existing);
+      _syncStudioToastAllBtn();
+      return existing;
+    }
     const el = document.createElement("div");
-    el.className = `studio-toast ${kind}`;
-    el.textContent = msg;
-    $("studio-toast-root").appendChild(el);
-    setTimeout(() => el.remove(), 4200);
+    el.className = `studio-toast ${k}`;
+    el.setAttribute("role", _studioToastIsErr(k) ? "alert" : "status");
+    try {
+      if (el.style) el.style.pointerEvents = "auto";
+    } catch (_) {
+      /* ignore */
+    }
+    const msgEl = document.createElement("span");
+    msgEl.className = "studio-toast-msg";
+    msgEl.textContent = text;
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "studio-toast-count";
+    badgeEl.textContent = "";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "studio-toast-close";
+    closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", "关闭提示");
+    let created = null;
+    closeBtn.onclick = () => {
+      if (created) _removeStudioToastItem(created);
+      _syncStudioToastAllBtn();
+    };
+    el.appendChild(msgEl);
+    el.appendChild(badgeEl);
+    el.appendChild(closeBtn);
+    created = { key, kind: k, msg: text, count: 1, el, msgEl, badgeEl, timer: null };
+    while (studioToastItems.length >= STUDIO_TOAST_MAX) {
+      _removeStudioToastItem(studioToastItems[0]);
+    }
+    studioToastItems.push(created);
+    root.appendChild(el);
+    _refreshStudioToastItem(created);
+    _syncStudioToastAllBtn();
+    return created;
   }
 
   async function apiGet(url) {
@@ -954,8 +1095,9 @@
     }
   }
 
-  function switchLayer(layer, { projectId = null, silentHash = false } = {}) {
+  function switchLayer(layer, { projectId = null, groupId = "", silentHash = false } = {}) {
     const target = ["orchestrator", "execution"].includes(layer) ? layer : "deliberation";
+    const focusGid = String(groupId || "").trim();
     state.activeLayer = target;
     safeWriteStorage(STUDIO_LAYER_KEY, target);
     setOverlay(null);
@@ -979,10 +1121,15 @@
     if (target === "execution") {
       const frame = $("frame-execution");
       if (!frameHasSrc(frame)) {
-        frame.src = `/execution/${effectivePid ? `?project=${encodeURIComponent(effectivePid)}` : ""}`;
+        const params = new URLSearchParams();
+        if (effectivePid) params.set("project", effectivePid);
+        if (focusGid) params.set("group_id", focusGid);
+        const qs = params.toString();
+        frame.src = `/execution/${qs ? `?${qs}` : ""}`;
       } else {
         if (effectivePid) postToFrame("frame-execution", { type: "studio:select-project", project_id: effectivePid, source_layer: "studio" });
         postToFrame("frame-execution", { type: "studio:shown" });
+        if (focusGid) postToFrame("frame-execution", { type: "studio:focus-group", group_id: focusGid });
       }
     } else if (target === "orchestrator") {
       if (effectivePid && state.l2?.project_id !== effectivePid) {
@@ -2782,12 +2929,23 @@
       } else if (msg.type === "studio:l2-started-execution") {
         const pid = String(msg.project_id || state.activeProjectId || "").trim();
         if (pid && msg.job_id) {
+          setOptimisticBusy(pid, String(msg.label || "并行推进"), { jobId: String(msg.job_id) });
           startStudioJobPoller(pid, String(msg.job_id), String(msg.label || "并行推进"));
         }
         postToFrame("frame-execution", { type: "studio:refresh-execution" });
         void pollActiveProjectLive();
       } else if (msg.type === "studio:switch-layer") {
-        switchLayer(msg.layer, { projectId: msg.project_id || null });
+        const gid = String(msg.group_id || msg.groupId || msg.group || "").trim();
+        switchLayer(msg.layer, { projectId: msg.project_id || null, groupId: gid });
+      } else if (msg.type === "studio:focus-group") {
+        const gid = String(msg.group_id || msg.groupId || msg.group || "").trim();
+        if (gid) {
+          if (state.activeLayer === "execution") {
+            postToFrame("frame-execution", { type: "studio:focus-group", group_id: gid });
+          } else {
+            switchLayer("execution", { projectId: msg.project_id || null, groupId: gid });
+          }
+        }
       } else if (msg.type === "studio:open-models") {
         openModelsPanel({ refresh: false });
       } else if (msg.type === "studio:open-plugins") {
@@ -2921,6 +3079,104 @@
     return Number(val || 0) > 0;
   }
 
+  const OPTIMISTIC_BUSY_MAX_MS = 20000;
+
+  function setOptimisticBusy(projectId, label, extra = {}) {
+    const pid = String(projectId || resolveLiveProjectId() || "");
+    const prev = state.optimisticBusy;
+    state.optimisticBusy = {
+      projectId: pid,
+      jobId: String(extra.jobId || ""),
+      group_id: String(extra.group_id || ""),
+      label: String(label || "AI 正在执行任务…"),
+      startedAt: prev && prev.projectId === pid ? Number(prev.startedAt || Date.now()) : Date.now(),
+    };
+    return state.optimisticBusy;
+  }
+
+  function releaseOptimisticBusyForJob(projectId, jobId) {
+    const cur = state.optimisticBusy;
+    if (!cur) return false;
+    if (projectId && cur.projectId && cur.projectId !== projectId) return false;
+    if (jobId && cur.jobId && cur.jobId !== jobId) return false;
+    state.optimisticBusy = null;
+    return true;
+  }
+
+  function syncOptimisticBusyWithLive(pid, payload) {
+    const cur = state.optimisticBusy;
+    if (!cur) return false;
+    if (cur.projectId && pid && cur.projectId !== pid) return false;
+    const age = Date.now() - Number(cur.startedAt || 0);
+    if (age > OPTIMISTIC_BUSY_MAX_MS) {
+      state.optimisticBusy = null;
+      return true;
+    }
+    const payloadBusy = Boolean(
+      payload
+      && typeof payload === "object"
+      && (
+        payload.busy === true
+        || _hasActiveAutoruns(payload.active_autoruns)
+        || (Array.isArray(payload.executing) && payload.executing.length > 0)
+      )
+    );
+    if (payloadBusy) {
+      state.optimisticBusy = null;
+      return true;
+    }
+    return false;
+  }
+
+  function isHumanPauseResult(res) {
+    if (!res || typeof res !== "object") return false;
+    if (res.paused_for_human === true) return true;
+    const cat = String(res.stop_category || "").toLowerCase();
+    if (["human_review", "human_disposition", "retry_exhausted"].includes(cat)) return true;
+    const sr = String(res.stopped_reason || res.stop_detail || "");
+    return /(待人工审批|待人工处置|待人工裁决|待人工审核|等待人工)/.test(sr);
+  }
+
+  function classifyStudioJobOutcome(job, label = "后台执行") {
+    const res = job && typeof job === "object" && job.result && typeof job.result === "object" ? job.result : {};
+    const stopCategory = String(res.stop_category || job?.stop_category || "").toLowerCase();
+    const stoppedReason = String(res.stop_detail || res.stopped_reason || "").trim();
+    const pausedForHuman = Boolean(
+      res.paused_for_human === true
+      || job?.paused_for_human === true
+      || ["human_review", "human_disposition", "retry_exhausted"].includes(stopCategory)
+      || /(待人工审批|待人工处置|待人工裁决|待人工审核|等待人工)/.test(stoppedReason)
+    );
+    if (pausedForHuman) {
+      const catLabel = stopCategory === "retry_exhausted"
+        ? "自动重试耗尽，待人工处置"
+        : stopCategory === "human_disposition"
+          ? "待人工裁决"
+          : "待人工审批/审核";
+      const detail = stoppedReason || formatStudioJobError(job);
+      return {
+        pausedForHuman: true,
+        stopCategory: stopCategory || (/(待人工审批|待人工处置)/.test(stoppedReason) ? "human_review" : ""),
+        detail,
+        message: `${label}已暂停，${catLabel}：${detail || "请在人工待处理入口继续处理"}（已为你打开人工待处理入口）`,
+      };
+    }
+    return {
+      pausedForHuman: false,
+      stopCategory,
+      detail: stoppedReason || formatStudioJobError(job),
+      message: "",
+    };
+  }
+
+  function openHumanAttentionAfterPause(pid) {
+    if (pid && resolveLiveProjectId() && resolveLiveProjectId() !== pid) return;
+    state.attentionOpen = true;
+    state.attentionRenderedSig = "";
+    renderAttentionModal(true);
+    void pollActiveProjectLive();
+  }
+
   function _formatElapsed(startedAt) {
     const ms = Math.max(0, Date.now() - Number(startedAt || Date.now()));
     const sec = Math.max(1, Math.floor(ms / 1000));
@@ -2979,7 +3235,9 @@
     const execList = Array.isArray(ls?.executing) ? ls.executing : [];
     const execGroupCnt = new Set(execList.map((e) => e?.group_id).filter(Boolean)).size;
     const backendBusy = Boolean(ls?.busy) || _hasActiveAutoruns(ls?.active_autoruns) || execList.length > 0;
-    const optBusy = state.optimisticBusy || null;
+    const optBusy = state.optimisticBusy && (!state.optimisticBusy.projectId || !pid || state.optimisticBusy.projectId === pid)
+      ? state.optimisticBusy
+      : null;
     const isWorking = Boolean(optBusy || backendBusy);
     if (backendBusy) {
       if (!state._backendBusySince) state._backendBusySince = Date.now();
@@ -3300,7 +3558,7 @@
     if (!quiet) {
       state.attentionBusy = true;
       state.attentionBusyAction = "sync-next-wave";
-      state.optimisticBusy = { group_id: "", label: "正在同步合流回执并解锁下一波…", startedAt: Date.now() };
+      setOptimisticBusy(pid, "正在同步合流回执并解锁下一波…");
       renderStudioLiveStrip();
     }
     try {
@@ -3316,7 +3574,15 @@
       }
       let result = submitData?.result || null;
       const jobId = submitData?.job_id;
+      let stepJobTerminal = false;
       if (jobId && !["SUCCEEDED", "FAILED"].includes(String(submitData?.status || "").toUpperCase())) {
+        state.optimisticBusy = {
+          projectId: pid,
+          jobId: String(jobId),
+          group_id: "",
+          label: "正在同步合流回执并解锁下一波…",
+          startedAt: state.optimisticBusy?.startedAt || Date.now(),
+        };
         for (let i = 0; i < 60; i += 1) {
           await new Promise((r) => setTimeout(r, 800));
           const jr = await fetch(`/orchestrator/api/projects/${encodeURIComponent(pid)}/control-jobs/${encodeURIComponent(jobId)}`);
@@ -3324,14 +3590,18 @@
           const jd = await jr.json().catch(() => ({}));
           const st = String(jd?.status || "").toUpperCase();
           if (st === "SUCCEEDED") {
+            stepJobTerminal = true;
             result = jd?.result || {};
             break;
           }
           if (st === "FAILED") {
+            stepJobTerminal = true;
+            releaseOptimisticBusyForJob(pid, jobId);
             if (!quiet) toast(`同步解锁失败：${jd?.error || "未知错误"}`, "err");
             return null;
           }
         }
+        if (stepJobTerminal) releaseOptimisticBusyForJob(pid, jobId);
       }
       const disp = result?.dispatched || {};
       const dispGroups = Array.isArray(disp.dispatched_groups) ? disp.dispatched_groups : [];
@@ -3362,7 +3632,7 @@
       return null;
     } finally {
       if (!quiet) {
-        state.optimisticBusy = null;
+        if (state.optimisticBusy && !state.optimisticBusy.jobId) state.optimisticBusy = null;
         state.attentionBusy = prevBusy;
         state.attentionBusyAction = "";
       }
@@ -3394,6 +3664,8 @@
         if (!resp.ok) {
           if (resp.status === 404 || attempts >= maxAttempts) {
             cancelStudioJobPoller();
+            releaseOptimisticBusyForJob(pid, jobId);
+            renderStudioLiveStrip();
             return;
           }
         } else {
@@ -3401,14 +3673,36 @@
           if (mySeq !== _studioJobPollSeq || resolveLiveProjectId() !== pid) return;
           if (job?.status === "failed") {
             cancelStudioJobPoller();
+            releaseOptimisticBusyForJob(pid, jobId);
             if (state.continuousRunPid === pid) state.continuousRunPid = "";
-            toast(`${label}失败：${formatStudioJobError(job)}`, "err");
+            const outcome = classifyStudioJobOutcome(job, label);
+            if (outcome.pausedForHuman) {
+              // 优雅承接人工审批/裁决/重试耗尽：温和醒目提示而非红框错误，并打开人工待处理入口
+              toast(outcome.message, "warn");
+              openHumanAttentionAfterPause(pid);
+            } else {
+              toast(`${label}失败：${formatStudioJobError(job)}`, "err");
+            }
             postToFrame("frame-execution", { type: "studio:refresh-execution" });
             void pollActiveProjectLive();
             return;
           }
           if (job?.status === "succeeded") {
             cancelStudioJobPoller();
+            releaseOptimisticBusyForJob(pid, jobId);
+            const outcome = classifyStudioJobOutcome(job, label);
+            if (outcome.pausedForHuman) {
+              if (state.continuousRunPid === pid) state.continuousRunPid = "";
+              toast(outcome.message, "warn");
+              openHumanAttentionAfterPause(pid);
+              postToFrame("frame-execution", { type: "studio:refresh-execution" });
+              void (async () => {
+                await syncL2AndUnlockNextWave(pid, { quiet: true });
+                if (resolveLiveProjectId() !== pid) return;
+                openHumanAttentionAfterPause(pid);
+              })();
+              return;
+            }
             const note = String(job?.result?.stop_detail || "").trim();
             if (note) {
               toast(`${label}完成：${note}`, "ok");
@@ -3456,6 +3750,8 @@
       }
       if (attempts >= maxAttempts || mySeq !== _studioJobPollSeq) {
         cancelStudioJobPoller();
+        releaseOptimisticBusyForJob(pid, jobId);
+        renderStudioLiveStrip();
         return;
       }
       _studioJobPollTimer = setTimeout(tick, intervalMs);
@@ -3470,11 +3766,13 @@
       renderStudioLiveStrip();
       return;
     }
+    let livePayload = null;
     try {
       const resp = await fetch(`/execution/api/projects/${encodeURIComponent(pid)}/live-status`);
       if (resp.ok) {
         const payload = await resp.json();
         if (pid !== resolveLiveProjectId()) return;
+        livePayload = payload;
         state.liveStatus = payload;
         state.liveStatusPid = pid;
       } else if (resp.status === 404) {
@@ -3488,6 +3786,8 @@
       /* ignore transient */
     }
     if (pid !== resolveLiveProjectId()) return;
+    // 202 异步提交后的乐观忙碌态：看到后端真实 busy===true 才释放（或 20s 兜底自动过期）
+    syncOptimisticBusyWithLive(pid, livePayload);
     renderStudioLiveStrip();
     const bundle = buildAttentionBundle();
     const dismissed = readDismissedAttnKey();
@@ -3663,11 +3963,9 @@
       state.attentionBusy = true;
       state.attentionBusyAction = "run-wave";
       state.attentionBusyGroup = "";
-      state.optimisticBusy = {
-        group_id: "",
-        label: `正在并行推进 ${runnableCnt} 组任务…`,
-        startedAt: Date.now(),
-      };
+      const waveLabel = `正在并行推进 ${runnableCnt} 组任务…`;
+      setOptimisticBusy(pid, waveLabel);
+      let keepOptimisticOnExit = false;
       renderStudioLiveStrip();
       renderAttentionModal(true);
       try {
@@ -3684,6 +3982,18 @@
         const stopReason = String(res?.stopped_reason || "").trim();
         const isAsyncJob = res?.status === "queued" || res?.status === "running" || Boolean(res?.job_id && res?.status !== "succeeded" && res?.status !== "failed");
         if (isAsyncJob) {
+          // 202 异步作业：保持乐观忙碌态，直到后端真实 busy===true / 该 jobId 终态 / 20s 兜底
+          keepOptimisticOnExit = true;
+          if (res?.job_id) {
+            const jobId = String(res.job_id);
+            state.optimisticBusy = {
+              projectId: pid,
+              jobId,
+              group_id: "",
+              label: waveLabel,
+              startedAt: state.optimisticBusy?.startedAt || Date.now(),
+            };
+          }
           toast(`已提交并行波次（最多 ${runnableCnt} 组），AI 正在后台同步推进…`, "ok");
           if (res?.job_id) startStudioJobPoller(pid, res.job_id, "并行波次推进");
           state.attentionOpen = false;
@@ -3705,7 +4015,7 @@
       } catch (err) {
         toast(err.message || "启动并行推进失败", "err");
       } finally {
-        state.optimisticBusy = null;
+        if (!keepOptimisticOnExit) state.optimisticBusy = null;
         state.attentionBusy = false;
         state.attentionBusyAction = "";
         state.attentionBusyGroup = "";
@@ -3720,11 +4030,9 @@
       state.attentionBusy = true;
       state.attentionBusyAction = action;
       state.attentionBusyGroup = groupId;
-      state.optimisticBusy = {
-        group_id: groupId,
-        label: isRework ? `正在让 AI 自动返工 ${groupId}…` : `正在推进 ${groupId}…`,
-        startedAt: Date.now(),
-      };
+      const nextLabel = isRework ? `正在让 AI 自动返工 ${groupId}…` : `正在推进 ${groupId}…`;
+      setOptimisticBusy(pid, nextLabel, { group_id: groupId });
+      let keepOptimisticOnExit = false;
       renderStudioLiveStrip();
       renderAttentionModal(true);
       try {
@@ -3747,6 +4055,17 @@
         const stopReason = String(res?.stopped_reason || "").trim();
         const isAsyncJob = res?.status === "queued" || res?.status === "running" || Boolean(res?.job_id && res?.status !== "succeeded" && res?.status !== "failed");
         if (isAsyncJob) {
+          keepOptimisticOnExit = true;
+          if (res?.job_id) {
+            const jobId = String(res.job_id);
+            state.optimisticBusy = {
+              projectId: pid,
+              jobId,
+              group_id: groupId,
+              label: nextLabel,
+              startedAt: state.optimisticBusy?.startedAt || Date.now(),
+            };
+          }
           toast(isRework ? `已触发返工并在后台执行 ${groupId}…` : `已启动 ${groupId}，AI 正在后台执行…`, "ok");
           if (res?.job_id) startStudioJobPoller(pid, res.job_id, isRework ? `自动返工 ${groupId}` : `推进 ${groupId}`);
           state.attentionOpen = false;
@@ -3768,7 +4087,7 @@
       } catch (err) {
         toast(err.message || (isRework ? "自动返工失败" : "启动失败"), "err");
       } finally {
-        state.optimisticBusy = null;
+        if (!keepOptimisticOnExit) state.optimisticBusy = null;
         state.attentionBusy = false;
         state.attentionBusyAction = "";
         state.attentionBusyGroup = "";
@@ -3916,6 +4235,16 @@
     applyVerificationBanner,
     collectVerificationExtra,
     setActiveProject,
+    switchLayer,
+    toast,
+    dismissAllToasts: dismissAllStudioToasts,
+    getToastSnapshot: getStudioToastSnapshot,
+    handleStudioLiveAction,
+    classifyStudioJobOutcome,
+    isHumanPauseResult,
+    setOptimisticBusy,
+    releaseOptimisticBusyForJob,
+    syncOptimisticBusyWithLive,
     defaultEnvFor,
     defaultBaseFor,
     resolveProviderSwitch,
@@ -3926,6 +4255,10 @@
       l1: state.l1,
       l2: state.l2,
       l3: state.l3,
+      optimisticBusy: state.optimisticBusy ? { ...state.optimisticBusy } : null,
+      liveStatus: state.liveStatus,
+      attentionOpen: state.attentionOpen,
+      continuousRunPid: state.continuousRunPid,
     }),
   };
   if (typeof globalThis !== "undefined") globalThis.__studioUiTruth__ = uiTruthApi;
