@@ -1987,6 +1987,44 @@ class Godot4Plugin(GameEnginePlugin):
                 f"项目包含 {len(audio_files)} 个音频资源（如 {audio_files[0]}），但未检测到 AudioStreamPlayer/AudioStreamWAV 加载引用（load/preload/res://assets/audio/）"
             )
 
+        # 中文豆腐块风险自检（仅告警，不误杀纯 ASCII 测试夹具或既有无字体夹具测试）
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        font_suffixes = {".ttf", ".otf", ".ttc", ".woff", ".woff2"}
+        has_cjk_text = False
+        cjk_sample_file = ""
+        font_files: List[str] = []
+        if root.is_dir():
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root).as_posix()
+                if rel.startswith((".godot/", "addons/")):
+                    continue
+                suffix = path.suffix.lower()
+                if suffix in font_suffixes:
+                    font_files.append(rel)
+                if (
+                    not has_cjk_text
+                    and suffix in {".gd", ".tscn", ".json"}
+                    and not rel.startswith(("tools/", "tests/"))
+                ):
+                    try:
+                        text = path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        text = ""
+                    if cjk_re.search(text):
+                        has_cjk_text = True
+                        cjk_sample_file = rel
+        has_custom_font_config = bool(
+            project_text
+            and re.search(r'^\s*(?:gui/theme/)?(?:theme/)?custom_font\s*=\s*"[^"]+"', project_text, re.MULTILINE)
+        )
+        font_warnings: List[str] = []
+        if has_cjk_text and not font_files and not has_custom_font_config:
+            font_warnings.append(
+                f"检测到中文文本（如 {cjk_sample_file}），但未发现内嵌字体文件（.ttf/.otf/.ttc/.woff/.woff2）且 project.godot 未配置 gui/theme/custom_font，导出后可能出现中文豆腐块。"
+            )
+
         details: Dict[str, Any] = {
             "project_godot_exists": project_godot_exists,
             "main_scene": main_scene_res,
@@ -1994,6 +2032,10 @@ class Godot4Plugin(GameEnginePlugin):
             "art_asset_count": len(art_files),
             "audio_asset_count": len(audio_files),
             "headless_parse_skipped": True,
+            "has_cjk_text": has_cjk_text,
+            "font_files": font_files,
+            "has_custom_font_config": has_custom_font_config,
+            "font_warnings": font_warnings,
         }
 
         env = self.detect_environment()
@@ -2032,5 +2074,7 @@ class Godot4Plugin(GameEnginePlugin):
             "engine_plugin_id": "godot4-2d",
             "checks": checks,
             "failures": failures,
+            "warnings": list(font_warnings),
+            "font_warnings": list(font_warnings),
             "details": details,
         }

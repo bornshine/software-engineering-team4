@@ -644,6 +644,12 @@ class _TotalMergerQaFinalMixin:
                     ERR_WORKTREE_CREATE, "无法创建 QA-FINAL 隔离检出。", {"head_commit": head_commit}
                 )
             try:
+                bs_ok, bs_rec, bs_log = self._manager.run_build_and_smoke(
+                    sess, target_dir=checkout, stage="QA_FINAL_REPORT",
+                    target_id="QA-FINAL", attempt=1, is_mock_mode=is_mock,
+                    candidate_commit=head_commit, candidate_tree=head_tree_value,
+                    integration_base=head_commit,
+                )
                 if not is_mock:
                     try:
                         if context_error is not None:
@@ -671,12 +677,6 @@ class _TotalMergerQaFinalMixin:
                 manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
                 l1_rep = _tm().run_level1_checks(
                     sess, bund, qa_task, manifest, checkout, [], is_mock_mode=is_mock
-                )
-                bs_ok, bs_rec, bs_log = self._manager.run_build_and_smoke(
-                    sess, target_dir=checkout, stage="QA_FINAL_REPORT",
-                    target_id="QA-FINAL", attempt=1, is_mock_mode=is_mock,
-                    candidate_commit=head_commit, candidate_tree=head_tree_value,
-                    integration_base=head_commit,
                 )
                 reviewed_files = sorted(
                     p.relative_to(checkout).as_posix()
@@ -1029,9 +1029,11 @@ class _TotalMergerQaFinalMixin:
                         repo_dir, head_commit, self.blob_store
                     )
                 except Exception as exc:
-                    logger.warning(
-                        "pack_tree_archive failed (%s/%s): %s", project_id, spec_version, exc
-                    )
+                    raise IntegrationError(
+                        ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                        f"最终交付归档打包失败：{exc}",
+                        {"reason": "tree_archive_pack_failed"},
+                    ) from exc
         return FinalDelivery(
             project_id=project_id,
             spec_version=spec_version,

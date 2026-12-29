@@ -27,6 +27,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import yaml
+
 from .seam_governance import (
     STATIC_PREVIEW_ID,
     STATIC_SEAM_CHECKPOINT_ID,
@@ -182,7 +184,7 @@ def run_seam_symbol_closure(
 def _extract_asset_entry_paths(data: Any) -> List[str]:
     paths: List[str] = []
     if isinstance(data, dict):
-        for key in ("path", "file", "src", "asset_path"):
+        for key in ("res_path", "path", "file", "src", "asset_path"):
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 paths.append(val.strip())
@@ -198,26 +200,35 @@ def _extract_asset_entry_paths(data: Any) -> List[str]:
 def _resolve_safe_asset_path(workdir: Path, index_path: Path, raw_ref: str) -> Tuple[Optional[Path], Optional[str]]:
     """Resolve an asset entry relative to ``index_path.parent``, ``workdir/game``, or ``workdir``.
 
+    Supports Godot ``res://...`` URIs mapped to ``workdir/game/...``.
     Rejects absolute paths, drive letters, and ``..`` traversal outside ``workdir``.
     """
     ref = str(raw_ref or "").strip().replace("\\", "/")
     if not ref:
         return None, "empty_asset_path"
+    is_res_uri = ref.startswith("res://")
+    if is_res_uri:
+        ref = ref[len("res://"):].lstrip("/")
+        if not ref:
+            return None, "empty_asset_path"
     if ref.startswith("/") or ":" in ref or ".." in Path(ref).parts:
-        return None, f"unsafe_asset_path:{ref}"
+        return None, f"unsafe_asset_path:{raw_ref}"
     root = workdir.resolve()
-    candidates = [
-        (index_path.parent / ref).resolve(),
-        (root / "game" / ref).resolve(),
-        (root / ref).resolve(),
-    ]
+    if is_res_uri:
+        candidates = [(root / "game" / ref).resolve()]
+    else:
+        candidates = [
+            (index_path.parent / ref).resolve(),
+            (root / "game" / ref).resolve(),
+            (root / ref).resolve(),
+        ]
     for cand in candidates:
         if not cand.is_relative_to(root):
-            return None, f"asset_path_escape:{ref}"
+            return None, f"asset_path_escape:{raw_ref}"
     for cand in candidates:
         if cand.is_file():
             return cand, None
-    return candidates[0], f"missing_asset_file:{ref}"
+    return candidates[0], f"missing_asset_file:{raw_ref}"
 
 
 def run_seam_asset_index_binding(
@@ -272,49 +283,62 @@ def run_seam_asset_index_binding(
                     )
 
     assets_root = workdir / "game" / "assets"
-    checked_indexes: List[str] = []
-    checked_asset_files = 0
+    generated_root = workdir / "game" / "src" / "generated"
+    index_names = ("index.json", "manifest.json", "index.yaml", "index.yml")
+    index_files: List[Path] = []
     if assets_root.is_dir():
-        index_files = sorted(
+        index_files.extend(
             p
             for p in assets_root.rglob("*")
-            if p.is_file() and p.name.lower() in ("index.json", "manifest.json")
+            if p.is_file() and p.name.lower() in index_names
         )
-        for idx_path in index_files:
-            rel_idx = idx_path.relative_to(workdir).as_posix()
-            checked_indexes.append(rel_idx)
-            try:
-                data = json.loads(idx_path.read_text(encoding="utf-8"))
-            except Exception as exc:
+    if generated_root.is_dir():
+        index_files.extend(
+            p
+            for p in generated_root.iterdir()
+            if p.is_file() and p.name.lower().endswith("_index.json")
+        )
+    index_files = sorted(set(index_files))
+
+    checked_indexes: List[str] = []
+    checked_asset_files = 0
+    for idx_path in index_files:
+        rel_idx = idx_path.relative_to(workdir).as_posix()
+        checked_indexes.append(rel_idx)
+        is_yaml = idx_path.suffix.lower() in (".yaml", ".yml")
+        try:
+            raw_text = idx_path.read_text(encoding="utf-8")
+            data = yaml.safe_load(raw_text) if is_yaml else json.loads(raw_text)
+        except Exception as exc:
+            missing_refs.append(
+                {
+                    "kind": "invalid_index_yaml" if is_yaml else "invalid_index_json",
+                    "index": rel_idx,
+                    "error": str(exc),
+                }
+            )
+            continue
+        for raw_ref in _extract_asset_entry_paths(data):
+            resolved, err = _resolve_safe_asset_path(workdir, idx_path, raw_ref)
+            if err is not None:
                 missing_refs.append(
                     {
-                        "kind": "invalid_index_json",
+                        "kind": err.split(":", 1)[0],
                         "index": rel_idx,
-                        "error": str(exc),
+                        "path": raw_ref,
                     }
                 )
                 continue
-            for raw_ref in _extract_asset_entry_paths(data):
-                resolved, err = _resolve_safe_asset_path(workdir, idx_path, raw_ref)
-                if err is not None:
-                    missing_refs.append(
-                        {
-                            "kind": err.split(":", 1)[0],
-                            "index": rel_idx,
-                            "path": raw_ref,
-                        }
-                    )
-                    continue
-                assert resolved is not None
-                checked_asset_files += 1
-                if resolved.stat().st_size <= 0:
-                    missing_refs.append(
-                        {
-                            "kind": "empty_asset_file",
-                            "index": rel_idx,
-                            "path": raw_ref,
-                        }
-                    )
+            assert resolved is not None
+            checked_asset_files += 1
+            if resolved.stat().st_size <= 0:
+                missing_refs.append(
+                    {
+                        "kind": "empty_asset_file",
+                        "index": rel_idx,
+                        "path": raw_ref,
+                    }
+                )
 
     for disc in sorted(bound_disciplines):
         disc_dir = assets_root / disc
@@ -322,7 +346,7 @@ def run_seam_asset_index_binding(
             non_empty = [
                 p
                 for p in disc_dir.rglob("*")
-                if p.is_file() and p.name.lower() not in ("index.json", "manifest.json") and p.stat().st_size > 0
+                if p.is_file() and p.name.lower() not in index_names and p.stat().st_size > 0
             ]
             if not non_empty:
                 missing_refs.append(

@@ -365,6 +365,7 @@ let l3CriteriaMetaData = null;
 let runtimeStatusData = null;
 let descopingData = null;
 let pendingScenarioApproval = null;
+let pendingScenarioPreviewState = { projectId: "", open: false, loading: false, files: [], error: "" };
 let activeControlJob = null;
 let controlJobAttachToken = 0;
 let prepareG2Busy = false;
@@ -844,6 +845,7 @@ function clearL2StaleProjectView(missingPid) {
   selectedGroupId = null;
   selectedTaskDetail = null;
   pendingScenarioApproval = null;
+  pendingScenarioPreviewState = { projectId: "", open: false, loading: false, files: [], error: "" };
   activeControlJob = null;
   controlJobAttachToken += 1;
   prepareG2Busy = false;
@@ -1192,8 +1194,6 @@ async function bootstrap() {
   await loadErrorCatalog();
   bindStaticEvents();
   await Promise.all([refreshProjectsList(), loadEnginePlugins()]);
-  const execToolsEl = document.getElementById("execution-tools");
-  if (execToolsEl) execToolsEl.hidden = true;
   const l2ModelsBtn = document.getElementById("btn-l2-models");
   if (l2ModelsBtn && !IN_STUDIO) l2ModelsBtn.classList.remove("hidden");
   if (preferredPid && projectsMeta.some((p) => p.project_id === preferredPid)) {
@@ -1705,7 +1705,7 @@ function getPrestartReadiness() {
       ? true
       : raw && typeof raw.model_configured === "boolean"
         ? raw.model_configured
-        : true;
+        : false;
   const blockingReasons = Array.isArray(raw?.blocking_reasons) ? raw.blocking_reasons.filter(Boolean) : [];
   if (!engineSelected && !blockingReasons.length) {
     blockingReasons.push("请先选定技术栈（HTML5 Web / Godot 4）后再开始");
@@ -1770,6 +1770,21 @@ function renderL2ActionBar() {
     const devHoursPill = formatTargetDevHoursBadge(getProjectTargetDevHours());
     const dispatchedEntries = Object.entries(executionOverview?.dispatched || {});
     const dispatchedKeys = dispatchedEntries.map(([k]) => k);
+    const pendingDispatchEntries = dispatchedEntries.filter(
+      ([, r]) => r && String(r.status || "").toUpperCase() === "DISPATCH_PENDING"
+    );
+    const pendingDispatchCount = pendingDispatchEntries.length;
+    const confirmedDispatchedCount = Math.max(0, dispatchedKeys.length - pendingDispatchCount);
+    const firstPendingErrorObj =
+      pendingDispatchEntries
+        .map(([, r]) => r?.last_dispatch_error)
+        .find((e) => e && typeof e === "object") ||
+      (executionOverview?.last_dispatch_error && typeof executionOverview.last_dispatch_error === "object"
+        ? executionOverview.last_dispatch_error
+        : null);
+    const rawPendingErrMsg = String(firstPendingErrorObj?.message || firstPendingErrorObj?.code || "").trim();
+    const pendingErrSummary =
+      rawPendingErrMsg.length > 180 ? `${rawPendingErrMsg.slice(0, 177)}…` : rawPendingErrMsg;
     const completedGrpCount = dispatchedEntries.filter(([, r]) => r && ["MILESTONE_ACTIVE", "MERGED"].includes(String(r.status || ""))).length;
     const totalGrpPlanCount = Number(executionOverview?.expected_groups?.length || (topologyModel?.groups?.length) || (Array.isArray(s.task_groups) ? s.task_groups.length : 0) || dispatchedKeys.length || 0);
     const pendingReviewGrpCount = dispatchedEntries.filter(([, r]) => r && ["TECH_REJECTED", "TECH_ACCEPTED"].includes(String(r.status || ""))).length;
@@ -1832,6 +1847,9 @@ function renderL2ActionBar() {
       const g2Blockers = normalizeDispatchBlockers(pend?.dispatch_blockers, pend?.scenario_authoring_errors);
       const hasManifest = Boolean(manifestSha);
       const g2PrepBlocked = g2Blockers.length > 0 && (!hasManifest || scFiles.length === 0);
+      const previewOpen = Boolean(pendingScenarioPreviewState.open && pendingScenarioPreviewState.projectId === currentProjectId);
+      const previewBtnHtml = `<button type="button" class="quiet-btn" onclick="togglePendingScenarioPreview()">${previewOpen ? "收起场景正文" : "👁 预览场景正文"}</button>`;
+      const previewBodyHtml = renderPendingScenarioPreviewHtml();
       if (g2PrepBlocked) {
         const readyLabel = scFiles.length > 0 ? `已就绪 ${scFiles.length} 份` : "尚未生成完整清单";
         const firstBlocker = g2Blockers[0] || "";
@@ -1843,9 +1861,10 @@ function renderL2ActionBar() {
             </div>
             <div class="l2-ab-actions">
               <button type="button" class="primary-btn" onclick="prepareG2Scenarios()" ${startBlocked ? "disabled" : ""}>重新准备验收场景</button>
+              ${previewBtnHtml}
               <button type="button" class="quiet-btn" onclick="document.querySelector('[data-side=gates]')?.click()">查看阻断详情</button>
             </div>
-          </div>`;
+          </div>${previewBodyHtml}`;
       } else {
         const countText = scFiles.length > 0 ? String(scFiles.length) : "多";
         html += `
@@ -1858,9 +1877,10 @@ function renderL2ActionBar() {
               ${hasManifest
                 ? `<button type="button" class="primary-btn" onclick="submitG2ApproveScenarios('${esc(manifestSha)}')" ${startBlocked ? "disabled" : ""}>✦ 一键批准并立即开工</button>`
                 : `<button type="button" class="primary-btn" onclick="prepareG2Scenarios()" ${startBlocked ? "disabled" : ""}>准备待审批场景清单</button>`}
+              ${previewBtnHtml}
               <button type="button" class="quiet-btn" onclick="document.querySelector('[data-side=gates]')?.click()">查看考卷详情</button>
             </div>
-          </div>`;
+          </div>${previewBodyHtml}`;
       }
     } else if (s.project_state === "AWAITING_RELEASE") {
       html += `
@@ -1870,7 +1890,7 @@ function renderL2ActionBar() {
             <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong></div>
           </div>
           <div class="l2-ab-actions">
-            <button type="button" class="primary-btn" onclick="document.getElementById('btn-quick-g4')?.click()">前往封版确认 →</button>
+            <button type="button" class="primary-btn" onclick="openG4GatePanel()">前往封版确认 →</button>
           </div>
         </div>`;
     } else if (s.project_state === "PAUSED") {
@@ -1888,11 +1908,13 @@ function renderL2ActionBar() {
       const l3Groups = l3LiveSnapshot?.groups && typeof l3LiveSnapshot.groups === "object" ? Object.values(l3LiveSnapshot.groups) : [];
       const l3Executing = [];
       let l3PendingHuman = 0;
+      let l3WaitingDisposition = 0;
       let l3QueuedOrRunnable = 0;
       for (const gObj of l3Groups) {
         for (const it of Object.values(gObj?.items || {})) {
           if (!it) continue;
           if (it.state === "EXECUTING") l3Executing.push(it.title || it.task_id);
+          else if (it.state === "WAITING_DISPOSITION") l3WaitingDisposition += 1;
           else if (it.state === "PENDING_GOD") l3PendingHuman += 1;
           else if (it.state === "QUEUED" || it.state === "RUNNABLE") l3QueuedOrRunnable += 1;
         }
@@ -1900,19 +1922,75 @@ function renderL2ActionBar() {
       const l3Merged = Number(l3LiveSnapshot?.integration?.counts?.merged || 0);
       const l3Rejected = Number(l3LiveSnapshot?.integration?.counts?.rejected || 0);
       const realCompletedGrp = Math.max(completedGrpCount, l3Merged);
-      if (IN_STUDIO) {
+      const l2StateUpper = String(s.project_state || "").toUpperCase();
+      const isNonTerminalL2 = !["RELEASED", "PAUSED"].includes(l2StateUpper);
+      const brakeBtnsHtml = isNonTerminalL2
+        ? `${activeJobForProj ? `<button type="button" class="quiet-btn danger-outline" onclick="cancelRunningL2FromBar()">■ 停止当前</button>` : ""}<button type="button" class="quiet-btn warn-outline" onclick="pauseL2FromBar()">⏸ 暂停制作</button>`
+        : "";
+      if (pendingDispatchCount > 0) {
+        const subParts = [];
+        if (pendingErrSummary) {
+          subParts.push(`原因：${pendingErrSummary}`);
+        } else {
+          subParts.push("待发事件尚未收到执行层确认，点击右侧按钮原样重发。");
+        }
+        if (confirmedDispatchedCount > 0) {
+          subParts.push(`其余 ${confirmedDispatchedCount} 组已派发`);
+        }
+        const retryDisabled = Boolean(activeJobForProj || retryDispatchBusy);
+        const switchExecBtn =
+          IN_STUDIO && confirmedDispatchedCount > 0
+            ? `<button type="button" class="quiet-btn" onclick="if(window.parent!==window){window.parent.postMessage({type:'studio:switch-layer',layer:'execution',project_id:'${esc(s.project_id)}'},window.location.origin);}">查看执行层 →</button>`
+            : "";
+        html += `
+          <div class="l2-ab-card is-warn" role="alert">
+            <div class="l2-ab-main">
+              <div class="l2-ab-title"><span class="l2-ab-badge warn">派单受阻</span><span>⚠ 有 ${esc(pendingDispatchCount)} 组待派发/派单受阻</span>${devHoursPill}</div>
+              <div class="l2-ab-sub">${esc(subParts.join(" · "))}</div>
+            </div>
+            <div class="l2-ab-actions">
+              <button type="button" class="primary-btn" onclick="retryPendingDispatch()" ${retryDisabled ? "disabled" : ""}>${retryDispatchBusy ? "正在重发…" : "↻ 重发待发组"}</button>
+              ${brakeBtnsHtml}
+              ${switchExecBtn}
+            </div>
+          </div>`;
+      } else if (IN_STUDIO) {
         const l3StateRaw = String(l3LiveSnapshot?.project_state || s.project_state || "").toUpperCase();
-        const notFinished = l3StateRaw !== "RELEASED" && (totalGrpPlanCount === 0 || realCompletedGrp < totalGrpPlanCount || l3QueuedOrRunnable > 0 || l3Executing.length > 0);
+        const notFinished = l3StateRaw !== "RELEASED" && (totalGrpPlanCount === 0 || realCompletedGrp < totalGrpPlanCount || l3QueuedOrRunnable > 0 || l3Executing.length > 0 || l3WaitingDisposition > 0 || l3PendingHuman > 0);
         if (dispatchedKeys.length > 0 && notFinished) {
           const totalLabel = totalGrpPlanCount > 0 ? String(totalGrpPlanCount) : String(dispatchedKeys.length);
-          const handoffBadge = l3Executing.length > 0 ? `<span class="l2-ab-badge live"><span class="l2-pulse-dot"></span>执行中</span>` : `<span class="l2-ab-badge gold">已派发</span>`;
+          const hasHumanAlert = l3WaitingDisposition > 0 || l3PendingHuman > 0;
+          const handoffCardCls = hasHumanAlert ? "is-warn" : "is-gold";
+          const handoffBadge = l3WaitingDisposition > 0
+            ? `<span class="l2-ab-badge warn">⚠ 待人工裁决 ${esc(l3WaitingDisposition)} 项</span>`
+            : l3PendingHuman > 0
+              ? `<span class="l2-ab-badge warn">◈ 待你审核 ${esc(l3PendingHuman)} 项</span>`
+              : l3Executing.length > 0
+                ? `<span class="l2-ab-badge live"><span class="l2-pulse-dot"></span>执行中</span>`
+                : `<span class="l2-ab-badge gold">已派发</span>`;
+          const handoffBtnText = l3WaitingDisposition > 0
+            ? "前往「03 执行产出」进行人工裁决 →"
+            : l3PendingHuman > 0
+              ? "前往「03 执行产出」审核 →"
+              : "前往「03 执行产出」推进与试玩 →";
           html += `
-            <div class="l2-ab-card is-gold">
+            <div class="l2-ab-card ${handoffCardCls}">
               <div class="l2-ab-main">
                 <div class="l2-ab-title">${handoffBadge}<span>已向执行层派发 ${esc(dispatchedKeys.length)} 组（当前已完成 ${esc(realCompletedGrp)} / ${esc(totalLabel)} 组）</span>${devHoursPill}</div>
               </div>
               <div class="l2-ab-actions">
-                <button type="button" class="primary-btn" onclick="if(window.parent!==window){window.parent.postMessage({type:'studio:switch-layer',layer:'execution',project_id:'${esc(s.project_id)}'},window.location.origin);}">前往「03 执行产出」推进与试玩 →</button>
+                ${brakeBtnsHtml}
+                <button type="button" class="primary-btn" onclick="if(window.parent!==window){window.parent.postMessage({type:'studio:switch-layer',layer:'execution',project_id:'${esc(s.project_id)}'},window.location.origin);}">${handoffBtnText}</button>
+              </div>
+            </div>`;
+        } else if (activeJobForProj && isNonTerminalL2) {
+          html += `
+            <div class="l2-ab-card is-live">
+              <div class="l2-ab-main">
+                <div class="l2-ab-title"><span class="l2-ab-badge live"><span class="l2-pulse-dot"></span>执行中</span><span>编排后台正在处理：${esc(activeJobForProj.action || "任务")}</span>${devHoursPill}</div>
+              </div>
+              <div class="l2-ab-actions">
+                ${brakeBtnsHtml}
               </div>
             </div>`;
         }
@@ -1926,12 +2004,13 @@ function renderL2ActionBar() {
             ? `执行层正在做：${l3Executing.slice(0, 2).join("、")}${l3Executing.length > 2 ? ` 等 ${l3Executing.length} 项` : ""}`
             : "当前空闲（执行层没有正在跑的任务）";
         const alertParts = [];
+        if (l3WaitingDisposition > 0) alertParts.push(`⚠ 待人工裁决 ${l3WaitingDisposition} 项`);
         if (l3PendingHuman > 0) alertParts.push(`◈ 待你审核 ${l3PendingHuman} 项`);
         if (l3Rejected > 0) alertParts.push(`↻ ${l3Rejected} 组待返工`);
         else if (pendingReviewGrpCount > 0) alertParts.push(`⚠ ${pendingReviewGrpCount} 组待核验`);
         const alertBit = alertParts.length ? ` · ${alertParts.join(" · ")}` : "";
-        const cardCls = (l3PendingHuman > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "is-warn" : isTrulyWorking ? "is-live" : "is-idle";
-        const badgeCls = (l3PendingHuman > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "warn" : isTrulyWorking ? "live" : "idle";
+        const cardCls = (l3WaitingDisposition > 0 || l3PendingHuman > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "is-warn" : isTrulyWorking ? "is-live" : "is-idle";
+        const badgeCls = (l3WaitingDisposition > 0 || l3PendingHuman > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "warn" : isTrulyWorking ? "live" : "idle";
         html += `
           <div class="l2-ab-card ${cardCls}">
             <div class="l2-ab-main">
@@ -1939,6 +2018,7 @@ function renderL2ActionBar() {
               <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong> · 拖动下方流程图可左右查看全部阶段；滚轮上下看同层节点，点「适应」看全图。</div>
             </div>
             <div class="l2-ab-actions">
+              ${brakeBtnsHtml}
               <button type="button" class="quiet-btn" onclick="if(window.parent!==window){window.parent.postMessage({type:'studio:switch-layer',layer:'execution',project_id:'${esc(s.project_id)}'},window.location.origin);}">去执行层看试玩窗与待审 →</button>
             </div>
           </div>`;
@@ -1990,6 +2070,9 @@ function renderL2ActionBar() {
       }
     }
 
+    html += `<div class="l2-ab-secondary" style="display:flex;justify-content:flex-end;gap:8px;padding:4px 2px 0;">
+      <button type="button" class="quiet-btn btn-xs" onclick="openCrModal()">+ 提出修改 / 回流 L1</button>
+    </div>`;
     bar.innerHTML = html;
     bar.classList.toggle("hidden", !html);
   } catch (err) {
@@ -2028,6 +2111,38 @@ window.submitG1FromBar = async () => {
   }
 };
 
+let retryDispatchBusy = false;
+
+window.retryPendingDispatch = async () => {
+  if (retryDispatchBusy || !currentProjectId) return;
+  if (!checkPrestartAllowedForAction({ requireTechConfirmed: true })) return;
+  retryDispatchBusy = true;
+  try {
+    renderL2ActionBar();
+    const res = await runExecutionDispatch({});
+    const dispatched = Array.isArray(res?.dispatched_groups) ? res.dispatched_groups : [];
+    const dispatchErrors = Array.isArray(res?.dispatch_errors) ? res.dispatch_errors : [];
+    if (dispatchErrors.length > 0) {
+      const firstErr = dispatchErrors[0] || {};
+      const msg = String(firstErr.message || firstErr.code || "未知错误").trim();
+      const shortMsg = msg.length > 140 ? `${msg.slice(0, 137)}…` : msg;
+      showToast(`重发待发组仍有受阻（${dispatchErrors.length} 项）：${shortMsg}`, "error");
+    } else if (dispatched.length > 0) {
+      showToast(`已成功重发 ${dispatched.length} 个待发组：${dispatched.join("、")}`);
+    } else if (res?.paused && res?.reason) {
+      showToast(`当前已暂停，暂未重发：${res.reason}`, "warn");
+    } else {
+      showToast("已执行重发请求，请查看最新派发状态。");
+    }
+    await refreshSession();
+  } catch (err) {
+    showToast(`重发待发组失败：${err?.message || "未知错误"}`, "error");
+  } finally {
+    retryDispatchBusy = false;
+    try { renderL2ActionBar(); } catch {}
+  }
+};
+
 window.resumeL2FromBar = async () => {
   try {
     await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/resume`, {});
@@ -2035,6 +2150,217 @@ window.resumeL2FromBar = async () => {
     await refreshSession();
   } catch (err) {
     showToast(err.message, "error");
+  }
+};
+
+window.pauseL2FromBar = async () => {
+  if (!currentProjectId) return;
+  try {
+    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/pause`, {});
+    showToast("已暂停制作");
+    await refreshSession();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+window.cancelRunningL2FromBar = async () => {
+  if (!currentProjectId) return;
+  try {
+    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/cancel_running`, {});
+    showToast("已停止当前任务");
+    await refreshSession();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+function renderPendingScenarioPreviewHtml() {
+  if (!pendingScenarioPreviewState.open || pendingScenarioPreviewState.projectId !== currentProjectId) {
+    return "";
+  }
+  if (pendingScenarioPreviewState.loading) {
+    return `<div class="gov-note" style="margin-top:8px;">正在加载待冻结场景正文…</div>`;
+  }
+  if (pendingScenarioPreviewState.error) {
+    return `<div class="gov-alert" style="margin-top:8px;">加载场景正文失败：${esc(pendingScenarioPreviewState.error)}</div>`;
+  }
+  const files = Array.isArray(pendingScenarioPreviewState.files) ? pendingScenarioPreviewState.files : [];
+  if (!files.length) {
+    return `<div class="gov-note" style="margin-top:8px;">当前工作区暂无可预览的场景文件（<code>game/tests/scenarios/</code>）。</div>`;
+  }
+  return `<div class="scenario-preview-list" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+    ${files.map((f) => `<details class="gov-details" style="margin:0;">
+      <summary style="cursor:pointer;"><code>${esc(f.path || "")}</code>${f.sha256 ? ` · <code>${esc(String(f.sha256).slice(0, 10))}</code>` : ""}${f.truncated ? ` <span class="gov-chip">已截断</span>` : ""}</summary>
+      <pre class="code-box" style="margin-top:6px;max-height:360px;overflow:auto;white-space:pre-wrap;word-break:break-word;">${esc(f.content || "")}</pre>
+    </details>`).join("")}
+  </div>`;
+}
+
+window.togglePendingScenarioPreview = async () => {
+  if (!currentProjectId) return;
+  const sameProj = pendingScenarioPreviewState.projectId === currentProjectId;
+  if (sameProj && pendingScenarioPreviewState.open) {
+    pendingScenarioPreviewState.open = false;
+    try { renderL2ActionBar(); } catch {}
+    try { renderSideGates(); } catch {}
+    return;
+  }
+  pendingScenarioPreviewState = {
+    projectId: currentProjectId,
+    open: true,
+    loading: true,
+    files: [],
+    error: "",
+  };
+  try { renderL2ActionBar(); } catch {}
+  try { renderSideGates(); } catch {}
+  const reqPid = currentProjectId;
+  try {
+    const data = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/scenarios/pending`);
+    if (pendingScenarioPreviewState.projectId !== reqPid) return;
+    pendingScenarioPreviewState.files = Array.isArray(data?.files) ? data.files : [];
+    pendingScenarioPreviewState.loading = false;
+  } catch (err) {
+    if (pendingScenarioPreviewState.projectId !== reqPid) return;
+    pendingScenarioPreviewState.error = err?.message || "请求失败";
+    pendingScenarioPreviewState.loading = false;
+  }
+  try { renderL2ActionBar(); } catch {}
+  try { renderSideGates(); } catch {}
+};
+
+window.openG4GatePanel = () => {
+  document.querySelector('[data-side="gates"]')?.click();
+};
+
+window.openCrModal = () => {
+  const body = document.getElementById("modal-body");
+  const titleEl = document.getElementById("modal-title");
+  const backdrop = document.getElementById("modal-backdrop");
+  if (!body || !titleEl || !backdrop) return;
+  titleEl.textContent = "提出修改需求（支持 change_request/v2）";
+  const taskIds = Object.keys(sessionData?.tasks || {}).filter((tid) => /^(SYS|NAR|ART|AUD)-/.test(tid));
+  const defaultReqs = selectedTaskId && taskIds.includes(selectedTaskId) ? selectedTaskId : taskIds.slice(0, 2).join(", ");
+  body.innerHTML = `
+    <div class="form-row"><label>反馈来源</label>
+      <select id="cr-source">
+        <option value="playtest_feedback">试玩体验反馈</option>
+        <option value="visual_first_frame">画面视觉调整</option>
+        <option value="scope_cut">精简内容范围</option>
+        <option value="new_chapter">新增内容扩展</option>
+        <option value="verification_escalation">验收升级（含能力边界与失败证据）</option>
+        <option value="l1_contradiction_ccr">L1 需求矛盾（来自 CCR 升级）</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input type="checkbox" id="cr-use-v2" />
+        导出为 change_request/v2（自动附带已证实能力清单与接缝失败证据）
+      </label>
+    </div>
+    ${
+      IN_STUDIO
+        ? `<div class="form-row"><label>修改范围</label>
+            <select id="cr-tier">
+              <option value="TIER_A_LOCAL_TUNING">局部微调（自动修改并出新版）</option>
+              <option value="TIER_B_CHAPTER_EXTEND">新增章节/内容扩展</option>
+              <option value="TIER_C_CORE_PIVOT">大改核心方向</option>
+            </select>
+          </div>`
+        : ""
+    }
+    <div class="form-row"><label>涉及的任务编号（逗号分隔）</label><input id="cr-reqs" value="${esc(defaultReqs)}" placeholder="如 SYS-001, NAR-001" /></div>
+    <div class="form-row"><label>发现了什么问题</label><textarea id="cr-prob" rows="2" placeholder="描述具体问题、失败现象或体验卡点"></textarea></div>
+    <div class="form-row"><label>希望如何修改</label><textarea id="cr-delta" rows="2" placeholder="描述期望的最小修改方向或备选方案"></textarea></div>
+    <div class="btn-row">
+      <button id="cr-submit" class="${IN_STUDIO ? "quiet-btn" : "primary-btn"}">保存修改记录</button>
+      ${IN_STUDIO ? `<button id="cr-push-delib" class="primary-btn">✦ 提交修改并回策划定稿 →</button>` : `<span style="font-size:12px;color:var(--text-muted);align-self:center;">请通过 Studio 统一工作台访问以跨层回退定稿</span>`}
+    </div>`;
+  backdrop.classList.remove("hidden");
+  const srcEl = document.getElementById("cr-source");
+  const v2El = document.getElementById("cr-use-v2");
+  srcEl.addEventListener("change", () => {
+    if (srcEl.value === "verification_escalation" || srcEl.value === "l1_contradiction_ccr") {
+      v2El.checked = true;
+    }
+  });
+  document.getElementById("cr-submit").addEventListener("click", async () => {
+    try {
+      const reqs = document.getElementById("cr-reqs").value.split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
+      const prob = document.getElementById("cr-prob").value.trim();
+      const delta = document.getElementById("cr-delta").value.trim();
+      if (!prob || !delta) {
+        showToast("请填写问题描述与希望如何修改。", "error");
+        return;
+      }
+      const useV2 = Boolean(v2El.checked);
+      const endpoint = useV2
+        ? `/api/projects/${encodeURIComponent(currentProjectId)}/change-requests/v2`
+        : `/api/projects/${encodeURIComponent(currentProjectId)}/change-requests`;
+      const res = await apiPost(endpoint, {
+        ...(useV2 ? { schema_version: "change_request/v2" } : {}),
+        trigger_source: srcEl.value,
+        impacted_req_ids: reqs,
+        problem_statement: prob,
+        requested_delta: delta,
+      });
+      backdrop.classList.add("hidden");
+      showToast(`已保存修改记录：${res.change_request.request_id}`);
+      await refreshSession();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  const pushDelibBtn = document.getElementById("cr-push-delib");
+  if (pushDelibBtn) {
+    pushDelibBtn.addEventListener("click", async () => {
+      if (!IN_STUDIO) {
+        showToast("请通过 Studio 统一工作台访问以跨层回退定稿", "error");
+        return;
+      }
+      const prob = document.getElementById("cr-prob").value.trim();
+      const delta = document.getElementById("cr-delta").value.trim();
+      if (!prob || !delta) {
+        showToast("请填写问题描述与希望如何修改。", "error");
+        return;
+      }
+      pushDelibBtn.disabled = true;
+      pushDelibBtn.textContent = "正在提交至策划构思…";
+      try {
+        const reqs = document.getElementById("cr-reqs").value.split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
+        const tier = document.getElementById("cr-tier")?.value || "TIER_A_LOCAL_TUNING";
+        const useV2 = Boolean(v2El.checked);
+        const res = await studioPost("/api/studio/cr-to-deliberation", {
+          project_id: currentProjectId,
+          ...(useV2 ? { schema_version: "change_request/v2" } : {}),
+          trigger_source: srcEl.value,
+          impacted_req_ids: reqs,
+          problem_statement: prob,
+          requested_delta: delta,
+          delta_tier: tier,
+          auto_submit: tier === "TIER_A_LOCAL_TUNING",
+        });
+        backdrop.classList.add("hidden");
+        await refreshSession();
+        notifyStudio("studio:cr-to-deliberation", {
+          project_id: currentProjectId,
+          change_request: res.change_request,
+          submitted: res.submitted,
+          has_deliberation_snapshot: res.has_deliberation_snapshot,
+          prefill_rfc: res.prefill_rfc,
+        });
+        showToast(
+          res.submitted
+            ? "已提交修改并生成新版本，即将前往策划构思确认"
+            : `已创建修改申请 ${res.change_request.request_id}，即将前往策划构思`
+        );
+      } catch (err) {
+        pushDelibBtn.disabled = false;
+        pushDelibBtn.textContent = "✦ 提交修改并回策划定稿 →";
+        showToast(err.message, "error");
+      }
+    });
   }
 };
 
@@ -3838,7 +4164,9 @@ function renderDeltaView() {
   const crs = sessionData.change_requests || [];
   const tombs = sessionData.tombstones || [];
 
-  let html = `<div class="card-grid">`;
+  let html = `<div style="display:flex;justify-content:flex-end;margin-bottom:8px;">
+    <button type="button" class="quiet-btn btn-xs" onclick="openCrModal()">+ 提出修改 / 回流 L1</button>
+  </div><div class="card-grid">`;
   if (hist.length > 0) {
     const latest = hist[hist.length - 1];
     html += `
@@ -3916,6 +4244,9 @@ function renderGovernanceView() {
   const isV2 = String(basisVer).includes("v2");
 
   const contractHtml = `
+    <div style="display:flex;justify-content:flex-end;margin-bottom:8px;">
+      <button type="button" class="quiet-btn btn-xs" onclick="openCrModal()">+ 提出修改 / 回流 L1</button>
+    </div>
     <section class="gov-card">
       <div class="gov-card-head">
         <div>
@@ -4007,12 +4338,16 @@ function renderGovernanceView() {
         const dec = entry.decision || null;
         const wd = entry.withdrawal || null;
         const rv = entry.review || null;
+        const envCheckRaw = String(entry.envelope_check || "");
+        const envCheckLabel = envCheckRaw === "policy_disabled"
+          ? "未开启自动调标（需人工审批）"
+          : envCheckRaw;
         return `<div class="gov-item">
           <div class="gov-item-head">
             <strong><code>${esc(rid)}</code> · ${esc(req.task_id || entry.group_id || "")}${req.ac_id ? ` / ${esc(req.ac_id)}` : ""}</strong>
             <span class="gov-pill ${isAwaiting || isPendingG2 ? "is-warn" : st === "APPROVED" ? "is-ok" : ""}">${esc(st)}</span>
             ${req.change_type ? `<span class="gov-chip">${esc(req.change_type)}</span>` : ""}
-            ${entry.envelope_check ? `<span class="gov-chip">${esc(entry.envelope_check)}</span>` : ""}
+            ${envCheckRaw ? `<span class="gov-chip" title="${esc(envCheckRaw)}">${esc(envCheckLabel)}</span>` : ""}
           </div>
           <div class="gov-note">原因：${esc(req.reason || req.rationale || "—")}${entry.group_id ? ` · 组 ${esc(entry.group_id)}` : ""}</div>
           ${req.proposed_standard ? `<div class="gov-note">提议标准：${esc(req.proposed_standard)}</div>` : ""}
@@ -4022,7 +4357,7 @@ function renderGovernanceView() {
           ${isPendingG2 ? `<div class="gov-note">已批准但需经 G2 重新冻结验收场景后生效。<button type="button" class="quiet-btn btn-xs" style="margin-left:6px" onclick="document.querySelector('[data-side=gates]')?.click()">前往 G2 →</button></div>` : ""}
           ${isAwaiting ? `<div class="gov-inline-form">
             <input id="l3ccr-actor-${esc(rid)}" value="human_director" placeholder="裁决人 actor" />
-            <input id="l3ccr-sig-${esc(rid)}" placeholder="签名（批准时必填）" />
+            <input id="l3ccr-sig-${esc(rid)}" placeholder="审批签名（批准/驳回必填）" />
             <input id="l3ccr-reason-${esc(rid)}" placeholder="裁决理由" />
             <button type="button" class="primary-btn btn-xs" onclick="actL3CriteriaChange('${esc(rid)}','adjudicate')">批准裁决</button>
             <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','reject')">驳回</button>
@@ -4035,9 +4370,11 @@ function renderGovernanceView() {
             <input id="l3ccr-evpath-${esc(rid)}" placeholder="复核证据路径（如 evidence/check.json）" />
             <input id="l3ccr-evsha-${esc(rid)}" placeholder="证据 sha256（可选）" />
             <button type="button" class="quiet-btn btn-xs" onclick="actL3CriteriaChange('${esc(rid)}','review')">独立复核通过</button>
+            <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','review','REJECT')">独立复核驳回</button>
           </div>` : ""}
           ${isPendingG2 ? `<div class="gov-inline-form" style="margin-top:4px">
             <input id="l3ccr-actor-${esc(rid)}" value="human_director" placeholder="驳回人 actor" />
+            <input id="l3ccr-sig-${esc(rid)}" placeholder="审批签名（必填）" />
             <input id="l3ccr-reason-${esc(rid)}" placeholder="驳回理由" />
             <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','reject')">驳回</button>
           </div>` : ""}
@@ -4236,7 +4573,9 @@ function renderSideGates() {
           ${manifestSha
             ? `<button class="primary-btn" onclick="submitG2ApproveScenarios('${esc(manifestSha)}')" ${jobBusy ? "disabled" : ""}>✦ 批准并冻结验收场景</button>`
             : `<button class="primary-btn" onclick="prepareG2Scenarios()" ${jobBusy ? "disabled" : ""}>${jobBusy ? "后台场景编写中，请稍候…" : "准备待审批场景清单"}</button>`}
+          <button type="button" class="quiet-btn" onclick="togglePendingScenarioPreview()">${pendingScenarioPreviewState.open && pendingScenarioPreviewState.projectId === currentProjectId ? "收起场景正文" : "👁 预览场景正文"}</button>
         </div>
+        ${renderPendingScenarioPreviewHtml()}
       </div>`;
   }
 
@@ -4771,7 +5110,7 @@ window.exportSeamCrV2 = async (cpId, reqsCsv) => {
   }
 };
 
-window.actL3CriteriaChange = async (reqId, op) => {
+window.actL3CriteriaChange = async (reqId, op, decisionOverride = "") => {
   if (!currentProjectId) return;
   const actor = (document.getElementById(`l3ccr-actor-${reqId}`)?.value || "human_director").trim() || "human_director";
   const signature = (document.getElementById(`l3ccr-sig-${reqId}`)?.value || "").trim();
@@ -4788,33 +5127,42 @@ window.actL3CriteriaChange = async (reqId, op) => {
   try {
     let payload;
     if (op === "review") {
+      const decision = decisionOverride === "REJECT" ? "REJECT" : "APPROVE";
       const reviewerRole = (document.getElementById(`l3ccr-role-${reqId}`)?.value || "human_director").trim();
       const evPath = (document.getElementById(`l3ccr-evpath-${reqId}`)?.value || "").trim();
       const evSha = (document.getElementById(`l3ccr-evsha-${reqId}`)?.value || "").trim();
-      if (!evPath) {
+      if (decision !== "REJECT" && !evPath) {
         showToast("独立复核需要填写证据路径（evidence path）。", "error");
         return;
       }
-      const evRef = { path: evPath };
-      if (evSha) evRef.sha256 = evSha;
+      const evidenceList = [];
+      if (evPath) {
+        const evRef = { path: evPath };
+        if (evSha) evRef.sha256 = evSha;
+        evidenceList.push(evRef);
+      }
       payload = {
         reviewer: actor,
         reviewer_role: reviewerRole,
-        decision: "APPROVE",
-        reason: reason || "独立复核通过",
+        decision,
+        reason: reason || (decision === "REJECT" ? "独立复核驳回" : "独立复核通过"),
         scope: {
           task_id: req.task_id || "",
           group_id: entry.group_id || "",
           ac_id: req.ac_id || "",
         },
-        evidence: [evRef],
+        evidence: evidenceList,
         plan_sha256: expected_plan_sha256,
         acceptance_basis_sha256: expected_acceptance_basis_sha256,
       };
     } else {
+      if (!signature) {
+        showToast("请先填写审批签名（signature）。", "error");
+        return;
+      }
       payload = {
         actor,
-        signature: signature || `human-sig:${actor}:${reqId}`,
+        signature,
         reason: reason || (op === "reject" ? "人工驳回" : op === "withdraw" ? "人工版本化撤回" : "人工裁决通过"),
         request_sha256: entry.request_sha256 || "",
         group_id: entry.group_id || "",
@@ -5342,8 +5690,8 @@ function bindStaticEvents() {
   document.getElementById("btn-quick-g2-scenarios")?.addEventListener("click", () => {
     document.querySelector('[data-side="gates"]').click();
   });
-  document.getElementById("btn-quick-g4").addEventListener("click", () => {
-    document.querySelector('[data-side="gates"]').click();
+  document.getElementById("btn-quick-g4")?.addEventListener("click", () => {
+    window.openG4GatePanel();
   });
 
   document.getElementById("modal-close").addEventListener("click", () => {
@@ -5372,131 +5720,8 @@ function bindStaticEvents() {
     });
   }
 
-  document.getElementById("btn-open-cr-modal").addEventListener("click", () => {
-    const body = document.getElementById("modal-body");
-    document.getElementById("modal-title").textContent = "提出修改需求（支持 change_request/v2）";
-    const taskIds = Object.keys(sessionData?.tasks || {}).filter((tid) => /^(SYS|NAR|ART|AUD)-/.test(tid));
-    const defaultReqs = selectedTaskId && taskIds.includes(selectedTaskId) ? selectedTaskId : taskIds.slice(0, 2).join(", ");
-    body.innerHTML = `
-      <div class="form-row"><label>反馈来源</label>
-        <select id="cr-source">
-          <option value="playtest_feedback">试玩体验反馈</option>
-          <option value="visual_first_frame">画面视觉调整</option>
-          <option value="scope_cut">精简内容范围</option>
-          <option value="new_chapter">新增内容扩展</option>
-          <option value="verification_escalation">验收升级（含能力边界与失败证据）</option>
-          <option value="l1_contradiction_ccr">L1 需求矛盾（来自 CCR 升级）</option>
-        </select>
-      </div>
-      <div class="form-row">
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-          <input type="checkbox" id="cr-use-v2" />
-          导出为 change_request/v2（自动附带已证实能力清单与接缝失败证据）
-        </label>
-      </div>
-      ${
-        IN_STUDIO
-          ? `<div class="form-row"><label>修改范围</label>
-              <select id="cr-tier">
-                <option value="TIER_A_LOCAL_TUNING">局部微调（自动修改并出新版）</option>
-                <option value="TIER_B_CHAPTER_EXTEND">新增章节/内容扩展</option>
-                <option value="TIER_C_CORE_PIVOT">大改核心方向</option>
-              </select>
-            </div>`
-          : ""
-      }
-      <div class="form-row"><label>涉及的任务编号（逗号分隔）</label><input id="cr-reqs" value="${esc(defaultReqs)}" placeholder="如 SYS-001, NAR-001" /></div>
-      <div class="form-row"><label>发现了什么问题</label><textarea id="cr-prob" rows="2" placeholder="描述具体问题、失败现象或体验卡点"></textarea></div>
-      <div class="form-row"><label>希望如何修改</label><textarea id="cr-delta" rows="2" placeholder="描述期望的最小修改方向或备选方案"></textarea></div>
-      <div class="btn-row">
-        <button id="cr-submit" class="${IN_STUDIO ? "quiet-btn" : "primary-btn"}">保存修改记录</button>
-        ${IN_STUDIO ? `<button id="cr-push-delib" class="primary-btn">✦ 提交修改并回策划定稿 →</button>` : `<span style="font-size:12px;color:var(--text-muted);align-self:center;">请通过 Studio 统一工作台访问以跨层回退定稿</span>`}
-      </div>`;
-    document.getElementById("modal-backdrop").classList.remove("hidden");
-    const srcEl = document.getElementById("cr-source");
-    const v2El = document.getElementById("cr-use-v2");
-    srcEl.addEventListener("change", () => {
-      if (srcEl.value === "verification_escalation" || srcEl.value === "l1_contradiction_ccr") {
-        v2El.checked = true;
-      }
-    });
-    document.getElementById("cr-submit").addEventListener("click", async () => {
-      try {
-        const reqs = document.getElementById("cr-reqs").value.split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
-        const prob = document.getElementById("cr-prob").value.trim();
-        const delta = document.getElementById("cr-delta").value.trim();
-        if (!prob || !delta) {
-          showToast("请填写问题描述与希望如何修改。", "error");
-          return;
-        }
-        const useV2 = Boolean(v2El.checked);
-        const endpoint = useV2
-          ? `/api/projects/${encodeURIComponent(currentProjectId)}/change-requests/v2`
-          : `/api/projects/${encodeURIComponent(currentProjectId)}/change-requests`;
-        const res = await apiPost(endpoint, {
-          ...(useV2 ? { schema_version: "change_request/v2" } : {}),
-          trigger_source: srcEl.value,
-          impacted_req_ids: reqs,
-          problem_statement: prob,
-          requested_delta: delta,
-        });
-        document.getElementById("modal-backdrop").classList.add("hidden");
-        showToast(`已保存修改记录：${res.change_request.request_id}`);
-        await refreshSession();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-    const pushDelibBtn = document.getElementById("cr-push-delib");
-    if (pushDelibBtn) {
-      pushDelibBtn.addEventListener("click", async () => {
-        if (!IN_STUDIO) {
-          showToast("请通过 Studio 统一工作台访问以跨层回退定稿", "error");
-          return;
-        }
-        const prob = document.getElementById("cr-prob").value.trim();
-        const delta = document.getElementById("cr-delta").value.trim();
-        if (!prob || !delta) {
-          showToast("请填写问题描述与希望如何修改。", "error");
-          return;
-        }
-        pushDelibBtn.disabled = true;
-        pushDelibBtn.textContent = "正在提交至策划构思…";
-        try {
-          const reqs = document.getElementById("cr-reqs").value.split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
-          const tier = document.getElementById("cr-tier")?.value || "TIER_A_LOCAL_TUNING";
-          const useV2 = Boolean(v2El.checked);
-          const res = await studioPost("/api/studio/cr-to-deliberation", {
-            project_id: currentProjectId,
-            ...(useV2 ? { schema_version: "change_request/v2" } : {}),
-            trigger_source: srcEl.value,
-            impacted_req_ids: reqs,
-            problem_statement: prob,
-            requested_delta: delta,
-            delta_tier: tier,
-            auto_submit: tier === "TIER_A_LOCAL_TUNING",
-          });
-          document.getElementById("modal-backdrop").classList.add("hidden");
-          await refreshSession();
-          notifyStudio("studio:cr-to-deliberation", {
-            project_id: currentProjectId,
-            change_request: res.change_request,
-            submitted: res.submitted,
-            has_deliberation_snapshot: res.has_deliberation_snapshot,
-            prefill_rfc: res.prefill_rfc,
-          });
-          showToast(
-            res.submitted
-              ? "已提交修改并生成新版本，即将前往策划构思确认"
-              : `已创建修改申请 ${res.change_request.request_id}，即将前往策划构思`
-          );
-        } catch (err) {
-          pushDelibBtn.disabled = false;
-          pushDelibBtn.textContent = "✦ 提交修改并回策划定稿 →";
-          showToast(err.message, "error");
-        }
-      });
-    }
+  document.getElementById("btn-open-cr-modal")?.addEventListener("click", () => {
+    window.openCrModal();
   });
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {

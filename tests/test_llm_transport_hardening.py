@@ -40,6 +40,7 @@ from se_llm.http_client import (
     build_messages_http_request,
     extract_usage_and_cost,
     parse_max_tokens_limit_from_error,
+    reset_endpoint_param_caps,
     reset_stream_options_caps,
     resolve_provider_api_key,
 )
@@ -648,7 +649,10 @@ class TestUpstreamErrorDetails(unittest.TestCase):
 
 class Test400ParameterDowngrades(unittest.TestCase):
     def setUp(self) -> None:
-        reset_stream_options_caps()
+        reset_endpoint_param_caps()
+
+    def tearDown(self) -> None:
+        reset_endpoint_param_caps()
 
     def test_call_json_max_tokens_400_without_numeric_limit_rebuilds(self) -> None:
         client = HttpLlmClient(provider="openai", model="gpt-4o", api_key="k")

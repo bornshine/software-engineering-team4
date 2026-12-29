@@ -194,36 +194,76 @@ def prepare_runtime_env(
     return env
 
 
-def _detect_persisted_l3_transport(l3_state_dir: Path) -> str | None:
-    """Inspect existing execution.sqlite3 binding to prevent silent transport mismatch 500s."""
+def _inspect_persisted_l3_binding(l3_state_dir: Path) -> tuple[str | None, list | None, bool]:
+    """Inspect existing execution.sqlite3 binding and whether any project data exists."""
     import sqlite3
 
     db_path = l3_state_dir / "execution.sqlite3"
     if not db_path.is_file():
-        return None
+        return None, None, False
     try:
         con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
         try:
             tbl = con.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_remote_binding'"
             ).fetchone()
-            if not tbl:
-                return None
-            row = con.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
-            if not row or not row[0]:
-                return None
-            parsed = json.loads(row[0])
-            if isinstance(parsed, list) and parsed:
-                proto = str(parsed[0] or "").strip().lower()
-                if proto == "http-bridge/v1":
-                    return "http"
-                if proto == "exec-protocol/v2":
-                    return "spool"
+            parsed = None
+            mode = None
+            if tbl:
+                row = con.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
+                if row and row[0]:
+                    candidate = json.loads(row[0])
+                    if isinstance(candidate, list) and candidate:
+                        parsed = candidate
+                        proto = str(candidate[0] or "").strip().lower()
+                        if proto == "http-bridge/v1":
+                            mode = "http"
+                        elif proto == "exec-protocol/v2":
+                            mode = "spool"
+            has_data = False
+            for table in (
+                "execution_plans",
+                "execution_groups",
+                "execution_outbox",
+                "execution_inbox",
+                "total_packages",
+            ):
+                exists = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                ).fetchone()
+                if exists and con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    has_data = True
+                    break
+            return mode, parsed, has_data
         finally:
             con.close()
     except (OSError, ValueError, sqlite3.Error):
-        return None
-    return None
+        return None, None, False
+
+
+def _clear_empty_l3_binding(l3_state_dir: Path) -> bool:
+    """Clear a stale empty spool binding so auto mode can upgrade cleanly to multi-project http."""
+    import sqlite3
+
+    db_path = l3_state_dir / "execution.sqlite3"
+    if not db_path.is_file():
+        return False
+    try:
+        con = sqlite3.connect(str(db_path))
+        try:
+            with con:
+                con.execute("DELETE FROM execution_remote_binding WHERE slot=1")
+            return True
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error):
+        return False
+
+
+def _detect_persisted_l3_transport(l3_state_dir: Path) -> str | None:
+    """Inspect existing execution.sqlite3 binding to prevent silent transport mismatch 500s."""
+    mode, _, _ = _inspect_persisted_l3_binding(l3_state_dir)
+    return mode
 
 
 def main() -> None:
@@ -242,15 +282,19 @@ def main() -> None:
         "--transport",
         choices=("auto", "spool", "http"),
         default="auto",
-        help="L2↔L3 传输模式：auto（默认，自动匹配已有 L3 库绑定，新库用 spool）/ spool / http",
+        help="L2↔L3 传输模式：auto（默认，新库/空旧库用多项目 http，带数据旧库自动匹配已有绑定）/ spool / http",
     )
     parser.add_argument("--mock", action="store_true", help="Mock 离线仿真模式")
     parser.add_argument("--execution-demo", action="store_true", help="两端加载内置西游执行模板（同一模板）")
     parser.add_argument("--execution-template", action="append", metavar="YAML", help="两端显式加载同一执行模板 YAML")
     parser.add_argument("--demo-seed", action="store_true", help="预置第一层演示项目")
-    parser.add_argument("--project-id", default="xiyou-nverguo", help="E1/E8 通道绑定的项目 ID (默认 xiyou-nverguo)")
-    parser.add_argument("--spec-version", default="v1.0.0", help="E1/E8 通道绑定的规格版本 (默认 v1.0.0)")
-    parser.add_argument("--channel-id", default="", help="可选固定通道 ID；默认在通道目录内持久生成")
+    parser.add_argument(
+        "--project-id",
+        default="",
+        help="仅 spool 单项目通道使用：绑定的项目 ID（显式传入时自动选择 spool；未传且走 spool 时回退 xiyou-nverguo）",
+    )
+    parser.add_argument("--spec-version", default="", help="仅 spool 单项目通道使用：绑定的规格版本（默认 v1.0.0）")
+    parser.add_argument("--channel-id", default="", help="仅 spool 单项目通道使用：可选固定通道 ID；默认在通道目录内持久生成")
     parser.add_argument("--runtime-root", default="", help="隔离状态根目录；留空沿用仓库默认状态目录")
     args = parser.parse_args()
 
@@ -274,23 +318,66 @@ def main() -> None:
         l1_memory = None
         handoff_root = None
     l3_state_dir = l3_state if l3_state is not None else (base_dir / ".execution_plane")
-    persisted_transport = _detect_persisted_l3_transport(l3_state_dir)
+    persisted_transport, persisted_binding, persisted_has_data = _inspect_persisted_l3_binding(l3_state_dir)
+    explicit_spool_args = bool(str(args.project_id or "").strip() or str(args.channel_id or "").strip())
     if args.transport == "auto":
-        effective_transport = persisted_transport or "spool"
-        if persisted_transport:
-            print(
-                f"[run_all] Auto-detected L3 binding '{persisted_transport}' in {l3_state_dir / 'execution.sqlite3'}",
-                flush=True,
-            )
+        if explicit_spool_args:
+            if persisted_transport == "http" and persisted_has_data:
+                raise SystemExit(
+                    f"[run_all] 传输模式冲突：目标状态库 {l3_state_dir / 'execution.sqlite3'} 已绑定 "
+                    f"多项目 'http'，但本次显式传入了 spool 参数（--project-id / --channel-id）。"
+                    f"请移除这些参数，或指定 '--transport spool --runtime-root <新目录>'。"
+                )
+            if persisted_transport == "http" and not persisted_has_data:
+                _clear_empty_l3_binding(l3_state_dir)
+            effective_transport = "spool"
+        elif persisted_transport == "spool":
+            if persisted_has_data:
+                effective_transport = "spool"
+                saved_chan = str(persisted_binding[1]) if persisted_binding and len(persisted_binding) > 1 else ""
+                saved_proj = str(persisted_binding[3]) if persisted_binding and len(persisted_binding) > 3 else ""
+                saved_spec = str(persisted_binding[4]) if persisted_binding and len(persisted_binding) > 4 else ""
+                if not args.channel_id and saved_chan:
+                    args.channel_id = saved_chan
+                if not args.project_id and saved_proj:
+                    args.project_id = saved_proj
+                if not args.spec_version and saved_spec:
+                    args.spec_version = saved_spec
+                print(
+                    f"[run_all] Detected existing spool L3 binding with data ({args.project_id}@{args.spec_version}) "
+                    f"in {l3_state_dir / 'execution.sqlite3'}; reusing it. Pass --runtime-root <new_dir> for multi-project http mode.",
+                    flush=True,
+                )
+            else:
+                if _clear_empty_l3_binding(l3_state_dir):
+                    print(
+                        f"[run_all] Cleared stale empty spool binding in {l3_state_dir / 'execution.sqlite3'}; "
+                        f"upgrading default transport to multi-project 'http'.",
+                        flush=True,
+                    )
+                effective_transport = "http"
+        else:
+            effective_transport = "http"
     else:
         if persisted_transport and args.transport != persisted_transport:
-            raise SystemExit(
-                f"[run_all] 传输模式冲突：目标状态库 {l3_state_dir / 'execution.sqlite3'} 已绑定 "
-                f"'{persisted_transport}'，但本次显式指定了 '--transport {args.transport}'。"
-                f"请改用 '--transport {persisted_transport}'，或指定一个新的 '--runtime-root' 隔离目录。"
-            )
+            if not persisted_has_data and _clear_empty_l3_binding(l3_state_dir):
+                print(
+                    f"[run_all] Cleared empty '{persisted_transport}' binding in {l3_state_dir / 'execution.sqlite3'}; "
+                    f"switching to '--transport {args.transport}'.",
+                    flush=True,
+                )
+            else:
+                raise SystemExit(
+                    f"[run_all] 传输模式冲突：目标状态库 {l3_state_dir / 'execution.sqlite3'} 已绑定 "
+                    f"'{persisted_transport}'，但本次显式指定了 '--transport {args.transport}'。"
+                    f"请改用 '--transport {persisted_transport}'，或指定一个新的 '--runtime-root' 隔离目录。"
+                )
         effective_transport = args.transport
     args.transport = effective_transport
+    if not str(args.project_id or "").strip():
+        args.project_id = "xiyou-nverguo"
+    if not str(args.spec_version or "").strip():
+        args.spec_version = "v1.0.0"
 
     shared_blob_dir = spool_dir / "artifacts" if args.transport == "spool" else Path(args.shared_blob_dir)
     if not shared_blob_dir.is_absolute():
@@ -306,9 +393,11 @@ def main() -> None:
     if args.transport == "spool":
         channel_id = _resolve_channel_id(spool_dir, args.channel_id)
         orch_key, exec_key = resolve_spool_channel_keys(spool_dir, channel_id, os.environ)
-        env[KEY_ENV_SEND] = orch_key
-        env[KEY_ENV_RECEIVE] = exec_key
-        env["ORCHESTRATOR_API_TOKEN"] = orch_key
+    else:
+        orch_key, exec_key = resolve_spool_channel_keys(shared_blob_dir, "http-bridge", os.environ)
+    env[KEY_ENV_SEND] = orch_key
+    env[KEY_ENV_RECEIVE] = exec_key
+    env["ORCHESTRATOR_API_TOKEN"] = orch_key
 
     templates = [str(Path(path).resolve()) for path in (args.execution_template or [])]
     if args.execution_demo:

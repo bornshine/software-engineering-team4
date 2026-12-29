@@ -640,6 +640,8 @@ def scenario_prompt_section(scenarios: Any, *, audience: str = "produce") -> str
             "审校推演必须严格遵循冻结场景的帧数与动作序列：当确定性检查 SYS.L1.v1 已全部 PASS "
             "且冻结场景本身为单帧单动作直达终态时，不得以「缺少多帧动画/物理时长/静默计时器」为由"
             "推翻已通过回放的单步声明式实现。"
+            "注意：steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
+            "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出。"
         )
     else:
         directive = (

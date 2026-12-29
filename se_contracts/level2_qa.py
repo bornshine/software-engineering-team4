@@ -10,7 +10,6 @@ import mimetypes
 import os
 import re
 import tempfile
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -55,13 +54,20 @@ from se_llm import (
 )
 from se_llm.http_client import (
     DEFAULT_OPENAI_API_BASE,
+    _ENDPOINT_PARAM_CAPS,
+    _ENDPOINT_PARAM_CAPS_LOCK,
     build_messages_http_request,
+    compute_retry_delay,
     default_api_base_for_provider,
     default_api_key_env_for_provider,
+    get_endpoint_param_caps,
     mark_stream_options_unsupported,
     normalize_http_provider,
     normalize_llm_response_to_choices,
+    parse_max_tokens_limit_from_error,
+    read_openai_stream,
     resolve_provider_api_key,
+    update_endpoint_param_caps,
 )
 
 # Logger name kept as the legacy "orchestrator.level2_qa" after the sink into
@@ -537,7 +543,52 @@ def _qa_response_details(data, parsed):
 
 
 def _read_l2_qa_response(resp: Any, *, stream: bool, timeout: float = 180) -> Dict[str, Any]:
-    """将 OpenAI SSE 增量还原为下游审阅、纠正流程使用的 message。"""
+    """将 OpenAI SSE 增量还原为下游审阅、纠正流程使用的 message。
+
+    流式路径委托共享 ``read_openai_stream``（按 chunk 刷新空闲超时、含推理失控/停滞护栏、
+    严格中间行 JSON/choices 校验及普通 JSON 自动回退）；非流式路径直接整包读取。
+    """
+    if stream:
+        idle_sec = max(0.1, float(timeout or 180.0))
+        outcome = read_openai_stream(
+            resp,
+            idle_timeout_sec=idle_sec,
+            reasoning_guard_seconds=min(idle_sec, 180.0),
+            reasoning_guard_chars=36000,
+            reasoning_stall_seconds=45.0,
+            strict_mid_stream_json=True,
+            strict_choices_schema=True,
+            allow_incomplete_read=True,
+            plain_json_fallback=True,
+        )
+        if outcome.timed_out:
+            raise TimeoutError("L2 QA 流式响应读取超时")
+        if outcome.reasoning_runaway:
+            raise TimeoutError("L2 QA 模型推理失控/停滞，未在限定窗口内产出内容")
+        if outcome.too_large:
+            raise ConnectionError("HTTP response exceeds byte limit")
+        if isinstance(outcome.raw, dict):
+            _raise_if_upstream_error(outcome.raw)
+        if outcome.error_message:
+            raise L2QaUpstreamError(
+                f"L2 QA SSE 返回错误事件：{_clip_error_detail(outcome.error_message, 1200)}",
+                upstream_message=_clip_error_detail(outcome.error_message, 4000),
+                reason="transport_error",
+            )
+        if not isinstance(outcome.raw, dict):
+            raise ValueError("L2 QA 模型响应不是 JSON 对象")
+        parsed = outcome.raw
+        choices = parsed.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            choice = dict(choices[0])
+            choice["finish_reason"] = outcome.finish_reason
+            if outcome.reasoning_chars and "reasoning_len" not in choice:
+                choice["reasoning_len"] = outcome.reasoning_chars
+            out: Dict[str, Any] = dict(parsed)
+            out["choices"] = [choice, *choices[1:]]
+            return out
+        return parsed
+
     try:
         body = read_body(resp, timeout)
     except IncompleteRead as exc:
@@ -545,65 +596,9 @@ def _read_l2_qa_response(resp: Any, *, stream: bool, timeout: float = 180) -> Di
             raise
         body = exc.partial
 
-    # 部分网关忽略 stream，直接返回完整 JSON。
-    if not stream or body.lstrip().startswith(b"{"):
-        parsed = json.loads(body.decode("utf-8"))
-        _raise_if_upstream_error(parsed)
-        return parsed
-
-    parts: List[str] = []
-    reasoning_len = 0
-    finish_reason = None
-    lines = body.splitlines()
-    for index, line in enumerate(lines):
-        line = line.strip()
-        if not line.startswith(b"data:"):
-            continue
-        data = line[5:].strip()
-        if data == b"[DONE]":
-            break
-        if not data:
-            continue
-        try:
-            chunk = json.loads(data)
-        except ValueError:
-            # 断连可能截断最后一个事件。中间事件损坏时不能跳过审阅内容。
-            if index == len(lines) - 1 and parts:
-                break
-            raise
-        if not isinstance(chunk, dict):
-            raise L2QaUpstreamError(
-                f"L2 QA SSE 响应块格式错误：{_clip_error_detail(chunk, 600)}",
-                upstream_message=_clip_error_detail(chunk, 1000),
-            )
-        if chunk.get("error"):
-            message = extract_upstream_error_message(chunk.get("error")) or _clip_error_detail(
-                chunk.get("error"), 1000
-            )
-            raise L2QaUpstreamError(
-                f"L2 QA SSE 返回错误事件：{_clip_error_detail(message, 1200)}",
-                upstream_message=_clip_error_detail(message, 4000),
-                reason="transport_error",
-            )
-        choices = chunk.get("choices")
-        if not choices:  # usage 或心跳
-            continue
-        if not isinstance(choices, list) or not isinstance(choices[0], dict):
-            raise ValueError("L2 QA SSE choices 格式错误")
-        choice = choices[0]
-        delta = choice.get("delta") or {}
-        if not isinstance(delta, dict):
-            raise ValueError("L2 QA SSE delta 格式错误")
-        reasoning_len += len(str(delta.get("reasoning_content") or delta.get("reasoning") or ""))
-        content = delta.get("content")
-        if isinstance(content, str) and content:
-            parts.append(content)
-        if choice.get("finish_reason"):
-            finish_reason = choice["finish_reason"]
-    choice = {"message": {"content": "".join(parts)}, "finish_reason": finish_reason}
-    if reasoning_len:
-        choice["reasoning_len"] = reasoning_len
-    return {"choices": [choice]}
+    parsed = json.loads(body.decode("utf-8"))
+    _raise_if_upstream_error(parsed)
+    return parsed
 
 
 _CLI_QA_PROVIDERS = ("agy-cli", "gemini-cli", "claude-cli", "codex-cli")
@@ -703,47 +698,19 @@ def _call_l2_qa_cli_model(
     )
 
 
-_ENDPOINT_PARAM_CAPS_LOCK = threading.Lock()
-_ENDPOINT_PARAM_CAPS: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-_MAX_TOKENS_CAP_RE = re.compile(
-    r"(?:<=|at most|maximum(?: of| is| allowed)?|max(?:imum)?(?: value)?|less than or equal to|range[^\d]{0,10}\d+[^\d]{1,8}|between\s+\d+\s+and)\s*[:=]?\s*(\d{3,6})",
-    re.I,
-)
 _L2_QA_MAX_FORMAT_REBUILDS = 4
 
 
-def _endpoint_caps_key(provider: str, api_base: str, model_name: str) -> Tuple[str, str, str]:
-    return (
-        normalize_http_provider(provider),
-        (api_base or "").strip().rstrip("/").lower(),
-        (model_name or "").strip().lower(),
-    )
-
-
 def _get_endpoint_caps(provider: str, api_base: str, model_name: str) -> Dict[str, Any]:
-    key = _endpoint_caps_key(provider, api_base, model_name)
-    with _ENDPOINT_PARAM_CAPS_LOCK:
-        return dict(_ENDPOINT_PARAM_CAPS.get(key) or {})
+    return get_endpoint_param_caps(provider, api_base, model_name)
 
 
 def _update_endpoint_caps(provider: str, api_base: str, model_name: str, **updates: Any) -> None:
-    key = _endpoint_caps_key(provider, api_base, model_name)
-    with _ENDPOINT_PARAM_CAPS_LOCK:
-        cur = dict(_ENDPOINT_PARAM_CAPS.get(key) or {})
-        cur.update(updates)
-        _ENDPOINT_PARAM_CAPS[key] = cur
+    update_endpoint_param_caps(provider, api_base, model_name, **updates)
 
 
 def _extract_max_tokens_cap(error_text: str) -> Optional[int]:
-    m = _MAX_TOKENS_CAP_RE.search(error_text or "")
-    if m:
-        try:
-            val = int(m.group(1))
-            if 256 <= val <= 131072:
-                return val
-        except ValueError:
-            pass
-    return None
+    return parse_max_tokens_limit_from_error(error_text)
 
 
 def _swap_max_tokens_key(req: urllib.request.Request) -> urllib.request.Request:
@@ -823,7 +790,11 @@ def _call_l2_qa_model(
             req = _swap_max_tokens_key(req)
         use_local_sem = is_loopback_url(req.full_url)
         try:
-            guard = gateway_slot(get_local_gateway_semaphore, timeout_sec) if use_local_sem else nullcontext()
+            guard = (
+                gateway_slot(lambda: get_local_gateway_semaphore(req.full_url), timeout_sec)
+                if use_local_sem
+                else nullcontext()
+            )
             with guard:
                 with open_http_request(req, timeout=timeout_sec) as resp:
                     if protocol == "openai_compat":
@@ -947,7 +918,11 @@ def _call_l2_qa_model(
                     model_name,
                     _clip_error_detail(last_failure["message"], 600),
                 )
-                time.sleep(min(base_sec * (2**attempt_index), L2_QA_MAX_BACKOFF_SEC))
+                time.sleep(
+                    compute_retry_delay(
+                        attempt_index, exc, base_sec=base_sec, max_sec=L2_QA_MAX_BACKOFF_SEC
+                    )
+                )
                 attempt_index += 1
                 continue
             break
@@ -985,7 +960,11 @@ def _call_l2_qa_model(
                     model_name,
                     _clip_error_detail(last_failure["message"], 600),
                 )
-                time.sleep(min(base_sec * (2**attempt_index), L2_QA_MAX_BACKOFF_SEC))
+                time.sleep(
+                    compute_retry_delay(
+                        attempt_index, exc, base_sec=base_sec, max_sec=L2_QA_MAX_BACKOFF_SEC
+                    )
+                )
                 attempt_index += 1
                 continue
             break
@@ -1899,6 +1878,8 @@ SYS_QA_GUIDANCE = (
     "数值约定：阻力基线1.0、惩罚+1、推进量0.5/阻力（1->0.5、2->0.25、3->0.125，钳制[0,1]，达1转终局并发完成事件）。"
     "符合该约定的常量赋值不是硬编码作弊，不得以未用真实时刻计算时长为由判 FAIL；"
     "按回放行为与契约状态/事件是否正确判定。"
+    "注意：steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
+    "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出。"
 )
 #: 通用 SYS QA 口径（非遗留题材项目）：数值/阈值一律以编译验收契约与 requirement 为准。
 SYS_QA_GUIDANCE_GENERIC = (
@@ -1908,6 +1889,8 @@ SYS_QA_GUIDANCE_GENERIC = (
     "数值、阈值、状态名与事件名一律以本任务 acceptance_items（含 TARGET range）与 requirement/state_event_contract 为准，"
     "验收契约明确约定的常量赋值不是硬编码作弊；"
     "按批准场景回放行为与契约状态/事件是否正确判定，不得以未维护真实时长/历史序列判 FAIL。"
+    "注意：steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
+    "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出。"
 )
 # 遗留 SYS 反驳子系统（xiyou / door_progress / se_drive 白名单）已隔离至
 # se_contracts/_legacy_sys_rebuttal.py；此处原样 re-export 以保持兼容，并确保

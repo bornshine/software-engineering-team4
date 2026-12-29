@@ -881,13 +881,36 @@ class _TotalMergerVerifyMixin:
         basis = acceptance.get("acceptance_basis")
         if not isinstance(basis, dict):
             return None
-        checkpoints = published.get("seam_checkpoints")
-        if not isinstance(checkpoints, list):
-            checkpoints = basis.get("seam_checkpoints")
+        has_pub_cp = "seam_checkpoints" in published
+        has_basis_cp = "seam_checkpoints" in basis
+        if not has_pub_cp and not has_basis_cp:
+            return None
+        checkpoints = published.get("seam_checkpoints") if has_pub_cp else basis.get("seam_checkpoints")
+        if has_pub_cp and not isinstance(checkpoints, list):
+            if has_basis_cp and isinstance(basis.get("seam_checkpoints"), list):
+                logger.warning(
+                    "seam_checkpoints in published_plan malformed (type=%s), falling back to acceptance_basis [%s/%s]",
+                    type(checkpoints).__name__, project_id, spec_version,
+                )
+                checkpoints = basis.get("seam_checkpoints")
+            else:
+                logger.warning(
+                    "seam_checkpoints malformed (type=%s) in published_plan/acceptance_basis [%s/%s]",
+                    type(checkpoints).__name__, project_id, spec_version,
+                )
+                return None
         if not isinstance(checkpoints, list) or not checkpoints:
+            logger.warning(
+                "seam_checkpoints present but empty or invalid (type=%s) [%s/%s]",
+                type(checkpoints).__name__, project_id, spec_version,
+            )
             return None
         basis_sha = str(acceptance.get("acceptance_basis_sha256") or "")
         if not basis_sha:
+            logger.warning(
+                "seam_checkpoints present but acceptance_basis_sha256 missing [%s/%s]",
+                project_id, spec_version,
+            )
             return None
         contract_summary = basis.get("seam_contract") or basis.get("acceptance_contract") or {}
         seam_clauses = list(contract_summary.get("seam_clauses") or [])

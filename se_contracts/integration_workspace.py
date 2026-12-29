@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -46,6 +47,8 @@ from .write_scope import get_scenario_dir, is_path_allowed
 from .git_sandbox import GitSandbox
 
 __all__ = ["WorkspaceManager", "IntegrationWorkspace", "_format_smoke_failure_summary"]
+
+logger = logging.getLogger(__name__)
 
 _SMOKE_NOISE_RE = re.compile(
     r"(?:^\s*npm notice\b|"
@@ -527,7 +530,18 @@ class WorkspaceManager:
             except Exception:
                 has_deps = False
             if has_deps:
-                steps.append(("npm_install", "npm install --no-audit --no-fund"))
+                has_lockfile = (
+                    (run_cwd / "package-lock.json").is_file()
+                    or (run_cwd / "npm-shrinkwrap.json").is_file()
+                )
+                if has_lockfile:
+                    steps.append(("npm_install", "npm ci --no-audit --no-fund"))
+                else:
+                    logger.warning(
+                        "缺少 package-lock.json / npm-shrinkwrap.json，回退执行 npm install: %s",
+                        run_cwd.as_posix(),
+                    )
+                    steps.append(("npm_install", "npm install --no-audit --no-fund"))
         if build_cmd:
             steps.append(("build", build_cmd))
         if smoke_cmd:

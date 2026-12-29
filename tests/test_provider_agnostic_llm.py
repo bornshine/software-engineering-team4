@@ -31,6 +31,7 @@ from se_llm.http_client import (
     extract_usage_and_cost,
     get_local_gateway_semaphore,
     parse_max_tokens_limit_from_error,
+    reset_endpoint_param_caps,
     resolve_provider_api_key,
 )
 
@@ -156,6 +157,12 @@ class TestCircuitBreakerNonMagpieGuard(unittest.TestCase):
 
 
 class TestExecutionAiProviderAgnostic(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_endpoint_param_caps()
+
+    def tearDown(self) -> None:
+        reset_endpoint_param_caps()
+
     def test_deepseek_and_compatible_defaults_stream_reasoning_and_max_tokens(self) -> None:
         ok_sse = [
             b'data: {"choices":[{"delta":{"reasoning":"thinking step"}}]}\n',
@@ -332,6 +339,12 @@ class TestExecutionAiProviderAgnostic(unittest.TestCase):
 
 
 class TestSharedHttpClientAndDiscovery(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_endpoint_param_caps()
+
+    def tearDown(self) -> None:
+        reset_endpoint_param_caps()
+
     def test_anthropic_default_max_tokens_is_16384(self) -> None:
         req, proto = build_messages_http_request(
             provider="anthropic",

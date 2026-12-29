@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -80,6 +81,58 @@ def request_is_authorized(handler: BaseHTTPRequestHandler, engine: Any) -> bool:
     else:
         presented = handler.headers.get("X-API-Token", "").strip()
     return bool(presented) and hmac.compare_digest(presented, token)
+
+
+def _read_pending_scenario_files(engine: OrchestratorEngine, project_id: str) -> Dict[str, Any]:
+    """Read-only preview of pending G2 scenario files under game/tests/scenarios/."""
+    engine.get_session(project_id)
+    workspace = engine.workspace_mgr.main_workspace(project_id).resolve()
+    raw_root = workspace / "game" / "tests" / "scenarios"
+    if raw_root.is_symlink():
+        return {"project_id": project_id, "files": []}
+    scenarios_root = raw_root.resolve()
+    if not scenarios_root.is_relative_to(workspace) or not scenarios_root.exists() or not scenarios_root.is_dir():
+        return {"project_id": project_id, "files": []}
+
+    allowed_exts = {".yaml", ".yml", ".json"}
+    max_files = 30
+    max_chars = 32768
+    entries: List[Tuple[str, Path]] = []
+    for candidate in scenarios_root.rglob("*"):
+        if candidate.is_symlink():
+            continue
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if not resolved.is_file() or not resolved.is_relative_to(scenarios_root):
+            continue
+        if resolved.suffix.lower() not in allowed_exts:
+            continue
+        rel_posix = resolved.relative_to(workspace).as_posix()
+        entries.append((rel_posix, resolved))
+
+    entries.sort(key=lambda item: item[0])
+    files: List[Dict[str, Any]] = []
+    for rel_posix, resolved in entries[:max_files]:
+        try:
+            raw = resolved.read_bytes()
+        except OSError:
+            continue
+        sha256 = hashlib.sha256(raw).hexdigest()
+        text = raw.decode("utf-8", errors="replace")
+        truncated = len(text) > max_chars
+        if truncated:
+            text = text[:max_chars]
+        files.append(
+            {
+                "path": rel_posix,
+                "content": text,
+                "sha256": sha256,
+                "truncated": truncated,
+            }
+        )
+    return {"project_id": project_id, "files": files}
 
 
 def _decode_validated_path(raw_path: str) -> str:
@@ -439,6 +492,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/projects/([^/]+)/seam-receipts", path)
             if m:
                 self._send_json(200, engine.get_seam_receipts(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/scenarios/pending", path)
+            if m:
+                self._send_json(200, _read_pending_scenario_files(engine, m.group(1)))
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/handoff-contract", path)

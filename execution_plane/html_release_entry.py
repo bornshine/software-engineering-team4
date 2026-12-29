@@ -747,8 +747,19 @@ def run_html_entry(checkout, checks, *, browser_executable=None, verify_playabil
                 page.click(step.click)
                 page.observe(step, step.after)
                 completed.append({"case": case.id, "step": step.id, "outcome": step.outcome})
+        page.drain_events()
         if page.errors:
             raise RuntimeError("真实入口执行期间出现未处理的 JavaScript 异常。")
+        failed_requests = [
+            item for item in page.failed_requests
+            if not page._is_ignored_local_url(str(item.get("url") or ""))
+        ]
+        if failed_requests:
+            summary = "；".join(
+                f"{item.get('url') or '<unknown>'} -> {item.get('reason') or item.get('status') or 'failed'}"
+                for item in failed_requests[:5]
+            )
+            raise RuntimeError(f"真实入口执行期间存在资源加载失败：{summary}")
     if verify_playability:
         report = probe_html_playability(checkout, browser_executable=browser_executable)
         if not report["ok"]:

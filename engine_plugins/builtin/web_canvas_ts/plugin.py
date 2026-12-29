@@ -178,6 +178,46 @@ class WebCanvasTsPlugin(GameEnginePlugin):
             session.tech_profile.runtime_harness = harness_cfg
         return modified
 
+    def verify_playable_entry(
+        self,
+        workspace: Path,
+        *,
+        timeout_sec: float = 25.0,
+    ) -> Dict[str, Any]:
+        # 延迟导入，避免 engine_plugins 在模块加载期耦合 execution_plane。
+        from execution_plane.html_release_entry import probe_html_playability
+
+        try:
+            report = probe_html_playability(workspace, timeout_sec=timeout_sec)
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "Chromium" in msg or "浏览器" in msg:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "engine_plugin_id": "web-canvas-ts",
+                    "checks": {},
+                    "failures": [],
+                    "details": {"reason": msg},
+                    "skipped_reason": msg,
+                }
+            return {
+                "ok": False,
+                "skipped": False,
+                "engine_plugin_id": "web-canvas-ts",
+                "checks": {"entry_loaded": False},
+                "failures": [msg],
+                "details": {"error": msg},
+            }
+        return {
+            "ok": bool(report.get("ok")),
+            "skipped": False,
+            "engine_plugin_id": "web-canvas-ts",
+            "checks": dict(report.get("checks") or {}),
+            "failures": list(report.get("failures") or []),
+            "details": dict(report.get("details") or {}),
+        }
+
     def get_execution_prompt_addon(self, task_kind: str, tech_profile: TechProfile) -> str:
         base = super().get_execution_prompt_addon(task_kind, tech_profile)
         return (

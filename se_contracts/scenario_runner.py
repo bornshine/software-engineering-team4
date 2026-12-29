@@ -19,8 +19,6 @@ from .hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha2
 from .integration_workspace import _format_smoke_failure_summary
 from .level2_qa import (
     _clip_error_detail,
-    _get_endpoint_caps,
-    _update_endpoint_caps,
     extract_upstream_error_message,
 )
 from .model_pool import find_model_pool_path, normalize_model_bare_name
@@ -57,15 +55,20 @@ from se_llm import (
 )
 from se_llm.http_client import (
     DEFAULT_OPENAI_API_BASE,
+    SseStreamError,
+    _read_sse_or_json_dict,
     build_messages_http_request,
+    compute_retry_delay,
     default_api_base_for_provider,
     default_api_key_env_for_provider,
     extract_llm_content,
     extract_llm_finish_reason,
+    get_endpoint_param_caps,
     is_truncated_finish_reason,
     normalize_http_provider,
     parse_max_tokens_limit_from_error,
     resolve_provider_api_key,
+    update_endpoint_param_caps,
 )
 
 logger = logging.getLogger("se_contracts.scenario_runner")
@@ -309,6 +312,24 @@ def _as_string_list(value: Any) -> List[str]:
 
 
 MANAGED_REPLAY_HARNESS_REL = "game/tools/scenario_replay.mjs"
+MANAGED_REPLAY_HARNESS_MARKER = "Authoritative scenario/v1 deterministic replay harness"
+
+
+def _refresh_if_managed_js_harness(harness_path: Path, template_text: str) -> bool:
+    """若已存在的 JS 回放脚本文件头带平台受管标记且内容过期，则同步刷新脚本与 rule_runtime.mjs。
+
+    不包含受管标记的用户自定义脚本或软链接一律不覆盖。
+    """
+    if harness_path.is_symlink() or not harness_path.is_file():
+        return False
+    existing_text = harness_path.read_text(encoding="utf-8", errors="ignore")
+    if MANAGED_REPLAY_HARNESS_MARKER not in existing_text[:512]:
+        return False
+    if existing_text == template_text:
+        return False
+    harness_path.write_text(template_text, encoding="utf-8", newline="\n")
+    _write_js_runtime(harness_path, refresh=True)
+    return True
 
 
 def _uses_godot_replay(replay_cmd: str) -> bool:
@@ -390,12 +411,17 @@ def stage_authoritative_replay_harness(workdir: Path, replay_cmd: str) -> Option
         game_dir = workdir / "game"
         pkg_path = game_dir / "package.json"
         harness_path = workdir / MANAGED_REPLAY_HARNESS_REL
+        template_text = AUTHORITATIVE_REPLAY_TEMPLATE.read_text(encoding="utf-8")
         if harness_path.is_file():
+            try:
+                if _refresh_if_managed_js_harness(harness_path, template_text):
+                    return MANAGED_REPLAY_HARNESS_REL
+            except OSError as exc:
+                logger.warning("受管回放器刷新失败 [%s]: %s", harness_path, exc)
             _write_js_runtime(harness_path)
         if pkg_path.is_file() or (workdir / "package.json").is_file() or harness_path.is_file():
             return None
         try:
-            template_text = AUTHORITATIVE_REPLAY_TEMPLATE.read_text(encoding="utf-8")
             _write_js_runtime(harness_path)
             harness_path.parent.mkdir(parents=True, exist_ok=True)
             harness_path.write_text(template_text, encoding="utf-8", newline="\n")
@@ -432,9 +458,12 @@ def stage_authoritative_replay_harness(workdir: Path, replay_cmd: str) -> Option
     template_text = AUTHORITATIVE_REPLAY_TEMPLATE.read_text(encoding="utf-8")
     for target in candidates:
         try:
-            _write_js_runtime(target)
             if target.is_file():
+                if _refresh_if_managed_js_harness(target, template_text):
+                    return target.relative_to(workdir).as_posix()
+                _write_js_runtime(target)
                 return None
+            _write_js_runtime(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(template_text, encoding="utf-8", newline="\n")
         except OSError as exc:  # 补齐失败不改变判定口径，交给命令自身报错
@@ -1040,10 +1069,17 @@ def _author_scenarios_via_llm(
         "需求未给数值时禁止发明任意常量或照抄其他题材常量；验收条款声明 TARGET range 时预期值须落在其数值上下限内；"
         "同一输入存在多分支时必须用 actions.mode 区分，mode 语义须与需求/验收条款约定一致且模式匹配以回放器语义为准（规则与动作双方都声明 mode 时才要求一致）；"
         "frame 间隔不表达时长，禁止靠 frame 差区分分支。期望值只能由上述约定与需求数值推出。"
+        "【同帧顺序与当帧屏蔽硬约束】"
+        "同一 step（同一 frame）的 actions 代表同帧按序发生，不同 frame（如 frame: 1 → frame: 2）代表跨帧；"
+        "若需求/AC 要求「状态切换/亮灯/进入某阶段当帧点击无效/忽略输入」，则当帧负向场景须将切换事件与点击放在同一帧并断言 events_exclude 且状态不推进；"
+        "正常生效场景须将点击放在下一帧（frame: 2）或稳定态再断言生效，严禁在当帧屏蔽条件下断言点击生效。"
+        "【终态重开冲突硬约束】"
+        "若存在 AC 明确要求终态点击重开/复位，严禁再生成「终态点击保持原终态」的冲突场景。"
         "严禁恒真与回显：expect.events_include 绝不能全部来自同场景 steps 中的 inject_event（例如计时/事件系统严禁先 inject_event: EVT_TIMER_TICK 再断言 events_include: [\"EVT_TIMER_TICK\"]）；"
         "若场景使用 inject_event 刺激并断言状态变化（final_state 与 initial_state 不同），同场景 steps 必须同时包含至少一个本系统 owned_inputs 中的合法 input 动作，不得仅靠 inject_event 驱动状态变化；"
         "若 coverage_requirements.negative_required 为真，必须至少编写 1 个包含本系统 owned_inputs 中合法 input 动作并断言 events_exclude 的反向/抑制场景"
-        "（允许在锁死/暂停/不足等条件保持 final_state 不变且 events_include 为空，但严禁缺少 input 动作的空跑）。"
+        "（允许在锁死/暂停/不足等条件保持 final_state 不变且 events_include 为空，但严禁缺少 input 动作的空跑；"
+        "编写终态负向抑制场景前须先核对是否存在要求同一输入在终态触发重开/重置的 AC，避免构造与 AC 矛盾的终态锁死断言）。"
         "请保持场景紧凑高密度：优先合并覆盖多条 AC、边界与正负路径，控制在 3~6 个精炼场景内，严禁输出 15~20 个冗余场景导致输出截断，只输出紧凑 JSON。"
         "可从接近边界的合法初值验证越界钳制，另用重复动作验证过程。frame 跳号不会自动补动作。"
         "注意：steps[].actions 的每个对象只能包含字符串键 input（或 inject_event）与可选字符串键 mode（用于区分同一输入的不同幅度/分支，严禁使用数值键如 delta/amount）。"
@@ -1063,11 +1099,18 @@ def _author_scenarios_via_llm(
                 last_error,
             )
         models_tried.append(active_model)
-        with_rf = True
-        with_temp = True
-        with_reasoning = True
-        use_max_completion_tokens = False
+        caps = get_endpoint_param_caps(provider, api_base, active_model)
+        with_rf = not bool(caps.get("no_rf"))
+        with_temp = not bool(caps.get("no_temp"))
+        with_reasoning = not bool(caps.get("no_reasoning"))
+        with_max_tokens = not bool(caps.get("no_max_tokens"))
+        use_max_completion_tokens = bool(caps.get("use_max_completion_tokens"))
+        with_stream = not bool(caps.get("no_stream"))
+        with_stream_options = not bool(caps.get("no_stream_options"))
         cur_max_tokens = 16384
+        cached_cap = caps.get("max_tokens_cap")
+        if isinstance(cached_cap, int) and 256 <= cached_cap < cur_max_tokens:
+            cur_max_tokens = cached_cap
         format_rebuilds = 0
         attempts_used = 0
         repair_hint = ""
@@ -1101,7 +1144,7 @@ def _author_scenarios_via_llm(
                     if not cli_res.ok:
                         last_error = str(cli_res.error_message or f"{cli_runtime} 调用失败")
                         if attempts_used < max_attempts:
-                            time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                            time.sleep(compute_retry_delay(attempts_used - 1, None, base_sec=base_backoff, max_sec=10.0))
                             continue
                         break
                     parsed = (
@@ -1116,13 +1159,13 @@ def _author_scenarios_via_llm(
                     last_error = f"响应解析失败 (len={len(cli_raw_text)}, truncated={truncated}): {detail}"
                     repair_hint = _json_repair_instruction(truncated=truncated, detail=detail)
                     if attempts_used < max_attempts:
-                        time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                        time.sleep(compute_retry_delay(attempts_used - 1, exc, base_sec=base_backoff, max_sec=10.0))
                         continue
                     break
                 except Exception as exc:
                     last_error = f"{type(exc).__name__}: {exc}"
                     if attempts_used < max_attempts:
-                        time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                        time.sleep(compute_retry_delay(attempts_used - 1, exc, base_sec=base_backoff, max_sec=10.0))
                         continue
                     break
             # 显式给足输出额度并压低推理：glm 系默认推理会长考/截断
@@ -1143,7 +1186,9 @@ def _author_scenarios_via_llm(
                 include_temperature=with_temp,
                 reasoning_effort=reasoning_effort,
                 temperature=0.1,
-                max_tokens=cur_max_tokens,
+                max_tokens=(cur_max_tokens if with_max_tokens else None),
+                stream=with_stream,
+                include_stream_options=with_stream_options,
             )
             if protocol == "openai_compat" and use_max_completion_tokens:
                 _payload = json.loads((req.data or b"{}").decode("utf-8"))
@@ -1155,12 +1200,31 @@ def _author_scenarios_via_llm(
                         headers=dict(req.header_items()),
                         method=req.get_method(),
                     )
+            if not with_max_tokens:
+                _payload = json.loads((req.data or b"{}").decode("utf-8"))
+                if isinstance(_payload, dict):
+                    changed = False
+                    for key in ("max_tokens", "max_completion_tokens", "maxOutputTokens"):
+                        if key in _payload:
+                            _payload.pop(key, None)
+                            changed = True
+                    if changed:
+                        req = urllib.request.Request(
+                            req.full_url,
+                            data=json.dumps(_payload, ensure_ascii=False).encode("utf-8"),
+                            headers=dict(req.header_items()),
+                            method=req.get_method(),
+                        )
             use_local_sem = is_loopback_url(req.full_url)
             try:
-                guard = gateway_slot(get_local_gateway_semaphore, timeout_sec) if use_local_sem else nullcontext()
+                guard = (
+                    gateway_slot(lambda: get_local_gateway_semaphore(req.full_url), timeout_sec)
+                    if use_local_sem
+                    else nullcontext()
+                )
                 with guard:
                     with open_http_request(req, timeout=timeout_sec) as resp:
-                        raw = json.loads(read_body(resp, timeout_sec).decode("utf-8"))
+                        raw = _read_sse_or_json_dict(resp, timeout_sec)
                 content = extract_llm_content(raw, protocol)
                 finish_reason = extract_llm_finish_reason(raw, protocol)
                 try:
@@ -1178,7 +1242,7 @@ def _author_scenarios_via_llm(
                     )
                     repair_hint = _json_repair_instruction(truncated=truncated, detail=detail)
                     if attempts_used < max_attempts:
-                        time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                        time.sleep(compute_retry_delay(attempts_used - 1, exc, base_sec=base_backoff, max_sec=10.0))
                         continue
                     break
                 return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
@@ -1196,63 +1260,110 @@ def _author_scenarios_via_llm(
                     logger.debug("Scenario author HTTPError close failed: %s", close_exc)
                 low = detail_full.lower()
                 rebuilt = False
+                cap_updates: Dict[str, Any] = {}
                 if exc.code == 400:
                     if protocol == "openai_compat":
                         if with_reasoning and ("reasoning_effort" in low or ("reasoning" in low and ("effort" in low or "unsupported" in low or "unknown" in low))):
                             with_reasoning = False
+                            cap_updates["no_reasoning"] = True
                             rebuilt = True
                         if with_temp and "temperature" in low:
                             with_temp = False
+                            cap_updates["no_temp"] = True
                             rebuilt = True
                         if with_rf and any(
                             k in low for k in ("response_format", "json_object", "structured_output", "structured output", "json_schema")
                         ):
                             with_rf = False
+                            cap_updates["no_rf"] = True
+                            rebuilt = True
+                        stream_options_mentioned = (
+                            "stream_options" in low
+                            or "include_usage" in low
+                            or "include usage" in low
+                        )
+                        if with_stream and stream_options_mentioned:
+                            with_stream_options = False
+                            cap_updates["no_stream_options"] = True
+                            rebuilt = True
+                        if (
+                            with_stream
+                            and not stream_options_mentioned
+                            and re.search(r"\bstream(?:ing)?\b", low)
+                        ):
+                            with_stream = False
+                            cap_updates["no_stream"] = True
                             rebuilt = True
                         if not use_max_completion_tokens and "max_completion_tokens" in low:
                             use_max_completion_tokens = True
+                            cap_updates["use_max_completion_tokens"] = True
                             rebuilt = True
-                        elif ("max_tokens" in low or "max_completion_tokens" in low) and cur_max_tokens > 1024:
-                            _m = re.search(r"(?:<=|at most|maximum(?: of| is| allowed)?|between\s+\d+\s+and)\s*[:=]?\s*(\d{3,6})", low, re.I)
-                            _cap = int(_m.group(1)) if _m else cur_max_tokens // 2
-                            _new_limit = max(1024, min(_cap, cur_max_tokens - 1)) if _cap < cur_max_tokens else max(1024, cur_max_tokens // 2)
-                            if _new_limit < cur_max_tokens:
-                                cur_max_tokens = _new_limit
+                        elif with_max_tokens and (
+                            "max_tokens" in low
+                            or "max_completion_tokens" in low
+                            or "max_output_tokens" in low
+                        ):
+                            if cur_max_tokens > 1024:
+                                _cap = parse_max_tokens_limit_from_error(detail_full)
+                                _new_limit = (
+                                    _cap
+                                    if (_cap is not None and 256 <= _cap < cur_max_tokens)
+                                    else max(1024, cur_max_tokens // 2)
+                                )
+                                if _new_limit < cur_max_tokens:
+                                    cur_max_tokens = _new_limit
+                                    cap_updates["max_tokens_cap"] = _new_limit
+                                    rebuilt = True
+                            else:
+                                with_max_tokens = False
+                                cap_updates["no_max_tokens"] = True
                                 rebuilt = True
                     elif protocol == "google_native":
                         if with_temp and "temperature" in low:
                             with_temp = False
+                            cap_updates["no_temp"] = True
                             rebuilt = True
                         if with_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json_mode")):
                             with_rf = False
+                            cap_updates["no_rf"] = True
                             rebuilt = True
                     elif protocol == "anthropic_native":
                         if with_temp and "temperature" in low:
                             with_temp = False
+                            cap_updates["no_temp"] = True
                             rebuilt = True
-                        if "max_tokens" in low and cur_max_tokens > 1024:
+                        if with_max_tokens and "max_tokens" in low and cur_max_tokens > 1024:
                             cur_max_tokens = max(1024, cur_max_tokens // 2)
+                            cap_updates["max_tokens_cap"] = cur_max_tokens
                             rebuilt = True
                 if rebuilt and format_rebuilds < SCENARIO_AUTHOR_MAX_FORMAT_REBUILDS:
+                    if cap_updates:
+                        update_endpoint_param_caps(provider, api_base, active_model, **cap_updates)
                     format_rebuilds += 1
                     attempts_used -= 1
                     attempts_total -= 1
                     continue
                 last_error = f"HTTP {exc.code}: {detail or exc.reason}"
                 if (exc.code == 429 or exc.code == 408 or exc.code >= 500) and attempts_used < max_attempts:
-                    time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                    time.sleep(compute_retry_delay(attempts_used - 1, exc, base_sec=base_backoff, max_sec=10.0))
+                    continue
+                break
+            except SseStreamError as exc:
+                last_error = f"上游流错误: {_clip_error_detail(str(exc), 1200)}"
+                if attempts_used < max_attempts:
+                    time.sleep(compute_retry_delay(attempts_used - 1, exc, base_sec=base_backoff, max_sec=10.0))
                     continue
                 break
             except ValueError as exc:
                 last_error = f"响应解析失败: {exc}"
                 if attempts_used < max_attempts:
-                    time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                    time.sleep(compute_retry_delay(attempts_used - 1, exc, base_sec=base_backoff, max_sec=10.0))
                     continue
                 break
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if attempts_used < max_attempts:
-                    time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                    time.sleep(compute_retry_delay(attempts_used - 1, exc, base_sec=base_backoff, max_sec=10.0))
                     continue
                 break
 
@@ -1366,6 +1477,156 @@ def _rhythm_penalty_cases(item: SystemDeliverable, contract: StateEventsContract
     return cases
 
 
+def _audit_scenarios_semantic_conflicts(
+    sys_item: SystemDeliverable,
+    contract: StateEventsContract,
+    scenarios: List[ScenarioSpec],
+    qa_config: Dict[str, Any],
+) -> List[Dict[str, str]]:
+    """G2 冻结前轻量语义矛盾审计（fail-open）：检查场景 vs AC 的高置信度逻辑冲突。"""
+    if not isinstance(qa_config, dict) or not qa_config.get("semantic_audit", True):
+        return []
+    if not scenarios or _resolve_cli_qa_runtime(qa_config):
+        return []
+    try:
+        raw_provider = str(qa_config.get("provider") or "openai").strip().lower()
+        provider = normalize_http_provider(raw_provider)
+        raw_base = str(qa_config.get("api_base") or "").strip().rstrip("/")
+        if raw_base:
+            api_base = raw_base
+        elif provider in ("magpie", "google", "anthropic", "deepseek", "ollama", "lmstudio"):
+            api_base = default_api_base_for_provider(provider)
+        else:
+            api_base = (
+                os.environ.get("QA_BASE_URL")
+                or os.environ.get("OPENAI_BASE_URL")
+                or DEFAULT_OPENAI_API_BASE
+            ).rstrip("/")
+        model = str(qa_config.get("model") or "").strip()
+        if not model:
+            if provider == "magpie":
+                model = "auto/qwen4-max"
+            else:
+                return []
+        if provider == "compatible" and not api_base:
+            return []
+        key_env = str(qa_config.get("api_key_env") or "").strip()
+        api_key = (
+            str(qa_config.get("api_key") or "").strip()
+            or (os.environ.get(key_env, "").strip() if key_env else "")
+            or os.environ.get("QA_API_KEY", "").strip()
+            or resolve_provider_api_key(provider, api_key="", api_key_env="", api_base=api_base)
+        )
+        if not api_key:
+            return []
+
+        timeout_sec = min(
+            60.0,
+            clamp_http_timeout(
+                qa_config.get("timeout_sec") if qa_config.get("timeout_sec") is not None else 60.0,
+                default=60.0,
+            ),
+        )
+        caps = get_endpoint_param_caps(provider, api_base, model)
+        with_rf = not bool(caps.get("no_rf"))
+        with_temp = not bool(caps.get("no_temp"))
+        with_reasoning = not bool(caps.get("no_reasoning"))
+        with_stream = not bool(caps.get("no_stream"))
+        with_stream_options = not bool(caps.get("no_stream_options"))
+        use_max_completion_tokens = bool(caps.get("use_max_completion_tokens"))
+        cur_max_tokens = 2048
+        cached_cap = caps.get("max_tokens_cap")
+        if isinstance(cached_cap, int) and 256 <= cached_cap < cur_max_tokens:
+            cur_max_tokens = cached_cap
+        is_glm = normalize_model_bare_name(model).startswith("glm")
+        reasoning_effort = ("low" if is_glm else "none") if with_reasoning else None
+
+        req_id = sys_item.req_id
+        ac_list = [
+            {"ac_id": f"{req_id}-AC{i}", "text": txt}
+            for i, txt in enumerate(sys_item.acceptance_criteria, start=1)
+        ]
+        sys_prompt = (
+            "你是独立的 QA 语义矛盾审计员。请严格核查给定验收场景集与 acceptance_criteria 之间"
+            "是否存在高置信度的逻辑矛盾，重点检查："
+            "1) 与 AC 明文规定相反；"
+            "2) 同帧/当帧屏蔽规则写反（同一 step 代表同帧按序发生，不同 frame 代表跨帧）；"
+            "3) 终态重开/复位写反（存在 AC 要求重开却断言保持原终态）；"
+            "4) 数值/阈值/范围明显冲突；"
+            "5) 同集场景之间自相矛盾。"
+            "仅报告高置信度确定性矛盾，无矛盾则返回空数组。"
+            '严格返回 JSON: {"conflicts": [{"scenario_id": "...", "ac_id": "...", "reason": "...", "fix_hint": "..."}]}'
+        )
+        user_payload = {
+            "req_id": req_id,
+            "acceptance_criteria": ac_list,
+            "required_final_bounds": state_bounds(sys_item),
+            "scenarios": [sc.model_dump(mode="json") for sc in scenarios],
+        }
+        req, protocol = build_messages_http_request(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))},
+            ],
+            api_base=api_base,
+            include_response_format=with_rf,
+            include_temperature=with_temp,
+            reasoning_effort=reasoning_effort,
+            temperature=0.0,
+            max_tokens=cur_max_tokens,
+            stream=with_stream,
+            include_stream_options=with_stream_options,
+        )
+        if protocol == "openai_compat" and use_max_completion_tokens:
+            _payload = json.loads((req.data or b"{}").decode("utf-8"))
+            if isinstance(_payload, dict) and "max_tokens" in _payload:
+                _payload["max_completion_tokens"] = _payload.pop("max_tokens")
+                req = urllib.request.Request(
+                    req.full_url,
+                    data=json.dumps(_payload, ensure_ascii=False).encode("utf-8"),
+                    headers=dict(req.header_items()),
+                    method=req.get_method(),
+                )
+        guard = (
+            gateway_slot(lambda: get_local_gateway_semaphore(req.full_url), timeout_sec)
+            if is_loopback_url(req.full_url)
+            else nullcontext()
+        )
+        with guard:
+            with open_http_request(req, timeout=timeout_sec) as resp:
+                raw = _read_sse_or_json_dict(resp, timeout_sec)
+        content = extract_llm_content(raw, protocol)
+        parsed = extract_json_object(content)
+        raw_conflicts = parsed.get("conflicts") if isinstance(parsed, dict) else []
+        if not isinstance(raw_conflicts, list):
+            return []
+        conflicts: List[Dict[str, str]] = []
+        for item in raw_conflicts:
+            if not isinstance(item, dict):
+                continue
+            reason = str(item.get("reason") or "").strip()
+            if not reason:
+                continue
+            conflicts.append({
+                "scenario_id": str(item.get("scenario_id") or "").strip(),
+                "ac_id": str(item.get("ac_id") or "").strip(),
+                "reason": reason,
+                "fix_hint": str(item.get("fix_hint") or "").strip(),
+            })
+        return conflicts
+    except Exception as exc:
+        logger.warning(
+            "Scenario semantic conflict audit skipped (fail-open) for %s: %s: %s",
+            getattr(sys_item, "req_id", "?"),
+            type(exc).__name__,
+            _clip_error_detail(str(exc), 400),
+        )
+        return []
+
+
 def author_scenarios_for_sys(
     bundle: HandoffBundle,
     sys_item: SystemDeliverable,
@@ -1426,6 +1687,7 @@ def author_scenarios_for_sys(
                     revision = force_revision_note
                     _prev_issue_sig: Optional[str] = None
                     _model_call_failed = False
+                    _semantic_revisions_used = 0
                     for attempt in range(3):
                         try:
                             scenarios = _author_scenarios_via_llm(
@@ -1459,6 +1721,32 @@ def author_scenarios_for_sys(
                         if val_err is None:
                             try:
                                 assert_scenario_coverage(scenarios, sys_item, contract)
+                                _should_audit = bool(_cfg.get("semantic_audit", True)) and (
+                                    getattr(_author_scenarios_via_llm, "__module__", "") == __name__
+                                    or getattr(_audit_scenarios_semantic_conflicts, "__module__", "") != __name__
+                                )
+                                if _should_audit and _semantic_revisions_used < 1 and attempt < 2:
+                                    _conflicts = _audit_scenarios_semantic_conflicts(
+                                        sys_item, contract, scenarios, _cfg
+                                    )
+                                    if _conflicts:
+                                        _semantic_revisions_used += 1
+                                        _conflict_lines = [
+                                            f"- [{c.get('scenario_id') or '?'} / {c.get('ac_id') or '?'}] "
+                                            f"{c.get('reason') or ''}"
+                                            + (f"（建议：{c.get('fix_hint')}）" if c.get("fix_hint") else "")
+                                            for c in _conflicts
+                                        ]
+                                        revision = (
+                                            f"{force_revision_note}\n"
+                                            "上次场景集经语义矛盾审计发现以下冲突，请逐条修正并返回完整场景集：\n"
+                                            + "\n".join(_conflict_lines)
+                                        )
+                                        logger.warning(
+                                            "Scenario authoring semantic audit triggered rewrite for %s (model=%s): %d conflict(s)",
+                                            req_id, _model, len(_conflicts),
+                                        )
+                                        continue
                                 _last_gap = None
                                 break
                             except OrchestratorError as exc:
@@ -2693,14 +2981,15 @@ def _seam_scenario_tautology_reason(spec: SeamScenarioSpec) -> Optional[str]:
             if act.get("input"):
                 has_input = True
     exp_events = set(spec.expect.events_include or [])
+    is_input_negative = bool(spec.expect.events_exclude) and has_input
     state_changes = [
         k for k, v in (spec.expect.final_state or {}).items()
         if spec.initial_state.get(k) != v
     ]
     if exp_events and exp_events.issubset(injected):
         return f"期望事件 {sorted(exp_events)} 全部来自 inject_event 回显（恒真接缝场景）。"
-    if not exp_events and not state_changes:
-        return "未断言任何跨模块状态变化或实现事件（空跑接缝场景）。"
+    if not exp_events and not state_changes and not is_input_negative:
+        return "未断言任何跨模块状态变化、非注入事件或带 input 驱动的 events_exclude 负向抑制（空跑接缝场景）。"
     if state_changes and injected and not has_input:
         return f"期望状态变化 {sorted(state_changes)} 无 input 驱动（恒真接缝场景）。"
     return None
@@ -2918,11 +3207,13 @@ def _author_one_seam_scenario_via_llm(
                 else extract_json_object(cli_res.raw_text)
             )
         else:
-            caps = _get_endpoint_caps(provider, api_base, model)
+            caps = get_endpoint_param_caps(provider, api_base, model)
             with_rf = not bool(caps.get("no_rf"))
             with_temp = not bool(caps.get("no_temp"))
             with_reasoning = not bool(caps.get("no_reasoning"))
             with_max_tokens = not bool(caps.get("no_max_tokens"))
+            with_stream = not bool(caps.get("no_stream"))
+            with_stream_options = not bool(caps.get("no_stream_options"))
             use_max_completion_tokens = bool(caps.get("use_max_completion_tokens"))
             cur_max_tokens = 8192
             cached_cap = caps.get("max_tokens_cap")
@@ -2964,6 +3255,8 @@ def _author_one_seam_scenario_via_llm(
                     reasoning_effort=reasoning_effort,
                     temperature=0.1,
                     max_tokens=(cur_max_tokens if with_max_tokens else None),
+                    stream=with_stream,
+                    include_stream_options=with_stream_options,
                 )
                 if protocol == "openai_compat" and use_max_completion_tokens:
                     _payload = json.loads((req.data or b"{}").decode("utf-8"))
@@ -2990,11 +3283,15 @@ def _author_one_seam_scenario_via_llm(
                                 headers=dict(req.header_items()),
                                 method=req.get_method(),
                             )
-                sem = gateway_slot(get_local_gateway_semaphore, timeout) if is_loopback_url(req.full_url) else nullcontext()
+                sem = (
+                    gateway_slot(lambda: get_local_gateway_semaphore(req.full_url), timeout)
+                    if is_loopback_url(req.full_url)
+                    else nullcontext()
+                )
                 try:
                     with sem:
                         with open_http_request(req, timeout=timeout) as resp:
-                            raw_resp = json.loads(read_body(resp, timeout).decode("utf-8"))
+                            raw_resp = _read_sse_or_json_dict(resp, timeout)
                     if isinstance(raw_resp, dict) and raw_resp.get("error"):
                         err_obj = raw_resp.get("error")
                         err_msg = _clip_error_detail(
@@ -3011,6 +3308,18 @@ def _author_one_seam_scenario_via_llm(
                             },
                         )
                     break
+                except SseStreamError as sse_exc:
+                    err_msg = _clip_error_detail(str(sse_exc), 1200)
+                    raise OrchestratorError(
+                        "ERR_L2_QA_MODEL_FAILED",
+                        f"接缝场景编写上游流返回错误：{err_msg}",
+                        {
+                            "provider": provider,
+                            "model": model,
+                            "reason": "upstream_error",
+                            "upstream_message": err_msg,
+                        },
+                    ) from sse_exc
                 except urllib.error.HTTPError as http_exc:
                     err_full = ""
                     try:
@@ -3059,6 +3368,23 @@ def _author_one_seam_scenario_via_llm(
                                 with_rf = False
                                 cap_updates["no_rf"] = True
                                 rebuilt = True
+                            stream_options_mentioned = (
+                                "stream_options" in low_err
+                                or "include_usage" in low_err
+                                or "include usage" in low_err
+                            )
+                            if with_stream and stream_options_mentioned:
+                                with_stream_options = False
+                                cap_updates["no_stream_options"] = True
+                                rebuilt = True
+                            if (
+                                with_stream
+                                and not stream_options_mentioned
+                                and re.search(r"\bstream(?:ing)?\b", low_err)
+                            ):
+                                with_stream = False
+                                cap_updates["no_stream"] = True
+                                rebuilt = True
                             if not use_max_completion_tokens and "max_completion_tokens" in low_err:
                                 use_max_completion_tokens = True
                                 cap_updates["use_max_completion_tokens"] = True
@@ -3102,7 +3428,7 @@ def _author_one_seam_scenario_via_llm(
                                     cap_updates.update(updates)
                     if rebuilt:
                         if cap_updates:
-                            _update_endpoint_caps(provider, api_base, model, **cap_updates)
+                            update_endpoint_param_caps(provider, api_base, model, **cap_updates)
                         continue
                     raise
             if not isinstance(raw_resp, dict):

@@ -29,6 +29,7 @@ from .rework import (
     VERDICT_REJECT,
     WARNING_LEVELS,
     downstream,
+    effective_convergence_threshold,
     impacted,
     normalize_scope,
 )
@@ -296,7 +297,21 @@ class _ServiceReviewMixin:
             self._transition(db, key, group, item, target, "execution", checks=artifact["checks"],
                              verdict=artifact["verdict"])
             if not passed:
-                gate = _svc().convergence_gate(item.get("failure_fingerprints"))
+                effective_roster = roster
+                if effective_roster is None and db is not None:
+                    try:
+                        _, effective_roster = self._roster(db, key[0])
+                    except Exception:
+                        effective_roster = None
+                effective_threshold = effective_convergence_threshold(
+                    item,
+                    roster=effective_roster,
+                    base_threshold=_svc().CONVERGENCE_FINGERPRINT_THRESHOLD,
+                )
+                gate = _svc().convergence_gate(
+                    item.get("failure_fingerprints"),
+                    threshold=effective_threshold,
+                )
                 if gate:
                     # 收敛硬闸：同指纹/产物无变化连续达阈值，硬停车挂起
                     # 待人工，不再让 autorun 烧轮次（WARNING_LEVELS 不变）。

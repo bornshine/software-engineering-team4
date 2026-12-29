@@ -79,7 +79,6 @@ export function evaluateScenario(scenario, implOverride = null) {
   const emitted = [];
   for (const step of (scenario && scenario.steps) || []) {
     for (const act of step.actions || []) {
-      if (act.inject_event) emitted.push(act.inject_event);
       for (const rule of impl.transitions || []) {
         if (rule.on_input && rule.on_input !== act.input) continue;
         if (rule.on_event && rule.on_event !== act.inject_event) continue;

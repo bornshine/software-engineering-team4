@@ -1255,37 +1255,92 @@ class _ServiceProduceMixin:
                     record["served_model"] = getattr(calls, "last_served_model", "")
                 record["fallback_used"] = bool(getattr(calls, "last_used_fallback", False))
                 round_no = record["round"]
-                try:
-                    patch_options = dict(
-                        base_artifact_sha256=base_artifact_sha256,
-                        authorized_files=authorized_files,
-                        write_scope=item["write_scope"],
-                        max_patch_chars=repair_policy["max_patch_chars"],
-                        max_files=repair_policy["max_files"],
-                    )
-                    applied = _svc().apply_repair_patch(repair_result, current_files, **patch_options)
-                    if sys_inputs is not None:
-                        # 原补丁和校正后补丁均须通过范围、大小、摘要及实际变更检查。
-                        # Use the bytes selected by the patch decoder, including
-                        # responses containing both content and base64.
-                        preview = {"files": [dict(f) for f in applied["files"]]}
-                        changes = _svc()._normalize_sys_artifact(task, bundle, preview, round_no=round_no, session=session)
-                        if changes:
-                            path = changes[0]["path"]
-                            corrected = next(f for f in preview["files"] if f["path"] == path)
-                            for patch in repair_result["patches"]:
-                                if patch["path"] == path:
-                                    patch["content"] = _svc().artifact_bytes(corrected).decode("utf-8")
-                                    patch.pop("base64", None)
-                            applied = _svc().apply_repair_patch(repair_result, current_files, **patch_options)
-                            input_normalizations.extend(changes)
-                except RepairPatchRejected as exc:
+                patch_options = dict(
+                    base_artifact_sha256=base_artifact_sha256,
+                    authorized_files=authorized_files,
+                    write_scope=item["write_scope"],
+                    max_patch_chars=repair_policy["max_patch_chars"],
+                    max_files=repair_policy["max_files"],
+                )
+                applied = None
+                rejected_exc: RepairPatchRejected | None = None
+                for patch_attempt in range(2):
+                    if patch_attempt > 0:
+                        assert rejected_exc is not None
+                        retry_logical_used = (1 if live_producer else 0) + live_review_calls + repair_calls
+                        retry_counted = calls_count(calls)
+                        retry_actual_used = (
+                            retry_counted - initial_call_count
+                            if retry_counted is not None and initial_call_count is not None else retry_logical_used
+                        )
+                        retry_budget_stop = _svc().repair_budget_stop(
+                            repair_policy, budget,
+                            logical_used=retry_logical_used,
+                            actual_used=retry_actual_used,
+                            round_cost=_svc().repair_round_cost(live_reviewer=has_live_reviewer),
+                        )
+                        if retry_budget_stop is not None:
+                            break
+                        expected_by_path = dict(repair_input["expected_base_sha256_by_path"])
+                        correction_prompt = (
+                            REPAIR_INSTRUCTIONS + sys_prompt
+                            + "\n\n【格式/摘要纠错重投】你上一次返回的 REPAIR.PATCH.v1 补丁被严格校验拒绝，"
+                            f"原因代码：{rejected_exc.reason}；详情：{rejected_exc.message}。"
+                            "\n请严格修正后重新返回完整 JSON 对象："
+                            f"\n- base_artifact_sha256 必须逐字等于：{base_artifact_sha256}"
+                            f"\n- expected_base_sha256_by_path 映射：{json.dumps(expected_by_path, ensure_ascii=False)}"
+                            "\n- 严禁返回空 patches 数组或未实际改动任何内容的文件；"
+                            "必须至少修改一个授权文件并返回其完整新内容。"
+                        )
+                        retry_input = dict(repair_input)
+                        retry_input["patch_correction"] = {
+                            "stop_reason": rejected_exc.reason,
+                            "detail": rejected_exc.message,
+                            "violations": rejected_exc.violations,
+                            "expected_base_artifact_sha256": base_artifact_sha256,
+                            "expected_base_sha256_by_path": expected_by_path,
+                        }
+                        record["correction_retried"] = True
+                        record["correction_trigger_reason"] = rejected_exc.reason
+                        repair_result = calls.call(agent, correction_prompt, retry_input)
+                        repair_calls += 1
+                        record["model"] = getattr(calls, "last_served_model", "") or getattr(calls, "last_model_used", "") or agent.model
+                        record["requested_model"] = getattr(calls, "last_model_used", "") or agent.model
+                        if getattr(calls, "last_served_model", ""):
+                            record["served_model"] = getattr(calls, "last_served_model", "")
+                        record["fallback_used"] = bool(getattr(calls, "last_used_fallback", False))
+                    try:
+                        applied = _svc().apply_repair_patch(repair_result, current_files, **patch_options)
+                        if sys_inputs is not None:
+                            # 原补丁和校正后补丁均须通过范围、大小、摘要及实际变更检查。
+                            # Use the bytes selected by the patch decoder, including
+                            # responses containing both content and base64.
+                            preview = {"files": [dict(f) for f in applied["files"]]}
+                            changes = _svc()._normalize_sys_artifact(task, bundle, preview, round_no=round_no, session=session)
+                            if changes:
+                                path = changes[0]["path"]
+                                corrected = next(f for f in preview["files"] if f["path"] == path)
+                                for patch in repair_result["patches"]:
+                                    if patch["path"] == path:
+                                        patch["content"] = _svc().artifact_bytes(corrected).decode("utf-8")
+                                        patch.pop("base64", None)
+                                applied = _svc().apply_repair_patch(repair_result, current_files, **patch_options)
+                                input_normalizations.extend(changes)
+                        rejected_exc = None
+                        break
+                    except RepairPatchRejected as exc:
+                        rejected_exc = exc
+                        if patch_attempt == 0 and exc.reason in ("base_mismatch", "invalid_patch"):
+                            continue
+                        break
+                if rejected_exc is not None or applied is None:
+                    assert rejected_exc is not None
                     record["outcome"] = "rejected"
-                    record["stop_reason"] = exc.reason
-                    record["violations"] = exc.violations
-                    record["detail"] = exc.message
+                    record["stop_reason"] = rejected_exc.reason
+                    record["violations"] = rejected_exc.violations
+                    record["detail"] = rejected_exc.message
                     repair_audit["rounds"].append(record)
-                    stop_reason = exc.reason
+                    stop_reason = rejected_exc.reason
                     break
                 record["outcome"] = "applied"
                 record["changed_files"] = applied["changed"]
@@ -1349,17 +1404,21 @@ class _ServiceProduceMixin:
         if isinstance(calls_error, dict):
             calls_error = self.guard.redact_obj(calls_error)
         now = _svc().utc_now_iso()
-        # 内部确定性检查错误（如 L1 检查器自身抛 TypeError）不属于模型输出错误：
-        # 记录清楚并允许重试，避免把「检查器崩了」误报成不可重试的产物缺陷。
-        retryable = error_code in {
-            "ERR_EXEC_AI_PROVIDER",
-            "ERR_EXEC_AI_RESPONSE",
-            "ERR_EXEC_L1_INTERNAL",
-        } or bool(details.get("retryable"))
-        # NO_VERDICT：传输/限流/超时/5xx/检查器崩溃没有产生验收结论，
+        # NO_VERDICT：传输/限流/超时/5xx/检查器崩溃/本地工种锁临时忙没有产生验收结论，
         # 与语义打回（REJECT）分离——不判失败、不打回生产者、不计返工。
         machine = _svc().classify_machine_failure(
             error_code, details, calls_error, message)
+        # 内部确定性检查错误（如 L1 检查器自身抛 TypeError）不属于模型输出错误：
+        # 记录清楚并允许重试，避免把「检查器崩了」误报成不可重试的产物缺陷。
+        retryable = (
+            error_code in {
+                "ERR_EXEC_AI_PROVIDER",
+                "ERR_EXEC_AI_RESPONSE",
+                "ERR_EXEC_L1_INTERNAL",
+            }
+            or bool(details.get("retryable"))
+            or (isinstance(machine, dict) and machine.get("kind") == "transient_lock_conflict")
+        )
         verdict = VERDICT_NO_VERDICT if machine else VERDICT_REJECT
         error_entry = {
             "at": now,

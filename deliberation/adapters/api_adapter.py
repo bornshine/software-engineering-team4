@@ -3,74 +3,47 @@ from __future__ import annotations
 from se_llm.http_limits import gateway_slot, read_body
 import json
 import os
-import re
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from contextlib import nullcontext
 from typing import Any, Dict, Optional
 
-from se_contracts.model_pool import normalize_model_bare_name
 from se_llm.http_client import (
     DEFAULT_ANTHROPIC_API_BASE,
     DEFAULT_GOOGLE_API_BASE,
     DEFAULT_MAGPIE_API_BASE,
     _is_native_anthropic,
     _is_native_google,
+    compute_retry_delay,
     default_api_base_for_provider,
     default_api_key_env_for_provider,
+    default_reasoning_effort_for_model,
     extract_llm_finish_reason,
+    get_endpoint_param_caps,
+    get_local_gateway_semaphore,
+    is_loopback_url,
     is_truncated_finish_reason,
     mark_stream_options_unsupported,
     normalize_http_provider,
+    open_http_request,
+    parse_max_tokens_limit_from_error,
+    read_openai_stream,
     resolve_provider_api_key,
     stream_options_supported,
+    update_endpoint_param_caps,
 )
 
 from .base import AdapterResponse
 from .cli_adapter import extract_json_object
 
-_CLOUD_THINKING_PREFIXES = (
-    "deepseek-flash",
-    "deepseek-v4",
-    "deepseek-reasoner",
-    "glm",
-    "qwen3",
-    "qwen4",
-    "kimi-k2",
-    "kimi-k3",
-)
-_MAX_TOKENS_CAP_RE = re.compile(
-    r"(?:<=|at most|maximum(?: of| is| allowed)?|max(?:imum)?(?: value)?|less than or equal to|range[^\d]{0,10}\d+[^\d]{1,8}|between\s+\d+\s+and)\s*[:=]?\s*(\d{3,6})",
-    re.I,
-)
 _MAX_TOKENS_LADDER = (8192, 16384, 24576)
 _MAX_FORMAT_REBUILDS = 5
 
 
-def _default_reasoning_effort_for_model(model: str, *, is_local: bool) -> str:
-    bare = normalize_model_bare_name(model)
-    if bare.startswith("glm"):
-        return "low"
-    if is_local:
-        return "none"
-    if any(bare.startswith(p) for p in _CLOUD_THINKING_PREFIXES):
-        return "none"
-    return ""
-
-
 def _extract_max_tokens_cap(error_text: str) -> Optional[int]:
-    m = _MAX_TOKENS_CAP_RE.search(error_text or "")
-    if m:
-        try:
-            val = int(m.group(1))
-            if 256 <= val <= 131072:
-                return val
-        except ValueError:
-            pass
-    return None
+    return parse_max_tokens_limit_from_error(error_text)
 
 
 def _condense_error_detail(text: str, limit: int = 1200) -> str:
@@ -83,47 +56,14 @@ def _condense_error_detail(text: str, limit: int = 1200) -> str:
     return raw[:head] + "…" + raw[-tail:]
 
 
-_LOCAL_GATEWAY_LOCK = threading.Lock()
-_LOCAL_GATEWAY_SEM: Optional[threading.Semaphore] = None
-_LOCAL_GATEWAY_SEM_LIMIT: int = 0
-
-
-def is_loopback_url(url: str) -> bool:
-    """判断地址是否为本机回环网关（避免被系统代理劫持，并触发本地网关并发保护）。"""
-    try:
-        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
-    except Exception:
-        return False
-    return host in {"127.0.0.1", "localhost", "::1"}
-
-
-def _get_local_gateway_semaphore() -> threading.Semaphore:
-    """本机反代网关并发闸门：默认允许最多 8 路并行。
-
-    注意：这里只做「总并发」保护，绝不再按模型串行。历史实现曾用
-    MAGPIE_PER_MODEL_CONCURRENCY=1 把同一模型的调用强制排队，导致 15 个
-    L1 角色映射到 5 个槽位时互相堵死、墙钟时间随扇出线性膨胀——这正是
-    「分配速率越跑越低」的根因。
-    """
-    global _LOCAL_GATEWAY_SEM, _LOCAL_GATEWAY_SEM_LIMIT
-    raw = os.environ.get("MAGPIE_MAX_CONCURRENCY", "8").strip()
-    try:
-        limit = max(1, int(raw))
-    except ValueError:
-        limit = 8
-    with _LOCAL_GATEWAY_LOCK:
-        if _LOCAL_GATEWAY_SEM is None or _LOCAL_GATEWAY_SEM_LIMIT != limit:
-            _LOCAL_GATEWAY_SEM = threading.Semaphore(limit)
-            _LOCAL_GATEWAY_SEM_LIMIT = limit
-        return _LOCAL_GATEWAY_SEM
+def _get_local_gateway_semaphore(url: str = "") -> threading.Semaphore:
+    """本机反代网关并发闸门（委托共享底座按目标端口分桶）。"""
+    return get_local_gateway_semaphore(url)
 
 
 def _open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
     """对本机回环地址绕过系统 HTTP/HTTPS 代理，防止 Windows 代理软件拦截 127.0.0.1。"""
-    if is_loopback_url(req.full_url):
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        return opener.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return open_http_request(req, timeout=timeout)
 
 
 def _parse_sse_chat_completion(body: bytes) -> Dict[str, Any]:
@@ -186,28 +126,35 @@ def _parse_sse_chat_completion(body: bytes) -> Dict[str, Any]:
 def _read_response_json(resp: Any, *, protocol: str, stream: bool, timeout: float = 180) -> Dict[str, Any]:
     """读取响应体并解析为 dict。
 
-    openai_compat 且请求了 stream 时按 SSE 解析；若服务端忽略 stream 直接
-    返回普通 JSON（Content-Type 非 text/event-stream 且首字节为 '{'），
-    则按原 JSON 路径解析。
+    openai_compat 且请求了 stream 时委托共享底座 read_openai_stream（支持 SSE 与普通
+    JSON 回退，含推理失控/停滞守卫）；其余情况继续使用 read_body 解析普通 JSON。
     """
+    if protocol == "openai_compat" and stream:
+        outcome = read_openai_stream(
+            resp,
+            idle_timeout_sec=timeout,
+            reasoning_guard_seconds=min(float(timeout or 180.0), 180.0),
+            reasoning_guard_chars=36000,
+            reasoning_stall_seconds=45.0,
+        )
+        if outcome.timed_out:
+            raise TimeoutError("L1 流式响应读取超时")
+        if outcome.too_large:
+            raise ConnectionError("响应体超过读取上限")
+        if outcome.reasoning_runaway:
+            raise TimeoutError("模型推理失控/停滞，未在限定窗口内产出内容")
+        if outcome.error_message:
+            raise RuntimeError(f"SSE stream error: {outcome.error_message}")
+        if outcome.raw is None:
+            raise ValueError("L1 流式响应为空或无法解析为 JSON 对象")
+        return outcome.raw
     try:
         body = read_body(resp, timeout)
     except Exception as exc:  # IncompleteRead: 流式响应尾部断连时用已读部分
         body = getattr(exc, "partial", b"") or b""
         if not body:
             raise
-    if protocol != "openai_compat" or not stream:
-        return json.loads(body.decode("utf-8"))
-    content_type = ""
-    try:
-        content_type = (resp.headers.get("Content-Type") or "").lower()
-    except Exception:
-        pass
-    if "text/event-stream" not in content_type:
-        stripped = body.lstrip()
-        if stripped[:1] == b"{":
-            return json.loads(body.decode("utf-8"))
-    return _parse_sse_chat_completion(body)
+    return json.loads(body.decode("utf-8"))
 
 
 def _is_quota_exhausted(code: int, detail: str) -> bool:
@@ -266,9 +213,13 @@ class ApiRuntimeAdapter:
         if reasoning_effort is not None:
             self.reasoning_effort = str(reasoning_effort).strip().lower()
         else:
-            env_effort = (os.environ.get("SE_DELIB_REASONING_EFFORT") or "").strip().lower()
-            self.reasoning_effort = env_effort or _default_reasoning_effort_for_model(
-                self.model, is_local=self._is_local_gateway()
+            self.reasoning_effort = default_reasoning_effort_for_model(
+                self.provider,
+                self.model,
+                self.raw_api_base or self.api_base,
+                env_var="SE_DELIB_REASONING_EFFORT",
+                fallback_default="none",
+                cloud_thinking_default=True,
             )
 
     def _is_local_gateway(self) -> bool:
@@ -438,13 +389,26 @@ class ApiRuntimeAdapter:
                 runtime_sec=round(time.perf_counter() - started, 4),
             )
 
-        include_rf = True
-        include_temp = True
-        include_stream = True
-        include_stream_options = True
-        include_reasoning = bool(self.reasoning_effort)
-        use_max_completion_tokens = False
+        caps = get_endpoint_param_caps(self.provider, self.api_base, self.model)
+        include_rf = not bool(caps.get("no_rf") or caps.get("no_response_format"))
+        include_temp = not bool(caps.get("no_temp") or caps.get("no_temperature"))
+        include_stream = not bool(caps.get("no_stream"))
+        include_stream_options = bool(include_stream) and not bool(caps.get("no_stream_options"))
+        include_reasoning = bool(self.reasoning_effort) and not bool(
+            caps.get("no_reasoning") or caps.get("no_reasoning_effort")
+        )
+        use_max_completion_tokens = bool(caps.get("use_max_completion_tokens"))
+        allow_max_tokens = not bool(caps.get("no_max_tokens"))
         cur_max_tokens: Optional[int] = None
+        cached_cap: Optional[int] = None
+        if allow_max_tokens and caps.get("max_tokens_cap") is not None:
+            try:
+                parsed_cached_cap = int(caps["max_tokens_cap"])
+            except (TypeError, ValueError):
+                parsed_cached_cap = 0
+            if parsed_cached_cap > 0:
+                cached_cap = parsed_cached_cap
+                cur_max_tokens = parsed_cached_cap
         cur_sys_prompt = system_prompt
         req, protocol = self._build_http_request(
             api_key,
@@ -480,7 +444,11 @@ class ApiRuntimeAdapter:
         while attempt < total_attempts:
             calls += 1
             try:
-                global_guard = gateway_slot(_get_local_gateway_semaphore, http_timeout) if use_local_sem else nullcontext()
+                global_guard = (
+                    gateway_slot(lambda: get_local_gateway_semaphore(req.full_url), http_timeout)
+                    if use_local_sem
+                    else nullcontext()
+                )
                 with global_guard:
                     with _open_http_request(req, timeout=http_timeout) as resp:
                         raw = _read_response_json(resp, protocol=protocol, stream=include_stream, timeout=http_timeout)
@@ -515,11 +483,15 @@ class ApiRuntimeAdapter:
                     last_err = "返回内容为空"
                     last_detail = last_err
                     if attempt + 1 < total_attempts:
-                        time.sleep(self.backoff_base_sec * (2**attempt))
+                        time.sleep(compute_retry_delay(attempt, None, base_sec=self.backoff_base_sec, max_sec=20.0))
                         attempt += 1
                         continue
                     break
-                if is_truncated_finish_reason(finish_reason) and length_retry_idx < len(_MAX_TOKENS_LADDER):
+                if (
+                    allow_max_tokens
+                    and is_truncated_finish_reason(finish_reason)
+                    and length_retry_idx < len(_MAX_TOKENS_LADDER)
+                ):
                     next_tokens = _MAX_TOKENS_LADDER[length_retry_idx]
                     if cur_max_tokens is not None:
                         while length_retry_idx < len(_MAX_TOKENS_LADDER) and _MAX_TOKENS_LADDER[length_retry_idx] <= cur_max_tokens:
@@ -528,6 +500,8 @@ class ApiRuntimeAdapter:
                             next_tokens = 0
                         else:
                             next_tokens = _MAX_TOKENS_LADDER[length_retry_idx]
+                    if cached_cap is not None and next_tokens > cached_cap:
+                        next_tokens = 0
                     if next_tokens > 0:
                         length_retry_idx += 1
                         cur_max_tokens = next_tokens
@@ -592,6 +566,7 @@ class ApiRuntimeAdapter:
                 low = full_detail.lower()
                 if exc.code == 400 and format_rebuilds < _MAX_FORMAT_REBUILDS:
                     rebuilt = False
+                    cap_updates: Dict[str, Any] = {}
                     if protocol == "openai_compat":
                         mentions_stream_options = (
                             any(
@@ -607,45 +582,64 @@ class ApiRuntimeAdapter:
                         )
                         if include_reasoning and ("reasoning_effort" in low or ("reasoning" in low and ("effort" in low or "unsupported" in low or "unknown" in low))):
                             include_reasoning = False
+                            cap_updates["no_reasoning"] = True
+                            cap_updates["no_reasoning_effort"] = True
                             rebuilt = True
                         if include_temp and "temperature" in low:
                             include_temp = False
+                            cap_updates["no_temp"] = True
+                            cap_updates["no_temperature"] = True
                             rebuilt = True
                         if include_rf and any(k in low for k in ("response_format", "json_object", "structured_output", "structured output", "json_schema")):
                             include_rf = False
+                            cap_updates["no_rf"] = True
+                            cap_updates["no_response_format"] = True
                             rebuilt = True
                         if include_stream and mentions_stream_options and include_stream_options:
                             mark_stream_options_unsupported(self.provider, self.api_base, self.model)
                             include_stream_options = False
+                            cap_updates["no_stream_options"] = True
                             rebuilt = True
                         if include_stream and "stream" in low and not mentions_stream_options:
                             # 服务端不支持 stream 参数时降级为非流式重试（绝不因宽泛 unsupported 误关 stream）
                             include_stream = False
+                            cap_updates["no_stream"] = True
                             rebuilt = True
                         if not use_max_completion_tokens and "max_completion_tokens" in low:
                             use_max_completion_tokens = True
+                            cap_updates["use_max_completion_tokens"] = True
                             rebuilt = True
                         elif cur_max_tokens is not None and ("max_tokens" in low or "max_completion_tokens" in low):
                             parsed_cap = _extract_max_tokens_cap(low)
                             if parsed_cap is not None and parsed_cap < cur_max_tokens:
                                 cur_max_tokens = parsed_cap
+                                cached_cap = parsed_cap
+                                cap_updates["max_tokens_cap"] = parsed_cap
                                 rebuilt = True
                             elif parsed_cap is None and any(
                                 k in low for k in ("unsupported", "not supported", "unknown", "unrecognized")
                             ):
                                 cur_max_tokens = None
+                                allow_max_tokens = False
+                                cap_updates["no_max_tokens"] = True
                                 rebuilt = True
                             else:
                                 new_limit = max(1024, cur_max_tokens // 2)
                                 if new_limit < cur_max_tokens:
                                     cur_max_tokens = new_limit
+                                    cached_cap = new_limit
+                                    cap_updates["max_tokens_cap"] = new_limit
                                     rebuilt = True
                     elif protocol == "google_native":
                         if include_temp and "temperature" in low:
                             include_temp = False
+                            cap_updates["no_temp"] = True
+                            cap_updates["no_temperature"] = True
                             rebuilt = True
                         if include_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json_mode")):
                             include_rf = False
+                            cap_updates["no_rf"] = True
+                            cap_updates["no_response_format"] = True
                             rebuilt = True
                         if cur_max_tokens is not None and any(
                             k in low for k in ("maxoutputtokens", "max_output_tokens", "max_tokens")
@@ -653,19 +647,29 @@ class ApiRuntimeAdapter:
                             parsed_cap = _extract_max_tokens_cap(low)
                             if parsed_cap is not None and parsed_cap < cur_max_tokens:
                                 cur_max_tokens = parsed_cap
+                                cached_cap = parsed_cap
+                                cap_updates["max_tokens_cap"] = parsed_cap
                             else:
                                 cur_max_tokens = None
+                                allow_max_tokens = False
+                                cap_updates["no_max_tokens"] = True
                             rebuilt = True
                     elif protocol == "anthropic_native":
                         if include_temp and "temperature" in low:
                             include_temp = False
+                            cap_updates["no_temp"] = True
+                            cap_updates["no_temperature"] = True
                             rebuilt = True
                         if cur_max_tokens is not None and "max_tokens" in low:
                             parsed_cap = _extract_max_tokens_cap(low)
                             new_limit = parsed_cap if (parsed_cap is not None and parsed_cap < cur_max_tokens) else max(1024, cur_max_tokens // 2)
                             if new_limit < cur_max_tokens:
                                 cur_max_tokens = new_limit
+                                cached_cap = new_limit
+                                cap_updates["max_tokens_cap"] = new_limit
                                 rebuilt = True
+                    if cap_updates:
+                        update_endpoint_param_caps(self.provider, self.api_base, self.model, **cap_updates)
                     if rebuilt:
                         format_rebuilds += 1
                         req, protocol = self._build_http_request(
@@ -687,7 +691,7 @@ class ApiRuntimeAdapter:
                     # 直接结束本模型的尝试，让上层立刻切换到下一档通道。
                     break
                 if (exc.code in (403, 408, 429) or exc.code >= 500) and attempt + 1 < total_attempts:
-                    time.sleep(self.backoff_base_sec * (2**attempt))
+                    time.sleep(compute_retry_delay(attempt, exc, base_sec=self.backoff_base_sec, max_sec=20.0))
                     attempt += 1
                     continue
                 break
@@ -695,7 +699,7 @@ class ApiRuntimeAdapter:
                 last_err = str(exc)
                 last_detail = last_err
                 if attempt + 1 < total_attempts:
-                    time.sleep(self.backoff_base_sec * (2**attempt))
+                    time.sleep(compute_retry_delay(attempt, exc, base_sec=self.backoff_base_sec, max_sec=20.0))
                     attempt += 1
                     continue
                 break

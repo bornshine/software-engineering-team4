@@ -1098,7 +1098,10 @@ const executionBoard = (() => {
     const workInfo = _syncWorkingIndicators();
     const workingBannerHtml = _renderWorkingBanner(workInfo);
     status.textContent = busyAction ? busyAction.label : (busy ? "正在执行操作…" : notice || "");
-    const openDetails = new Set([...board.querySelectorAll("details[open]")].map((d) => d.dataset.details));
+    const openDetails = new Set([
+      ...board.querySelectorAll("details[open]"),
+      ...(liveTopSlot ? liveTopSlot.querySelectorAll("details[open]") : []),
+    ].map((d) => d.dataset.details));
     const isNotYetInL3 = Boolean(!snapshot && error && _isNotYetInL3Error(error, errorCode));
     const errorBox = error && !isNotYetInL3
       ? `<div class="exec-error" role="alert">${esc(error)} <button type="button" class="quiet-btn btn-xs" data-exec-action="refresh">重试</button></div>`
@@ -1287,6 +1290,7 @@ const executionBoard = (() => {
     const totalTasksAll = Object.values(snapshot.groups || {}).reduce((acc, g) => acc + Object.keys(g?.items || {}).length, 0);
     const approvedTasksAll = Object.values(snapshot.groups || {}).reduce((acc, g) => acc + Object.values(g?.items || {}).filter((it) => it && it.state === "APPROVED").length, 0);
     const pendingTasksAll = Object.values(snapshot.groups || {}).reduce((acc, g) => acc + Object.values(g?.items || {}).filter((it) => it && it.state === "PENDING_GOD").length, 0);
+    const waitingDispositionAll = Object.values(snapshot.groups || {}).reduce((acc, g) => acc + Object.values(g?.items || {}).filter((it) => it && it.state === "WAITING_DISPOSITION").length, 0);
     const activeStatusLabel = activeItems.length
       ? activeGroupIds.size > 1
         ? `🟢 并行推进 ${activeGroupIds.size} 组（${activeItems.length} 项）：${esc(activeItems.slice(0, 2).join("、"))}`
@@ -1317,7 +1321,7 @@ const executionBoard = (() => {
               <strong style="font-size:15px;color:var(--text);">已完成 ${mergedGrpCount} / ${totalGrpCount || 1} 组</strong>
               <span style="font-size:12px;color:var(--gold-bright);">${pctGrp}% · 任务 ${approvedTasksAll}/${totalTasksAll}</span>
               <span style="font-size:12px;color:var(--text-muted);">${activeStatusLabel}</span>
-              <span style="font-size:12px;color:${(pendingTasksAll || reviewNeeded.length) ? "var(--danger-text)" : "var(--ok)"};">${pendingTasksAll ? `◈ 待你审核 ${pendingTasksAll} 项` : reviewNeeded.length ? `⚠ ${reviewNeeded.length} 组待处理` : "✓ 暂无待审"}</span>
+              <span style="font-size:12px;color:${(waitingDispositionAll || pendingTasksAll || reviewNeeded.length) ? "var(--danger-text)" : "var(--ok)"};">${waitingDispositionAll ? `⚠ 待人工裁决 ${waitingDispositionAll} 项` : pendingTasksAll ? `◈ 待你审核 ${pendingTasksAll} 项` : reviewNeeded.length ? `⚠ ${reviewNeeded.length} 组待处理` : "✓ 暂无待审"}</span>
             </div>
             <div class="track" style="margin-top:6px;"><div class="fill fill-gold" style="width:${pctGrp}%"></div></div>
           </div>
@@ -1331,13 +1335,100 @@ const executionBoard = (() => {
       ${statusBannersHtml}
     `;
 
+    // 总合流台是否需要置顶直显（不藏在折叠区）
+    const integObj = snapshot.integration || {};
+    const integState = String(integObj.state || "");
+    const integPkgs = Array.isArray(integObj.packages) ? integObj.packages : [];
+    const hasDirtyOrRejectedPkg = integPkgs.some(
+      (p) => p && (p.status === "DIRTY" || p.status === "REJECTED" || p.status === "SUSPENDED_REQ_DEFECT")
+    );
+    const allGroupsMergedAwaitingComplete = Boolean(
+      totalGrpCount > 0 && mergedGrpCount >= totalGrpCount && integState === "COLLECTING"
+    );
+    const shouldPinTotalIntegration = Boolean(
+      snapshot.integration && (
+        integState === "AWAITING_TOTAL_ACCEPTANCE"
+        || integState === "REWORK"
+        || integState === "QA_FINAL_RUNNING"
+        || hasDirtyOrRejectedPkg
+        || allGroupsMergedAwaitingComplete
+      )
+    );
+    const totalIntegrationHtml = renderTotalIntegration();
+
+    // 轻量组切换 Pills（无需展开折叠面板即可随时切换 selectedGroupId）
+    const dispatchedGroups = Object.values(snapshot.groups || {}).filter((gObj) => gObj && gObj.group_id);
+    const groupPillsHtml = dispatchedGroups.length
+      ? `<nav class="game-card" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 12px;margin-bottom:10px;" aria-label="切换执行组">
+          <span style="font-size:11.5px;color:var(--text-muted);margin-right:2px;">执行组：</span>
+          ${dispatchedGroups.map((gObj) => {
+            const gid = String(gObj.group_id || "");
+            const isSel = gid === selectedGroupId;
+            const gItems = Object.values(gObj.items || {}).filter((it) => it && typeof it === "object");
+            const wdCnt = gItems.filter((it) => it.state === "WAITING_DISPOSITION").length;
+            const pgCnt = gItems.filter((it) => it.state === "PENDING_GOD").length;
+            const execCnt = gItems.filter((it) => it.state === "EXECUTING").length;
+            const delivStatus = String(gObj.delivery?.status || "");
+            const isMerged = delivStatus === "MILESTONE_ACTIVE" || delivStatus === "MERGED";
+            const hasGrpReview = Boolean(gObj.pending_review) || delivStatus === "TECH_REJECTED";
+            const badgeText = wdCnt
+              ? `⚠ ${wdCnt}`
+              : hasGrpReview
+              ? "⚠"
+              : pgCnt
+              ? `◈ ${pgCnt}`
+              : execCnt
+              ? "●"
+              : isMerged
+              ? "✓"
+              : delivStatus === "DELIVERED"
+              ? "↗"
+              : "";
+            const borderColor = isSel
+              ? "rgba(212,180,117,0.85)"
+              : (wdCnt || hasGrpReview)
+              ? "rgba(224,108,85,0.65)"
+              : pgCnt
+              ? "rgba(212,180,117,0.5)"
+              : isMerged
+              ? "rgba(108,184,140,0.45)"
+              : "rgba(255,255,255,0.12)";
+            const bgColor = isSel
+              ? "rgba(212,180,117,0.18)"
+              : (wdCnt || hasGrpReview)
+              ? "rgba(196,90,69,0.14)"
+              : "rgba(255,255,255,0.03)";
+            const textColor = isSel
+              ? "var(--gold-bright,#e7c987)"
+              : (wdCnt || hasGrpReview)
+              ? "#ffb4a4"
+              : isMerged
+              ? "var(--ok,#6fbf95)"
+              : "var(--text,#f2efe8)";
+            const dotHtml = (wdCnt || pgCnt || hasGrpReview)
+              ? `<span aria-hidden="true" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${(wdCnt || hasGrpReview) ? "#e06c55" : "#e0b35c"};"></span>`
+              : "";
+            const tipParts = [gid];
+            if (isMerged) tipParts.push("已合入");
+            else if (delivStatus) tipParts.push(labels[delivStatus] || delivStatus);
+            if (wdCnt) tipParts.push(`待人工裁决 ${wdCnt} 项`);
+            if (pgCnt) tipParts.push(`待审核 ${pgCnt} 项`);
+            if (hasGrpReview && !wdCnt) tipParts.push("待处理");
+            if (execCnt) tipParts.push(`执行中 ${execCnt} 项`);
+            return `<button type="button" class="quiet-btn btn-xs${isSel ? " is-active-filter" : ""}" data-exec-action="select" data-task="${esc(gid)}" title="${esc(tipParts.join(" · "))}" aria-pressed="${isSel ? "true" : "false"}" style="display:inline-flex;align-items:center;gap:5px;border-color:${borderColor};background:${bgColor};color:${textColor};">${dotHtml}<span>${esc(gid)}</span>${badgeText ? `<small style="opacity:0.9;">${esc(badgeText)}</small>` : ""}</button>`;
+          }).join("")}
+        </nav>`
+      : "";
+
     // 收纳所有次要工程面板到单个默认折叠区，默认主界面只保留用户指定的 4 类信息
     const advancedPanelHtml = `
       <details class="exec-sub-panel" data-details="exec-advanced" style="margin-top:14px;">
         <summary style="cursor:pointer;font-size:12.5px;color:var(--text-muted);">工程详情（高级 · 流水线 / 总合流台 / 角色阵容 / 实时动态）</summary>
         <div style="margin-top:12px;display:flex;flex-direction:column;gap:12px;">
           ${renderPipelineGraph()}
-          ${renderTotalIntegration()}
+          ${shouldPinTotalIntegration
+            ? `<div class="exec-note" style="padding:8px 12px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);">↑ 总合流台当前处于待处理/终检/总验收状态，已置顶显示在页面上方，无需在此重复展开。</div>`
+            : totalIntegrationHtml}
           ${renderAiRosterPanel()}
           ${spoolDeadLettersHtml}
           ${renderLiveEventsCard()}
@@ -1353,6 +1444,7 @@ const executionBoard = (() => {
     }
 
     void syncLiveWindow(false);
+    void syncPlaywindowButton(snapshot?.project_id || selection?.project || "");
 
     const allItems = Object.values(group.items);
     const pendingCount = allItems.filter((it) => it.state === "PENDING_GOD").length;
@@ -1417,6 +1509,77 @@ const executionBoard = (() => {
         </div>
       </div>`);
     }
+
+    const waitingDispositionItems = [];
+    for (const gObj of Object.values(snapshot.groups || {})) {
+      if (!gObj || gObj.delivery || gObj.pending_review) continue;
+      for (const it of Object.values(gObj.items || {})) {
+        if (it && it.state === "WAITING_DISPOSITION") waitingDispositionItems.push({ group: gObj, item: it });
+      }
+    }
+    const _blockKindLabel = (kind) => {
+      if (kind === "convergence_gate") return "收敛硬闸";
+      if (kind === "no_verdict") return "连续未裁定 NO_VERDICT";
+      return "多次返工待处理";
+    };
+    const inlineDispositionHtml = waitingDispositionItems.length
+      ? `<section class="game-card" style="padding:14px 16px;margin-bottom:12px;border:1px solid rgba(224,108,85,0.78);background:rgba(196,90,69,0.12);" aria-label="待人工裁决的任务">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+            <strong style="font-size:14px;color:#ffb4a4;">⚠ 待人工裁决（${waitingDispositionItems.length} 项）— 需要你决定开启新一轮重做或放弃本组</strong>
+            <span class="exec-note">填写处理说明后执行裁决；开启新一轮会恢复制作队列</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            ${waitingDispositionItems.map(({ group: gObj, item: it }) => {
+              const block = it.blocking && !it.blocking.resolved_at ? it.blocking : null;
+              const blockKind = String(block?.kind || "");
+              const tid = it.task_id;
+              const art = it.artifact;
+              const allFailedChecks = (art?.checks || []).filter((c) => c && c.result === "FAIL");
+              const failedChecks = allFailedChecks.slice(0, 3);
+              const scenarioRe = /SCENARIO|SCN-|场景|回放/i;
+              const isScenarioBlocked = blockKind === "convergence_gate" && (
+                scenarioRe.test(String(block?.reason || ""))
+                || allFailedChecks.some((c) => scenarioRe.test(`${c.check_id || ""} ${c.detail || ""} ${c.message || ""}`))
+              );
+              const inStudioIframe = typeof window !== "undefined" && Boolean(window.parent) && window.parent !== window;
+              const lastAiErr = it.last_ai_error || null;
+              const retryCnt = Number(it.autorun_retry_count || 0);
+              const machineStreak = Number(it.machine_failure_streak || 0);
+              const noVerdictParked = blockKind === "no_verdict";
+              const canResetRetries = Boolean(!it.claim && (noVerdictParked || retryCnt > 0 || machineStreak > 0));
+              const enabled = Boolean(gObj.mutable && snapshot.remote_role !== "orchestrator");
+              return `<article style="padding:12px 14px;border-radius:10px;border:1px solid rgba(224,108,85,0.45);background:rgba(14,16,20,0.94);">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+                  <div>
+                    <strong style="font-size:14px;color:var(--text);">${esc(it.title || tid)}</strong>
+                    <span class="exec-note" style="margin-left:8px;">${esc(labels[it.discipline] || it.discipline)} · ${esc(tid)} · ${esc(gObj.group_id)}</span>
+                  </div>
+                  <span class="exec-state-pill st-WAITING_DISPOSITION">${esc(_blockKindLabel(blockKind))}${blockKind ? ` · ${esc(blockKind)}` : ""}</span>
+                </div>
+                ${block?.reason ? `<p class="exec-note" style="color:#ffd3c9;margin:4px 0 8px;">${esc(block.reason)}</p>` : ""}
+                ${failedChecks.length ? `<ul style="margin:4px 0 8px 18px;padding:0;font-size:12px;color:var(--text-sub);line-height:1.5;">
+                  ${failedChecks.map((c) => `<li><strong>${esc(c.check_id || "CHECK")}</strong>：${esc(String(c.detail || c.message || "").slice(0, 220))}</li>`).join("")}
+                </ul>` : ""}
+                ${isScenarioBlocked ? `<div style="margin:6px 0 8px;padding:8px 10px;border-radius:7px;border:1px solid rgba(212,180,117,0.55);background:rgba(212,180,117,0.12);color:#f3dca8;font-size:12px;line-height:1.5;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                  <span>提示：该任务反复卡在冻结场景回放。若实现符合需求但与冻结场景冲突，请前往『02 制作排程』核对场景或通过变更单/G2 修正重冻。</span>
+                  ${inStudioIframe ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="goto_l2_scenario" style="border-color:rgba(212,180,117,0.65);color:#f7e4b8;white-space:nowrap;">前往 02 制作排程核对场景 →</button>` : ""}
+                </div>` : ""}
+                ${lastAiErr ? `<div class="exec-banner-warn" style="margin:6px 0;">最近 AI 调用异常：${esc(plainError(`[${lastAiErr.error_code || lastAiErr.code || "AI_ERROR"}] ${lastAiErr.message || lastAiErr.detail || ""}`))}</div>` : ""}
+                ${enabled ? `<div data-review-group="${esc(gObj.group_id)}">
+                  <label class="exec-feedback">处理说明（必填）
+                    <textarea data-review-field="disposition:${esc(tid)}" rows="2" maxlength="2000" placeholder="说明本次裁决依据（例如：已修复环境/切换模型，开启新一轮；或确认放弃本组）">${esc(drafts.get(`disposition:${tid}`) || "")}</textarea>
+                  </label>
+                  <div class="exec-actions">
+                    ${btn("retryround", tid)}
+                    ${btn("abandongroup", tid, true)}
+                    ${canResetRetries ? btn("reset_autorun_retries", tid, true) : ""}
+                  </div>
+                </div>` : ""}
+              </article>`;
+            }).join("")}
+          </div>
+        </section>`
+      : "";
 
     const pendingReviewItems = [];
     for (const gObj of Object.values(snapshot.groups || {})) {
@@ -1625,14 +1788,18 @@ const executionBoard = (() => {
       : "";
 
     if (liveTopSlot) {
-      liveTopSlot.innerHTML = `${errorBox}${fourInfoBar}${workingBannerHtml}${inlineReviewHtml}`;
-      board.innerHTML = `${mediaGalleryHtml}`;
+      liveTopSlot.innerHTML = `${errorBox}${fourInfoBar}${groupPillsHtml}${workingBannerHtml}${shouldPinTotalIntegration ? totalIntegrationHtml : ""}${inlineDispositionHtml}${inlineReviewHtml}`;
+      board.innerHTML = `${mediaGalleryHtml}${advancedGroupPanelHtml}${advancedPanelHtml}`;
     } else {
-      board.innerHTML = `${errorBox}${fourInfoBar}${workingBannerHtml}${inlineReviewHtml}${mediaGalleryHtml}`;
+      board.innerHTML = `${errorBox}${fourInfoBar}${groupPillsHtml}${workingBannerHtml}${shouldPinTotalIntegration ? totalIntegrationHtml : ""}${inlineDispositionHtml}${inlineReviewHtml}${mediaGalleryHtml}${advancedGroupPanelHtml}${advancedPanelHtml}`;
     }
 
-    for (const detail of board.querySelectorAll("details")) {
-      detail.open = detail.dataset.details === "resolve" || openDetails.has(detail.dataset.details);
+    for (const root of [liveTopSlot, board].filter(Boolean)) {
+      for (const detail of root.querySelectorAll("details")) {
+        detail.open = detail.dataset.details === "resolve"
+          || openDetails.has(detail.dataset.details)
+          || (detail.dataset.details === "total-pkgs" && detail.hasAttribute("open"));
+      }
     }
   }
 
@@ -1827,20 +1994,57 @@ const executionBoard = (() => {
     return `<div class="exec-preview-grid">${cards}</div>`;
   }
 
-  if (false && status && globalThis.location?.pathname.startsWith("/execution/")) {
+  let playwindowBtn = null;
+  let playwindowBtnCache = { pid: "", checkedAt: 0, count: 0 };
+
+  async function syncPlaywindowButton(projectId) {
+    if (!playwindowBtn) return;
+    const pid = String(projectId || "").trim();
+    if (!pid || typeof fetch !== "function") {
+      playwindowBtn.style.display = "none";
+      return;
+    }
+    const now = Date.now();
+    if (playwindowBtnCache.pid === pid && now - playwindowBtnCache.checkedAt < 8000) {
+      playwindowBtn.style.display = playwindowBtnCache.count > 0 ? "" : "none";
+      return;
+    }
+    try {
+      const prefix = API_BASE || "/execution";
+      const response = await fetch(`${prefix}/api/playwindow/packages?project_id=${encodeURIComponent(pid)}`);
+      if (!response.ok) {
+        playwindowBtnCache = { pid, checkedAt: now, count: 0 };
+        playwindowBtn.style.display = "none";
+        return;
+      }
+      const data = await response.json().catch(() => ({}));
+      const rawPackages = Array.isArray(data?.packages) ? data.packages : [];
+      const packages = rawPackages.filter((p) => p && p.project_id === pid);
+      playwindowBtnCache = { pid, checkedAt: now, count: packages.length };
+      playwindowBtn.style.display = packages.length > 0 ? "" : "none";
+    } catch (_) {
+      playwindowBtn.style.display = "none";
+    }
+  }
+
+  if (status && globalThis.location?.pathname.startsWith("/execution/")) {
     const play = document.createElement("button");
     play.className = "quiet-btn";
     play.textContent = "试玩窗";
-    status.before(play);
+    play.style.display = "none";
+    if (typeof status.before === "function") status.before(play);
+    playwindowBtn = play;
     play.onclick = async () => {
+      const pid = String(snapshot?.project_id || selection?.project || "").trim();
       const backdrop = document.getElementById("modal-backdrop");
       const body = document.getElementById("modal-body");
       const title = document.getElementById("modal-title");
       title.textContent = "试玩窗";
       const panel = document.createElement("div");
-      panel.textContent = "正在查找游戏包…";
+      panel.textContent = pid ? "正在查找当前项目游戏包…" : "当前尚未选择项目，无法加载整包试玩窗。";
       body.replaceChildren(panel);
       backdrop.classList.remove("hidden");
+      if (!pid) return;
       const card = body.closest(".modal-card");
       const previous = card.style.width;
       card.style.width = "min(110vh, 94vw)";
@@ -1856,13 +2060,17 @@ const executionBoard = (() => {
         // API_BASE is "/execution" on the execution entry both direct and
         // behind the Studio proxy; IN_STUDIO is false for a top-level
         // proxied page, which made the fetch 404 there.
-        const prefix = API_BASE;
-        const response = await fetch(prefix + "/api/playwindow/packages");
+        const prefix = API_BASE || "/execution";
+        const response = await fetch(`${prefix}/api/playwindow/packages?project_id=${encodeURIComponent(pid)}`);
         if (!response.ok) throw new Error("HTTP " + response.status);
-        const { packages } = await response.json();
+        const data = await response.json();
+        const rawPackages = Array.isArray(data?.packages) ? data.packages : [];
+        const packages = rawPackages.filter((p) => p && p.project_id === pid);
         if (!panel.isConnected) return;
+        playwindowBtnCache = { pid, checkedAt: Date.now(), count: packages.length };
+        play.style.display = packages.length > 0 ? "" : "none";
         if (!packages.length) {
-          panel.textContent = "暂无可试玩的 HTML 或 Godot Web 整包。";
+          panel.textContent = "当前项目暂无可试玩的 HTML 或 Godot Web 整包。";
           return;
         }
         panel.innerHTML = '<select aria-label="游戏版本" style="max-width:100%"></select><div class="exec-modal-iframe-wrap"></div>';
@@ -2455,7 +2663,7 @@ const executionBoard = (() => {
       Object.assign(body, {
         task_id: taskId,
         expected_revision: group.state_revision,
-        block_id: item.blocking.block_id,
+        block_id: item.blocking?.block_id || "",
         reason: drafts.get(`disposition:${taskId}`) || "",
       });
       if (!body.reason.trim()) {
@@ -2802,6 +3010,17 @@ const executionBoard = (() => {
       } else {
         document.querySelector('[data-tab="dag"]')?.click();
         document.querySelector('[data-side="gates"]')?.click();
+      }
+    } else if (action === "goto_l2_scenario") {
+      if (typeof window !== "undefined" && window.parent && window.parent !== window) {
+        try {
+          window.parent.postMessage(
+            { type: "studio:switch-layer", layer: "orchestrator", project_id: snapshot?.project_id || selection?.project || "" },
+            window.location.origin
+          );
+        } catch (_) {
+          /* ignore */
+        }
       }
     } else if (action === "goto_l1") {
       if (IN_STUDIO) {

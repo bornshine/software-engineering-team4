@@ -90,6 +90,9 @@ export function scenarioTautologyReason(scenario) {
   const expect = (scenario && scenario.expect) || {};
   const injected = collectInjectedEvents(scenario);
   const expectedEvents = Array.isArray(expect.events_include) ? expect.events_include.map(String) : [];
+  const excludedEvents = Array.isArray(expect.events_exclude)
+    ? expect.events_exclude.map(String).filter(Boolean)
+    : [];
   const stateChanges = Object.keys(expect.final_state || {}).filter(
     (k) => initial[k] !== expect.final_state[k]
   );
@@ -99,8 +102,9 @@ export function scenarioTautologyReason(scenario) {
   if (expectedEvents.length > 0 && expectedEvents.every((ev) => injected.has(ev))) {
     return `期望事件 ${JSON.stringify(expectedEvents)} 全部由 inject_event 注入提供（回显），不能证明实现产生了该事件（恒真场景，禁止作为通过依据）`;
   }
-  if (expectedEvents.length === 0 && stateChanges.length === 0 && !legacyAssertion) {
-    return "场景未断言任何状态变化或事件（空跑/同义反复场景，禁止作为通过依据）";
+  const isInputNegative = excludedEvents.length > 0 && hasInputAction(scenario);
+  if (expectedEvents.length === 0 && stateChanges.length === 0 && !legacyAssertion && !isInputNegative) {
+    return "场景未断言任何状态变化、非注入事件或带 input 驱动的 events_exclude 负向抑制（空跑/同义反复场景，禁止作为通过依据）";
   }
   if (stateChanges.length > 0 && injected.size > 0 && !hasInputAction(scenario)) {
     return `期望状态变化 ${JSON.stringify(stateChanges)} 完全由 inject_event 注入造成，缺少 input 动作驱动实现逻辑（恒真场景，禁止作为通过依据）`;

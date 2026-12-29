@@ -97,8 +97,10 @@ REPAIR_INSTRUCTIONS = (
     "每个 patch 的 base_sha256 必须从 repair_input.expected_base_sha256_by_path[path] 逐字原样复制，严禁手写截断或篡改。"
     "文本文件用 content（完整替换后的全文，不是 diff 或省略片段）；二进制文件改用 base64 字段替代 content。"
     "patches 只能包含确实被修改的授权文件；不得包含未授权文件、写域外路径、新文件或重复路径。"
-    "如认为必须改动的文件不在授权范围或无法在不改动其他文件的情况下修复，"
-    "仍按上述格式返回（例如空 patches），不要越权输出。"
+    "严禁返回空 patches 数组或未实际改动任何内容的文件；必须返回至少一个实际修改后的授权文件完整内容，"
+    "且 base_artifact_sha256 必须从 repair_input.base_artifact_sha256 逐字原样复制、"
+    "每个 patch 的 base_sha256 必须从 repair_input.expected_base_sha256_by_path[path] 逐字原样复制。"
+    "不得越权修改未授权文件或写域外路径。"
 )
 
 

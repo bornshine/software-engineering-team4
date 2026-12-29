@@ -168,7 +168,7 @@ from se_contracts.release_plan import (
 from se_contracts.write_scope import get_scenario_dir
 from se_contracts.write_scope import is_path_allowed
 
-__all__ = ["TotalMerger"]
+__all__ = ["TotalMerger", "synthesize_default_release_contract"]
 
 logger = logging.getLogger("execution_plane.total_merger")
 
@@ -200,6 +200,63 @@ from ._merger_helpers import (
 from ._merger_git import _TotalMergerGitMixin
 from ._merger_verify import _TotalMergerVerifyMixin
 from ._merger_qa_final import _TotalMergerQaFinalMixin
+
+
+def synthesize_default_release_contract(
+    project_id: str,
+    spec_version: str,
+    published_plan: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Synthesize a draft release-contract dict from an authoritative L2 plan.
+
+    Extracts ``required_groups``, ``optional_groups``, ``engine``,
+    ``plan_sha256``, and (when frozen) ``scenario_files``/``scenario_sha256``.
+    Callers must still attach verified release-entry cases (``html_cases`` /
+    ``godot_cases``) before validating with ``ReleaseContract``; this helper
+    does not bypass ``TotalMerger._release_contract``.
+    """
+    if not project_id or not spec_version or not isinstance(published_plan, dict):
+        return None
+    groups = published_plan.get("groups")
+    if not isinstance(groups, dict) or not groups:
+        return None
+    plan_sha256 = str(published_plan.get("plan_sha256") or "").strip()
+    acceptance = published_plan.get("acceptance")
+    engine = (
+        str(acceptance.get("engine") or "").strip().lower()
+        if isinstance(acceptance, dict)
+        else ""
+    )
+    if not plan_sha256 or not engine:
+        return None
+    required_groups = sorted(
+        str(gid) for gid, entry in groups.items()
+        if isinstance(entry, dict) and bool(entry.get("required"))
+    )
+    optional_groups = sorted(
+        str(gid) for gid, entry in groups.items()
+        if isinstance(entry, dict) and not bool(entry.get("required"))
+    )
+    if not required_groups:
+        return None
+    scenario_files: Dict[str, str] = {}
+    try:
+        frozen = approved_scenario_files(published_plan)
+        if isinstance(frozen, dict):
+            scenario_files = dict(frozen)
+    except Exception:
+        scenario_files = {}
+    return {
+        "project_id": str(project_id),
+        "spec_version": str(spec_version),
+        "approval_id": f"auto-{project_id}-{spec_version}"[:128],
+        "plan_sha256": plan_sha256,
+        "scenario_files": scenario_files,
+        "scenario_sha256": stable_json_sha256(scenario_files),
+        "required_groups": required_groups,
+        "optional_groups": optional_groups,
+        "engine": engine,
+    }
 
 
 class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaFinalMixin):

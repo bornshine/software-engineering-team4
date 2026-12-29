@@ -73,6 +73,8 @@ SYS_DECLARATIVE_REVIEW_BOUNDARY = (
     "3. 保留真缺陷严审：审校仍须严格拦截 inputs/states/events 与本任务 state_event_contract 不符、"
     "漏处理输入或分支、条件写反、违反禁止项、死规则（如引用未声明键或 staged 链式双 post 规则导致后置规则永远不命中）"
     "或测试造假/按场景编号硬编码。"
+    "4. inject_event 语义边界：steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
+    "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出（判断 events_include 只认本系统实际发射的事件）。"
 )
 
 #: Godot SYS 独立审校规则（与生产规则拆分，避免拿生产长文或实时游戏标准误杀声明式状态机）。
@@ -171,6 +173,8 @@ def contract_acceptance_prompt(ctx):
         lines.append(
             "本任务契约 ID（必须逐字使用，禁止自造/双前缀）："
             f"states={names['states']}；events={names['events']}；inputs={names['inputs']}。")
+    if str(ctx.get("kind") or "").upper() == "NAR":
+        lines.append(NAR_PRODUCTION_PROMPT)
     return "\n".join(lines) + "\n"
 
 def _sys_input_ids(ctx):
@@ -343,6 +347,12 @@ def _sys_input_prompt(ctx):
 
 
 
+NAR_PRODUCTION_PROMPT = (
+    "叙事产物 index.yaml 顶层必须包含非空 items 列表，"
+    "每项必须包含必填键 line_id、req_id、speaker、text、when（避免触发 FILE.SCHEMA）。"
+)
+
+
 ART_PRODUCTION_PROMPT = (
     "美术采用极简几何 SVG，以少量基础形状、统一线宽和契约色板构成清晰轮廓，"
     "保留负空间，用形状或明暗变化区分状态，保持系列视觉节奏一致。"
@@ -373,6 +383,8 @@ REVIEW_INSTRUCTIONS = (
     "不得仅因无法执行命令、无法实跑 build/test/replay、或摘录被截断而判 FAIL。"
     "只有发现具体的契约/实现缺陷（如缺少必备文件、路径越界、状态/事件契约未实现、前置校验缺失、"
     "断言逻辑错误、违反禁用项）时才判 FAIL，并在 reason 中先给出失败原因与可执行的修改建议（指明文件与位置）。"
+    "注意：验收场景 steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
+    "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出。"
     '返回 JSON：{"passed": true 或 false, "reason": "FAIL 时为失败原因/缺陷与修改建议；PASS 时为可核对依据"}。'
 )
 #: bootstrap/TECH-001 专用审校提示：通用静态审阅 + 骨架口径。仅 tech 工种使用，

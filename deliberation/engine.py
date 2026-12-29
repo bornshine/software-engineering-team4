@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -623,6 +624,28 @@ class DeliberationEngine:
             # SUP-12：Step0 模型调用与首柱抽牌在锁外执行，锁内仅做状态落盘与 CAS 合并。
             boundary = run_step0_boundary(form, self.registry, emit=emit)
             with self._lock:
+                # 防止纯中文同名项目或重复 ID 静默覆写旧 session.json 与串写 events.jsonl
+                orig_pid = boundary.project_id
+                if self.store.session_path(orig_pid).exists() or self.store.events_path(orig_pid).exists():
+                    base_pid = orig_pid[:43].rstrip("-_") or "proj"
+                    for _ in range(32):
+                        candidate = f"{base_pid}-{secrets.token_hex(2)}"
+                        if (
+                            not self.store.session_path(candidate).exists()
+                            and not self.store.events_path(candidate).exists()
+                        ):
+                            boundary = boundary.model_copy(update={"project_id": candidate})
+                            logging.getLogger(__name__).warning(
+                                "检测到已存在项目标识 %r，新项目自动避让为 %r 以免覆写旧会话。",
+                                orig_pid,
+                                candidate,
+                            )
+                            break
+                    else:
+                        raise DeliberationError(
+                            "ERR_PROJECT_ID_CONFLICT",
+                            f"项目标识 '{orig_pid}' 已存在且自动生成唯一后缀失败。",
+                        )
                 now = utc_now_iso()
                 session = DeliberationSession(
                     project_id=boundary.project_id,

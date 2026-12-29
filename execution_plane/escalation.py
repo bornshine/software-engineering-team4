@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Literal, Mapping, Optional
+from typing import Collection, Literal, Mapping, Optional
 from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
@@ -200,17 +200,32 @@ def _infer_vendor_from_api_base(api_base: str) -> str:
     return ""
 
 
+def _normalize_known_models(known_models: Optional[Collection[str]]) -> set[str]:
+    """Normalize an optional collection of advertised model IDs to bare names."""
+    if not known_models:
+        return set()
+    return {
+        bare
+        for item in known_models
+        for bare in (normalize_model_bare_name(item),)
+        if bare
+    }
+
+
 def is_api_model_compatible(
     provider: str,
     api_base: str,
     model: str,
     *,
     current_model: str = "",
+    known_models: Optional[Collection[str]] = None,
 ) -> bool:
     """Return True if escalating to ``model`` is safe on ``(provider, api_base)``.
 
     Multi-vendor aggregators (Magpie / OpenRouter / OneAPI / NewAPI / LiteLLM /
-    local port 3425) allow cross-family model names.  Single-vendor APIs only
+    local port 3425) allow cross-family model names (unless a non-empty
+    ``known_models`` collection is supplied and does not contain the target
+    bare model name).  Single-vendor APIs only
     accept their own model family; local inference servers (Ollama / LM Studio)
     never accept hardcoded cloud escalation targets; unknown ``compatible``
     non-aggregator endpoints refuse blind cross-family jumps (and refuse the
@@ -225,6 +240,9 @@ def is_api_model_compatible(
     elif prov == "claude":
         prov = "anthropic"
     if _is_aggregator_gateway(prov, api_base):
+        normalized_known = _normalize_known_models(known_models)
+        if normalized_known and bare not in normalized_known:
+            return False
         return True
     effective_prov = prov
     if prov == "compatible":
@@ -274,7 +292,8 @@ def is_cli_model_compatible(provider: str, model: str) -> bool:
 
 
 def resolve_escalation(agent, reviewer, *, discipline: str, item: Mapping,
-                       policies: Optional[Mapping] = None):
+                       policies: Optional[Mapping] = None,
+                       known_models: Optional[Collection[str]] = None):
     """Return ``(effective_agent, event_or_None)`` for one production attempt.
 
     ``event`` is None when escalation does not engage (policy off, no model
@@ -337,19 +356,40 @@ def resolve_escalation(agent, reviewer, *, discipline: str, item: Mapping,
         getattr(agent, "api_base", ""),
         escalation_model,
         current_model=getattr(agent, "model", ""),
+        known_models=known_models,
     ):
-        event["reason"] = "api_provider_incompatible"
-        logger.warning(
-            "模型升级被拒绝：升级模型 %s 与 API 提供商 %s（%s）不兼容 "
-            "[task=%s discipline=%s rework=%s]，继续使用原模型 %s。",
-            escalation_model,
-            event["original_provider"],
-            getattr(agent, "api_base", "") or "default",
-            event["task_id"],
-            kind,
-            event["rework_count"],
-            event["original_model"],
-        )
+        normalized_known = _normalize_known_models(known_models)
+        target_bare = normalize_model_bare_name(escalation_model)
+        if (
+            normalized_known
+            and _is_aggregator_gateway(getattr(agent, "provider", ""), getattr(agent, "api_base", ""))
+            and target_bare not in normalized_known
+        ):
+            event["reason"] = "escalation_model_not_in_known_models"
+            logger.warning(
+                "模型升级被拒绝：聚合网关 %s（%s）可用模型列表中未发现升级模型 %s "
+                "[task=%s discipline=%s rework=%s]，继续使用原模型 %s。",
+                event["original_provider"],
+                getattr(agent, "api_base", "") or "default",
+                escalation_model,
+                event["task_id"],
+                kind,
+                event["rework_count"],
+                event["original_model"],
+            )
+        else:
+            event["reason"] = "api_provider_incompatible"
+            logger.warning(
+                "模型升级被拒绝：升级模型 %s 与 API 提供商 %s（%s）不兼容 "
+                "[task=%s discipline=%s rework=%s]，继续使用原模型 %s。",
+                escalation_model,
+                event["original_provider"],
+                getattr(agent, "api_base", "") or "default",
+                event["task_id"],
+                kind,
+                event["rework_count"],
+                event["original_model"],
+            )
         return agent, event
     if escalation_model == (getattr(agent, "model", "") or ""):
         event["reason"] = "already_on_escalation_model"

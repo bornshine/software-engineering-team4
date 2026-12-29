@@ -83,6 +83,7 @@ DEFAULT_ARCHITECT_CONFIG: Dict[str, Any] = {
     "api_base": "http://127.0.0.1:3425/v1",
     "api_key_env": "MAGPIE_API_KEY",
     "timeout_sec": 120.0,
+    "stream": True,
     "max_tokens": 6144,
     "temperature": 0.2,
     "max_attempts": 1,
@@ -1871,6 +1872,7 @@ def plan_architecture(
                     temperature=float(cfg.get("temperature", 0.2)),
                     max_tokens=current_max_tokens,
                     max_attempts=1,
+                    stream=bool(cfg.get("stream", True)),
                 )
                 calls += 1
                 total_prompt += int(pt or 0)
@@ -1923,6 +1925,7 @@ def plan_architecture(
                             temperature=float(cfg.get("temperature", 0.2)),
                             max_tokens=current_max_tokens,
                             max_attempts=1,
+                            stream=bool(cfg.get("stream", True)),
                         )
                         client = fallback_client
                         meta["model"] = fallback_model
@@ -2013,6 +2016,7 @@ def plan_architecture(
                                     temperature=float(cfg.get("temperature", 0.2)),
                                     max_tokens=current_max_tokens,
                                     max_attempts=1,
+                                    stream=bool(cfg.get("stream", True)),
                                 )
                                 client = retry_client
                                 warnings_acc.append(

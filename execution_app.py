@@ -148,7 +148,16 @@ def main():
             cpath = base_dir / cpath
         if cpath.is_file():
             cfg = yaml.safe_load(cpath.read_text(encoding="utf-8")) or {}
-    cfg.setdefault("state_root", args.state_root)
+    config_has_state_root = isinstance(cfg, dict) and bool(cfg.get("state_root"))
+    if args.mock and args.state_root == ".execution_plane/" and not config_has_state_root:
+        cfg["state_root"] = ".execution_plane_mock/"
+        print(
+            "[MOCK] 检测到 --mock 且未显式指定 --state-root / 配置 state_root，"
+            "已自动隔离状态目录到 .execution_plane_mock/，避免污染真实状态库。",
+            flush=True,
+        )
+    else:
+        cfg.setdefault("state_root", args.state_root)
     if args.execution_demo:
         cfg["execution_demo"] = True
     if args.http_bridge:

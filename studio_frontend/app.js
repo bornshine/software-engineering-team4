@@ -2852,6 +2852,16 @@
       });
     }
 
+    // 1b) 最高优先级：L3 停在 WAITING_DISPOSITION 的人工裁决项
+    for (const wd of ls?.waiting_dispositions || []) {
+      items.push({
+        kind: "waiting_disposition",
+        id: `wd:${wd.group_id}:${wd.task_id}:${wd.block_id || wd.kind || ""}`,
+        priority: 1,
+        data: wd,
+      });
+    }
+
     // 2) L2 关键关口（G1 选技术栈 / G4 封版 / 其他待确认抽检或决策项）
     if (link?.l2_state === "AWAITING_TECH_CONFIRM") {
       items.push({ kind: "l2_gate", id: `gate:G1:${pid}`, priority: 2, gate: "G1", title: "请确认游戏技术栈（HTML5 Web / Godot 4）" });
@@ -2902,7 +2912,7 @@
     }
 
     const key = items.length ? `${pid}|${items.map((x) => x.id).join(",")}` : "";
-    const urgent = items.some((x) => x.kind === "human_review" || x.kind === "l2_gate" || x.kind === "ai_error");
+    const urgent = items.some((x) => x.kind === "human_review" || x.kind === "waiting_disposition" || x.kind === "l2_gate" || x.kind === "ai_error");
     return { pid, ls, link, items, key, urgent };
   }
 
@@ -2981,6 +2991,7 @@
     _syncStudioElapsedTimer(isWorking, workStartedAt);
 
     const humanRevCnt = items.filter((x) => x.kind === "human_review").length;
+    const wdCnt = items.filter((x) => x.kind === "waiting_disposition").length;
     const errCnt = items.filter((x) => x.kind === "ai_error" || x.kind === "rejected_pkg" || x.kind === "group_review").length;
     const gateCnt = items.filter((x) => x.kind === "l2_gate").length;
 
@@ -3013,6 +3024,10 @@
         ? firstRun
         : (firstRun?.group_id || firstRun?.label || "");
       pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在后台执行${runHint ? `：${esc(runHint)}` : "任务…"}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
+    } else if (wdCnt > 0) {
+      stripCls = "is-blocked";
+      pillCls = "blocked";
+      pillText = `⚠ 待人工裁决 ${wdCnt} 项${humanRevCnt > 0 ? ` · 待审核 ${humanRevCnt} 项` : ""}`;
     } else if (humanRevCnt > 0 || gateCnt > 0) {
       stripCls = "is-attention";
       pillCls = "attention";
@@ -3050,6 +3065,19 @@
     const isUnlockBusy = state.attentionBusy && state.attentionBusyAction === "sync-next-wave";
     const remainingGroups = Math.max(0, totalGroups - mergedGroups);
     const isContinuousActive = Boolean(state.continuousRunPid && state.continuousRunPid === pid);
+    const isL2RunningUnpaused = Boolean(
+      link?.l2_state === "RUNNING" &&
+      !ls?.paused &&
+      ls?.integration?.state !== "RELEASED"
+    );
+    const brakeControlsHtml = [
+      (isWorking || isContinuousActive)
+        ? `<button type="button" class="sls-cta-stop" data-studio-live-act="l2-cancel-running" ${state.attentionBusy && state.attentionBusyAction === "l2-cancel-running" ? "disabled" : ""} title="撤回所有在途执行任务并停止持续自动制作">■ 停止当前</button>`
+        : "",
+      isL2RunningUnpaused
+        ? `<button type="button" class="studio-btn" data-studio-live-act="l2-pause" ${state.attentionBusy && state.attentionBusyAction === "l2-pause" ? "disabled" : ""} title="暂停第二层编排与执行层生产">⏸ 暂停制作</button>`
+        : "",
+    ].filter(Boolean).join("");
     const runActionHtml = !isWorking
       ? runnableGroups.length >= 2
         ? `<button type="button" class="sls-cta-run ${isWaveBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-wave" ${state.attentionBusy ? "disabled" : ""}>${isWaveBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在启动自动制作…` : `▶ 持续自动制作（并行 ${Math.min(4, runnableGroups.length)} 组 · 遇中断自动停）`}</button>`
@@ -3071,8 +3099,9 @@
         <span class="sls-state-pill ${pillCls}">${pillText}</span>
       </div>
       <div class="sls-actions">
-        ${items.length > 0 ? `<button type="button" class="sls-cta-attn ${errCnt > 0 && humanRevCnt === 0 ? "is-danger" : ""}" data-studio-live-act="open-modal">⚡ 立即处理（${items.length} 项）</button>` : ""}
+        ${items.length > 0 ? `<button type="button" class="sls-cta-attn ${(errCnt > 0 || wdCnt > 0) && humanRevCnt === 0 ? "is-danger" : ""}" data-studio-live-act="open-modal">⚡ 立即处理（${items.length} 项）</button>` : ""}
         ${runActionHtml}
+        ${brakeControlsHtml}
         ${ls?.live_preview_available && state.activeLayer !== "execution" ? `<button type="button" class="studio-btn" data-studio-live-act="goto-exec">🎮 看试玩窗</button>` : ""}
       </div>`;
   }
@@ -3092,10 +3121,17 @@
       return;
     }
     state.attentionRenderedSig = sig;
-    const hasHuman = items.some((x) => x.kind === "human_review");
-    const hasDanger = !hasHuman && items.some((x) => x.kind === "ai_error" || x.kind === "rejected_pkg");
-    const headline = hasHuman
-      ? `◈ 生产已暂停：有 ${items.filter((x) => x.kind === "human_review").length} 项内容需要你审核`
+    const humanCnt = items.filter((x) => x.kind === "human_review").length;
+    const wdCnt = items.filter((x) => x.kind === "waiting_disposition").length;
+    const hasHuman = humanCnt > 0;
+    const hasWd = wdCnt > 0;
+    const hasDanger = !hasHuman && (hasWd || items.some((x) => x.kind === "ai_error" || x.kind === "rejected_pkg"));
+    const headline = hasHuman && hasWd
+      ? `◈ 生产已暂停：${humanCnt} 项待你审核 · ${wdCnt} 项待人工裁决`
+      : hasWd
+      ? `⚠ 生产已暂停：有 ${wdCnt} 项任务待人工裁决`
+      : hasHuman
+      ? `◈ 生产已暂停：有 ${humanCnt} 项内容需要你审核`
       : items.some((x) => x.kind === "l2_gate")
       ? `✦ 流程已暂停：需要你拍板确认`
       : `⚠ 任务已暂停：有 ${items.length} 项问题需要你处理`;
@@ -3142,6 +3178,25 @@
             <input class="studio-attn-input" type="text" data-attn-fb="${esc(r.task_id)}" value="${esc(fbVal)}" placeholder="如果不满意，写下修改意见后点「退回重做」…" />
             <button type="button" class="sls-cta-attn" data-attn-act="approve" data-group="${esc(r.group_id)}" data-task="${esc(r.task_id)}" ${state.attentionBusy ? "disabled" : ""}>✓ 批准通过（继续）</button>
             <button type="button" class="studio-btn" data-attn-act="reject" data-group="${esc(r.group_id)}" data-task="${esc(r.task_id)}" ${state.attentionBusy ? "disabled" : ""}>↻ 退回重做</button>
+          </div>
+        </div>`;
+      }
+      if (entry.kind === "waiting_disposition") {
+        const wd = entry.data;
+        const kindZh = wd.kind === "convergence_gate"
+          ? "收敛硬闸"
+          : wd.kind === "no_verdict"
+          ? "连续未裁定 NO_VERDICT"
+          : (wd.kind || "多次返工待处理");
+        return `<div class="studio-attn-item">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <strong style="font-size:14px;color:#ffb4a4;">待人工裁决：${esc(wd.title || wd.task_id)}</strong>
+            <span style="font-size:11.5px;color:#ffd3c9;padding:1px 7px;border-radius:999px;border:1px solid rgba(224,108,85,0.55);background:rgba(196,90,69,0.16);">${esc(kindZh)}</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-muted);">${esc(DISC_ZH[wd.discipline] || wd.discipline || "")}${wd.group_id ? ` · ${esc(wd.group_id)}` : ""}${wd.task_id ? ` · ${esc(wd.task_id)}` : ""}</div>
+          ${wd.reason ? `<div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${esc(wd.reason)}</div>` : ""}
+          <div class="studio-attn-actions">
+            <button type="button" class="sls-cta-attn is-danger" data-attn-act="goto-exec">前往 03 执行产出进行人工裁决 →</button>
           </div>
         </div>`;
       }
@@ -3518,6 +3573,49 @@
       state.continuousRunPid = "";
       toast("已设为本波完成后暂停，不再自动启动下一波。", "ok");
       renderStudioLiveStrip();
+      return;
+    }
+    if (action === "l2-pause") {
+      if (state.attentionBusy) return;
+      state.attentionBusy = true;
+      state.attentionBusyAction = "l2-pause";
+      renderStudioLiveStrip();
+      try {
+        await apiPost(`/orchestrator/api/projects/${encodeURIComponent(pid)}/control/pause`, {});
+        toast("已暂停当前项目制作（编排层与执行层已暂停）。", "ok");
+      } catch (err) {
+        toast(err.message || "暂停制作失败", "err");
+      } finally {
+        state.attentionBusy = false;
+        state.attentionBusyAction = "";
+        postToFrame("frame-execution", { type: "studio:refresh-execution" });
+        postToFrame("frame-orchestrator", { type: "studio:shown" });
+        await refreshStudioStatus();
+        await pollActiveProjectLive();
+      }
+      return;
+    }
+    if (action === "l2-cancel-running") {
+      if (state.attentionBusy) return;
+      state.attentionBusy = true;
+      state.attentionBusyAction = "l2-cancel-running";
+      renderStudioLiveStrip();
+      try {
+        await apiPost(`/orchestrator/api/projects/${encodeURIComponent(pid)}/control/cancel_running`, {});
+        if (state.continuousRunPid === pid) state.continuousRunPid = "";
+        cancelStudioJobPoller();
+        state.optimisticBusy = null;
+        toast("已停止当前在途执行任务，并关闭持续自动制作。", "ok");
+      } catch (err) {
+        toast(err.message || "停止当前任务失败", "err");
+      } finally {
+        state.attentionBusy = false;
+        state.attentionBusyAction = "";
+        postToFrame("frame-execution", { type: "studio:refresh-execution" });
+        postToFrame("frame-orchestrator", { type: "studio:shown" });
+        await refreshStudioStatus();
+        await pollActiveProjectLive();
+      }
       return;
     }
     if (action === "sync-next-wave") {

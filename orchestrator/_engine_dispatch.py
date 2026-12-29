@@ -8,8 +8,10 @@ from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from uuid import uuid4
+
+from se_llm.http_client import open_http_request as _open_http_request
 
 from se_contracts.hashing import DELIVERY_INDEX_FIELDS
 from se_contracts.schemas import (
@@ -23,6 +25,11 @@ from se_contracts.schemas import (
 )
 
 from ._engine_helpers import _ScenarioAuthoringRequired, _eng
+
+
+def urlopen(req, timeout=30.0):
+    """Wrapper delegating to se_llm.open_http_request so loopback bypasses system proxy."""
+    return _open_http_request(req, timeout=timeout)
 
 
 class _EngineDispatchMixin:
@@ -533,13 +540,23 @@ class _EngineDispatchMixin:
                                 continue
                         break
                 assert last_exc is not None
+                err_code = getattr(last_exc, "code", type(last_exc).__name__)
+                err_msg = str(last_exc)[:1000]
+                is_channel_mismatch = err_code == "ERR_EXEC_CHANNEL" and "不匹配" in err_msg
                 error = self.guard.redact_obj({
                     "group_id": record["group_id"], "event_id": pending["event_id"],
                     "authorization_id": record["authorization_id"], "at": _eng().utc_now_iso(),
-                    "code": getattr(last_exc, "code", type(last_exc).__name__),
-                    "message": str(last_exc)[:1000], "retryable": True,
+                    "code": err_code,
+                    "message": err_msg, "retryable": not is_channel_mismatch,
                     "http_status": last_exc.details.get("http_status") if isinstance(last_exc, OrchestratorError) else None,
                 })
+                _eng().logger.warning(
+                    "E1 派单失败 [project=%s group=%s code=%s]: %s",
+                    project_id,
+                    record["group_id"],
+                    error["code"],
+                    error["message"],
+                )
                 record["last_dispatch_error"] = error
                 dispatch_errors.append(error)
                 self._save_e1_e8_state(project_id, state)

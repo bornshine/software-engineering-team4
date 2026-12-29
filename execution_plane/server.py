@@ -503,6 +503,19 @@ def _is_sqlite_busy_error(exc: BaseException) -> bool:
         return "locked" in msg or "busy" in msg
     return False
 
+
+_TRANSIENT_LOCK_EXCLUSIONS = ("revision", "修订", "授权", "摘要", "digest", "hash", "领取凭证")
+
+
+def _is_transient_lock_conflict(exc: BaseException) -> bool:
+    """识别本地工种/资源临时忙引起的 ERR_EXEC_CONFLICT，排除永久契约/版本冲突。"""
+    if not isinstance(exc, OrchestratorError) or exc.code != "ERR_EXEC_CONFLICT":
+        return False
+    msg = str(exc.message or "").lower()
+    if any(hint in msg for hint in _TRANSIENT_LOCK_EXCLUSIONS):
+        return False
+    return ("正忙" in msg) or ("busy" in msg)
+
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_MAP = {
     "/": "index.html",
@@ -729,6 +742,7 @@ class StandaloneExecutionRuntime:
         self._lock = threading.RLock()
         self._autorun_locks: Dict[str, threading.Lock] = {}
         self._autorun_group_locks: Dict[Tuple[str, str], threading.Lock] = {}
+        self._wave_discipline_sems: Dict[Tuple[str, str], Tuple[int, threading.Semaphore]] = {}
         self._total_merge_locks: Dict[str, threading.Lock] = {}
         self._dispatch_locks: Dict[str, threading.Lock] = {}
         self._autorun_chain_replays: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -1966,6 +1980,23 @@ class StandaloneExecutionRuntime:
                 locks[project_id] = lock
             return lock
 
+    def _wave_discipline_sem(self, project_id: str, discipline: str, cap: int) -> threading.Semaphore:
+        """项目级共享工种信号量：仅在单次 submit 调用期间 acquire/release，防止跨组并行抢爆同工种锁。"""
+        guard = getattr(self, "_lock", None) or _AUTORUN_LOCK_REGISTRY_GUARD
+        target_cap = max(1, int(cap or 1))
+        key = (project_id, str(discipline or "_all"))
+        with guard:
+            sems = getattr(self, "_wave_discipline_sems", None)
+            if sems is None:
+                sems = {}
+                self._wave_discipline_sems = sems
+            existing = sems.get(key)
+            if existing is not None and existing[0] == target_cap:
+                return existing[1]
+            sem = threading.Semaphore(target_cap)
+            sems[key] = (target_cap, sem)
+            return sem
+
     def _autorun_enter(
         self,
         project_id: str,
@@ -3081,7 +3112,92 @@ class StandaloneExecutionRuntime:
                 "errors": errors,
                 "stopped_reason": stopped_reason,
             }
+        def _submit_with_discipline_limit(
+            task_id: str,
+            discipline: str,
+            submit_body: Dict[str, Any],
+            auth_id: str,
+            *,
+            slot_caps: Optional[Dict[str, int]],
+        ) -> Dict[str, Any]:
+            sem: Optional[threading.Semaphore] = None
+            if slot_caps:
+                slot = self._autorun_slot_key(discipline, slot_caps)
+                cap = max(1, int(slot_caps.get(slot, 1)))
+                sem = self._wave_discipline_sem(project_id, slot, cap)
+            retry_delays = (0.5, 1.0)
+            current_submit_body = submit_body
+            last_exc: Optional[BaseException] = None
+            for attempt in range(len(retry_delays) + 1):
+                if sem is not None:
+                    sem.acquire()
+                try:
+                    return self.apply_command(project_id, "submit", current_submit_body, allow_live=allow_live)
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt >= len(retry_delays) or not _is_transient_lock_conflict(exc):
+                        raise
+                finally:
+                    if sem is not None:
+                        sem.release()
+                delay = retry_delays[attempt]
+                logger.info(
+                    "L3 autorun transient lock conflict, backing off %.1fs (%d/%d) [project=%s group=%s task=%s]: %s",
+                    delay, attempt + 1, len(retry_delays), project_id, target_gid, task_id, last_exc,
+                )
+                time.sleep(delay)
+                try:
+                    fresh_snap = self.get_snapshot(project_id)
+                    fresh_item = ((fresh_snap.get("groups") or {}).get(target_gid) or {}).get("items", {}).get(task_id)
+                    if isinstance(fresh_item, dict):
+                        if fresh_item.get("state") == "EXECUTING" and fresh_item.get("claim"):
+                            current_submit_body = {
+                                **current_submit_body,
+                                "expected_revision": fresh_item["state_revision"],
+                                "generation": fresh_item["claim"]["generation"],
+                                "claim_token": fresh_item["claim"]["token"],
+                                "command_id": str(uuid4()),
+                            }
+                        elif fresh_item.get("can_claim"):
+                            reclaim_snap = self.apply_command(
+                                project_id,
+                                "claim",
+                                {
+                                    "spec_version": spec_version,
+                                    "group_id": target_gid,
+                                    "authorization_id": auth_id,
+                                    "task_id": task_id,
+                                    "expected_revision": fresh_item["state_revision"],
+                                    "command_id": str(uuid4()),
+                                },
+                                allow_live=allow_live,
+                            )
+                            reclaim_item = ((reclaim_snap.get("groups") or {}).get(target_gid) or {}).get("items", {}).get(task_id)
+                            if not (
+                                isinstance(reclaim_item, dict)
+                                and reclaim_item.get("state") == "EXECUTING"
+                                and reclaim_item.get("claim")
+                            ):
+                                raise last_exc
+                            current_submit_body = {
+                                "spec_version": spec_version,
+                                "group_id": target_gid,
+                                "authorization_id": auth_id,
+                                "task_id": task_id,
+                                "expected_revision": reclaim_item["state_revision"],
+                                "generation": reclaim_item["claim"]["generation"],
+                                "claim_token": reclaim_item["claim"]["token"],
+                                "command_id": str(uuid4()),
+                            }
+                except OrchestratorError:
+                    raise last_exc
+                except Exception:
+                    pass
+            assert last_exc is not None
+            raise last_exc
+
         if workers <= 1:
+            serial_discipline_caps = self._autorun_discipline_caps(project_id, workers)
             # 兼容旧行为：SE_EXEC_AUTORUN_WORKERS=1 或 max_workers=1 时保持逐项串行。
             for _round in range(120):
                 grp = snap["groups"].get(target_gid)
@@ -3161,10 +3277,11 @@ class StandaloneExecutionRuntime:
                         progressed = True
                         break
                     if item.get("state") == "EXECUTING" and item.get("claim"):
+                        disc_for_fo = str(item.get("discipline") or "system")
                         try:
-                            snap = self.apply_command(
-                                project_id,
-                                "submit",
+                            snap = _submit_with_discipline_limit(
+                                tid,
+                                disc_for_fo,
                                 {
                                     "spec_version": spec_version,
                                     "group_id": target_gid,
@@ -3175,11 +3292,11 @@ class StandaloneExecutionRuntime:
                                     "claim_token": item["claim"]["token"],
                                     "command_id": str(uuid4()),
                                 },
-                                allow_live=allow_live,
+                                auth_id,
+                                slot_caps=serial_discipline_caps,
                             )
                             steps.append({"action": "submit", "task_id": tid})
                         except Exception as exc:
-                            disc_for_fo = str(item.get("discipline") or "system")
                             if not _try_pool_model_failover(exc, tid, disc_for_fo):
                                 _capture_error("submit", exc, tid)
                                 failed_tasks.add(tid)
@@ -3290,11 +3407,17 @@ class StandaloneExecutionRuntime:
                         }
                     if submit_body is None:
                         return
+                    disc_for_fo = str(((snap.get("groups") or {}).get(target_gid, {}).get("items", {}).get(task_id) or {}).get("discipline") or "system")
                     try:
-                        snap_local = self.apply_command(project_id, "submit", submit_body, allow_live=allow_live)
+                        snap_local = _submit_with_discipline_limit(
+                            task_id,
+                            disc_for_fo,
+                            submit_body,
+                            auth_id,
+                            slot_caps=discipline_caps,
+                        )
                         _record_step({"action": "submit", "task_id": task_id})
                     except Exception as exc:
-                        disc_for_fo = str(((snap.get("groups") or {}).get(target_gid, {}).get("items", {}).get(task_id) or {}).get("discipline") or "system")
                         if _try_pool_model_failover(exc, task_id, disc_for_fo):
                             return
                         _capture_error("submit", exc, task_id)
@@ -4322,6 +4445,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         approved_tasks = 0
         executing: List[Dict[str, Any]] = []
         pending_reviews: List[Dict[str, Any]] = []
+        waiting_dispositions: List[Dict[str, Any]] = []
         pending_group_reviews: List[Dict[str, Any]] = []
         ai_errors: List[Dict[str, Any]] = []
         item_states: Dict[str, Dict[str, str]] = {}
@@ -4396,6 +4520,18 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                         "files": files_out,
                         "acceptance_criteria": it.get("acceptance_criteria") or [],
                         "ai_review_summary": str((ai_rev or {}).get("detail") or (ai_rev or {}).get("message") or "")[:240],
+                    })
+                elif st == "WAITING_DISPOSITION" and not deliv and not pr:
+                    blk = it.get("blocking") if isinstance(it.get("blocking"), dict) else {}
+                    waiting_dispositions.append({
+                        "group_id": gid,
+                        "task_id": tid,
+                        "title": str(it.get("title") or tid),
+                        "discipline": str(it.get("discipline") or ""),
+                        "block_id": blk.get("block_id"),
+                        "kind": blk.get("kind"),
+                        "reason": str(blk.get("reason") or "")[:240],
+                        "group_state_revision": g.get("state_revision"),
                     })
                 ae = it.get("last_ai_error")
                 if isinstance(ae, dict) and not it.get("artifact") and not deliv and not group_is_executing and not group_ai_err_added:
@@ -4565,6 +4701,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             "approved_tasks": approved_tasks,
             "executing": executing,
             "pending_reviews": pending_reviews,
+            "waiting_dispositions": waiting_dispositions,
             "pending_group_reviews": pending_group_reviews,
             "rejected_packages": rejected_packages,
             "ai_errors": ai_errors,
@@ -4644,14 +4781,15 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             shutil.copyfileobj(stream, self.wfile)
 
-    def _playwindow(self, path: str) -> None:
+    def _playwindow(self, path: str, *, project_id: Optional[str] = None) -> None:
         from .playwindow import discover_packages, resolve_file
         import shutil
 
-        packages = discover_packages()
         if path == "/api/playwindow/packages":
+            packages = discover_packages(project_id=project_id)
             self._send_json(200, {"packages": [p.metadata() for p in packages.values()]})
             return
+        packages = discover_packages()
         package_id, _, relative = path[len("/playwindow/"):].partition("/")
         try:
             package = packages[package_id]
@@ -4683,7 +4821,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         try:
             play_path, _ = self._strip_prefix(raw_path)
             if play_path == "/api/playwindow/packages" or play_path.startswith("/playwindow/"):
-                self._playwindow(play_path)
+                project_id = (qs.get("project_id") or [None])[0]
+                self._playwindow(play_path, project_id=project_id)
                 return
             m_ls = re.fullmatch(r"/api/projects/([^/]+)/live-status", play_path)
             if m_ls:

@@ -456,7 +456,8 @@ def run_release_entry(checkout, contract):
 
         steps = run_html_entry(
             checkout, contract.html_cases,
-            browser_executable=contract.browser_executable)
+            browser_executable=contract.browser_executable,
+            verify_playability=True)
     elif contract.engine == GODOT_ENTRY_ENGINE:
         from .godot_release_entry import run_godot_entry
 

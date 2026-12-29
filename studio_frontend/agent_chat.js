@@ -801,10 +801,19 @@
     }
 
     if (type === "E1_GROUP_DISPATCH_FAILED") {
+      const errCode = String(payload.code || "").trim();
+      const rawDetail = String(payload.message || "").replace(/\s+/g, " ").trim();
+      const detail = rawDetail.length > 140 ? `${rawDetail.slice(0, 140)}…` : rawDetail;
+      const isChannelMismatch = errCode === "ERR_EXEC_CHANNEL" || detail.includes("不匹配");
+      const text = isChannelMismatch
+        ? `下发${groupLabel}开工指令失败：执行通道绑定不匹配${detail ? `（${detail}）` : ""}，请改用多项目 HTTP 通道或切换匹配项目。`
+        : detail
+          ? `下发${groupLabel}开工指令受阻（${detail}）${payload.retryable === false ? "。" : "，等待恢复重试。"}`
+          : `下发${groupLabel}开工指令时遇到波动，正在等待恢复重试。`;
       return makeBubble({
         id, seq, layer: "L2", roleKey: "orchestrator", at, groupId: gid,
-        tag: "派单受阻",
-        text: `下发${groupLabel}开工指令时遇到波动，正在等待恢复重试。`,
+        tag: isChannelMismatch ? "通道不匹配" : "派单受阻",
+        text,
       });
     }
 

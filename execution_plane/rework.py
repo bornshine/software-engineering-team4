@@ -204,15 +204,21 @@ def _status_of(details):
     return None
 
 
+_TRANSIENT_LOCK_EXCLUSIONS = ("revision", "修订", "授权", "摘要", "digest", "hash", "领取凭证")
+
+
 def classify_machine_failure(error_code, details=None, calls_error=None, message=""):
     """机器失败（NO_VERDICT）分类；语义失败返回 None。
 
     只认结构化信号优先：错误码 ERR_EXEC_AI_PROVIDER（传输/限流/超时/5xx
     在 ai.Calls 内已重试+备用模型降级后仍失败）与 ERR_EXEC_L1_INTERNAL
     （确定性检查器自身崩溃）是机器失败；details/calls_error 带 429/5xx
-    状态或机器类 reason 同样是。ERR_EXEC_AI_RESPONSE（模型返回非法内容）
-    是生产者语义问题，不在此列。message 提示仅在错误码为 provider 类
-    时作辅助归类（reason 细分），不单独把语义错误洗成机器失败。
+    状态或机器类 reason 同样是；ERR_EXEC_CONFLICT 仅在消息明确为本地工种/
+    资源锁临时忙（含“正忙”或“busy”，排除修订号/授权/摘要等业务冲突）时
+    归类为 ``transient_lock_conflict``（NO_VERDICT 可重试竞争）。
+    ERR_EXEC_AI_RESPONSE（模型返回非法内容）是生产者语义问题，不在此列。
+    message 提示仅在错误码为 provider 类时作辅助归类（reason 细分），不单独
+    把语义错误洗成机器失败。
     """
     details = details if isinstance(details, dict) else {}
     calls_error = calls_error if isinstance(calls_error, dict) else {}
@@ -223,6 +229,14 @@ def classify_machine_failure(error_code, details=None, calls_error=None, message
     if code == "ERR_EXEC_L1_INTERNAL":
         return {"verdict": VERDICT_NO_VERDICT, "kind": "checker_internal",
                 "error_code": code, "http_status": status, "reason": reason or "l1_internal"}
+    if code == "ERR_EXEC_CONFLICT":
+        text = str(message or "").lower()
+        if (
+            (("正忙" in text) or ("busy" in text))
+            and not any(hint in text for hint in _TRANSIENT_LOCK_EXCLUSIONS)
+        ):
+            return {"verdict": VERDICT_NO_VERDICT, "kind": "transient_lock_conflict",
+                    "error_code": code, "http_status": status, "reason": reason or "transient_lock_conflict"}
     machine = (
         code == "ERR_EXEC_AI_PROVIDER"
         or status == 429
@@ -279,6 +293,49 @@ def failure_fingerprint(*, error_code="", failed_check_ids=(), message="",
     return _hashlib.sha256(
         _json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:32]
+
+
+def effective_convergence_threshold(
+    item,
+    *,
+    roster=None,
+    base_threshold=CONVERGENCE_FINGERPRINT_THRESHOLD,
+):
+    """计算收敛硬闸生效阈值。
+
+    若当前子项工种启用了升级档（优先取 ``roster.escalation``，无 ``roster``
+    时按默认升级策略判定），且历史版本与 ``model_escalation_events`` 中没有
+    任何一版真正使用过升级档（``escalated: True``），则临时放宽 ``+1``，
+    让第 3 次尝试由升级档接管跑一轮；一旦已有升级档版本尝试过仍同指纹失败，
+    立即回到基础阈值触发硬停车。
+    """
+    from .escalation import (
+        default_escalation_policies,
+        effective_discipline,
+        merge_escalation_policies,
+    )
+
+    item = item if isinstance(item, dict) else {}
+    kind = effective_discipline(item.get("discipline") or "")
+    configured = getattr(roster, "escalation", None) if roster is not None else None
+    policies = (
+        merge_escalation_policies(configured)
+        if configured is not None
+        else default_escalation_policies()
+    )
+    policy = policies.get(kind)
+    if policy is None or not getattr(policy, "enabled", False):
+        return base_threshold
+    for version in item.get("versions") or []:
+        if not isinstance(version, dict):
+            continue
+        esc = version.get("model_escalation")
+        if isinstance(esc, dict) and esc.get("escalated"):
+            return base_threshold
+    for esc in item.get("model_escalation_events") or []:
+        if isinstance(esc, dict) and esc.get("escalated"):
+            return base_threshold
+    return base_threshold + 1
 
 
 def convergence_gate(history, *, threshold=CONVERGENCE_FINGERPRINT_THRESHOLD):

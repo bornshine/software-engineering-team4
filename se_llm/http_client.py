@@ -14,7 +14,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import nullcontext
-from typing import Any, Dict, Optional, Tuple
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException, IncompleteRead
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from .cli_client import extract_json_object
 
@@ -170,8 +174,8 @@ def is_foreign_provider_default_env(provider: Any, api_key_env: Any) -> bool:
     return env_name in (_all_known_provider_default_envs() - provider_default_api_key_envs(provider))
 
 
-_STREAM_OPTIONS_CAPS_LOCK = threading.Lock()
-_STREAM_OPTIONS_UNSUPPORTED: Dict[Tuple[str, str, str], bool] = {}
+_ENDPOINT_PARAM_CAPS_LOCK = threading.Lock()
+_ENDPOINT_PARAM_CAPS: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 
 
 def _stream_options_cap_key(provider: Any, api_base: Any, model: Any) -> Tuple[str, str, str]:
@@ -182,24 +186,116 @@ def _stream_options_cap_key(provider: Any, api_base: Any, model: Any) -> Tuple[s
     )
 
 
+def get_endpoint_param_caps(provider: Any, api_base: Any = "", model: Any = "") -> Dict[str, Any]:
+    """Return a copy of cached 400-discovered parameter capabilities for an endpoint."""
+    key = _stream_options_cap_key(provider, api_base, model)
+    with _ENDPOINT_PARAM_CAPS_LOCK:
+        entry = _ENDPOINT_PARAM_CAPS.get(key)
+        return dict(entry) if entry else {}
+
+
+def update_endpoint_param_caps(
+    provider: Any,
+    api_base: Any = "",
+    model: Any = "",
+    **updates: Any,
+) -> Dict[str, Any]:
+    """Update cached parameter capability flags/limits for an endpoint and return the copy."""
+    if not updates:
+        return get_endpoint_param_caps(provider, api_base, model)
+    key = _stream_options_cap_key(provider, api_base, model)
+    with _ENDPOINT_PARAM_CAPS_LOCK:
+        entry = _ENDPOINT_PARAM_CAPS.setdefault(key, {})
+        entry.update(updates)
+        return dict(entry)
+
+
+def reset_endpoint_param_caps() -> None:
+    """Clear all cached endpoint parameter capabilities (primarily for tests)."""
+    with _ENDPOINT_PARAM_CAPS_LOCK:
+        _ENDPOINT_PARAM_CAPS.clear()
+
+
 def stream_options_supported(provider: Any, api_base: Any = "", model: Any = "") -> bool:
     """Whether ``stream_options.include_usage`` has not been rejected for this endpoint."""
     key = _stream_options_cap_key(provider, api_base, model)
-    with _STREAM_OPTIONS_CAPS_LOCK:
-        return not bool(_STREAM_OPTIONS_UNSUPPORTED.get(key))
+    with _ENDPOINT_PARAM_CAPS_LOCK:
+        return not bool((_ENDPOINT_PARAM_CAPS.get(key) or {}).get("no_stream_options"))
 
 
 def mark_stream_options_unsupported(provider: Any, api_base: Any = "", model: Any = "") -> None:
     """Cache that an endpoint rejected ``stream_options`` with HTTP 400 (retry without it)."""
-    key = _stream_options_cap_key(provider, api_base, model)
-    with _STREAM_OPTIONS_CAPS_LOCK:
-        _STREAM_OPTIONS_UNSUPPORTED[key] = True
+    update_endpoint_param_caps(provider, api_base, model, no_stream_options=True)
 
 
 def reset_stream_options_caps() -> None:
-    """Clear cached stream_options capability (primarily for tests)."""
-    with _STREAM_OPTIONS_CAPS_LOCK:
-        _STREAM_OPTIONS_UNSUPPORTED.clear()
+    """Clear cached stream_options capability (clears unified endpoint caps for test isolation)."""
+    reset_endpoint_param_caps()
+
+
+REASONING_EFFORTS: Tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_CLOUD_THINKING_PREFIXES: Tuple[str, ...] = (
+    "deepseek-flash",
+    "deepseek-v4",
+    "deepseek-reasoner",
+    "glm",
+    "qwen3",
+    "qwen4",
+    "kimi-k2",
+    "kimi-k3",
+)
+
+
+def normalize_reasoning_effort(value: Any) -> str:
+    """Normalize a ``reasoning_effort`` value to ``REASONING_EFFORTS``, or ``""``."""
+    effort = str(value or "").strip().lower()
+    return effort if effort in REASONING_EFFORTS else ""
+
+
+def _bare_model_name(model: Any) -> str:
+    name = str(model or "").strip().lower()
+    if "::" in name:
+        name = name.rsplit("::", 1)[-1].strip()
+    if "/" in name:
+        name = name.rsplit("/", 1)[-1].strip()
+    for prefix in ("free-", "auto-"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name
+
+
+def default_reasoning_effort_for_model(
+    provider: str,
+    model: str,
+    api_base: str = "",
+    *,
+    env_var: str = "",
+    fallback_default: str = "none",
+    cloud_thinking_default: bool = False,
+) -> str:
+    """Pick a safe default ``reasoning_effort`` for an OpenAI-compat model.
+
+    Precedence:
+    1. Explicit ``env_var`` override (when set to a valid effort).
+    2. GLM-family bare model names default to ``"low"`` (they reject ``"none"``).
+    3. Local gateways (``magpie`` / ``ollama`` / ``lmstudio`` / loopback URL) default to ``fallback_default``.
+    4. When ``cloud_thinking_default=True``, known cloud thinking families default to ``"none"``.
+    5. Otherwise return ``""``.
+    """
+    if env_var:
+        env_effort = normalize_reasoning_effort(os.environ.get(env_var, ""))
+        if env_effort:
+            return env_effort
+    prov = normalize_http_provider(provider)
+    bare = _bare_model_name(model)
+    if bare.startswith("glm") or re.search(r"(?:^|[-_/:])glm", bare):
+        return "low"
+    is_local = prov in ("magpie", "ollama", "lmstudio") or (bool(api_base) and is_loopback_url(api_base))
+    if is_local:
+        return normalize_reasoning_effort(fallback_default)
+    if cloud_thinking_default and any(bare.startswith(prefix) for prefix in _CLOUD_THINKING_PREFIXES):
+        return "none"
+    return ""
 
 
 class SseStreamError(RuntimeError):
@@ -333,10 +429,76 @@ def _is_local_free_endpoint(provider: str, api_base: str) -> bool:
     return port in (11434, 1234)
 
 
-def _read_sse_or_json_dict(resp: Any, timeout_sec: float) -> Dict[str, Any]:
-    """Read an OpenAI-compat response body as either SSE stream or plain JSON."""
-    max_bytes = 8 * 1024 * 1024
-    deadline = time.monotonic() + max(0.1, float(timeout_sec or 90.0))
+def _get_response_socket(resp: Any) -> Any:
+    """Best-effort extract underlying socket from urllib HTTPResponse."""
+    fp = getattr(resp, "fp", None)
+    if hasattr(fp, "fp"):
+        fp = fp.fp
+    raw = getattr(fp, "raw", None) or getattr(resp, "raw", None)
+    return getattr(raw, "_sock", None)
+
+
+@dataclass
+class StreamReadResult:
+    """Structured outcome returned by :func:`read_openai_stream`."""
+
+    raw: Optional[Dict[str, Any]] = None
+    content_chars: int = 0
+    reasoning_chars: int = 0
+    first_chunk_seconds: Optional[float] = None
+    chunks: int = 0
+    timed_out: bool = False
+    too_large: bool = False
+    finish_reason: Optional[str] = None
+    reasoning_runaway: bool = False
+    reasoning_only_seconds: Optional[float] = None
+    reasoning_stalled: bool = False
+    error_message: str = ""
+    error_obj: Any = None
+
+
+def read_openai_stream(
+    resp: Any,
+    *,
+    idle_timeout_sec: float,
+    deadline: Optional[float] = None,
+    content_deadline: Optional[float] = None,
+    max_bytes: int = 32 * 1024 * 1024,
+    reasoning_guard_seconds: float = 0.0,
+    reasoning_guard_chars: int = 0,
+    reasoning_stall_seconds: float = 0.0,
+    on_heartbeat: Optional[Callable[[], Any]] = None,
+    clock: Callable[[], float] = time.monotonic,
+    strict_mid_stream_json: bool = False,
+    strict_choices_schema: bool = False,
+    allow_incomplete_read: bool = True,
+    plain_json_fallback: bool = True,
+) -> StreamReadResult:
+    """Unified SSE/JSON reader for OpenAI-compatible HTTP responses.
+
+    Preserves ``reasoning_content`` separately from ``content``, enforces
+    per-line idle timeouts + separate pre-content/content deadlines, guards
+    against stalled or runaway reasoning-only streams, supports optional
+    heartbeat callbacks, and falls back to ``read_body`` for simplified mocks
+    without ``readline``.
+    """
+    raw_idle = float(idle_timeout_sec) if idle_timeout_sec else 90.0
+    idle_sec = max(0.1, raw_idle)
+    stall_sec = max(0.0, float(reasoning_stall_seconds or 0.0))
+    guard_sec = max(0.0, float(reasoning_guard_seconds or 0.0))
+    guard_chars = max(0, int(reasoning_guard_chars or 0))
+    started = clock()
+    last_activity = started
+    default_deadline = started + max(idle_sec * 4.0, 600.0)
+    base_deadline = float(deadline) if deadline is not None else default_deadline
+    if content_deadline is not None:
+        active_content_deadline = float(content_deadline)
+    elif deadline is not None:
+        active_content_deadline = started + max((base_deadline - started) * 2.5, idle_sec * 4.0, 600.0)
+    else:
+        active_content_deadline = default_deadline
+
+    outcome = StreamReadResult()
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     plain_parts: list[bytes] = []
@@ -345,49 +507,107 @@ def _read_sse_or_json_dict(resp: Any, timeout_sec: float) -> Dict[str, Any]:
     usage: Optional[Dict[str, Any]] = None
     model_name = ""
     total_bytes = 0
-    if hasattr(resp, "readline"):
-        while True:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("读取流式响应超时")
-            line = resp.readline(max_bytes + 1)
-            if not line:
-                break
-            total_bytes += len(line)
-            if total_bytes > max_bytes:
-                raise ConnectionError("响应体超过读取上限")
-            item = line.decode("utf-8", errors="replace").strip()
-            if not item:
-                continue
-            if is_plain is None:
-                is_plain = not item.startswith(("data:", "event:", "id:", ":"))
-            if is_plain:
-                plain_parts.append(line)
-                continue
-            if not item.startswith("data:"):
-                continue
-            data = item[5:].strip()
-            if not data:
-                continue
-            if data == "[DONE]":
-                break
-            try:
-                chunk = json.loads(data)
-            except ValueError:
-                continue
-            if not isinstance(chunk, dict):
-                continue
-            if chunk.get("error"):
-                err_obj = chunk.get("error")
-                message = _error_message_from_upstream(err_obj)
-                raise SseStreamError(f"SSE stream error: {message or err_obj}", err_obj)
-            if chunk.get("model"):
-                model_name = str(chunk["model"])
-            if isinstance(chunk.get("usage"), dict):
-                usage = chunk["usage"]
-            choices = chunk.get("choices") or []
-            if choices and isinstance(choices[0], dict):
+    reasoning_started: Optional[float] = None
+    last_chunk_at: Optional[float] = None
+    reasoning_chars_seen = 0
+    last_heartbeat = 0.0
+
+    sock = _get_response_socket(resp)
+    applied_socket_timeout: Optional[float] = None
+
+    def _arm_socket(timeout_value: float) -> None:
+        nonlocal applied_socket_timeout
+        if sock is None or timeout_value <= 0 or applied_socket_timeout == timeout_value:
+            return
+        if not hasattr(sock, "settimeout"):
+            return
+        try:
+            sock.settimeout(float(timeout_value))
+        except OSError:
+            return
+        applied_socket_timeout = timeout_value
+
+    def _window_timeout(has_reasoning: bool, has_content: bool) -> float:
+        if stall_sec > 0 and has_reasoning and not has_content:
+            return min(idle_sec, stall_sec)
+        return idle_sec
+
+    def _consume_line(raw_line: Any, *, allow_truncated_tail: bool, can_peek_eof: bool) -> bool:
+        nonlocal total_bytes, is_plain, model_name, usage, finish_reason
+        nonlocal reasoning_started, last_chunk_at, reasoning_chars_seen, last_heartbeat
+        if isinstance(raw_line, str):
+            line_bytes = raw_line.encode("utf-8", errors="replace")
+            item = raw_line.strip()
+        else:
+            line_bytes = bytes(raw_line)
+            item = line_bytes.decode("utf-8", errors="replace").strip()
+        total_bytes += len(line_bytes)
+        if total_bytes > max_bytes:
+            outcome.too_large = True
+            return True
+        if not item:
+            return False
+        if is_plain is None:
+            is_plain = plain_json_fallback and not item.startswith(("data:", "event:", "id:", ":"))
+        if is_plain:
+            plain_parts.append(line_bytes)
+            return False
+        if not item.startswith("data:"):
+            return False
+        data = item[5:].strip()
+        if not data:
+            return False
+        if data == "[DONE]":
+            return True
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            if strict_mid_stream_json:
+                if allow_truncated_tail and content_parts:
+                    return True
+                if content_parts and can_peek_eof and hasattr(resp, "readline"):
+                    nxt = resp.readline(max_bytes + 1)
+                    if not nxt:
+                        return True
+                raise
+            return False
+        if not isinstance(chunk, dict):
+            if strict_choices_schema:
+                raise ValueError(f"SSE 响应块格式错误：{chunk!r}"[:200])
+            return False
+        if chunk.get("error"):
+            err_obj = chunk.get("error")
+            outcome.error_obj = err_obj
+            outcome.error_message = (_error_message_from_upstream(err_obj) or str(err_obj))[:1000]
+            return True
+        outcome.chunks += 1
+        chunk_now = clock()
+        if outcome.first_chunk_seconds is None:
+            outcome.first_chunk_seconds = round(chunk_now - started, 3)
+        # Only a parsed chunk refreshes the reasoning stall baseline.
+        last_chunk_at = chunk_now
+        if reasoning_started is None:
+            reasoning_started = chunk_now
+        if chunk.get("model"):
+            model_name = str(chunk["model"])
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices")
+        if choices:
+            if not isinstance(choices, list) or not isinstance(choices[0], dict):
+                if strict_choices_schema:
+                    raise ValueError("SSE choices 格式错误")
+            else:
                 choice = choices[0]
-                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message")
+                raw_delta = choice.get("delta")
+                if raw_delta is None:
+                    delta = choice.get("message")
+                else:
+                    delta = raw_delta
+                if delta is not None and not isinstance(delta, dict):
+                    if strict_choices_schema:
+                        raise ValueError("SSE delta 格式错误")
+                    delta = None
                 if isinstance(delta, dict):
                     content = delta.get("content")
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning")
@@ -395,39 +615,196 @@ def _read_sse_or_json_dict(resp: Any, timeout_sec: float) -> Dict[str, Any]:
                         content_parts.append(content)
                     if isinstance(reasoning, str) and reasoning:
                         reasoning_parts.append(reasoning)
+                        reasoning_chars_seen += len(reasoning)
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
-        if is_plain:
+        if content_parts:
+            reasoning_started = None
+        elif reasoning_parts and (guard_sec > 0 or guard_chars > 0 or stall_sec > 0):
+            elapsed = clock() - (reasoning_started or started)
+            outcome.reasoning_only_seconds = round(elapsed, 3)
+            too_long = guard_sec > 0 and elapsed >= guard_sec
+            too_many = guard_chars > 0 and reasoning_chars_seen >= guard_chars
+            if too_long or too_many:
+                outcome.reasoning_runaway = True
+                outcome.content_chars = 0
+                outcome.reasoning_chars = reasoning_chars_seen
+                outcome.reasoning_stalled = False
+                return True
+        if on_heartbeat is not None:
+            beat = clock()
+            if beat - last_heartbeat >= 15.0:
+                last_heartbeat = beat
+                try:
+                    on_heartbeat()
+                except Exception:
+                    pass
+        return False
+
+    has_readline = hasattr(resp, "readline")
+    if has_readline:
+        _arm_socket(_window_timeout(False, False))
+        while True:
+            now = clock()
+            active_deadline = active_content_deadline if content_parts else base_deadline
+            if now >= active_deadline or now - last_activity >= idle_sec:
+                outcome.timed_out = True
+                break
+            _arm_socket(_window_timeout(bool(reasoning_parts), bool(content_parts)))
+            if (
+                reasoning_parts
+                and not content_parts
+                and stall_sec > 0
+                and last_chunk_at is not None
+                and now - last_chunk_at >= stall_sec
+            ):
+                outcome.reasoning_runaway = True
+                outcome.reasoning_stalled = True
+                outcome.reasoning_chars = reasoning_chars_seen
+                outcome.reasoning_only_seconds = round(now - (reasoning_started or started), 3)
+                break
+            try:
+                line = resp.readline(max_bytes + 1)
+            except TimeoutError:
+                timed_out_at = clock()
+                if (
+                    reasoning_parts
+                    and not content_parts
+                    and stall_sec > 0
+                    and last_chunk_at is not None
+                    and timed_out_at - last_chunk_at >= stall_sec
+                ):
+                    outcome.reasoning_runaway = True
+                    outcome.reasoning_stalled = True
+                    outcome.reasoning_chars = reasoning_chars_seen
+                    outcome.reasoning_only_seconds = round(timed_out_at - (reasoning_started or started), 3)
+                else:
+                    outcome.timed_out = True
+                break
+            except IncompleteRead as exc:
+                if not allow_incomplete_read:
+                    raise
+                if exc.partial:
+                    for part in exc.partial.splitlines(keepends=True):
+                        if _consume_line(part, allow_truncated_tail=True, can_peek_eof=False):
+                            break
+                break
+            except (OSError, HTTPException):
+                break
+            if not line:
+                break
+            is_done_line = (
+                line.strip() == b"data: [DONE]"
+                if isinstance(line, (bytes, bytearray))
+                else str(line).strip() == "data: [DONE]"
+            )
+            if is_done_line:
+                break
+            now_after = clock()
+            if now_after - last_activity >= idle_sec or now_after > active_deadline:
+                outcome.timed_out = True
+                break
+            last_activity = now_after
+            if _consume_line(line, allow_truncated_tail=False, can_peek_eof=True):
+                break
+    else:
+        raw_bytes = read_body(resp, idle_sec, max_bytes)
+        if not raw_bytes:
+            return outcome
+        for part in raw_bytes.splitlines(keepends=True):
+            if _consume_line(part, allow_truncated_tail=False, can_peek_eof=False):
+                break
+
+    if is_plain:
+        if outcome.timed_out or outcome.too_large:
+            return outcome
+        try:
             parsed = json.loads(b"".join(plain_parts).decode("utf-8", errors="replace"))
-            if not isinstance(parsed, dict):
-                raise ValueError("expected JSON object")
-            if parsed.get("error") and not parsed.get("choices"):
-                err_obj = parsed.get("error")
-                message = _error_message_from_upstream(err_obj)
-                raise SseStreamError(f"上游网关返回错误响应：{message or err_obj}", parsed)
-            return parsed
-        return {
-            "model": model_name,
-            "choices": [
-                {
-                    "finish_reason": finish_reason or "stop",
-                    "message": {
-                        "content": "".join(content_parts),
-                        "reasoning_content": "".join(reasoning_parts),
-                    },
-                }
-            ],
-            "usage": usage or {},
-        }
-    raw_bytes = read_body(resp, timeout_sec)
-    parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-    if not isinstance(parsed, dict):
-        raise ValueError("expected JSON object")
-    if parsed.get("error") and not parsed.get("choices"):
-        err_obj = parsed.get("error")
+        except ValueError:
+            outcome.raw = None
+            return outcome
+        if not isinstance(parsed, dict):
+            outcome.raw = None
+            return outcome
+        outcome.raw = parsed
+        if parsed.get("error") and not parsed.get("choices"):
+            err_obj = parsed.get("error")
+            outcome.error_obj = err_obj
+            outcome.error_message = (_error_message_from_upstream(err_obj) or str(err_obj))[:1000]
+            return outcome
+        choices = parsed.get("choices") or []
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            c0 = choices[0]
+            msg = c0.get("message") or c0.get("delta") or {}
+            if isinstance(msg, dict):
+                c_text = msg.get("content")
+                r_text = msg.get("reasoning_content") or msg.get("reasoning")
+                if isinstance(c_text, str):
+                    outcome.content_chars = len(c_text)
+                if isinstance(r_text, str):
+                    outcome.reasoning_chars = len(r_text)
+            if c0.get("finish_reason"):
+                outcome.finish_reason = c0["finish_reason"]
+        return outcome
+
+    content = "".join(content_parts)
+    reasoning = "".join(reasoning_parts)
+    outcome.content_chars = len(content)
+    outcome.reasoning_chars = len(reasoning)
+    outcome.finish_reason = finish_reason
+    choice_obj: Dict[str, Any] = {
+        "finish_reason": finish_reason or "stop",
+        "message": {
+            "content": content,
+            "reasoning_content": reasoning,
+        },
+    }
+    if reasoning:
+        choice_obj["reasoning_len"] = len(reasoning)
+    outcome.raw = {
+        "model": model_name,
+        "choices": [choice_obj],
+        "usage": usage or {},
+    }
+    return outcome
+
+
+def _read_sse_or_json_dict(
+    resp: Any,
+    timeout_sec: float,
+    *,
+    idle_timeout_sec: Optional[float] = None,
+    reasoning_guard_seconds: float = 0.0,
+    reasoning_guard_chars: int = 36000,
+    reasoning_stall_seconds: float = 45.0,
+) -> Dict[str, Any]:
+    """Read an OpenAI-compat response body as either SSE stream or plain JSON."""
+    idle_sec = max(0.1, float(idle_timeout_sec if idle_timeout_sec is not None else (timeout_sec or 90.0)))
+    outcome = read_openai_stream(
+        resp,
+        idle_timeout_sec=idle_sec,
+        max_bytes=8 * 1024 * 1024,
+        reasoning_guard_seconds=reasoning_guard_seconds,
+        reasoning_guard_chars=reasoning_guard_chars,
+        reasoning_stall_seconds=reasoning_stall_seconds,
+    )
+    if outcome.timed_out:
+        raise TimeoutError("读取流式响应超时")
+    if outcome.too_large:
+        raise ConnectionError("响应体超过读取上限")
+    if outcome.reasoning_runaway:
+        raise TimeoutError("模型推理失控/停滞，未在限定窗口内产出内容")
+    if outcome.error_message:
+        if isinstance(outcome.raw, dict) and outcome.raw.get("error") and not outcome.raw.get("choices"):
+            raise SseStreamError(f"上游网关返回错误响应：{outcome.error_message}", outcome.raw)
+        raise SseStreamError(f"SSE stream error: {outcome.error_message}", outcome.error_obj)
+    if isinstance(outcome.raw, dict) and outcome.raw.get("error") and not outcome.raw.get("choices"):
+        err_obj = outcome.raw.get("error")
         message = _error_message_from_upstream(err_obj)
-        raise SseStreamError(f"上游网关返回错误响应：{message or err_obj}", parsed)
-    return parsed
+        raise SseStreamError(f"上游网关返回错误响应：{message or err_obj}", outcome.raw)
+    if outcome.raw is None:
+        raise ValueError("expected JSON object")
+    return outcome.raw
 
 
 def open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
@@ -443,6 +820,61 @@ def is_retryable_http_error(exc: BaseException) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code == 429 or 500 <= exc.code < 600
     return isinstance(exc, (urllib.error.URLError, TimeoutError, OSError))
+
+
+def parse_retry_after(exc_or_header: Any) -> Optional[float]:
+    """Parse HTTP ``Retry-After`` seconds or RFC HTTP-date into positive delay seconds."""
+    if exc_or_header is None or isinstance(exc_or_header, bool):
+        return None
+    if isinstance(exc_or_header, (int, float)):
+        val = float(exc_or_header)
+        return val if math.isfinite(val) and val > 0 else None
+    raw: Any
+    if isinstance(exc_or_header, urllib.error.HTTPError) or hasattr(exc_or_header, "headers"):
+        headers = getattr(exc_or_header, "headers", None)
+        if headers is None or not hasattr(headers, "get"):
+            return None
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    else:
+        raw = exc_or_header
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        pass
+    else:
+        return val if math.isfinite(val) and val > 0 else None
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    return delta if math.isfinite(delta) and delta > 0 else None
+
+
+def compute_retry_delay(
+    attempt: int,
+    exc: Optional[BaseException] = None,
+    *,
+    base_sec: float = 2.0,
+    max_sec: float = 30.0,
+) -> float:
+    """Compute bounded retry delay honoring ``Retry-After`` when present."""
+    safe_base = max(0.0, float(base_sec))
+    safe_max = max(0.0, float(max_sec))
+    safe_attempt = max(0, int(attempt))
+    exp_delay = safe_base * (2 ** safe_attempt)
+    retry_after = parse_retry_after(exc) if exc is not None else None
+    delay = max(exp_delay, retry_after) if retry_after is not None else exp_delay
+    if safe_max <= 0.0:
+        return 0.0
+    return min(delay, safe_max)
 
 
 def clamp_http_timeout(
@@ -1207,13 +1639,23 @@ class HttpLlmClient:
         api_key = self.resolve_api_key()
         if not api_key:
             raise ValueError(f"未配置 API 密钥（环境变量 {self.api_key_env} 为空）。")
-        include_rf = True
-        include_temp = True
-        include_reasoning = bool(self.reasoning_effort)
-        include_stream = bool(stream)
-        include_stream_options = bool(include_stream)
-        use_max_completion_tokens = False
+        caps = get_endpoint_param_caps(self.provider, self.api_base, self.model)
+        include_rf = not bool(caps.get("no_response_format"))
+        include_temp = not bool(caps.get("no_temperature"))
+        include_reasoning = bool(self.reasoning_effort) and not bool(caps.get("no_reasoning_effort"))
+        include_stream = bool(stream) and not bool(caps.get("no_stream"))
+        include_stream_options = bool(include_stream) and not bool(caps.get("no_stream_options"))
+        use_max_completion_tokens = bool(caps.get("use_max_completion_tokens"))
         effective_max_tokens = max_tokens
+        if caps.get("no_max_tokens"):
+            effective_max_tokens = None
+        elif effective_max_tokens is not None and caps.get("max_tokens_cap") is not None:
+            try:
+                cached_cap = int(caps["max_tokens_cap"])
+            except (TypeError, ValueError):
+                cached_cap = 0
+            if cached_cap > 0 and cached_cap < effective_max_tokens:
+                effective_max_tokens = cached_cap
         rebuilds = 0
         attempt = 0
         while True:
@@ -1278,6 +1720,7 @@ class HttpLlmClient:
                     pass
                 low = detail.lower()
                 rebuilt = False
+                cap_updates: Dict[str, Any] = {}
                 if exc.code == 400 and protocol == "openai_compat" and rebuilds < MAX_PARAM_REBUILDS:
                     mentions_temp = "temperature" in low
                     mentions_effort = "reasoning_effort" in low or ("reasoning" in low and "effort" in low)
@@ -1291,38 +1734,48 @@ class HttpLlmClient:
                     mentions_stream = "stream" in low
                     if mentions_max_completion and effective_max_tokens and not use_max_completion_tokens:
                         use_max_completion_tokens = True
+                        cap_updates["use_max_completion_tokens"] = True
                         rebuilt = True
                     elif mentions_max and effective_max_tokens:
                         parsed_limit = parse_max_tokens_limit_from_error(detail)
                         if parsed_limit is not None and parsed_limit < effective_max_tokens:
                             effective_max_tokens = parsed_limit
+                            cap_updates["max_tokens_cap"] = parsed_limit
                             rebuilt = True
                         else:
                             # 400 指明 max_tokens/max_output_tokens 但无可解析上限：移除该字段重建
                             effective_max_tokens = None
+                            cap_updates["no_max_tokens"] = True
                             rebuilt = True
                     if include_reasoning and mentions_effort:
                         include_reasoning = False
+                        cap_updates["no_reasoning_effort"] = True
                         rebuilt = True
                     if include_temp and mentions_temp:
                         include_temp = False
+                        cap_updates["no_temperature"] = True
                         rebuilt = True
                     if include_rf and mentions_rf:
                         include_rf = False
+                        cap_updates["no_response_format"] = True
                         rebuilt = True
                     if include_stream_options and mentions_stream_options:
                         include_stream_options = False
+                        cap_updates["no_stream_options"] = True
                         mark_stream_options_unsupported(self.provider, self.api_base, self.model)
                         rebuilt = True
                     if include_stream and mentions_stream and not mentions_stream_options:
                         include_stream = False
+                        cap_updates["no_stream"] = True
                         rebuilt = True
                 elif exc.code == 400 and protocol == "google_native" and rebuilds < MAX_PARAM_REBUILDS:
                     if include_temp and "temperature" in low:
                         include_temp = False
+                        cap_updates["no_temperature"] = True
                         rebuilt = True
                     if include_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
                         include_rf = False
+                        cap_updates["no_response_format"] = True
                         rebuilt = True
                     if effective_max_tokens and any(
                         k in low for k in ("maxoutputtokens", "max_output_tokens", "max_tokens")
@@ -1330,19 +1783,25 @@ class HttpLlmClient:
                         parsed_limit = parse_max_tokens_limit_from_error(detail)
                         if parsed_limit is not None and parsed_limit < effective_max_tokens:
                             effective_max_tokens = parsed_limit
+                            cap_updates["max_tokens_cap"] = parsed_limit
                         else:
                             effective_max_tokens = None
+                            cap_updates["no_max_tokens"] = True
                         rebuilt = True
                 elif exc.code == 400 and protocol == "anthropic_native" and rebuilds < MAX_PARAM_REBUILDS:
                     if include_temp and "temperature" in low:
                         include_temp = False
+                        cap_updates["no_temperature"] = True
                         rebuilt = True
                     if "max_tokens" in low:
                         base_limit = effective_max_tokens or 16384
                         parsed_limit = parse_max_tokens_limit_from_error(detail)
                         if parsed_limit is not None and parsed_limit < base_limit:
                             effective_max_tokens = parsed_limit
+                            cap_updates["max_tokens_cap"] = parsed_limit
                             rebuilt = True
+                if cap_updates:
+                    update_endpoint_param_caps(self.provider, self.api_base, self.model, **cap_updates)
                 if rebuilt:
                     rebuilds += 1
                     continue
@@ -1355,7 +1814,7 @@ class HttpLlmClient:
                         bounded_timeout,
                         self.model,
                     )
-                    time.sleep(self.backoff_base_sec * (2**attempt))
+                    time.sleep(compute_retry_delay(attempt, exc, base_sec=self.backoff_base_sec, max_sec=30.0))
                     attempt += 1
                     continue
                 self._record_error(
@@ -1376,7 +1835,7 @@ class HttpLlmClient:
                         bounded_timeout,
                         self.model,
                     )
-                    time.sleep(self.backoff_base_sec * (2**attempt))
+                    time.sleep(compute_retry_delay(attempt, exc, base_sec=self.backoff_base_sec, max_sec=30.0))
                     attempt += 1
                     continue
                 self._record_error(exc, attempts=attempt + 1, timeout_sec=bounded_timeout)
