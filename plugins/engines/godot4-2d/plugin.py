@@ -56,7 +56,9 @@ static func canon_input(value: String) -> String:
 
 static func equal(a: Variant, b: Variant) -> bool:
 	if typeof(a) in [TYPE_FLOAT, TYPE_INT] and typeof(b) in [TYPE_FLOAT, TYPE_INT]:
-		return abs(a - b) < 1e-9
+		var fa := float(a)
+		var fb := float(b)
+		return is_finite(fa) and is_finite(fb) and abs(fa - fb) < 1e-9
 	return typeof(a) == typeof(b) and a == b
 
 static func matches(value: Variant, condition: Variant) -> bool:
@@ -72,13 +74,24 @@ static func matches(value: Variant, condition: Variant) -> bool:
 				if equal(value, expected):
 					return false
 			"in":
-				if typeof(expected) != TYPE_ARRAY or not expected.has(value):
+				if typeof(expected) != TYPE_ARRAY:
+					return false
+				var in_matched := false
+				for item in expected:
+					if equal(value, item):
+						in_matched = true
+						break
+				if not in_matched:
 					return false
 			"lt", "lte", "gt", "gte":
-				if not str(value).is_valid_float() or not str(expected).is_valid_float():
+				if typeof(value) in [TYPE_BOOL, TYPE_NIL] or typeof(expected) in [TYPE_BOOL, TYPE_NIL]:
 					return false
-				var a := float(value)
-				var b := float(expected)
+				var vs := str(value).strip_edges()
+				var es := str(expected).strip_edges()
+				if not vs.is_valid_float() or not es.is_valid_float():
+					return false
+				var a := vs.to_float()
+				var b := es.to_float()
 				if not is_finite(a) or not is_finite(b):
 					return false
 				if (op == "lt" and a >= b) or (op == "lte" and a > b) or (op == "gt" and a <= b) or (op == "gte" and a < b):
@@ -94,6 +107,15 @@ static func _has_trigger(rule: Dictionary) -> bool:
 
 static func _is_post(rule: Dictionary) -> bool:
 	return str(rule.get("phase", "")).strip_edges().to_lower() == "post"
+
+static func _is_tick_only(rule: Dictionary) -> bool:
+	return bool(rule.get("on_tick", false)) and not _has_trigger(rule)
+
+static func _is_numeric_delta_expr(expr: String) -> bool:
+	var re := RegEx.new()
+	if re.compile("^[+-]\\d+(?:\\.\\d+)?$") != OK:
+		return false
+	return re.search(expr) != null
 
 func create_runtime(spec: Dictionary, params: Dictionary = {}) -> RefCounted:
 	var rt = get_script().new()
@@ -125,14 +147,18 @@ func init(override_state: Dictionary = {}) -> Dictionary:
 	return state
 
 func _rule_matches(rule: Dictionary, match_state: Dictionary, action: Dictionary) -> bool:
-	var act_input := canon_input(str(action.get("input", "")))
-	var act_event := str(action.get("inject_event", "")) if action.has("inject_event") and action.get("inject_event") != null else ""
-	if rule.has("on_input") and rule.get("on_input") != null:
-		if canon_input(str(rule.get("on_input"))) != act_input:
-			return false
-	if rule.has("on_event") and rule.get("on_event") != null:
-		if str(rule.get("on_event")) != act_event:
-			return false
+	var raw_act_input = action.get("input", "")
+	var act_input := canon_input(str(raw_act_input)) if raw_act_input != null else ""
+	var raw_act_event = action.get("inject_event", "")
+	var act_event := str(raw_act_event).strip_edges() if raw_act_event != null else ""
+	var raw_rule_input = rule.get("on_input", null)
+	var rule_input := canon_input(str(raw_rule_input)) if raw_rule_input != null else ""
+	if rule_input != "" and rule_input != act_input:
+		return false
+	var raw_rule_event = rule.get("on_event", null)
+	var rule_event := str(raw_rule_event).strip_edges() if raw_rule_event != null else ""
+	if rule_event != "" and rule_event != act_event:
+		return false
 	# mode 缺省语义对齐：仅当规则与动作都声明非空 mode 时才要求相等。
 	var rule_mode := str(rule.get("mode", "")) if rule.has("mode") and rule.get("mode") != null else ""
 	var act_mode := str(action.get("mode", "")) if action.has("mode") and action.get("mode") != null else ""
@@ -141,7 +167,7 @@ func _rule_matches(rule: Dictionary, match_state: Dictionary, action: Dictionary
 	var when_st = rule.get("when_state", {})
 	if typeof(when_st) == TYPE_DICTIONARY:
 		for k in when_st.keys():
-			if not match_state.has(k) or not matches(match_state[k], when_st[k]):
+			if not matches(match_state.get(k, null), when_st[k]):
 				return false
 	return true
 
@@ -150,10 +176,9 @@ func _apply_rule(state: Dictionary, rule: Dictionary, out_events: Array) -> void
 	if typeof(set_st) == TYPE_DICTIONARY:
 		for k in set_st.keys():
 			var expr = set_st[k]
-			if typeof(expr) == TYPE_STRING and (expr.begins_with("+") or expr.begins_with("-")):
+			if typeof(expr) == TYPE_STRING and _is_numeric_delta_expr(expr):
 				var cur := float(state.get(k, 0))
-				var magnitude := float(expr.substr(1))
-				var delta := magnitude if expr.begins_with("+") else -magnitude
+				var delta := float(expr)
 				var nxt := cur + delta
 				var cl = rule.get("clamp", {})
 				if typeof(cl) == TYPE_DICTIONARY and cl.has(k):
@@ -190,6 +215,8 @@ func step(state: Dictionary, action: Dictionary, dt_ms: float = 0.0) -> Dictiona
 			_rule_index += 1
 			if typeof(rule) != TYPE_DICTIONARY:
 				continue
+			if _is_tick_only(rule):
+				continue
 			if _is_post(rule) or not _has_trigger(rule):
 				continue
 			if not _rule_matches(rule, input_snapshot, action):
@@ -201,6 +228,8 @@ func step(state: Dictionary, action: Dictionary, dt_ms: float = 0.0) -> Dictiona
 			_rule_index += 1
 			if typeof(rule) != TYPE_DICTIONARY:
 				continue
+			if _is_tick_only(rule):
+				continue
 			if not _is_post(rule) and _has_trigger(rule):
 				continue
 			if not _rule_matches(rule, post_snapshot, action):
@@ -210,6 +239,8 @@ func step(state: Dictionary, action: Dictionary, dt_ms: float = 0.0) -> Dictiona
 		for rule in transitions:
 			_rule_index += 1
 			if typeof(rule) != TYPE_DICTIONARY:
+				continue
+			if _is_tick_only(rule):
 				continue
 			if not _rule_matches(rule, current, action):
 				continue
@@ -278,8 +309,12 @@ func _collect_injected_events(scenario: Dictionary) -> Dictionary:
 			if typeof(actions) != TYPE_ARRAY:
 				continue
 			for act in actions:
-				if typeof(act) == TYPE_DICTIONARY and act.has("inject_event") and str(act.get("inject_event", "")) != "":
-					injected[str(act["inject_event"])] = true
+				if typeof(act) != TYPE_DICTIONARY:
+					continue
+				if act.get("inject_event") != null:
+					var ev_text := str(act.get("inject_event")).strip_edges()
+					if ev_text != "":
+						injected[ev_text] = true
 	return injected
 
 func _has_input_action(scenario: Dictionary) -> bool:
@@ -292,7 +327,9 @@ func _has_input_action(scenario: Dictionary) -> bool:
 			if typeof(actions) != TYPE_ARRAY:
 				continue
 			for act in actions:
-				if typeof(act) == TYPE_DICTIONARY and act.has("input"):
+				if typeof(act) != TYPE_DICTIONARY:
+					continue
+				if act.get("input") != null and str(act.get("input")).strip_edges() != "":
 					return true
 	return false
 
@@ -306,6 +343,64 @@ func _has_any_action(scenario: Dictionary) -> bool:
 			if typeof(actions) == TYPE_ARRAY and not actions.is_empty():
 				return true
 	return false
+
+func _to_finite_number(v: Variant) -> Variant:
+	if typeof(v) == TYPE_BOOL or typeof(v) == TYPE_NIL:
+		return null
+	if typeof(v) == TYPE_INT or typeof(v) == TYPE_FLOAT:
+		var f := float(v)
+		return f if is_finite(f) else null
+	if typeof(v) == TYPE_STRING:
+		var text := str(v).strip_edges()
+		var num_re := RegEx.new()
+		if num_re.compile("^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?$") != OK:
+			return null
+		if num_re.search(text) == null:
+			return null
+		var parsed := text.to_float()
+		return parsed if is_finite(parsed) else null
+	return null
+
+func _expected_state_matches(actual: Variant, expected_v: Variant) -> bool:
+	if typeof(actual) in [TYPE_INT, TYPE_FLOAT] and typeof(expected_v) in [TYPE_INT, TYPE_FLOAT]:
+		return RuleRuntime.equal(actual, expected_v)
+	if typeof(expected_v) == TYPE_STRING:
+		var s := str(expected_v).strip_edges()
+		var cmp_re := RegEx.new()
+		if cmp_re.compile("^(>=|<=|!=|==|>|<)\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)$") == OK:
+			var m := cmp_re.search(s)
+			if m != null:
+				var num = _to_finite_number(actual)
+				var rhs := m.get_string(2).to_float()
+				if num == null or not is_finite(rhs):
+					return false
+				var n := float(num)
+				match m.get_string(1):
+					">":
+						return n > rhs
+					">=":
+						return n >= rhs - 1e-9
+					"<":
+						return n < rhs
+					"<=":
+						return n <= rhs + 1e-9
+					"==":
+						return abs(n - rhs) < 1e-9
+					"!=":
+						return abs(n - rhs) >= 1e-9
+				return false
+		var rng_re := RegEx.new()
+		if rng_re.compile("^([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)\\s*(?:~|\\.\\.)\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)$") == OK:
+			var r := rng_re.search(s)
+			if r != null:
+				var rng_num = _to_finite_number(actual)
+				var lo := r.get_string(1).to_float()
+				var hi := r.get_string(2).to_float()
+				if rng_num == null or not is_finite(lo) or not is_finite(hi):
+					return false
+				var rn := float(rng_num)
+				return rn >= lo - 1e-9 and rn <= hi + 1e-9
+	return RuleRuntime.equal(actual, expected_v)
 
 func _scenario_tautology_reason(scenario: Dictionary) -> String:
 	if not _has_any_action(scenario):
@@ -321,7 +416,20 @@ func _scenario_tautology_reason(scenario: Dictionary) -> String:
 	var raw_events = expect.get("events_include", [])
 	if typeof(raw_events) == TYPE_ARRAY:
 		for ev in raw_events:
-			expected_events.append(str(ev))
+			if ev == null:
+				continue
+			var inc_text := str(ev).strip_edges()
+			if inc_text != "":
+				expected_events.append(inc_text)
+	var excluded_events: Array = []
+	var raw_excluded = expect.get("events_exclude", [])
+	if typeof(raw_excluded) == TYPE_ARRAY:
+		for ex in raw_excluded:
+			if ex == null:
+				continue
+			var ex_text := str(ex).strip_edges()
+			if ex_text != "":
+				excluded_events.append(ex_text)
 	if not expected_events.is_empty():
 		var all_injected := true
 		for ev in expected_events:
@@ -333,8 +441,9 @@ func _scenario_tautology_reason(scenario: Dictionary) -> String:
 	var final_state = expect.get("final_state", {})
 	if typeof(final_state) == TYPE_DICTIONARY:
 		for k in final_state.keys():
-			if initial.get(str(k)) != final_state[k]:
-				state_changes.append(str(k))
+			var sk := str(k)
+			if not initial.has(sk) or not RuleRuntime.equal(initial.get(sk), final_state[k]):
+				state_changes.append(sk)
 	var legacy_assertion := false
 	var legacy_states = expect.get("states", {})
 	if typeof(legacy_states) == TYPE_DICTIONARY and not legacy_states.is_empty():
@@ -342,8 +451,9 @@ func _scenario_tautology_reason(scenario: Dictionary) -> String:
 	var legacy_emitted = expect.get("emitted_events", [])
 	if typeof(legacy_emitted) == TYPE_ARRAY and not legacy_emitted.is_empty():
 		legacy_assertion = true
-	if expected_events.is_empty() and state_changes.is_empty() and not legacy_assertion:
-		return "场景未断言任何状态变化或事件（空跑/同义反复场景，禁止作为通过依据）"
+	var is_input_negative := (not excluded_events.is_empty()) and _has_input_action(scenario)
+	if expected_events.is_empty() and state_changes.is_empty() and not legacy_assertion and not is_input_negative:
+		return "场景未断言任何状态变化、非注入事件或带 input 驱动的 events_exclude 负向抑制（空跑/同义反复场景，禁止作为通过依据）"
 	if not state_changes.is_empty() and not injected.is_empty() and not _has_input_action(scenario):
 		return "期望状态变化完全由 inject_event 注入造成，缺少 input 动作驱动实现逻辑（恒真场景，禁止作为通过依据）"
 	return ""
@@ -418,6 +528,19 @@ func _init() -> void:
 	if typeof(raw_inputs) == TYPE_ARRAY:
 		for inp in raw_inputs:
 			declared_inputs[_canon_input(str(inp))] = true
+	var declared_states := {}
+	var raw_declared_states = impl.get("states", null)
+	if typeof(raw_declared_states) == TYPE_ARRAY:
+		for st_name in raw_declared_states:
+			declared_states[str(st_name)] = true
+	else:
+		for k in initial_state.keys():
+			declared_states[str(k)] = true
+	var declared_events := {}
+	var raw_declared_events = impl.get("events", null)
+	if typeof(raw_declared_events) == TYPE_ARRAY:
+		for ev_name in raw_declared_events:
+			declared_events[str(ev_name)] = true
 	var steps = scenario.get("steps", [])
 	if typeof(steps) == TYPE_ARRAY:
 		for step in steps:
@@ -429,13 +552,11 @@ func _init() -> void:
 			for act in actions:
 				if typeof(act) != TYPE_DICTIONARY:
 					continue
-				if act.has("input"):
-					var inp_id := _canon_input(str(act.get("input", "")))
+				if act.get("input") != null and str(act.get("input")).strip_edges() != "":
+					var inp_id := _canon_input(str(act.get("input")))
 					if not declared_inputs.is_empty() and not declared_inputs.has(inp_id):
 						errors.append("系统实现未声明输入 %s" % inp_id)
 
-	var runtime = RuleRuntime.new().create_runtime(impl)
-	var state: Dictionary = runtime.init(initial_state)
 	var emitted: Array = []
 	var transitions: Array = []
 	var raw_transitions = impl.get("transitions", [])
@@ -455,13 +576,22 @@ func _init() -> void:
 		var st_pre = expect_pre.get("states", {})
 		if typeof(st_pre) == TYPE_DICTIONARY and not st_pre.is_empty():
 			has_positive_expectation = true
+		var ee_pre = expect_pre.get("events_exclude", [])
+		if typeof(ee_pre) == TYPE_ARRAY:
+			for ex_ev in ee_pre:
+				if ex_ev != null and str(ex_ev).strip_edges() != "":
+					has_positive_expectation = true
+					break
+		var em_pre = expect_pre.get("emitted_events", [])
+		if typeof(em_pre) == TYPE_ARRAY and not em_pre.is_empty():
+			has_positive_expectation = true
 	if transitions.is_empty() and has_positive_expectation:
 		_emit({
 			"passed": false,
 			"scenario_id": scenario_id,
 			"req_id": req_id,
 			"covers": covers,
-			"final_state": state,
+			"final_state": initial_state,
 			"emitted_events": [],
 			"errors": ["系统实现 %s 缺少可执行 transitions，无法证明场景断言（禁止空实现回放假绿）" % req_id],
 		})
@@ -474,12 +604,14 @@ func _init() -> void:
 			"scenario_id": scenario_id,
 			"req_id": req_id,
 			"covers": covers,
-			"final_state": state,
+			"final_state": initial_state,
 			"emitted_events": [],
 			"injected_events": _collect_injected_events(scenario).keys(),
 			"errors": [tautology_reason],
 		})
 		return
+	var runtime = RuleRuntime.new().create_runtime(impl)
+	var state: Dictionary = runtime.init(initial_state)
 	# 逐帧驱动共享规则运行时：同一结算帧内 break_priority_event 压制 suppressed_on_break。
 	if typeof(steps) == TYPE_ARRAY:
 		for step in steps:
@@ -499,18 +631,46 @@ func _init() -> void:
 	var expected_final = expect.get("final_state", {})
 	if typeof(expected_final) == TYPE_DICTIONARY:
 		for k in expected_final.keys():
-			if not RuleRuntime.equal(state.get(k), expected_final[k]):
+			if not _expected_state_matches(state.get(k), expected_final[k]):
 				errors.append("期望 %s=%s，实际=%s" % [str(k), JSON.stringify(expected_final[k], "", true, true), JSON.stringify(state.get(k), "", true, true)])
 	var include_events = expect.get("events_include", [])
 	if typeof(include_events) == TYPE_ARRAY:
 		for ev in include_events:
-			if not emitted.has(str(ev)):
-				errors.append("期望触发事件 %s 未触发（实际=%s）" % [str(ev), JSON.stringify(emitted)])
+			if ev == null:
+				continue
+			var inc_ev := str(ev).strip_edges()
+			if inc_ev == "":
+				continue
+			if not emitted.has(inc_ev):
+				errors.append("期望触发事件 %s 未触发（实际=%s）" % [inc_ev, JSON.stringify(emitted)])
 	var exclude_events = expect.get("events_exclude", [])
 	if typeof(exclude_events) == TYPE_ARRAY:
 		for ev in exclude_events:
-			if emitted.has(str(ev)):
-				errors.append("禁用事件 %s 被错误触发" % str(ev))
+			if ev == null:
+				continue
+			var exc_ev := str(ev).strip_edges()
+			if exc_ev == "":
+				continue
+			if emitted.has(exc_ev):
+				errors.append("禁用事件 %s 被错误触发" % exc_ev)
+	var expect_states = expect.get("states", null)
+	if typeof(expect_states) == TYPE_DICTIONARY:
+		for k in expect_states.keys():
+			var sk := str(k)
+			if not declared_states.is_empty() and not declared_states.has(sk):
+				errors.append("Expected state %s not declared in system implementation." % sk)
+			elif not transitions.is_empty() and state.has(sk) and not _expected_state_matches(state.get(sk), expect_states[k]):
+				errors.append("State mismatch for %s: expected=%s, actual=%s" % [sk, JSON.stringify(expect_states[k], "", true, true), JSON.stringify(state.get(sk), "", true, true)])
+	var expect_emitted = expect.get("emitted_events", null)
+	if typeof(expect_emitted) == TYPE_ARRAY:
+		for ev in expect_emitted:
+			if ev == null:
+				continue
+			var exp_ev := str(ev).strip_edges()
+			if exp_ev == "":
+				continue
+			if not declared_events.is_empty() and not declared_events.has(exp_ev) and not emitted.has(exp_ev):
+				errors.append("Expected event %s not declared or emitted by system implementation." % exp_ev)
 
 	_emit({
 		"passed": errors.is_empty(),
@@ -519,6 +679,7 @@ func _init() -> void:
 		"covers": covers,
 		"final_state": state,
 		"emitted_events": emitted,
+		"injected_events": _collect_injected_events(scenario).keys(),
 		"errors": errors,
 	})'''
 

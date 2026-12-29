@@ -316,6 +316,129 @@
         "expect": {"final_state": {"value": 3, "phase_state": "closed"}, "events_include": ["EVT_OVERFLOW"], "events_exclude": []}
       },
       "expected": {"passed": true, "final_state": {"value": 3, "phase_state": "closed"}, "emitted_events": ["EVT_OVERFLOW"]}
+    },
+    {
+      "id": "negative_input_events_exclude_passes",
+      "boundary": "negative_events_exclude",
+      "before_alignment": {"engine": "godot", "passed": false, "reason": "input-driven events_exclude negative scenario rejected as tautology"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK"],
+        "states": ["ST_PHASE"],
+        "events": ["EVT_SCORE"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "transitions": [
+          {"on_input": "IN_CLICK", "when_state": {"ST_PHASE": "playing"}, "set_state": {"ST_PHASE": "won"}, "emit_events": ["EVT_SCORE"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S13",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_CLICK"}]}],
+        "expect": {"final_state": {"ST_PHASE": "locked"}, "events_include": [], "events_exclude": ["EVT_SCORE"]}
+      },
+      "expected": {"passed": true, "final_state": {"ST_PHASE": "locked"}, "emitted_events": []}
+    },
+    {
+      "id": "negative_input_events_exclude_fails_when_banned_emitted",
+      "boundary": "negative_events_exclude",
+      "before_alignment": {"engine": "all", "passed": false, "reason": "banned event emitted; negative expectation fails before and after alignment"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK"],
+        "states": ["ST_PHASE"],
+        "events": ["EVT_SCORE"],
+        "initial_state": {"ST_PHASE": "playing"},
+        "transitions": [
+          {"on_input": "IN_CLICK", "when_state": {"ST_PHASE": "playing"}, "set_state": {"ST_PHASE": "won"}, "emit_events": ["EVT_SCORE"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S14",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_PHASE": "playing"},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_CLICK"}]}],
+        "expect": {"final_state": {"ST_PHASE": "won"}, "events_include": [], "events_exclude": ["EVT_SCORE"]}
+      },
+      "expected": {"passed": false, "final_state": {"ST_PHASE": "won"}, "emitted_events": ["EVT_SCORE"]}
+    },
+    {
+      "id": "negative_bare_events_exclude_without_input_rejected",
+      "boundary": "negative_events_exclude",
+      "before_alignment": {"engine": "python", "passed": true, "reason": "whitespace input string counted as an executable input action"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK"],
+        "states": ["ST_PHASE"],
+        "events": ["EVT_SCORE"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "transitions": [
+          {"on_input": "IN_CLICK", "when_state": {"ST_PHASE": "playing"}, "set_state": {"ST_PHASE": "won"}, "emit_events": ["EVT_SCORE"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S15",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "steps": [{"frame": 1, "actions": [{"input": "   "}]}],
+        "expect": {"final_state": {"ST_PHASE": "locked"}, "events_include": [], "events_exclude": ["EVT_SCORE"]}
+      },
+      "expected": {"passed": false, "final_state": {"ST_PHASE": "locked"}, "emitted_events": []}
+    },
+    {
+      "id": "empty_transitions_with_input_events_exclude_rejected",
+      "boundary": "tautology_empty_transitions",
+      "before_alignment": {"engine": "python/html_mjs", "passed": true, "reason": "empty transitions with only input-driven events_exclude passed"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK"],
+        "states": ["ST_PHASE"],
+        "events": ["EVT_SCORE"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "transitions": []
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S16",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_CLICK"}]}],
+        "expect": {"final_state": {}, "events_include": [], "events_exclude": ["EVT_SCORE"]}
+      },
+      "expected": {"passed": false, "final_state": {"ST_PHASE": "locked"}, "emitted_events": []}
+    },
+    {
+      "id": "final_state_comparator_and_range_expression",
+      "boundary": "final_state_semantics",
+      "before_alignment": {"engine": "godot", "passed": false, "reason": "final_state comparator/range expressions not evaluated"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_HIT"],
+        "states": ["value", "ratio"],
+        "events": ["EVT_HIT"],
+        "initial_state": {"value": 2, "ratio": 0.1},
+        "transitions": [
+          {"on_input": "IN_HIT", "set_state": {"value": "+1", "ratio": "+0.1"}, "emit_events": ["EVT_HIT"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S17",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 2, "ratio": 0.1},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_HIT"}]}],
+        "expect": {"final_state": {"value": ">=3", "ratio": "0.1~0.3"}, "events_include": ["EVT_HIT"], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"value": 3, "ratio": 0.2}, "emitted_events": ["EVT_HIT"]}
     }
   ]
 }

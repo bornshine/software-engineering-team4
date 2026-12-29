@@ -806,6 +806,14 @@ def receive_e8_package(
                 hsha = compute_file_sha256(workdir / refreshed_harness)
                 expected_files[refreshed_harness] = hsha
                 managed_outputs[refreshed_harness] = hsha
+                refreshed_path = workdir / refreshed_harness
+                for sibling_name in ("rule_runtime.mjs", "rule_runtime.gd"):
+                    sibling_fp = refreshed_path.with_name(sibling_name)
+                    if sibling_fp.is_file() and not sibling_fp.is_symlink():
+                        sibling_rel = sibling_fp.relative_to(workdir).as_posix()
+                        sibling_sha = compute_file_sha256(sibling_fp)
+                        expected_files[sibling_rel] = sibling_sha
+                        managed_outputs[sibling_rel] = sibling_sha
             # 0b. 同步刷新受管冒烟/构建脚本（旧 bootstrap 模板不支持按 req 作用域过滤）。
             for rel in _refresh_managed_smoke_harness(session, workdir):
                 tsha = compute_file_sha256(workdir / rel)

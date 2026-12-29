@@ -313,6 +313,16 @@ def _as_string_list(value: Any) -> List[str]:
 
 MANAGED_REPLAY_HARNESS_REL = "game/tools/scenario_replay.mjs"
 MANAGED_REPLAY_HARNESS_MARKER = "Authoritative scenario/v1 deterministic replay harness"
+MANAGED_GODOT_REPLAY_HARNESS_REL = "game/tools/scenario_replay.gd"
+MANAGED_GODOT_REPLAY_HARNESS_MARKER = "Authoritative scenario/v1 replay harness for Godot 4"
+MANAGED_GODOT_RULE_RUNTIME_MARKER = "Platform shared rule runtime (single source of truth) for Godot 4"
+
+
+def _is_managed_file(path: Path, marker: str) -> bool:
+    """仅当文件存在、非软链接且头部受管标记命中时返回 True。"""
+    if not path.exists() or path.is_symlink() or not path.is_file():
+        return False
+    return marker in path.read_text(encoding="utf-8", errors="ignore")[:512]
 
 
 def _refresh_if_managed_js_harness(harness_path: Path, template_text: str) -> bool:
@@ -339,21 +349,49 @@ def _uses_godot_replay(replay_cmd: str) -> bool:
 def _write_godot_replay(workdir: Path, *, refresh: bool) -> Optional[str]:
     from importlib import import_module
 
-    rel = "game/tools/scenario_replay.gd"
+    rel = MANAGED_GODOT_REPLAY_HARNESS_REL
     target = workdir / rel
-    if any(path.is_symlink() for path in (target, target.parent, target.parent.parent)):
+    runtime = target.with_name("rule_runtime.gd")
+    if any(
+        path.is_symlink()
+        for path in (target, target.parent, target.parent.parent, runtime)
+    ):
         return None
     plugin = import_module("plugins.engines.godot4-2d.plugin")
-    runtime = target.with_name("rule_runtime.gd")
-    if runtime.is_symlink():
-        return None
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if refresh or not runtime.exists():
-        runtime.write_text(plugin.RULE_RUNTIME_TEMPLATE, encoding="utf-8", newline="\n")
-    if not refresh and target.exists():
-        return None
     template = plugin.REPLAY_TEMPLATE
-    target.write_text(template, encoding="utf-8", newline="\n")
+    runtime_template = plugin.RULE_RUNTIME_TEMPLATE
+    if refresh:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        runtime.write_text(runtime_template, encoding="utf-8", newline="\n")
+        target.write_text(template, encoding="utf-8", newline="\n")
+        return rel
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        runtime_missing = not runtime.exists()
+        runtime_stale = runtime_missing or (
+            _is_managed_file(runtime, MANAGED_GODOT_RULE_RUNTIME_MARKER)
+            and runtime.read_text(encoding="utf-8", errors="ignore") != runtime_template
+        )
+        if runtime_stale:
+            runtime.write_text(runtime_template, encoding="utf-8", newline="\n")
+        target.write_text(template, encoding="utf-8", newline="\n")
+        return rel
+    # target 已存在：只允许自动刷新平台受管文件；用户自定义脚本绝不覆写。
+    if not _is_managed_file(target, MANAGED_GODOT_REPLAY_HARNESS_MARKER):
+        return None
+    target_text = target.read_text(encoding="utf-8", errors="ignore")
+    target_stale = target_text != template
+    runtime_missing = not runtime.exists()
+    runtime_stale = runtime_missing or (
+        _is_managed_file(runtime, MANAGED_GODOT_RULE_RUNTIME_MARKER)
+        and runtime.read_text(encoding="utf-8", errors="ignore") != runtime_template
+    )
+    if not target_stale and not runtime_stale:
+        return None
+    if runtime_stale:
+        runtime.write_text(runtime_template, encoding="utf-8", newline="\n")
+    if target_stale:
+        target.write_text(template, encoding="utf-8", newline="\n")
     return rel
 
 
@@ -478,22 +516,44 @@ def _scenario_injected_events(sc: ScenarioSpec) -> Set[str]:
     injected: Set[str] = set()
     for step in sc.steps:
         for act in step.actions:
-            ev = act.get("inject_event")
+            ev = str(act.get("inject_event") or "").strip()
             if ev:
-                injected.add(str(ev))
+                injected.add(ev)
     return injected
 
 
 def _scenario_has_input_action(sc: ScenarioSpec) -> bool:
-    return any("input" in act for step in sc.steps for act in step.actions)
+    return any(
+        str(act.get("input") or "").strip()
+        for step in sc.steps
+        for act in step.actions
+    )
+
+
+def _literal_state_equal(a: Any, b: Any) -> bool:
+    """状态初值/终值字面比较：严格区分 bool 与数值，数值容差 1e-9。"""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isfinite(a) and math.isfinite(b) and abs(a - b) < 1e-9
+    return a == b
 
 
 def _scenario_tautology_reason(sc: ScenarioSpec) -> Optional[str]:
     """返回恒真/空跑/空步原因；返回 None 表示场景具备可被实现证伪的可执行正向断言。"""
     exp = sc.expect
     injected = _scenario_injected_events(sc)
-    expected_events = set(exp.events_include)
-    state_changes = [k for k, v in exp.final_state.items() if sc.initial_state.get(k) != v]
+    expected_events = {
+        str(ev or "").strip() for ev in (exp.events_include or []) if str(ev or "").strip()
+    }
+    excluded_events = {
+        str(ev or "").strip() for ev in (exp.events_exclude or []) if str(ev or "").strip()
+    }
+    state_changes = [
+        k
+        for k, v in exp.final_state.items()
+        if k not in sc.initial_state or not _literal_state_equal(sc.initial_state[k], v)
+    ]
     # 0) 空步场景（steps 为空或所有 step.actions 为空）：回放器不会执行任何状态转移，
     #    无论断言变化（永不可达）还是断言不变（恒真空跑）都属于非法场景，禁止冻结。
     has_any_action = any(bool(step.actions) for step in (sc.steps or []))
@@ -509,7 +569,7 @@ def _scenario_tautology_reason(sc: ScenarioSpec) -> Optional[str]:
             "不能证明实现产生了任何事件（恒真场景，禁止作为通过依据）"
         )
     # 2) 既无事件断言也无状态变化；仅当带 input 动作且断言 events_exclude 时视为合法负向/抑制断言。
-    is_input_negative = bool(exp.events_exclude) and _scenario_has_input_action(sc)
+    is_input_negative = bool(excluded_events) and _scenario_has_input_action(sc)
     if not expected_events and not state_changes and not is_input_negative:
         return "场景未断言任何状态变化、非注入事件或带 input 驱动的 events_exclude 负向抑制（空跑/同义反复场景，禁止作为通过依据）"
     # 3) 期望状态变化完全由注入事件驱动：没有任何 input 动作驱动实现逻辑。
@@ -2346,6 +2406,8 @@ def _apply_generic_transition_rules(
                 # 模型可能把规则写成字符串/列表：非对象规则直接忽略，不让确定性检查崩。
                 if not isinstance(rule, dict):
                     continue
+                if bool(rule.get("on_tick")) and not (rule.get("on_input") or rule.get("on_event")):
+                    continue
                 if rule.get("on_input") and _canonical_input_id(rule.get("on_input")) != _canonical_input_id(act_input):
                     continue
                 if rule.get("on_event") and rule.get("on_event") != act_event:
@@ -2690,7 +2752,11 @@ def run_scenarios_replay_with_evidence(
         if has_declared_transitions and not declared_transitions:
             # 空 transitions 拦截（与 HTML/Godot 解释器对齐）：有正向期望却无
             # 可执行规则时不得放行（空实现 + 期望等于初值即可 passed 属于假绿）。
-            if sc.expect.final_state or sc.expect.events_include:
+            if (
+                sc.expect.final_state
+                or sc.expect.events_include
+                or any(str(e or "").strip() for e in (sc.expect.events_exclude or []))
+            ):
                 empty_transitions = True
                 sc_errors.append(
                     f"{sc.scenario_id}: 系统实现 {req_id} 缺少可执行 transitions，"
@@ -2976,15 +3042,26 @@ def _seam_scenario_tautology_reason(spec: SeamScenarioSpec) -> Optional[str]:
     has_input = False
     for step in spec.steps:
         for act in step.actions:
-            if act.get("inject_event"):
-                injected.add(str(act["inject_event"]))
-            if act.get("input"):
+            raw_event = str(act.get("inject_event") or "").strip()
+            if raw_event:
+                injected.add(raw_event)
+            if str(act.get("input") or "").strip():
                 has_input = True
-    exp_events = set(spec.expect.events_include or [])
-    is_input_negative = bool(spec.expect.events_exclude) and has_input
+    exp_events = {
+        str(ev or "").strip()
+        for ev in (spec.expect.events_include or [])
+        if str(ev or "").strip()
+    }
+    excluded_events = {
+        str(ev or "").strip()
+        for ev in (spec.expect.events_exclude or [])
+        if str(ev or "").strip()
+    }
+    is_input_negative = bool(excluded_events) and has_input
+    initial_state = spec.initial_state or {}
     state_changes = [
         k for k, v in (spec.expect.final_state or {}).items()
-        if spec.initial_state.get(k) != v
+        if k not in initial_state or not _literal_state_equal(initial_state[k], v)
     ]
     if exp_events and exp_events.issubset(injected):
         return f"期望事件 {sorted(exp_events)} 全部来自 inject_event 回显（恒真接缝场景）。"

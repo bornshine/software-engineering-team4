@@ -60,7 +60,10 @@ function collectInjectedEvents(scenario) {
   const injected = new Set();
   for (const step of (scenario && scenario.steps) || []) {
     for (const act of step.actions || []) {
-      if (act && act.inject_event) injected.add(String(act.inject_event));
+      if (act && act.inject_event != null) {
+        const ev = String(act.inject_event).trim();
+        if (ev) injected.add(ev);
+      }
     }
   }
   return injected;
@@ -69,7 +72,7 @@ function collectInjectedEvents(scenario) {
 function hasInputAction(scenario) {
   for (const step of (scenario && scenario.steps) || []) {
     for (const act of step.actions || []) {
-      if (act && act.input) return true;
+      if (act && act.input != null && String(act.input).trim() !== "") return true;
     }
   }
   return false;
@@ -89,9 +92,15 @@ export function scenarioTautologyReason(scenario) {
   const initial = (scenario && scenario.initial_state) || {};
   const expect = (scenario && scenario.expect) || {};
   const injected = collectInjectedEvents(scenario);
-  const expectedEvents = Array.isArray(expect.events_include) ? expect.events_include.map(String) : [];
+  const expectedEvents = Array.isArray(expect.events_include)
+    ? expect.events_include
+        .filter((ev) => ev != null && String(ev).trim() !== "")
+        .map((ev) => String(ev).trim())
+    : [];
   const excludedEvents = Array.isArray(expect.events_exclude)
-    ? expect.events_exclude.map(String).filter(Boolean)
+    ? expect.events_exclude
+        .filter((ev) => ev != null && String(ev).trim() !== "")
+        .map((ev) => String(ev).trim())
     : [];
   const stateChanges = Object.keys(expect.final_state || {}).filter(
     (k) => initial[k] !== expect.final_state[k]
@@ -166,7 +175,10 @@ export function evaluateScenario(scenario, implOverride = null) {
     const hasPositiveExpectation =
       Object.keys(expect.final_state || {}).length > 0 ||
       (Array.isArray(expect.events_include) && expect.events_include.length > 0) ||
-      Object.keys(expect.states || {}).length > 0;
+      Object.keys(expect.states || {}).length > 0 ||
+      (Array.isArray(expect.events_exclude) &&
+        expect.events_exclude.some((ev) => ev != null && String(ev).trim() !== "")) ||
+      (Array.isArray(expect.emitted_events) && expect.emitted_events.length > 0);
     if (hasPositiveExpectation) {
       return {
         passed: false,

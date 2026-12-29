@@ -18,6 +18,7 @@ working; bundle-level callers use :func:`assert_scenario_coverage` or
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from pathlib import Path
@@ -61,6 +62,15 @@ def _as_dict(value: Any) -> Dict[str, Any]:
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
     return dict(value or {})
+
+
+def _literal_state_equal(a: Any, b: Any) -> bool:
+    """状态初值/终值字面比较：严格区分 bool 与数值，数值容差 1e-9。"""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isfinite(a) and math.isfinite(b) and abs(a - b) < 1e-9
+    return a == b
 
 
 def _cn_number(text: str) -> Optional[int]:
@@ -209,7 +219,7 @@ def _iter_actions(sc: ScenarioSpec) -> Iterable[Dict[str, Any]]:
 
 
 def _has_input(sc: ScenarioSpec) -> bool:
-    return any("input" in act for act in _iter_actions(sc))
+    return any(bool(str(act.get("input") or "").strip()) for act in _iter_actions(sc))
 
 
 def _expected_positive(sc: ScenarioSpec) -> bool:
@@ -219,7 +229,9 @@ def _expected_positive(sc: ScenarioSpec) -> bool:
 def _is_negative(sc: ScenarioSpec) -> bool:
     # A negative path must both drive the implementation with an input and ban
     # an event/outcome; a bare ban with no action proves nothing.
-    return bool(sc.expect.events_exclude) and _has_input(sc)
+    return any(
+        bool(str(e or "").strip()) for e in (sc.expect.events_exclude or [])
+    ) and _has_input(sc)
 
 
 def _save_load_ok(sc: ScenarioSpec) -> bool:
@@ -242,12 +254,31 @@ def _tautology_risk(sc: ScenarioSpec) -> bool:
     actions = list(_iter_actions(sc))
     if not actions:
         return True
-    injected = {str(a["inject_event"]) for a in actions if a.get("inject_event")}
-    if sc.expect.events_include and all(ev in injected for ev in sc.expect.events_include):
+    injected = {
+        str(a.get("inject_event") or "").strip()
+        for a in actions
+        if str(a.get("inject_event") or "").strip()
+    }
+    expected_events = [
+        str(ev or "").strip()
+        for ev in (sc.expect.events_include or [])
+        if str(ev or "").strip()
+    ]
+    excluded_events = [
+        str(ev or "").strip()
+        for ev in (sc.expect.events_exclude or [])
+        if str(ev or "").strip()
+    ]
+    if expected_events and all(ev in injected for ev in expected_events):
         return True
-    changed = [k for k, v in (sc.expect.final_state or {}).items() if sc.initial_state.get(k) != v]
-    is_input_negative = bool(sc.expect.events_exclude) and _has_input(sc)
-    if not sc.expect.events_include and not changed and not is_input_negative:
+    changed = [
+        k
+        for k, v in (sc.expect.final_state or {}).items()
+        if k not in (sc.initial_state or {})
+        or not _literal_state_equal((sc.initial_state or {}).get(k), v)
+    ]
+    is_input_negative = bool(excluded_events) and _has_input(sc)
+    if not expected_events and not changed and not is_input_negative:
         return True
     if changed and injected and not _has_input(sc):
         return True

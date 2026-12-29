@@ -30,6 +30,7 @@ BOUNDARIES = {
     "frame_policy",
     "tautology_empty_transitions",
     "staged_eval",
+    "negative_events_exclude",
 }
 
 
@@ -233,6 +234,112 @@ class TestReplaySemanticsFixtures(unittest.TestCase):
                 expected = _shape(case["expected"])
                 godot = _shape(_run_godot_case(case, executable))
                 self.assertEqual(godot, expected, f"godot mismatch {case['id']}")
+
+    def test_cross_type_bool_and_number_mismatch_returns_failed(self) -> None:
+        case = {
+            "impl": {
+                "req_id": "SYS-001",
+                "inputs": ["IN_X"],
+                "states": ["flag"],
+                "events": [],
+                "initial_state": {"flag": 0},
+                "transitions": [
+                    {"on_input": "IN_X", "set_state": {"flag": False}}
+                ],
+            },
+            "scenario": {
+                "schema_version": "scenario/v1",
+                "scenario_id": "SYS-001-BOOL",
+                "req_id": "SYS-001",
+                "covers": ["SYS-001-AC1"],
+                "initial_state": {"flag": False},
+                "steps": [{"frame": 1, "actions": [{"input": "IN_X"}]}],
+                "expect": {
+                    "final_state": {"flag": 0},
+                    "events_include": [],
+                    "events_exclude": [],
+                },
+            },
+        }
+        self.assertFalse(_run_python(case)["passed"])
+        self.assertFalse(_run_mjs(case)["passed"])
+        godot = _find_godot()
+        if godot:
+            self.assertFalse(_run_godot_case(case, godot)["passed"])
+
+    def test_blank_input_with_events_exclude_rejected_by_all_engines(self) -> None:
+        impl = {
+            "req_id": "SYS-001",
+            "inputs": ["IN_CLICK"],
+            "states": ["ST_PHASE"],
+            "events": ["EVT_SCORE"],
+            "initial_state": {"ST_PHASE": "locked"},
+            "transitions": [
+                {
+                    "on_input": "IN_CLICK",
+                    "when_state": {"ST_PHASE": "playing"},
+                    "set_state": {"ST_PHASE": "won"},
+                    "emit_events": ["EVT_SCORE"],
+                }
+            ],
+        }
+        godot = _find_godot()
+        for blank in ("", "   "):
+            case = {
+                "impl": impl,
+                "scenario": {
+                    "schema_version": "scenario/v1",
+                    "scenario_id": "SYS-001-BLANK",
+                    "req_id": "SYS-001",
+                    "covers": ["SYS-001-AC1"],
+                    "initial_state": {"ST_PHASE": "locked"},
+                    "steps": [{"frame": 1, "actions": [{"input": blank}]}],
+                    "expect": {
+                        "final_state": {"ST_PHASE": "locked"},
+                        "events_include": [],
+                        "events_exclude": ["EVT_SCORE"],
+                    },
+                },
+            }
+            with self.subTest(blank=repr(blank)):
+                self.assertFalse(_run_python(case)["passed"])
+                self.assertFalse(_run_mjs(case)["passed"])
+                if godot:
+                    self.assertFalse(_run_godot_case(case, godot)["passed"])
+
+    def test_godot_legacy_expect_states_mismatch_fails_when_cli_available(self) -> None:
+        executable = _find_godot()
+        if not executable:
+            self.skipTest("本机无 Godot CLI：Godot legacy expect.states 失配断言跳过")
+        case = {
+            "impl": {
+                "req_id": "SYS-001",
+                "inputs": ["IN_HIT"],
+                "states": ["value"],
+                "events": [],
+                "initial_state": {"value": 0},
+                "transitions": [
+                    {"on_input": "IN_HIT", "set_state": {"value": 1}}
+                ],
+            },
+            "scenario": {
+                "schema_version": "scenario/v1",
+                "scenario_id": "SYS-001-LEGACY",
+                "req_id": "SYS-001",
+                "covers": ["SYS-001-AC1"],
+                "initial_state": {"value": 0},
+                "steps": [{"frame": 1, "actions": [{"input": "IN_HIT"}]}],
+                "expect": {
+                    "final_state": {"value": 1},
+                    "events_include": [],
+                    "events_exclude": [],
+                    "states": {"value": 99},
+                },
+            },
+        }
+        result = _run_godot_case(case, executable)
+        self.assertFalse(result["passed"], result)
+        self.assertTrue(result.get("errors"), result)
 
 
 if __name__ == "__main__":
