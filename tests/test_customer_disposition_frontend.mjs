@@ -1,0 +1,599 @@
+/**
+ * 客户级故障处置前端改造回归与契约测试：
+ *  1. extractCheckFailureDetails 正确解析 SYS.L1.v1 的 per_scenario_results
+ *     （6 条中 3 条未通过：SC1/SC4/SC6 + 首条错误原因）并过滤空话「共享编排 L1 确定性检查」；
+ *  2. buildInlineDispositionHtml 展示白话主结论 + 折叠 <details>查看技术详情</details>，
+ *     且 100% 守住 !html.includes("第四条不应展示") 与全部既有 data-exec-action 契约；
+ *  3. buildDispositionActionBody：留空指导点「开启新一轮」自动补标准审计 reason（guidance=""）不拦截，
+ *     填写指导/选择换模时透传 guidance 与 override_model（含 reset_autorun_retries）；
+ *  4. model-options 仅在 available && options.length > 0 时渲染换模下拉，无候选时诚实隐藏；
+ *  5. goto_l2_scenario 携带 data-task / data-req；renderVerificationCheckRow 复用场景摘要且守住三态契约；
+ *     Studio renderAttentionModal 优先展示白话 diagnostic_summary 并携带 data-group / data-task。
+ *
+ * 运行：node tests/test_customer_disposition_frontend.mjs
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath, URLSearchParams as NodeURLSearchParams } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, "..");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...names) => names.forEach((n) => set.add(n)),
+    remove: (...names) => names.forEach((n) => set.delete(n)),
+    toggle: (name, force) => {
+      const on = force === undefined ? !set.has(name) : Boolean(force);
+      if (on) set.add(name);
+      else set.delete(name);
+      return on;
+    },
+    contains: (name) => set.has(name),
+  };
+}
+
+function makeEl(tag = "div", registry = null) {
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    style: {},
+    dataset: {},
+    classList: makeClassList(),
+    children: [],
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    value: "",
+    checked: false,
+    src: "",
+    parentNode: null,
+    _id: "",
+    appendChild(child) {
+      this.children.push(child);
+      child.parentNode = this;
+      return child;
+    },
+    insertBefore(child) {
+      this.children.push(child);
+      child.parentNode = this;
+      return child;
+    },
+    setAttribute(name, value) {
+      this[name] = value;
+    },
+    getAttribute() {
+      return null;
+    },
+    hasAttribute() {
+      return false;
+    },
+    removeAttribute() {},
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    remove() {},
+    focus() {},
+    click() {},
+    onclick: null,
+  };
+  Object.defineProperty(el, "id", {
+    configurable: true,
+    get() {
+      return this._id;
+    },
+    set(value) {
+      this._id = String(value);
+      if (registry) registry.set(this._id, el);
+    },
+  });
+  return el;
+}
+
+function makeDocFromHtml(relHtmlPaths) {
+  const registry = new Map();
+  const shell = makeEl("div", registry);
+  shell.className = "studio-shell";
+  const bar = makeEl("header", registry);
+  bar.className = "studio-bar";
+  bar.parentNode = shell;
+  shell.children.push(bar);
+  const left = makeEl("div", registry);
+  left.className = "studio-left";
+  left.parentNode = bar;
+  bar.children.push(left);
+  for (const rel of relHtmlPaths) {
+    const html = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+    for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+      if (!registry.has(m[1])) {
+        const el = makeEl("div", registry);
+        el.id = m[1];
+        el.parentNode = shell;
+        shell.children.push(el);
+      }
+    }
+  }
+  return {
+    _registry: registry,
+    getElementById(id) {
+      return registry.get(id) || null;
+    },
+    querySelector(sel) {
+      if (sel === ".studio-shell") return shell;
+      if (sel === ".studio-bar") return bar;
+      if (sel === ".studio-left") return left;
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    createElement(tag) {
+      return makeEl(tag, registry);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    hidden: false,
+    activeElement: null,
+    body: makeEl("body", registry),
+  };
+}
+
+function loadExecution() {
+  const document = makeDocFromHtml(["frontend/index.html"]);
+  const sandbox = {
+    document,
+    window: {
+      location: { pathname: "/execution/", origin: "http://127.0.0.1:8081", search: "", hash: "" },
+      addEventListener() {},
+      parent: null,
+    },
+    esc: (val) =>
+      String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;"),
+    console,
+    URLSearchParams: NodeURLSearchParams,
+    setTimeout: () => 0,
+    clearTimeout: () => 0,
+    setInterval: () => 0,
+    clearInterval: () => 0,
+  };
+  sandbox.window.parent = sandbox.window;
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  const code = fs.readFileSync(path.join(REPO_ROOT, "frontend", "execution.js"), "utf8");
+  vm.runInContext(code, ctx, { filename: "frontend/execution.js" });
+  return { exec: sandbox.__executionUiTruth__ };
+}
+
+function loadStudio() {
+  const document = makeDocFromHtml(["studio_frontend/index.html"]);
+  const postedToFrames = [];
+  const windowListeners = new Map();
+  const sessionStorageMap = new Map();
+  for (const fid of ["frame-deliberation", "frame-orchestrator", "frame-execution"]) {
+    const f = document.getElementById(fid);
+    if (f) {
+      f.contentWindow = {
+        postMessage(msg, origin) {
+          postedToFrames.push({ frameId: fid, msg, origin });
+        },
+      };
+    }
+  }
+  const timers = [];
+  const sandbox = {
+    document,
+    window: {
+      location: { hash: "", search: "", origin: "http://127.0.0.1:8090", pathname: "/" },
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, []);
+        windowListeners.get(type).push(fn);
+      },
+      parent: null,
+      localStorage: { getItem: () => "", setItem() {}, removeItem() {} },
+      sessionStorage: {
+        getItem: (k) => (sessionStorageMap.has(k) ? sessionStorageMap.get(k) : ""),
+        setItem: (k, v) => sessionStorageMap.set(k, String(v)),
+        removeItem: (k) => sessionStorageMap.delete(k),
+      },
+    },
+    history: { replaceState() {} },
+    URLSearchParams: NodeURLSearchParams,
+    URL,
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms });
+      return timers.length;
+    },
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    fetch: () => Promise.reject(new Error("offline")),
+    console,
+  };
+  sandbox.window.parent = sandbox.window;
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  const code = fs.readFileSync(path.join(REPO_ROOT, "studio_frontend", "app.js"), "utf8");
+  vm.runInContext(code, ctx, { filename: "studio_frontend/app.js" });
+  const dispatchWindowMessage = async (data) => {
+    for (const fn of windowListeners.get("message") || []) {
+      await fn({ origin: "http://127.0.0.1:8090", data });
+    }
+  };
+  return { ui: sandbox.__studioUiTruth__, document, postedToFrames, timers, dispatchWindowMessage, sessionStorageMap };
+}
+
+/* ------------------------------------------------------------------ *
+ * 1. extractCheckFailureDetails：6 条场景中 3 条未通过 + 过滤静态空话
+ * ------------------------------------------------------------------ */
+{
+  const { exec } = loadExecution();
+  assert.equal(typeof exec.extractCheckFailureDetails, "function");
+
+  const sysL1Check = {
+    check_id: "SYS.L1.v1",
+    result: "FAIL",
+    detail: "共享编排 L1 确定性检查",
+    evidence: {
+      failed_checks: [
+        "SYS-003-SC1: 状态 ST_PHASE 期望 won 实际 playing",
+        "SYS-003-SC4: 未发射事件 EVT_WIN",
+        "SYS-003-SC6: 边界扣血未钳制到 0",
+      ],
+      details: {
+        sys_replay: {
+          run_mode: "REAL",
+          per_scenario_results: [
+            { scenario_id: "SYS-003-SC1", passed: false, outcome: "ASSERTION_FAILED", errors: ["SYS-003-SC1: 状态 ST_PHASE 期望 won 实际 playing"] },
+            { scenario_id: "SYS-003-SC2", passed: true, outcome: "PASSED", errors: [] },
+            { scenario_id: "SYS-003-SC3", passed: true, outcome: "PASSED", errors: [] },
+            { scenario_id: "SYS-003-SC4", passed: false, outcome: "ASSERTION_FAILED", errors: ["SYS-003-SC4: 未发射事件 EVT_WIN"] },
+            { scenario_id: "SYS-003-SC5", passed: true, outcome: "PASSED", errors: [] },
+            { scenario_id: "SYS-003-SC6", passed: false, outcome: "ASSERTION_FAILED", errors: ["SYS-003-SC6: 边界扣血未钳制到 0"] },
+          ],
+          run_log: "=== SYS-003-SC1 (FAIL) ===\nexpected ST_PHASE=won got playing",
+        },
+      },
+    },
+  };
+
+  const parsed = exec.extractCheckFailureDetails(sysL1Check);
+  assert.equal(parsed.checkId, "SYS.L1.v1");
+  assert.equal(parsed.isGenericDetail, true, "应识别静态空话 共享编排 L1 确定性检查");
+  assert.equal(parsed.scenarioStats.total, 6);
+  assert.equal(parsed.scenarioStats.failed, 3);
+  assert.deepEqual(Array.from(parsed.scenarioStats.failedIds), ["SYS-003-SC1", "SYS-003-SC4", "SYS-003-SC6"]);
+  assert.equal(parsed.scenarioSummaryZh, "6 条验收场景中 3 条未通过：SYS-003-SC1、SYS-003-SC4、SYS-003-SC6");
+  assert.equal(parsed.headline, parsed.scenarioSummaryZh);
+  assert.ok(!parsed.headline.includes("共享编排 L1 确定性检查"), "主摘要不得被静态空话占位");
+  assert.equal(parsed.scenarioStats.failedScenarios[0].reason, "状态 ST_PHASE 期望 won 实际 playing", "应去掉重复场景 ID 前缀");
+  assert.ok(parsed.runLog.includes("expected ST_PHASE=won"));
+
+  // renderVerificationCheckRow 复用场景摘要且保持三态契约
+  const rowHtml = exec.renderVerificationCheckRow(sysL1Check);
+  assert.ok(rowHtml.includes("✕ 未通过"));
+  assert.ok(rowHtml.includes("6 条验收场景中 3 条未通过"));
+  assert.ok(rowHtml.includes("SYS-003-SC1"));
+  assert.ok(!rowHtml.includes("未运行"), "FAIL 行不得包含未运行字样");
+}
+
+/* ------------------------------------------------------------------ *
+ * 2. buildInlineDispositionHtml：白话主结论 + 折叠技术详情 + 前 3 条红线 + 模型切换条件隐藏 + goto_l2_scenario 参数
+ * ------------------------------------------------------------------ */
+{
+  const { exec } = loadExecution();
+
+  const snapshot = {
+    project_id: "proj-cust",
+    spec_version: "v1.0.0",
+    remote_role: "execution",
+    autorun_max_item_retries: 2,
+    groups: {
+      "TG-GDD-M01": {
+        group_id: "TG-GDD-M01",
+        state_revision: 9,
+        mutable: true,
+        items: {
+          "SYS-003": {
+            task_id: "SYS-003",
+            req_id: "SYS-003",
+            title: "核心胜负结算",
+            discipline: "system",
+            state: "WAITING_DISPOSITION",
+            blocking: {
+              block_id: "BLK-003",
+              kind: "convergence_gate",
+              reason: "same_failure_fingerprint: repeated 3 times on SYS.L1.v1",
+            },
+            artifact: {
+              checks: [
+                {
+                  check_id: "SYS.L1.v1",
+                  result: "FAIL",
+                  detail: "共享编排 L1 确定性检查",
+                  evidence: {
+                    details: {
+                      sys_replay: {
+                        per_scenario_results: [
+                          { scenario_id: "SC1", passed: false, errors: ["SC1: 未转入 won"] },
+                          { scenario_id: "SC2", passed: true, errors: [] },
+                          { scenario_id: "SC3", passed: true, errors: [] },
+                          { scenario_id: "SC4", passed: false, errors: ["SC4: 缺少 EVT_WIN"] },
+                          { scenario_id: "SC5", passed: true, errors: [] },
+                          { scenario_id: "SC6", passed: false, errors: ["SC6: 分数越界"] },
+                        ],
+                        run_log: "RAW_RUN_LOG_LINE_4000",
+                      },
+                    },
+                  },
+                },
+                { check_id: "CHK-2", result: "FAIL", detail: "第二条失败明细" },
+                { check_id: "CHK-3", result: "FAIL", detail: "第三条失败明细" },
+                { check_id: "CHK-4", result: "FAIL", detail: "第四条不应展示" },
+              ],
+            },
+            last_ai_error: { error_code: "AI_429", message: "请求过于频繁" },
+          },
+        },
+      },
+    },
+  };
+
+  // 2a. 有合格模型候选时渲染换模下拉
+  const htmlWithModel = exec.buildInlineDispositionHtml(snapshot, {
+    inStudio: true,
+    busy: false,
+    skipModelFetch: true,
+    modelOptionsByTask: {
+      "SYS-003": {
+        ok: true,
+        available: true,
+        current_model: "auto/glm-5.4",
+        options: [
+          { model_id: "magpie::auto/kimi-k3", provider: "magpie", label: "Kimi K3", is_recommended: true },
+          { model_id: "magpie::auto/deepseek-v4.1", provider: "magpie", label: "DeepSeek V4.1", is_recommended: false },
+        ],
+      },
+    },
+  });
+
+  assert.ok(htmlWithModel.includes("待人工处置（1 项"), "保留待人工处置标题前缀");
+  assert.ok(htmlWithModel.includes('data-disposition-kind="waiting_disposition"'));
+  assert.ok(htmlWithModel.includes("6 条验收场景中 3 条未通过：SC1、SC4、SC6"), "主卡应直出场景失败汇总");
+  assert.ok(htmlWithModel.includes("未转入 won") && htmlWithModel.includes("缺少 EVT_WIN"));
+  assert.ok(htmlWithModel.includes("<details") && htmlWithModel.includes("查看技术详情"), "应提供折叠技术详情");
+  assert.ok(htmlWithModel.includes("RAW_RUN_LOG_LINE_4000"), "技术详情应保留 run_log");
+  assert.ok(!htmlWithModel.includes("第四条不应展示"), "严守前 3 条红线，包括技术详情内亦绝不泄漏第 4 条");
+  assert.ok(htmlWithModel.includes("给 AI 的修改指导（选填）"), "输入框应改为选填修改指导");
+  assert.ok(htmlWithModel.includes('data-exec-action="fill_guidance"'), "应提供快捷填充芯片");
+  assert.ok(htmlWithModel.includes('data-override-model="SYS-003"') && htmlWithModel.includes("Kimi K3"), "有可用候选时应渲染换模下拉");
+  assert.ok(htmlWithModel.includes('data-exec-action="copy_diagnostic"') && htmlWithModel.includes('data-exec-action="export_diagnostic"'));
+  assert.ok(
+    htmlWithModel.includes('data-exec-action="goto_l2_scenario"') &&
+      htmlWithModel.includes('data-task="SYS-003"') &&
+      htmlWithModel.includes('data-req="SYS-003"'),
+    "前往 02 核对场景按钮必须携带 data-task 与 data-req"
+  );
+
+  // 2b. 无合格候选时诚实隐藏换模下拉；即使独立页（inStudio: false）也展示「前往 02 核对场景 →」与「前往 02 制作排程核对场景」提示
+  const htmlNoModel = exec.buildInlineDispositionHtml(snapshot, {
+    inStudio: false,
+    busy: false,
+    skipModelFetch: true,
+    modelOptionsByTask: {
+      "SYS-003": { ok: true, available: false, reason: "no_alternative_model", options: [] },
+    },
+  });
+  assert.ok(!htmlNoModel.includes("data-override-model="), "无合格备选模型时必须诚实隐藏换模下拉");
+  assert.ok(htmlNoModel.includes("前往 02 制作排程核对场景"), "保留提示中的 前往 02 制作排程核对场景 文案");
+  assert.ok(htmlNoModel.includes('data-exec-action="goto_l2_scenario"'), "独立 03 页也应渲染 前往 02 核对场景 按钮");
+}
+
+/* ------------------------------------------------------------------ *
+ * 3. buildDispositionActionBody：留空自动补标准审计 reason；填写透传 guidance + override_model
+ * ------------------------------------------------------------------ */
+{
+  const { exec } = loadExecution();
+  assert.equal(typeof exec.buildDispositionActionBody, "function");
+
+  const item = { task_id: "SYS-003", blocking: { block_id: "BLK-003" } };
+  const group = { group_id: "TG-GDD-M01", state_revision: 12 };
+
+  // 留空直接重做
+  const emptyRetry = exec.buildDispositionActionBody("retryround", "SYS-003", item, group, {
+    drafts: new Map(),
+    overrideModels: new Map(),
+  });
+  assert.equal(emptyRetry.reason, "用户确认发起新一轮重做");
+  assert.equal(emptyRetry.guidance, "");
+  assert.equal(emptyRetry.item_id, "SYS-003");
+  assert.equal(emptyRetry.task_id, "SYS-003");
+  assert.equal(emptyRetry.block_id, "BLK-003");
+  assert.equal(emptyRetry.override_model, undefined);
+
+  // 填写指导 + 选择备选模型
+  const guidedRetry = exec.buildDispositionActionBody("retryround", "SYS-003", item, group, {
+    drafts: new Map([["disposition:SYS-003", "  优先修复 SC1 的 won 状态迁移  "]]),
+    overrideModels: new Map([["SYS-003", "magpie::auto/kimi-k3"]]),
+  });
+  assert.equal(guidedRetry.reason, "用户补充指导并开启新一轮重做");
+  assert.equal(guidedRetry.guidance, "优先修复 SC1 的 won 状态迁移");
+  assert.equal(guidedRetry.override_model, "magpie::auto/kimi-k3");
+
+  // reset_autorun_retries 也透传可选 guidance 与 override_model
+  const guidedReset = exec.buildDispositionActionBody("reset_autorun_retries", "SYS-003", item, group, {
+    drafts: new Map([["disposition:SYS-003", "简化输出避免截断"]]),
+    overrideModels: new Map([["SYS-003", "magpie::auto/deepseek-v4.1"]]),
+  });
+  assert.equal(guidedReset.guidance, "简化输出避免截断");
+  assert.equal(guidedReset.override_model, "magpie::auto/deepseek-v4.1");
+  assert.ok(guidedReset.reason.length > 0);
+}
+
+/* ------------------------------------------------------------------ *
+ * 4. Studio renderAttentionModal + goto-exec/goto-l2/switch-layer 防回弹 + switchLayer 透传 task_id/req_id
+ * ------------------------------------------------------------------ */
+{
+  const { ui, document, postedToFrames, timers, dispatchWindowMessage, sessionStorageMap } = loadStudio();
+  ui.setActiveProject("proj-cust", { broadcast: false, persist: false });
+  ui.setLiveStatusForTest({
+    project_id: "proj-cust",
+    waiting_dispositions: [
+      {
+        group_id: "TG-GDD-M01",
+        task_id: "SYS-003",
+        title: "核心胜负结算",
+        discipline: "system",
+        kind: "convergence_gate",
+        disposition_kind: "waiting_disposition",
+        reason: "same_failure_fingerprint: raw backend text",
+        diagnostic_summary: {
+          category: "scenario_replay",
+          headline_zh: "6 条验收场景中 3 条未通过：SC1、SC4、SC6",
+          failed_highlights: ["SC1：未转入 won", "SC4：缺少 EVT_WIN"],
+          recommended_action: "check_scenarios",
+        },
+      },
+    ],
+    pending_reviews: [],
+    pending_group_reviews: [],
+    rejected_packages: [],
+    ai_errors: [],
+    executing: [],
+  });
+
+  await ui.handleStudioLiveAction("open-modal", "", "");
+  const modal = document.getElementById("studio-attention-modal");
+  assert.ok(modal.innerHTML.includes("6 条验收场景中 3 条未通过：SC1、SC4、SC6"), "Studio 弹窗应优先展示白话 diagnostic_summary.headline_zh");
+  assert.ok(modal.innerHTML.includes("重复失败已暂停"), "disposition_kind=waiting_disposition + kind=convergence_gate 应渲染中文状态徽章而非裸英文");
+  assert.ok(modal.innerHTML.includes("SC1：未转入 won") && modal.innerHTML.includes("SC4：缺少 EVT_WIN"));
+  assert.ok(
+    modal.innerHTML.includes('data-attn-act="goto-exec"') &&
+      modal.innerHTML.includes('data-group="TG-GDD-M01"') &&
+      modal.innerHTML.includes('data-task="SYS-003"'),
+    "Studio 弹窗跳转按钮必须携带 data-group 与 data-task"
+  );
+
+  // 4a. goto-exec 关闭弹窗同时必须记录 dismissedKey，防止 3.5s 轮询回弹
+  const expectedKey = ui.buildAttentionBundle().key;
+  assert.ok(expectedKey.length > 0);
+  await ui.handleStudioLiveAction("goto-exec", "TG-GDD-M01", "SYS-003");
+  assert.equal(ui.getStudioState().attentionOpen, false);
+  assert.equal(ui.readDismissedAttnKey(), expectedKey, "goto-exec 必须写入 dismissed key 防轮询回弹");
+
+  // 4b. goto-l2 同样写入 dismissedKey
+  sessionStorageMap.clear();
+  await ui.handleStudioLiveAction("open-modal", "", "");
+  assert.equal(ui.getStudioState().attentionOpen, true);
+  await ui.handleStudioLiveAction("goto-l2", "", "");
+  assert.equal(ui.getStudioState().attentionOpen, false);
+  assert.equal(ui.readDismissedAttnKey(), expectedKey, "goto-l2 必须写入 dismissed key 防轮询回弹");
+
+  // 4c. 收到 studio:switch-layer 切往 orchestrator 时同样写入 dismissedKey 并关闭弹窗
+  sessionStorageMap.clear();
+  await ui.handleStudioLiveAction("open-modal", "", "");
+  assert.equal(ui.getStudioState().attentionOpen, true);
+  await dispatchWindowMessage({
+    type: "studio:switch-layer",
+    layer: "orchestrator",
+    project_id: "proj-cust",
+    group_id: "TG-GDD-M01",
+    task_id: "SYS-003",
+    req_id: "SYS-003",
+  });
+  assert.equal(ui.getStudioState().attentionOpen, false);
+  assert.equal(ui.readDismissedAttnKey(), expectedKey, "studio:switch-layer 切往 orchestrator 必须写入 dismissed key 防轮询回弹");
+
+  for (const t of timers) {
+    if (t.ms === 40) t.fn();
+  }
+  const focusMsg = postedToFrames.find(
+    (p) => p.frameId === "frame-orchestrator" && p.msg && p.msg.type === "studio:focus-task"
+  );
+  assert.ok(focusMsg, "切到 02 制作排程时应向 frame-orchestrator 派发 studio:focus-task");
+  assert.equal(focusMsg.msg.task_id, "SYS-003");
+  assert.equal(focusMsg.msg.req_id, "SYS-003");
+  assert.equal(focusMsg.msg.group_id, "TG-GDD-M01");
+}
+
+/* ------------------------------------------------------------------ *
+ * 5. 静态防回归 + L2 buildL3TaskLiveSummaryHtml 过滤静态空话
+ * ------------------------------------------------------------------ */
+{
+  const execSrc = fs.readFileSync(path.join(REPO_ROOT, "frontend", "execution.js"), "utf8");
+  assert.ok(execSrc.includes("repairInfo.rounds") && execSrc.includes("repairInfo.escalation"), "repairInfo 应优先读取后端真实字段 rounds/outcome/escalation/stop_reason");
+  assert.ok(execSrc.includes("前往 02 制作排程核对场景"), "execution.js 必须保留 前往 02 制作排程核对场景 文案");
+  const l2Html = fs.readFileSync(path.join(REPO_ROOT, "frontend", "index.html"), "utf8");
+  assert.ok(l2Html.includes("execution.js?v=7.6.9"), "frontend/index.html 应递增 execution.js 版本号");
+  assert.ok(l2Html.includes("app.js?v=7.6.14"), "frontend/index.html 应递增 app.js 版本号");
+  const studioHtml = fs.readFileSync(path.join(REPO_ROOT, "studio_frontend", "index.html"), "utf8");
+  assert.ok(studioHtml.includes("app.js?v=7.6.17"), "studio_frontend/index.html 应递增 app.js 版本号");
+
+  // 验证 frontend/app.js 的 buildL3TaskLiveSummaryHtml 提取真实失败场景而非「共享编排 L1 确定性检查」
+  const appSandbox = {
+    window: {
+      location: { pathname: "/orchestrator/", origin: "http://127.0.0.1:8090", search: "", hash: "" },
+      addEventListener() {},
+      parent: null,
+      localStorage: { getItem: () => "", setItem() {}, removeItem() {} },
+    },
+    module: { exports: {} },
+    exports: {},
+    console,
+    URLSearchParams: NodeURLSearchParams,
+    URL,
+    setTimeout: () => 0,
+    clearTimeout: () => 0,
+    setInterval: () => 0,
+    clearInterval: () => 0,
+    fetch: () => Promise.reject(new Error("offline")),
+  };
+  appSandbox.window.parent = appSandbox.window;
+  appSandbox.exports = appSandbox.module.exports;
+  appSandbox.globalThis = appSandbox;
+  vm.runInContext(
+    fs.readFileSync(path.join(REPO_ROOT, "frontend", "app.js"), "utf8"),
+    vm.createContext(appSandbox),
+    { filename: "frontend/app.js" }
+  );
+  const liveHtml = appSandbox.module.exports.buildL3TaskLiveSummaryHtml(
+    {
+      task_id: "SYS-003",
+      state: "WAITING_DISPOSITION",
+      artifact: {
+        checks: [
+          {
+            check_id: "SYS.L1.v1",
+            result: "FAIL",
+            detail: "共享编排 L1 确定性检查",
+            evidence: {
+              details: {
+                sys_replay: {
+                  per_scenario_results: [
+                    { scenario_id: "SYS-003-SC1", passed: false, errors: ["SYS-003-SC1: 场景未断言任何状态变化"] },
+                    { scenario_id: "SYS-003-SC2", passed: true, errors: [] },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+    "TG-M06"
+  );
+  assert.ok(liveHtml.includes("2 条验收场景中 1 条未通过：SYS-003-SC1"), liveHtml);
+  assert.ok(!liveHtml.includes("共享编排 L1 确定性检查"), "L2 详情面板不应再展示静态空话");
+}
+
+console.log("customer_disposition_frontend_ok");

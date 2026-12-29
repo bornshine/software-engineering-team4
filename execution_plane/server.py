@@ -60,6 +60,244 @@ _AUTORUN_LOCK_REGISTRY_GUARD = threading.Lock()
 # 人工激活门或 L2 交接边界，TECH_REJECTED 是失败终态，均不可配置为可继续终态。
 _AUTORUN_CHAIN_TERMINAL_STATUSES = ("MILESTONE_ACTIVE",)
 _AUTORUN_CHAIN_REPLAY_LIMIT = 64
+
+# ---- Customer-level diagnostic & model-override security helpers ----------
+
+_DIAG_DROP_KEYS = {
+    "token", "claim_token", "access_token", "id_token", "bearer_token",
+    "authorization", "password", "secret", "passwd", "credential", "api_key",
+    "apikey", "api-key", "cookie", "set_cookie", "auth",
+}
+_DIAG_DROP_KEY_PARTS = (
+    "api_key", "apikey", "authorization", "password", "secret",
+    "passwd", "credential",
+)
+_REDACT_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s\"',;]+")
+_REDACT_KV_RE = re.compile(
+    r"(?i)\b(?:api[_-]?key|claim_token|token|authorization|password|secret)\s*[=:]\s*[^\s\"',;]+"
+)
+_REDACT_KEY_EQ_RE = re.compile(r"(?i)\bkey\s*=\s*[^\s\"',;]+")
+
+
+def _open_readonly_sqlite(db_path):
+    """Open SQLite strictly read-only (no DDL/PRAGMA journal_mode writes)."""
+    path = Path(db_path)
+    try:
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        try:
+            db.execute("PRAGMA query_only=ON")
+        except Exception:
+            pass
+        return db
+    except Exception:
+        db = sqlite3.connect(str(path), timeout=5.0)
+        try:
+            db.execute("PRAGMA query_only=ON")
+        except Exception:
+            pass
+        return db
+
+
+def scrub_diagnostic_value(value, *, redact_text=None):
+    """Recursively scrub secrets from diagnostic payloads (keys + text patterns)."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            key_text = str(key)
+            lowered = key_text.strip().lower().replace("-", "_")
+            if (
+                lowered in _DIAG_DROP_KEYS
+                or lowered in {"api_key", "apikey"}
+                or any(part in lowered for part in _DIAG_DROP_KEY_PARTS)
+                or lowered.endswith(("_token", "_secret", "_password", "_passwd", "_credential"))
+            ):
+                continue
+            out[key_text] = scrub_diagnostic_value(item, redact_text=redact_text)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [scrub_diagnostic_value(item, redact_text=redact_text) for item in value]
+    if isinstance(value, str):
+        text = value
+        if callable(redact_text):
+            try:
+                text = redact_text(text)
+            except Exception:
+                pass
+        text = _REDACT_BEARER_RE.sub("***REDACTED***", text)
+        text = _REDACT_KV_RE.sub("***REDACTED***", text)
+        text = _REDACT_KEY_EQ_RE.sub("key=***REDACTED***", text)
+        return text
+    return value
+
+
+def _safe_model_settings(roster, discipline, *, revision=None, item=None) -> dict:
+    """Secret-free model settings block for /diagnostic."""
+    try:
+        from .escalation import _model_family, effective_discipline
+
+        disc = effective_discipline(discipline or "system")
+    except Exception:
+        disc = str(discipline or "system")
+
+    def _slot(agent):
+        if agent is None:
+            return None
+        model = str(getattr(agent, "model", "") or "")
+        try:
+            family = _model_family(model)
+        except Exception:
+            family = ""
+        return {
+            "provider": str(getattr(agent, "provider", "") or ""),
+            "model": model,
+            "adapter": str(getattr(agent, "adapter", "") or ""),
+            "family": family,
+            "timeout_sec": int(getattr(agent, "timeout_sec", 0) or 0),
+            "max_attempts": int(getattr(agent, "max_attempts", 0) or 0),
+        }
+
+    producer = None
+    for candidate in getattr(roster, "producers", []) or []:
+        if str(getattr(candidate, "discipline", "") or "") == disc:
+            producer = candidate
+            break
+    if producer is None:
+        producers = list(getattr(roster, "producers", []) or [])
+        producer = producers[0] if producers else None
+    reviewer = None
+    if hasattr(roster, "reviewer_for"):
+        try:
+            reviewer = roster.reviewer_for(disc)
+        except Exception:
+            reviewer = None
+    settings = {
+        "roster_revision": revision,
+        "mode": str(getattr(roster, "mode", "") or ""),
+        "effective_mode": (
+            roster.effective_mode() if hasattr(roster, "effective_mode") else ""
+        ),
+        "discipline": disc,
+        "producer": _slot(producer),
+        "reviewer": _slot(reviewer),
+        "total_qa": _slot(getattr(roster, "total_qa", None)),
+    }
+    if isinstance(item, dict) and item.get("next_round_model_override"):
+        settings["next_round_model_override"] = str(item.get("next_round_model_override"))
+    return settings
+
+
+def _find_snapshot_item(snap, item_id):
+    if not isinstance(snap, dict):
+        return None, None
+    groups = snap.get("groups") or {}
+    if not isinstance(groups, dict):
+        return None, None
+    for gid, group in groups.items():
+        if not isinstance(group, dict):
+            continue
+        items = group.get("items") or {}
+        if isinstance(items, dict) and isinstance(items.get(item_id), dict):
+            return str(gid), items[item_id]
+    return None, None
+
+
+def _fallback_get_snapshot(rt, project_id):
+    if hasattr(rt, "get_snapshot"):
+        try:
+            return rt.get_snapshot(project_id)
+        except Exception:
+            pass
+    if hasattr(rt, "get_live_status_snapshot"):
+        return rt.get_live_status_snapshot(project_id)
+    raise OrchestratorError("ERR_NOT_FOUND", f"无法读取项目快照: {project_id}")
+
+
+def _fallback_item_model_options(rt, project_id, item_id):
+    from .ai import Roster
+    from ._service_review import (
+        build_model_options_payload,
+        load_local_model_pool_entries,
+    )
+    from .escalation import effective_discipline
+
+    snap = _fallback_get_snapshot(rt, project_id)
+    _gid, item = _find_snapshot_item(snap, item_id)
+    if item is None:
+        raise OrchestratorError("ERR_NOT_FOUND", f"未找到任务项: {item_id}")
+    roster = Roster.defaults()
+    revision = None
+    effective_mode = ""
+    if hasattr(rt, "ai_settings"):
+        try:
+            info = rt.ai_settings(project_id) or {}
+            revision = info.get("revision")
+            effective_mode = str(info.get("effective_mode") or "")
+            if isinstance(info.get("roster"), dict):
+                roster = Roster.model_validate(info["roster"])
+        except Exception:
+            pass
+    discipline = str(item.get("discipline") or "")
+    disc = effective_discipline(discipline or "system")
+    producer = next(
+        (p for p in getattr(roster, "producers", []) or []
+         if str(getattr(p, "discipline", "") or "") == disc),
+        None,
+    )
+    current_model = str(getattr(producer, "model", "") or "") if producer is not None else ""
+    service = getattr(rt, "service", None)
+    force_mock = bool(getattr(service, "force_mock", False)) or effective_mode == "mock"
+    mock_mode = force_mock or (
+        roster.effective_mode() == "mock" if hasattr(roster, "effective_mode") else False
+    )
+    state_root = getattr(rt, "state_root", None) or getattr(service, "state_root", None)
+    base_dir = getattr(rt, "base_dir", None)
+    entries = [] if mock_mode else load_local_model_pool_entries(
+        state_root=state_root, base_dir=base_dir,
+    )
+    return build_model_options_payload(
+        roster, discipline, current_model, mock_mode=mock_mode, pool_entries=entries,
+    )
+
+
+def _fallback_item_diagnostic(rt, project_id, item_id):
+    from .ai import Roster
+    from ._service_review import build_item_diagnostic_payload
+
+    snap = _fallback_get_snapshot(rt, project_id)
+    group_id, item = _find_snapshot_item(snap, item_id)
+    if item is None:
+        raise OrchestratorError("ERR_NOT_FOUND", f"未找到任务项: {item_id}")
+    roster = Roster.defaults()
+    revision = None
+    if hasattr(rt, "ai_settings"):
+        try:
+            info = rt.ai_settings(project_id) or {}
+            revision = info.get("revision")
+            if isinstance(info.get("roster"), dict):
+                roster = Roster.model_validate(info["roster"])
+        except Exception:
+            pass
+    events = []
+    if hasattr(rt, "list_events"):
+        try:
+            raw_events = rt.list_events(project_id) or []
+            events = raw_events[-40:] if isinstance(raw_events, list) else []
+        except Exception:
+            events = []
+    model_settings = _safe_model_settings(
+        roster, item.get("discipline") or "", revision=revision, item=item,
+    )
+    payload = build_item_diagnostic_payload(
+        item, group_id,
+        project_id=project_id,
+        project_name=str(snap.get("project_name") or project_id),
+        spec_version=str(snap.get("spec_version") or ""),
+        model_settings=model_settings,
+        recent_events=events,
+    )
+    guard = getattr(rt, "guard", None) or getattr(getattr(rt, "service", None), "guard", None)
+    redact = getattr(guard, "redact_text", None) if guard is not None else None
+    return scrub_diagnostic_value(payload, redact_text=redact)
 # 纯自动（AUTO）组在总合流被这些确定性构建/QA/接缝问题退回时，允许在有界预算内
 # 自动打回 AI 返工重修，绝不打断人类；篡改/摘要异常（如 E8_ARTIFACT_DIGEST）、
 # 需求缺陷挂起（SUSPENDED_REQ_DEFECT）与 RIGID 人工审美项仍立即停下。
@@ -2174,6 +2412,214 @@ class StandaloneExecutionRuntime:
             self.invalidate_snapshot_cache(project_id)
         return parked
 
+    def _reset_group_autorun_retries(
+        self,
+        project_id: str,
+        group_id: Optional[str],
+        reason: str = "",
+    ) -> int:
+        """Unified reset path: invoke ``_service_review._reset_autorun_retries``."""
+        reset_reason = str(reason or "").strip()[:2000] or "显式重置自动重试计数"
+        reset_count = 0
+        with self._lock:
+            session, _bundle = self._require_project(project_id)
+            key = (session.project_id, session.spec_version)
+            with closing(self.service._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                plan = self.service._load(db, key)
+                if not plan:
+                    return 0
+                dispatched = plan.get("dispatched") or {}
+                targets = (
+                    [dispatched[group_id]]
+                    if (group_id and group_id in dispatched)
+                    else list(dispatched.values())
+                )
+                for grp in targets:
+                    if not isinstance(grp, dict):
+                        continue
+                    if grp.get("delivery") or grp.get("pending_review"):
+                        continue
+                    for tid in list((grp.get("items") or {}).keys()):
+                        item = (grp.get("items") or {}).get(tid)
+                        if not isinstance(item, dict) or item.get("claim"):
+                            continue
+                        state = item.get("state")
+                        blocking = (
+                            item.get("blocking")
+                            if isinstance(item.get("blocking"), dict)
+                            else {}
+                        )
+                        parked = (
+                            state == "WAITING_DISPOSITION"
+                            and blocking.get("kind") in ("no_verdict", "retry_exhausted")
+                        )
+                        count = int(item.get("autorun_retry_count") or 0)
+                        streak = int(item.get("machine_failure_streak") or 0)
+                        if state not in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"} and not parked:
+                            continue
+                        if not parked and count <= 0 and streak <= 0:
+                            continue
+                        body = {
+                            "expected_revision": grp.get("state_revision"),
+                            "task_id": tid,
+                            "reason": reset_reason,
+                        }
+                        try:
+                            self.service._reset_autorun_retries(db, key, grp, body)
+                            reset_count += 1
+                        except OrchestratorError:
+                            continue
+                if reset_count:
+                    self.service._save(db, key, plan)
+        return reset_count
+
+    def get_item_model_options(self, project_id: str, item_id: str) -> Dict[str, Any]:
+        """Read-only healthy/independent model candidates for an item's next round."""
+        with self._lock:
+            session, _bundle = self._require_project(project_id)
+        from .ai import Roster
+        from .escalation import effective_discipline
+        from ._service_review import (
+            build_model_options_payload,
+            load_local_model_pool_entries,
+        )
+
+        key = (session.project_id, session.spec_version)
+        plan = None
+        roster = Roster.defaults()
+        revision = None
+        db_path = getattr(getattr(self, "service", None), "database", None)
+        if db_path is not None and Path(db_path).is_file():
+            try:
+                with closing(_open_readonly_sqlite(db_path)) as db:
+                    row = db.execute(
+                        "SELECT state FROM execution_plans WHERE project_id=? AND spec_version=?",
+                        key,
+                    ).fetchone()
+                    if row and row[0]:
+                        plan = json.loads(row[0])
+                    rrow = db.execute(
+                        "SELECT revision, roster FROM execution_ai_settings WHERE project_id=?",
+                        (key[0],),
+                    ).fetchone()
+                    if rrow:
+                        revision = int(rrow[0] or 0)
+                        try:
+                            roster = Roster.model_validate_json(rrow[1])
+                        except Exception:
+                            roster = Roster.defaults()
+            except Exception:
+                if plan is None:
+                    raise OrchestratorError("ERR_EXEC_CONFIG", "读取执行计划失败。")
+        if not isinstance(plan, dict):
+            raise OrchestratorError("ERR_NOT_FOUND", f"未找到任务项: {item_id}")
+        item = None
+        for _gid, grp in (plan.get("dispatched") or {}).items():
+            if isinstance(grp, dict) and isinstance((grp.get("items") or {}).get(item_id), dict):
+                item = grp["items"][item_id]
+                break
+        if item is None:
+            raise OrchestratorError("ERR_NOT_FOUND", f"未找到任务项: {item_id}")
+        discipline = str(item.get("discipline") or "")
+        disc = effective_discipline(discipline or "system")
+        producer = next(
+            (p for p in getattr(roster, "producers", []) or []
+             if str(getattr(p, "discipline", "") or "") == disc),
+            None,
+        )
+        if producer is None:
+            producer = next(
+                (p for p in getattr(roster, "producers", []) or []
+                 if str(getattr(p, "discipline", "") or "") == discipline),
+                None,
+            )
+        current_model = str(getattr(producer, "model", "") or "") if producer is not None else ""
+        mock_mode = bool(getattr(self.service, "force_mock", False)) or (
+            roster.effective_mode() == "mock" if hasattr(roster, "effective_mode") else False
+        )
+        entries = [] if mock_mode else load_local_model_pool_entries(
+            state_root=self.state_root, base_dir=self.base_dir,
+        )
+        return build_model_options_payload(
+            roster, discipline, current_model,
+            mock_mode=mock_mode, pool_entries=entries,
+        )
+
+    def build_item_diagnostic(self, project_id: str, item_id: str) -> Dict[str, Any]:
+        """Pure read-only in-memory diagnostic pack for one item (scrubbed)."""
+        with self._lock:
+            session, _bundle = self._require_project(project_id)
+        from .ai import Roster
+        from ._service_review import build_item_diagnostic_payload
+
+        key = (session.project_id, session.spec_version)
+        plan = None
+        roster = None
+        revision = None
+        events = []
+        db_path = getattr(getattr(self, "service", None), "database", None)
+        if db_path is not None and Path(db_path).is_file():
+            try:
+                with closing(_open_readonly_sqlite(db_path)) as db:
+                    row = db.execute(
+                        "SELECT state FROM execution_plans WHERE project_id=? AND spec_version=?",
+                        key,
+                    ).fetchone()
+                    if row and row[0]:
+                        plan = json.loads(row[0])
+                    rrow = db.execute(
+                        "SELECT revision, roster FROM execution_ai_settings WHERE project_id=?",
+                        (key[0],),
+                    ).fetchone()
+                    if rrow:
+                        revision = int(rrow[0] or 0)
+                        try:
+                            roster = Roster.model_validate_json(rrow[1])
+                        except Exception:
+                            roster = None
+                    ev_rows = db.execute(
+                        "SELECT seq, event FROM execution_events "
+                        "WHERE project_id=? AND spec_version=? ORDER BY seq DESC LIMIT 40",
+                        key,
+                    ).fetchall()
+                    for seq, raw_ev in reversed(ev_rows):
+                        try:
+                            ev_obj = json.loads(raw_ev)
+                        except Exception:
+                            continue
+                        if isinstance(ev_obj, dict):
+                            events.append({"seq": seq, **ev_obj})
+            except Exception:
+                pass
+        if not isinstance(plan, dict):
+            raise OrchestratorError("ERR_NOT_FOUND", f"未找到任务项: {item_id}")
+        item = None
+        group_id = None
+        for gid, grp in (plan.get("dispatched") or {}).items():
+            if isinstance(grp, dict) and isinstance((grp.get("items") or {}).get(item_id), dict):
+                item = grp["items"][item_id]
+                group_id = gid
+                break
+        if item is None:
+            raise OrchestratorError("ERR_NOT_FOUND", f"未找到任务项: {item_id}")
+        if roster is None:
+            roster = Roster.defaults()
+        project_name = str(getattr(session, "project_name", "") or "").strip() or project_id
+        model_settings = _safe_model_settings(
+            roster, item.get("discipline") or "", revision=revision, item=item,
+        )
+        payload = build_item_diagnostic_payload(
+            item, group_id,
+            project_id=session.project_id,
+            project_name=project_name,
+            spec_version=session.spec_version,
+            model_settings=model_settings,
+            recent_events=events,
+        )
+        redact = getattr(getattr(self, "guard", None), "redact_text", None)
+        return scrub_diagnostic_value(payload, redact_text=redact)
+
     def _force_rework_group_items(
         self,
         project_id: str,
@@ -2840,9 +3286,9 @@ class StandaloneExecutionRuntime:
             }
 
         if reset_retries:
-            with self._lock:
-                sess_for_reset, _ = self._require_project(project_id)
-                self.service.reset_autorun_retries(sess_for_reset, target_gid)
+            self._reset_group_autorun_retries(
+                project_id, target_gid, "autorun 显式重置自动重试计数",
+            )
             self.invalidate_snapshot_cache(project_id)
             snap = self.get_snapshot(project_id)
 
@@ -3208,9 +3654,9 @@ class StandaloneExecutionRuntime:
                 reworked_ids = self._force_rework_group_items(
                     project_id, target_gid, target_ids, rework_reason, clear_delivery=True,
                 )
-            with self._lock:
-                sess_for_reset, _ = self._require_project(project_id)
-                self.service.reset_autorun_retries(sess_for_reset, target_gid)
+            self._reset_group_autorun_retries(
+                project_id, target_gid, "人工触发返工重排，重置自动重试计数",
+            )
             self.invalidate_snapshot_cache(project_id)
             steps.append({
                 "action": "human_triggered_rework",
@@ -4736,6 +5182,13 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             if hasattr(rt, "_autorun_max_item_retries")
             else int(snap.get("autorun_max_item_retries") or 3)
         )
+        from ._service_review import build_item_diagnostic_summary
+
+        def _diagnostic_summary_for(it_obj):
+            cached = it_obj.get("diagnostic_summary") if isinstance(it_obj, dict) else None
+            if isinstance(cached, dict) and cached.get("category"):
+                return cached
+            return build_item_diagnostic_summary(it_obj, max_highlights=3)
 
         for gid, g in groups_map.items():
             if not isinstance(g, dict):
@@ -4820,6 +5273,31 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                         "kind": blk.get("kind"),
                         "reason": str(blk.get("reason") or "")[:240],
                         "group_state_revision": g.get("state_revision"),
+                        "disposition_kind": "waiting_disposition",
+                        "diagnostic_summary": _diagnostic_summary_for(it),
+                    })
+                elif (
+                    st == "SCREEN_REJECTED"
+                    and not deliv
+                    and not pr
+                    and _is_item_retry_exhausted(it, live_max_retries)
+                ):
+                    blk = it.get("blocking") if isinstance(it.get("blocking"), dict) else {}
+                    retry_count = int(it.get("autorun_retry_count") or 0)
+                    waiting_dispositions.append({
+                        "group_id": gid,
+                        "task_id": tid,
+                        "title": str(it.get("title") or tid),
+                        "discipline": str(it.get("discipline") or ""),
+                        "block_id": blk.get("block_id"),
+                        "kind": blk.get("kind") or "retry_exhausted",
+                        "reason": str(
+                            blk.get("reason")
+                            or f"自动重试已达上限（{retry_count} 次），待人工重置或开启新一轮重做。"
+                        )[:240],
+                        "group_state_revision": g.get("state_revision"),
+                        "disposition_kind": "retry_exhausted",
+                        "diagnostic_summary": _diagnostic_summary_for(it),
                     })
                 ae = it.get("last_ai_error")
                 if isinstance(ae, dict) and not it.get("artifact") and not deliv and not group_is_executing and not group_ai_err_added:
@@ -5158,6 +5636,38 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 return
 
             path, is_screen = self._strip_prefix(raw_path)
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/items/([^/]+)/model-options", path)
+            if m:
+                item_id = m.group(2)
+                if not SAFE_IDENTIFIER_RE.fullmatch(item_id) or ".." in item_id:
+                    raise OrchestratorError("ERR_INVALID_PATH", "非法 item_id。")
+                if hasattr(rt, "get_item_model_options"):
+                    data = rt.get_item_model_options(m.group(1), item_id)
+                else:
+                    data = _fallback_item_model_options(rt, m.group(1), item_id)
+                guard = getattr(rt, "guard", None) or getattr(
+                    getattr(rt, "service", None), "guard", None,
+                )
+                redact = getattr(guard, "redact_text", None) if guard is not None else None
+                self._send_json(200, scrub_diagnostic_value(data, redact_text=redact))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/items/([^/]+)/diagnostic", path)
+            if m:
+                item_id = m.group(2)
+                if not SAFE_IDENTIFIER_RE.fullmatch(item_id) or ".." in item_id:
+                    raise OrchestratorError("ERR_INVALID_PATH", "非法 item_id。")
+                if hasattr(rt, "build_item_diagnostic"):
+                    data = rt.build_item_diagnostic(m.group(1), item_id)
+                else:
+                    data = _fallback_item_diagnostic(rt, m.group(1), item_id)
+                guard = getattr(rt, "guard", None) or getattr(
+                    getattr(rt, "service", None), "guard", None,
+                )
+                redact = getattr(guard, "redact_text", None) if guard is not None else None
+                self._send_json(200, scrub_diagnostic_value(data, redact_text=redact))
+                return
 
             if path == "/screen/api/projects" or path == "/api/screen/projects":
                 self._send_json(200, {"projects": rt.list_projects(), "project_items": rt.list_project_items()})
@@ -5524,17 +6034,24 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/([a-z_]+)", path)
             if m:
+                action_name = m.group(2)
+                if (
+                    action_name == "action"
+                    and isinstance(body, dict)
+                    and body.get("action") in {"retryround", "reset_autorun_retries"}
+                ):
+                    action_name = str(body["action"])
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
-                if m.group(2) in {"dead_letters", "replay_dead_letter"} and not allow_live:
+                if action_name in {"dead_letters", "replay_dead_letter"} and not allow_live:
                     self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求。")
                     return
-                if m.group(2) == "dispatch":
+                if action_name == "dispatch":
                     with rt._dispatch_lock(m.group(1)):
-                        res = rt.apply_command(m.group(1), m.group(2), body, allow_live=allow_live)
+                        res = rt.apply_command(m.group(1), action_name, body, allow_live=allow_live)
                 else:
-                    res = rt.apply_command(m.group(1), m.group(2), body, allow_live=allow_live)
+                    res = rt.apply_command(m.group(1), action_name, body, allow_live=allow_live)
                 is_qa_failed = (
-                    m.group(2) == "run_qa_final"
+                    action_name == "run_qa_final"
                     and isinstance(res, dict)
                     and (
                         res.get("status") == "FAILED"

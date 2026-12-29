@@ -1095,9 +1095,11 @@
     }
   }
 
-  function switchLayer(layer, { projectId = null, groupId = "", silentHash = false } = {}) {
+  function switchLayer(layer, { projectId = null, groupId = "", taskId = "", reqId = "", silentHash = false } = {}) {
     const target = ["orchestrator", "execution"].includes(layer) ? layer : "deliberation";
     const focusGid = String(groupId || "").trim();
+    const focusTid = String(taskId || "").trim();
+    const focusReq = String(reqId || "").trim();
     state.activeLayer = target;
     safeWriteStorage(STUDIO_LAYER_KEY, target);
     setOverlay(null);
@@ -1135,7 +1137,18 @@
       if (effectivePid && state.l2?.project_id !== effectivePid) {
         postToFrame("frame-orchestrator", { type: "studio:select-project", project_id: effectivePid, source_layer: "studio" });
       }
-      setTimeout(() => postToFrame("frame-orchestrator", { type: "studio:shown" }), 40);
+      setTimeout(() => {
+        postToFrame("frame-orchestrator", { type: "studio:shown" });
+        if (focusTid || focusReq || focusGid) {
+          postToFrame("frame-orchestrator", {
+            type: "studio:focus-task",
+            project_id: effectivePid,
+            group_id: focusGid,
+            task_id: focusTid,
+            req_id: focusReq,
+          });
+        }
+      }, 40);
     } else if (projectId || (effectivePid && state.l1?.project_id !== effectivePid && state.l1?.view_step !== "step0")) {
       postToFrame("frame-deliberation", { type: "studio:select-project", project_id: effectivePid, source_layer: "studio" });
     }
@@ -2936,10 +2949,16 @@
         void pollActiveProjectLive();
       } else if (msg.type === "studio:switch-layer") {
         const gid = String(msg.group_id || msg.groupId || msg.group || "").trim();
-        switchLayer(msg.layer, { projectId: msg.project_id || null, groupId: gid });
+        const tid = String(msg.task_id || msg.taskId || "").trim();
+        const rid = String(msg.req_id || msg.reqId || "").trim();
+        if (msg.layer === "orchestrator" || msg.layer === "execution") {
+          dismissAttentionModal();
+        }
+        switchLayer(msg.layer, { projectId: msg.project_id || null, groupId: gid, taskId: tid, reqId: rid });
       } else if (msg.type === "studio:focus-group") {
         const gid = String(msg.group_id || msg.groupId || msg.group || "").trim();
         if (gid) {
+          dismissAttentionModal();
           if (state.activeLayer === "execution") {
             postToFrame("frame-execution", { type: "studio:focus-group", group_id: gid });
           } else {
@@ -2978,6 +2997,13 @@
         else window.sessionStorage.removeItem(ATTN_DISMISS_STORAGE_KEY);
       }
     } catch (_) { /* ignore */ }
+  }
+
+  function dismissAttentionModal() {
+    const b = buildAttentionBundle();
+    if (b && b.key) writeDismissedAttnKey(b.key);
+    state.attentionOpen = false;
+    renderAttentionModal();
   }
 
   function resolveLiveProjectId() {
@@ -3441,20 +3467,33 @@
       }
       if (entry.kind === "waiting_disposition") {
         const wd = entry.data;
-        const kindZh = wd.kind === "convergence_gate"
-          ? "收敛硬闸"
-          : wd.kind === "no_verdict"
-          ? "连续未裁定 NO_VERDICT"
-          : (wd.kind || "多次返工待处理");
-        return `<div class="studio-attn-item">
+        const rawKind = String(wd.kind || "").trim();
+        const dispKind = String(wd.disposition_kind || (rawKind === "retry_exhausted" ? "retry_exhausted" : "waiting_disposition")).trim();
+        const kindKey = rawKind || dispKind;
+        const kindZh = kindKey === "convergence_gate"
+          ? "重复失败已暂停"
+          : kindKey === "no_verdict"
+          ? "模型连续未响应"
+          : (kindKey === "retry_exhausted" || dispKind === "retry_exhausted")
+          ? "自动重试已耗尽"
+          : "多次返工待处理";
+        const diag = wd.diagnostic_summary && typeof wd.diagnostic_summary === "object" ? wd.diagnostic_summary : null;
+        const rawReason = String(wd.reason || "").trim();
+        const headlineZh = String(diag?.headline_zh || "").trim()
+          || (/same_failure_fingerprint/i.test(rawReason)
+            ? "AI 连续多次修补仍触发相同错误，已暂停等待你的指引"
+            : rawReason);
+        const highlights = Array.isArray(diag?.failed_highlights) ? diag.failed_highlights.filter(Boolean).slice(0, 3) : [];
+        return `<div class="studio-attn-item" data-disposition-kind="${esc(dispKind || "waiting_disposition")}">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <strong style="font-size:14px;color:#ffb4a4;">待人工裁决：${esc(wd.title || wd.task_id)}</strong>
             <span style="font-size:11.5px;color:#ffd3c9;padding:1px 7px;border-radius:999px;border:1px solid rgba(224,108,85,0.55);background:rgba(196,90,69,0.16);">${esc(kindZh)}</span>
           </div>
           <div style="font-size:12px;color:var(--text-muted);">${esc(DISC_ZH[wd.discipline] || wd.discipline || "")}${wd.group_id ? ` · ${esc(wd.group_id)}` : ""}${wd.task_id ? ` · ${esc(wd.task_id)}` : ""}</div>
-          ${wd.reason ? `<div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${esc(wd.reason)}</div>` : ""}
+          ${headlineZh ? `<div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${esc(headlineZh)}</div>` : ""}
+          ${highlights.length ? `<ul style="margin:4px 0 6px 18px;padding:0;font-size:12px;color:#ffd3c9;line-height:1.45;">${highlights.map((h) => `<li>${esc(String(h).slice(0, 200))}</li>`).join("")}</ul>` : ""}
           <div class="studio-attn-actions">
-            <button type="button" class="sls-cta-attn is-danger" data-attn-act="goto-exec">前往 03 执行产出进行人工裁决 →</button>
+            <button type="button" class="sls-cta-attn is-danger" data-attn-act="goto-exec" data-group="${esc(wd.group_id || "")}" data-task="${esc(wd.task_id || "")}">前往 03 执行产出进行人工裁决 →</button>
           </div>
         </div>`;
       }
@@ -3845,27 +3884,21 @@
       return;
     }
     if (action === "dismiss") {
-      const bundle = buildAttentionBundle();
-      if (bundle.key) writeDismissedAttnKey(bundle.key);
-      state.attentionOpen = false;
-      renderAttentionModal();
+      dismissAttentionModal();
       return;
     }
     if (action === "goto-exec") {
-      state.attentionOpen = false;
-      renderAttentionModal();
-      switchLayer("execution", { projectId: pid });
+      dismissAttentionModal();
+      switchLayer("execution", { projectId: pid, groupId: groupId || "" });
       return;
     }
     if (action === "goto-l2") {
-      state.attentionOpen = false;
-      renderAttentionModal();
+      dismissAttentionModal();
       switchLayer("orchestrator", { projectId: pid });
       return;
     }
     if (action === "open-models") {
-      state.attentionOpen = false;
-      renderAttentionModal();
+      dismissAttentionModal();
       openModelsPanel({ refresh: false });
       return;
     }
@@ -4260,6 +4293,14 @@
       attentionOpen: state.attentionOpen,
       continuousRunPid: state.continuousRunPid,
     }),
+    setLiveStatusForTest: (payload) => {
+      state.liveStatus = payload || null;
+      state.liveStatusPid = payload?.project_id || "";
+    },
+    readDismissedAttnKey,
+    dismissAttentionModal,
+    buildAttentionBundle,
+    renderAttentionModal,
   };
   if (typeof globalThis !== "undefined") globalThis.__studioUiTruth__ = uiTruthApi;
   if (typeof document !== "undefined" && typeof window !== "undefined") boot();

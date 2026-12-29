@@ -5138,6 +5138,38 @@ const L3_TASK_STATE_ZH = {
   ABANDONED: "已放弃",
 };
 
+function _extractL3CheckFailureSummary(c) {
+  if (!c || typeof c !== "object") return "";
+  const ev = c.evidence && typeof c.evidence === "object" ? c.evidence : {};
+  const sysReplay = ev.details && typeof ev.details === "object" && ev.details.sys_replay && typeof ev.details.sys_replay === "object"
+    ? ev.details.sys_replay
+    : (Array.isArray(ev.per_scenario_results) ? ev : null);
+  const perScen = Array.isArray(sysReplay?.per_scenario_results) ? sysReplay.per_scenario_results : [];
+  if (perScen.length > 0) {
+    const failed = perScen.filter((r) => r && r.passed === false);
+    if (failed.length > 0) {
+      const ids = failed.map((r) => String(r.scenario_id || r.id || "未知场景").trim());
+      const firstErrs = Array.isArray(failed[0].errors) ? failed[0].errors.filter(Boolean) : [];
+      const firstReason = String(firstErrs[0] || failed[0].reason || failed[0].error || "").trim();
+      return `${perScen.length} 条验收场景中 ${failed.length} 条未通过：${ids.join("、")}${firstReason ? `（${firstReason.slice(0, 120)}）` : ""}`;
+    }
+  }
+  const rawDetail = String(c.detail || c.message || "").trim();
+  const isBoilerplate = !rawDetail || /^(共享编排\s*L1\s*确定性检查|L1\s*确定性检查)([（(][^）)]*[）)])?$/.test(rawDetail);
+  if (isBoilerplate) {
+    for (const key of ["failed_checks", "violations", "errors", "manual_required", "sub_reasons"]) {
+      const arr = ev[key];
+      if (Array.isArray(arr) && arr.length > 0) {
+        const first = typeof arr[0] === "string"
+          ? arr[0]
+          : (arr[0]?.reason || arr[0]?.message || arr[0]?.detail || "");
+        if (String(first || "").trim()) return String(first).trim().slice(0, 220);
+      }
+    }
+  }
+  return rawDetail.slice(0, 220);
+}
+
 function buildL3TaskLiveSummaryHtml(l3Item, groupId) {
   const gid = String(groupId || "").trim();
   const actionBtn = gid
@@ -5170,7 +5202,7 @@ function buildL3TaskLiveSummaryHtml(l3Item, groupId) {
     ${failedChecks.length ? `<div style="margin-top:6px;font-size:12px;color:var(--text-sub);">
       <strong>最近失败检查（前 3 条）：</strong>
       <ul style="margin:4px 0 0 18px;padding:0;line-height:1.5;">
-        ${failedChecks.map((c) => `<li><strong>${esc(c.check_id || "CHECK")}</strong>：${esc(String(c.detail || c.message || "").slice(0, 220))}</li>`).join("")}
+        ${failedChecks.map((c) => `<li><strong>${esc(c.check_id || "CHECK")}</strong>：${esc(_extractL3CheckFailureSummary(c))}</li>`).join("")}
       </ul>
     </div>` : ""}
     ${lastAiErr ? `<div class="exec-banner-warn" style="margin-top:6px;">最近 AI 调用异常：${esc(humanizeErrorText(`[${lastAiErr.error_code || lastAiErr.code || "AI_ERROR"}] ${lastAiErr.message || lastAiErr.detail || ""}`))}</div>` : ""}
@@ -6158,6 +6190,49 @@ function bindStaticEvents() {
     });
   }
 
+async function focusTaskAndScenarioFromL3({ taskId = "", reqId = "", groupId = "" } = {}) {
+  if (EXECUTION_ENTRY || !sessionData || !sessionData.tasks) return false;
+  const tasks = sessionData.tasks;
+  const cleanTid = String(taskId || "").trim();
+  const cleanReq = String(reqId || "").trim();
+  const cleanGid = String(groupId || "").trim();
+  let resolvedTid = "";
+  if (cleanTid && tasks[cleanTid]) {
+    resolvedTid = cleanTid;
+  } else if (cleanReq) {
+    const byReq = Object.values(tasks).find(
+      (t) => t && (t.task_id === cleanReq || t.req_id === cleanReq)
+    );
+    if (byReq) resolvedTid = byReq.task_id;
+  }
+  if (!resolvedTid && cleanGid) {
+    const model = topologyModel || deriveTopology(sessionData, executionOverview, topologyMeta);
+    const grp = model?.groupMap?.[cleanGid];
+    const firstSys = (grp?.task_ids || []).find((id) => String(id || "").startsWith("SYS-") && tasks[id]);
+    resolvedTid = firstSys || (grp?.task_ids || []).find((id) => tasks[id]) || "";
+  }
+  if (!resolvedTid) return false;
+  document.querySelector('[data-side="task"]')?.click?.();
+  await selectTask(resolvedTid);
+  const box = document.getElementById("task-detail-box");
+  if (box) {
+    const techDet = box.querySelector?.("details");
+    if (techDet) techDet.open = true;
+    try { box.scrollIntoView?.({ behavior: "smooth", block: "start" }); } catch (_) { /* ignore */ }
+  }
+  if (pendingScenarioApproval && typeof window.togglePendingScenarioPreview === "function") {
+    if (!(pendingScenarioPreviewState.open && pendingScenarioPreviewState.projectId === currentProjectId)) {
+      void window.togglePendingScenarioPreview();
+    }
+  }
+  showToast(`已定位到 ${resolvedTid}${cleanReq && cleanReq !== resolvedTid ? `（${cleanReq}）` : ""}，可在右侧核对任务详情与验收场景`);
+  return true;
+}
+
+if (typeof window !== "undefined") {
+  window.focusTaskAndScenarioFromL3 = focusTaskAndScenarioFromL3;
+}
+
   if (IN_STUDIO) {
     window.addEventListener("message", async (ev) => {
       if (ev.origin !== window.location.origin) return;
@@ -6245,6 +6320,21 @@ function bindStaticEvents() {
           }
         }
         emitL2State();
+      } else if (msg.type === "studio:focus-task") {
+        if (!EXECUTION_ENTRY) {
+          studioLayerActive = true;
+          if (msg.project_id && msg.project_id !== currentProjectId && projectsMeta.some((p) => p.project_id === msg.project_id)) {
+            currentProjectId = msg.project_id;
+            await refreshSession().catch(() => {});
+          } else if (currentProjectId && !sessionData) {
+            await refreshSession().catch(() => {});
+          }
+          await focusTaskAndScenarioFromL3({
+            taskId: msg.task_id || "",
+            reqId: msg.req_id || "",
+            groupId: msg.group_id || "",
+          });
+        }
       } else if (msg.type === "studio:plugins-updated") {
         await loadEnginePlugins().catch(() => {});
         if (!EXECUTION_ENTRY && sessionData) renderSideGates();

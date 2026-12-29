@@ -3370,14 +3370,57 @@ class ExecutionAiRunner:
             preferred = prepared["group"].get("dispatch_ai", {}).get("assignments", {}).get(item["task_id"])
             agent, slot = self.workers.reserve(project, roster, kind, preferred)
             reviewer = roster.reviewer_for(kind)
-            # 升级档：同一子项返工达阈值后，本次生产自动换强模型（通用
-            # 机制，默认 system/art 工种开启；与同工种验收同 provider+model
-            # 时拒绝升级并记录原因，见 escalation.resolve_escalation）。
-            # 锁仍按原 producer 持有，roster 配置本身不被改写。
-            effective_agent, escalation_event = resolve_escalation(
-                agent, reviewer, discipline=kind, item=item,
-                policies=getattr(roster, "escalation", None),
-            )
+            override_id = item.get("next_round_model_override")
+            if isinstance(override_id, dict):
+                override_id = override_id.get("model_id")
+            override_id = str(override_id or "").strip()
+            override_used = None
+            if override_id:
+                from ._service_review import (
+                    _model_pool_entry_for_id,
+                    validate_override_model_for_item,
+                )
+                from model_library import _to_execution_model_spec
+
+                override_entry = _model_pool_entry_for_id(
+                    override_id,
+                    state_root=prepared.get("state_root") or None,
+                    base_dir=prepared.get("base_dir") or None,
+                )
+                validate_override_model_for_item(roster, kind, override_id, override_entry)
+                override_spec = _to_execution_model_spec(dict(override_entry))
+                override_payload = {
+                    **{
+                        k: v for k, v in agent.model_dump(mode="json").items()
+                        if k not in {"api_key", "fallback_model"}
+                    },
+                    **{k: v for k, v in override_spec.items() if k != "api_key"},
+                    "id": agent.id,
+                    "discipline": agent.discipline,
+                    "fallback_model": "",
+                }
+                if override_spec.get("api_key"):
+                    override_payload["api_key"] = override_spec["api_key"]
+                effective_agent = validate_model_settings(Producer, override_payload)
+                escalation_event = None
+                override_used = {
+                    "model_id": override_id,
+                    "provider": effective_agent.provider,
+                    "model": effective_agent.model,
+                    "label": str((override_entry or {}).get("label") or effective_agent.model or override_id),
+                    "discipline": kind,
+                    "original_provider": agent.provider,
+                    "original_model": agent.model,
+                }
+            else:
+                # 升级档：同一子项返工达阈值后，本次生产自动换强模型（通用
+                # 机制，默认 system/art 工种开启；与同工种验收同 provider+model
+                # 时拒绝升级并记录原因，见 escalation.resolve_escalation）。
+                # 锁仍按原 producer 持有，roster 配置本身不被改写。
+                effective_agent, escalation_event = resolve_escalation(
+                    agent, reviewer, discipline=kind, item=item,
+                    policies=getattr(roster, "escalation", None),
+                )
             try:
                 try:
                     artifact = produce_fn(
@@ -3393,7 +3436,8 @@ class ExecutionAiRunner:
                     )
                 except OrchestratorError as exc:
                     if (
-                        effective_agent is not agent
+                        override_used is None
+                        and effective_agent is not agent
                         and getattr(effective_agent, "model", "") != getattr(agent, "model", "")
                     ):
                         if escalation_event is None:
@@ -3428,8 +3472,11 @@ class ExecutionAiRunner:
                 # Attempt evidence: persisted with the artifact version and
                 # re-emitted into the event stream by the service on submit.
                 artifact["model_escalation"] = escalation_event
+            if override_used is not None and isinstance(artifact, dict):
+                artifact["model_override"] = dict(override_used)
             return {"artifact": artifact, "input_sha256": prepared["input_sha256"],
-                    "model_escalation": escalation_event}
+                    "model_escalation": escalation_event,
+                    **({"model_override": override_used} if override_used is not None else {})}
 
         if action == "dispatch":
             lean_dispatch = roster.dispatch.adapter != "mock" and _lean_coord_enabled()

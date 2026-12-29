@@ -866,6 +866,29 @@ class _ServiceStateMixin:
                             "error_code": ae.get("error_code"),
                             **({"details": {"model": ae_details.get("model")}} if isinstance(ae_details, dict) else {}),
                         }
+                    blocking_raw = item.get("blocking")
+                    blocking_out = None
+                    if (
+                        (isinstance(blocking_raw, dict) and blocking_raw and not blocking_raw.get("resolved_at"))
+                        or item_state == "WAITING_DISPOSITION"
+                    ):
+                        blk_src = blocking_raw if isinstance(blocking_raw, dict) else {}
+                        blocking_out = {
+                            "block_id": blk_src.get("block_id"),
+                            "kind": blk_src.get("kind"),
+                            "reason": str(blk_src.get("reason") or ""),
+                            "gate": blk_src.get("gate"),
+                            "round": blk_src.get("round"),
+                            "blocked_since": blk_src.get("blocked_since"),
+                        }
+                    diag_summary = None
+                    if item_state in ("WAITING_DISPOSITION", "SCREEN_REJECTED") or blocking_out or ae_out:
+                        from ._service_review import build_item_diagnostic_summary
+
+                        diag_view = dict(item)
+                        if isinstance(current, dict):
+                            diag_view["artifact"] = current
+                        diag_summary = build_item_diagnostic_summary(diag_view, max_highlights=3)
                     item_out = {
                         "task_id": item.get("task_id", tid),
                         "title": item.get("title"),
@@ -881,7 +904,13 @@ class _ServiceStateMixin:
                         ),
                         "artifact": art_out,
                         "last_ai_error": ae_out,
+                        "autorun_retry_count": int(item.get("autorun_retry_count") or 0),
+                        "machine_failure_streak": int(item.get("machine_failure_streak") or 0),
                     }
+                    if blocking_out is not None:
+                        item_out["blocking"] = blocking_out
+                    if diag_summary is not None:
+                        item_out["diagnostic_summary"] = diag_summary
                     if need_review_detail:
                         item_out["state_revision"] = item.get("state_revision")
                         item_out["acceptance_criteria"] = item.get("acceptance_criteria") or []
@@ -1433,44 +1462,6 @@ class _ServiceStateMixin:
                 mime = guessed or "application/octet-stream"
             return raw, mime
 
-    def reset_autorun_retries(self, session, group_id: Optional[str] = None) -> int:
-        """Reset autorun_retry_count on retryable failed items when a user explicitly re-triggers autorun."""
-        key = (session.project_id, session.spec_version)
-        reset_count = 0
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            plan = self._load(db, key)
-            if not plan:
-                return 0
-            dispatched = plan.get("dispatched") or {}
-            targets = [dispatched[group_id]] if (group_id and group_id in dispatched) else list(dispatched.values())
-            for grp in targets:
-                for item in (grp.get("items") or {}).values():
-                    state = item.get("state")
-                    last_error = item.get("last_ai_error")
-                    # QUEUED 且 last_ai_error 可重试是网关超时/429 后的典型状态；
-                    # 此前只重置 SCREEN_REJECTED/REJECTED_BY_GOD，导致显式重触发
-                    # autorun(reset_retries=true) 也清不掉重试计数而死锁在 NOOP。
-                    queued_retryable = (
-                        state == "QUEUED"
-                        and isinstance(last_error, dict)
-                        and bool(last_error.get("retryable"))
-                    )
-                    if (state in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}) \
-                            and not item.get("claim") \
-                            and (int(item.get("autorun_retry_count") or 0) > 0
-                                 or int(item.get("machine_failure_streak") or 0) > 0):
-                        item["autorun_retry_count"] = 0
-                        # NO_VERDICT 机器连败随显式重触发清零（服务商恢复后
-                        # 不应一失败就挂起）；已挂起项不在此列，须人工裁决。
-                        item["machine_failure_streak"] = 0
-                        if queued_retryable:
-                            item.pop("last_ai_error", None)
-                        reset_count += 1
-            if reset_count:
-                self._save(db, key, plan)
-        return reset_count
-
     def screen_snapshot(self, session, bundle) -> dict:
         """Read-only projection for the /screen big-screen view.
 
@@ -1550,4 +1541,3 @@ class _ServiceStateMixin:
             "integration": screen_integration,
             "groups": out_groups, "events": events[:15],
         }
-

@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import os
 import time
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from se_contracts.hashing import canonical_content_bytes, stable_json_sha256
@@ -44,6 +46,694 @@ from ._service_helpers import (
 from ._service_prompts import _svc
 
 logger = logging.getLogger("execution_plane.service")
+
+
+# ---------------------------------------------------------------------------
+# Customer-level disposition helpers (pure, side-effect free)
+# ---------------------------------------------------------------------------
+
+_DEFAULT_RETRYROUND_AUDIT_REASONS = frozenset({
+    "用户确认发起新一轮重做",
+    "用户触发自动通过并交付，开启新一轮重做",
+    "人工确认开启新一轮重做",
+    "开启新一轮重做",
+    "人工确认开启新一轮",
+})
+
+
+def _is_default_retryround_audit_reason(reason) -> bool:
+    text = str(reason or "").strip()
+    return bool(text) and text in _DEFAULT_RETRYROUND_AUDIT_REASONS
+
+
+def _validate_disposition_guidance(body) -> str:
+    """Optional ``guidance`` for retryround/reset: str, stripped, <= 2000 chars."""
+    if not isinstance(body, dict) or "guidance" not in body:
+        return ""
+    raw = body.get("guidance")
+    if raw is None:
+        return ""
+    require(isinstance(raw, str), "guidance 必须是字符串。")
+    text = raw.strip()
+    require(len(text) <= 2000, "guidance 最多 2000 字符。")
+    return text
+
+
+def _validate_override_model_value(body) -> str:
+    """Optional ``override_model``: whitelisted model_id string (empty treated as absent)."""
+    if not isinstance(body, dict) or "override_model" not in body:
+        return ""
+    raw = body.get("override_model")
+    if raw is None:
+        return ""
+    require(isinstance(raw, str), "override_model 必须是模型 ID 字符串。")
+    text = raw.strip()
+    if not text:
+        return ""
+    require(len(text) <= 256, "override_model 最多 256 字符。")
+    return text
+
+
+def _model_pool_store_path(state_root=None, base_dir=None) -> Path:
+    env_path = str(os.environ.get("SE_MODEL_POOL_PATH") or "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    from se_contracts.model_pool import resolve_model_pool_store_path
+
+    sr = Path(state_root) if state_root else Path.cwd()
+    base = Path(base_dir) if base_dir else sr.parent
+    return resolve_model_pool_store_path(sr, base)
+
+
+def load_local_model_pool_entries(*, state_root=None, base_dir=None) -> list:
+    """Read-only load of local ModelPoolStore entries.
+
+    Isolated state roots never fall back to the operator's machine-local pool
+    (only an explicit ``SE_MODEL_POOL_PATH`` override or the default
+    ``<base>/.deliberation`` layout may use the machine-local file).
+    """
+    try:
+        env_path = str(os.environ.get("SE_MODEL_POOL_PATH") or "").strip()
+        path = _model_pool_store_path(state_root=state_root, base_dir=base_dir)
+        if not path.is_file():
+            if env_path:
+                return []
+            sr = Path(state_root) if state_root else Path.cwd()
+            base = Path(base_dir) if base_dir else sr.parent
+            try:
+                default_layout = sr.resolve() == (base / ".deliberation").resolve()
+            except OSError:
+                default_layout = False
+            if not default_layout:
+                return []
+            from se_contracts.model_pool import find_model_pool_path
+
+            found = find_model_pool_path(base, sr)
+            if found is None or not Path(found).is_file():
+                return []
+            path = Path(found)
+        from model_library import ModelPoolStore
+
+        store = ModelPoolStore(path, auto_discover=False)
+        snap = store.get_snapshot(refresh=False)
+    except Exception:
+        return []
+    models = snap.get("models") if isinstance(snap, dict) else None
+    return [dict(m) for m in (models or []) if isinstance(m, dict)]
+
+
+def _model_pool_entry_for_id(model_id, *, state_root=None, base_dir=None):
+    mid = str(model_id or "").strip()
+    if not mid:
+        return None
+    for entry in load_local_model_pool_entries(state_root=state_root, base_dir=base_dir):
+        if str(entry.get("id") or "").strip() == mid:
+            return entry
+    return None
+
+
+_PROVIDER_ALIASES = {"gemini": "google", "claude": "anthropic"}
+
+
+def _normalize_provider_name(provider) -> str:
+    text = str(provider or "").strip().lower()
+    return _PROVIDER_ALIASES.get(text, text)
+
+
+def _entry_health_rejection_reason(pool_entry):
+    if not isinstance(pool_entry, dict):
+        return "模型不在本机健康模型池白名单中。"
+    if not pool_entry.get("enabled", True):
+        return "模型未启用。"
+    if not pool_entry.get("available", True):
+        return "模型当前不可用。"
+    if str(pool_entry.get("modality") or "chat").strip().lower() != "chat":
+        return "非对话模型不可用于生产重做。"
+    adapter = str(pool_entry.get("adapter") or "api").strip().lower()
+    if adapter not in ("api", "cli"):
+        return "模型接入方式不支持（mock 不可用于覆盖生产模型）。"
+    model = str(pool_entry.get("model") or "").strip()
+    if not model:
+        return "模型缺少名称。"
+    from se_contracts.model_pool import is_banned_model
+
+    if is_banned_model(model):
+        return "模型位于禁用黑名单中。"
+    if str(pool_entry.get("probe_status") or "").strip().lower() != "ok":
+        return "模型尚未测通（probe_status 非 ok）。"
+    return None
+
+
+def _entry_provider_compatibility_reason(pool_entry, provider, model):
+    adapter = str(pool_entry.get("adapter") or "api").strip().lower()
+    from .escalation import is_api_model_compatible, is_cli_model_compatible
+
+    if adapter == "cli":
+        if not is_cli_model_compatible(provider, model):
+            return "模型与 CLI 适配器不兼容。"
+        return None
+    allowed = {
+        "openai", "deepseek", "google", "anthropic",
+        "compatible", "magpie", "ollama", "lmstudio",
+    }
+    if provider not in allowed:
+        return "模型提供商不受支持。"
+    api_base = str(pool_entry.get("api_base") or "").strip()
+    local = provider in ("ollama", "lmstudio")
+    if not local and api_base:
+        try:
+            host = (urlsplit(api_base).hostname or "").strip().lower()
+            if host in ("localhost", "127.0.0.1", "::1"):
+                local = True
+        except Exception:
+            pass
+    if local:
+        return None
+    if not is_api_model_compatible(provider, api_base, model, current_model=model):
+        return "模型与提供商/端点不兼容。"
+    return None
+
+
+def _override_model_rejection_reason(roster, discipline, model_id, pool_entry):
+    if not isinstance(model_id, str) or not model_id.strip():
+        return "override_model 必须是有效的模型 ID 字符串。"
+    mid = model_id.strip()
+    if len(mid) > 256:
+        return "override_model 最多 256 字符。"
+    if not isinstance(pool_entry, dict):
+        return "模型不在本机健康模型池白名单中。"
+    entry_id = str(pool_entry.get("id") or "").strip()
+    if entry_id and entry_id != mid:
+        return "模型 ID 与模型池白名单条目不匹配。"
+    health_reason = _entry_health_rejection_reason(pool_entry)
+    if health_reason:
+        return health_reason
+    model = str(pool_entry.get("model") or "").strip()
+    provider = _normalize_provider_name(pool_entry.get("provider"))
+    if not provider:
+        return "模型缺少 provider。"
+    compat_reason = _entry_provider_compatibility_reason(pool_entry, provider, model)
+    if compat_reason:
+        return compat_reason
+    if roster is None:
+        return "缺少可用执行模型配置，无法校验异构独立性。"
+    from se_contracts.model_pool import normalize_model_bare_name
+    from .escalation import _model_family, effective_discipline
+
+    disc = effective_discipline(discipline or "system")
+    reviewer = roster.reviewer_for(disc) if hasattr(roster, "reviewer_for") else None
+    total_qa = getattr(roster, "total_qa", None)
+    cand_norm = normalize_model_bare_name(model)
+    cand_family = _model_family(model)
+    for label, other in (("同工种审校模型", reviewer), ("总合流独立 QA 模型", total_qa)):
+        if other is None:
+            continue
+        if str(getattr(other, "adapter", "") or "").strip().lower() == "mock":
+            continue
+        other_model = str(getattr(other, "model", "") or "").strip()
+        if not other_model:
+            continue
+        other_provider = _normalize_provider_name(getattr(other, "provider", ""))
+        other_norm = normalize_model_bare_name(other_model)
+        if other_provider == provider and cand_norm and other_norm and cand_norm == other_norm:
+            return f"override_model 不得与{label}同源（{provider}/{model}）。"
+        other_family = _model_family(other_model)
+        if cand_family and other_family and cand_family == other_family:
+            return f"override_model 不得与{label}同家族（{cand_family}）。"
+    return None
+
+
+def _override_model_summary(model_id, pool_entry) -> dict:
+    from .escalation import _model_family
+
+    model = str(pool_entry.get("model") or "").strip()
+    provider = _normalize_provider_name(pool_entry.get("provider"))
+    return {
+        "model_id": str(model_id or "").strip(),
+        "provider": provider,
+        "model": model,
+        "label": str(pool_entry.get("label") or model or model_id).strip(),
+        "family": _model_family(model),
+    }
+
+
+def validate_override_model_for_item(roster, discipline, model_id, pool_entry) -> dict:
+    """Hard-validate a one-shot producer model override for a specific item.
+
+    Raises ``OrchestratorError(ERR_EXEC_CONFLICT)`` when the model is not in the
+    healthy pool whitelist, incompatible with its provider/CLI, or same-source /
+    same-family with the discipline reviewer or total-merger independent QA.
+    Returns a secret-free summary dict on success.
+    """
+    reason = _override_model_rejection_reason(roster, discipline, model_id, pool_entry)
+    if reason:
+        raise OrchestratorError(
+            "ERR_EXEC_CONFLICT",
+            reason,
+            {
+                "reason": "override_model_rejected",
+                "model_id": str(model_id or "")[:256],
+                "discipline": str(discipline or ""),
+            },
+        )
+    return _override_model_summary(model_id, pool_entry)
+
+
+def build_model_options_payload(
+    roster,
+    discipline,
+    current_model,
+    *,
+    mock_mode: bool = False,
+    pool_entries=None,
+) -> dict:
+    disc = str(discipline or "")
+    entries = list(pool_entries or [])
+    if mock_mode:
+        return {
+            "ok": True,
+            "available": False,
+            "reason": "当前为 mock 模式，不支持真实模型切换。",
+            "current_model": str(current_model or ""),
+            "discipline": disc,
+            "options": [],
+        }
+    options = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        mid = str(entry.get("id") or "").strip()
+        if not mid:
+            continue
+        if _override_model_rejection_reason(roster, discipline, mid, entry) is not None:
+            continue
+        summary = _override_model_summary(mid, entry)
+        options.append({
+            "model_id": mid,
+            "provider": summary["provider"],
+            "label": summary["label"],
+            "family": summary["family"],
+            "is_recommended": False,
+        })
+    if not options:
+        reason = (
+            "本机未配置模型池或未扫描到健康模型。"
+            if not entries
+            else "模型池中没有健康且与同工种审校/总合流独立 QA 异构的候选模型。"
+        )
+        return {
+            "ok": True,
+            "available": False,
+            "reason": reason,
+            "current_model": str(current_model or ""),
+            "discipline": disc,
+            "options": [],
+        }
+    options[0]["is_recommended"] = True
+    return {
+        "ok": True,
+        "available": True,
+        "reason": "",
+        "current_model": str(current_model or ""),
+        "discipline": disc,
+        "options": options,
+    }
+
+
+_DIAG_ARTIFACT_FALLBACK_KEYS = ("checks", "repair", "version", "sha256", "files")
+
+
+def _diagnostic_artifact(item) -> dict:
+    if not isinstance(item, dict):
+        return {}
+    artifact = item.get("artifact")
+    if isinstance(artifact, dict) and artifact:
+        return artifact
+    versions = item.get("versions")
+    if isinstance(versions, list) and versions and isinstance(versions[-1], dict):
+        return versions[-1]
+    return artifact if isinstance(artifact, dict) else {}
+
+
+def _diagnostic_failed_checks(item) -> list:
+    checks = _diagnostic_artifact(item).get("checks") or []
+    out = []
+    if isinstance(checks, list):
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            result = str(check.get("result") or "").strip().upper()
+            if result in ("PASS", "NOT_APPLICABLE"):
+                continue
+            out.append(check)
+    return out
+
+
+def _extract_replay_payload(item):
+    """Return (all_per_scenario_results, run_log, errors) from artifact checks."""
+    per_results = []
+    run_logs = []
+    errors = []
+    checks = _diagnostic_artifact(item).get("checks") or []
+    if not isinstance(checks, list):
+        checks = []
+    seen_replays = set()
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        ev = check.get("evidence") if isinstance(check.get("evidence"), dict) else {}
+        details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+        sources = []
+        if isinstance(details.get("sys_replay"), dict):
+            sources.append(details["sys_replay"])
+        if isinstance(ev.get("sys_replay"), dict):
+            sources.append(ev["sys_replay"])
+        for rec in ev.get("check_records") or []:
+            if (isinstance(rec, dict)
+                    and str(rec.get("check_id") or "").upper() == "SYS.SCENARIO.REPLAY"
+                    and isinstance(rec.get("evidence"), dict)):
+                sources.append(rec["evidence"])
+        for src in sources:
+            key = id(src)
+            if key in seen_replays:
+                continue
+            seen_replays.add(key)
+            pr = src.get("per_scenario_results")
+            if isinstance(pr, list):
+                for entry in pr:
+                    if isinstance(entry, dict):
+                        per_results.append(entry)
+            log = src.get("run_log")
+            if isinstance(log, str) and log.strip():
+                run_logs.append(log)
+            for err in src.get("errors") or []:
+                if isinstance(err, str) and err.strip():
+                    errors.append(err)
+    return per_results, "\n".join(dict.fromkeys(run_logs)), errors
+
+
+def _format_diag_violation(violation) -> str:
+    if isinstance(violation, str):
+        return violation.strip()
+    if isinstance(violation, dict):
+        reason = str(violation.get("reason") or violation.get("detail") or "").strip()
+        path = str(violation.get("path") or "").strip()
+        if reason and path:
+            return f"{reason}: {path}"
+        return reason or path
+    return str(violation or "").strip()
+
+
+def _diag_add_highlight(out, text, limit: int = 3) -> None:
+    if len(out) >= limit:
+        return
+    value = str(text or "").strip()
+    if not value:
+        return
+    if len(value) > 280:
+        value = value[:279] + "…"
+    if value not in out:
+        out.append(value)
+
+
+def _diag_replay_objects(check):
+    ev = check.get("evidence") if isinstance(check.get("evidence"), dict) else {}
+    details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+    out = []
+    if isinstance(details.get("sys_replay"), dict):
+        out.append(details["sys_replay"])
+    if isinstance(ev.get("sys_replay"), dict):
+        out.append(ev["sys_replay"])
+    for rec in ev.get("check_records") or []:
+        if (isinstance(rec, dict)
+                and str(rec.get("check_id") or "").upper() == "SYS.SCENARIO.REPLAY"
+                and isinstance(rec.get("evidence"), dict)):
+            out.append(rec["evidence"])
+    return out
+
+
+def _check_scenario_signal(failed_checks, item) -> bool:
+    for check in failed_checks:
+        cid = str(check.get("check_id") or "").strip().upper()
+        if "SYS.SCENARIO.REPLAY" in cid:
+            return True
+        for replay in _diag_replay_objects(check):
+            if replay.get("errors"):
+                return True
+            if str(replay.get("run_mode") or "").strip().upper() == "NONE":
+                return True
+            for entry in replay.get("per_scenario_results") or []:
+                if isinstance(entry, dict) and (not entry.get("passed") or entry.get("errors")):
+                    return True
+        text = " ".join([
+            str(check.get("detail") or ""),
+            str(check.get("message") or ""),
+            str((check.get("evidence") or {}).get("failed_checks") if isinstance(check.get("evidence"), dict) else ""),
+        ]).lower()
+        if ("scenario" in cid or "场景" in text or "回放" in text
+                or "scn-" in text or "sc-" in text):
+            return True
+    blk = item.get("blocking") if isinstance(item, dict) and isinstance(item.get("blocking"), dict) else {}
+    block_text = str(blk.get("reason") or "").lower()
+    if ("场景" in block_text or "scenario" in block_text or "回放" in block_text) and (failed_checks or blk):
+        return True
+    return False
+
+
+def _check_contract_signal(failed_checks, item) -> bool:
+    for check in failed_checks:
+        cid = str(check.get("check_id") or "").strip().upper()
+        if any(tok in cid for tok in (
+            "INTEG.RUNTIME.STATIC", "FILE.MANIFEST", "CONTRACT", "SCOPE",
+            "LANDING.REF", "XINTEG", "SEAM",
+        )):
+            return True
+        ev = check.get("evidence") if isinstance(check.get("evidence"), dict) else {}
+        violations = ev.get("violations")
+        if isinstance(violations, list) and violations:
+            return True
+        text = " ".join([
+            str(check.get("detail") or ""),
+            str(check.get("message") or ""),
+            str(ev.get("failed_checks") if isinstance(ev.get("failed_checks"), list) else ""),
+        ]).lower()
+        if any(tok in text for tok in (
+            "写域", "越界", "out_of_scope", "path_out_of_scope",
+            "契约", "未声明", "禁止路径", "scope violation",
+        )):
+            return True
+    ae = item.get("last_ai_error") if isinstance(item, dict) and isinstance(item.get("last_ai_error"), dict) else {}
+    details = ae.get("details") if isinstance(ae.get("details"), dict) else {}
+    reason = str(details.get("reason") or "").strip().lower()
+    if reason in ("path_out_of_scope", "out_of_scope", "invalid_path", "path_invalid", "write_scope_violation"):
+        return True
+    msg = str(ae.get("message") or "").lower()
+    return any(tok in msg for tok in ("写域", "越界", "out_of_scope", "path_out_of_scope"))
+
+
+def _check_model_or_format_signal(failed_checks, item) -> bool:
+    ae = item.get("last_ai_error") if isinstance(item, dict) and isinstance(item.get("last_ai_error"), dict) else {}
+    if ae:
+        if str(ae.get("error_code") or "").upper() in (
+            "ERR_EXEC_AI_PROVIDER", "ERR_EXEC_AI_RESPONSE", "ERR_EXEC_AI_CONFIG",
+        ):
+            return True
+        details = ae.get("details") if isinstance(ae.get("details"), dict) else {}
+        reason = str(details.get("reason") or "").strip().lower()
+        if reason in (
+            "output_truncated", "invalid_model_json", "missing_files_field",
+            "files_not_list", "empty_files_list", "too_many_files", "timeout",
+            "http_429", "http_401", "http_5xx", "no_verdict",
+        ):
+            return True
+        msg = str(ae.get("message") or "").lower()
+        if any(tok in msg for tok in (
+            "截断", "truncated", "timeout", "超时", "429", "401", "限流",
+            "模型调用失败", "finish_reason", "invalid json", "格式",
+        )):
+            return True
+    for check in failed_checks:
+        cid = str(check.get("check_id") or "").strip().upper()
+        text = " ".join([
+            cid,
+            str(check.get("detail") or ""),
+            str(check.get("message") or ""),
+        ]).lower()
+        if any(tok in text for tok in (
+            "output_truncated", "truncated", "finish_reason", "输出截断",
+            "模型调用失败", "err_exec_ai_provider", "err_exec_ai_response",
+            "invalid_model_json", "missing_files_field", "rate limit", "限流",
+        )):
+            return True
+    return False
+
+
+def _check_repair_signal(failed_checks, item) -> bool:
+    artifact = _diagnostic_artifact(item)
+    repair = artifact.get("repair") if isinstance(artifact.get("repair"), dict) else {}
+    if str(repair.get("outcome") or "").strip().lower() == "escalated" or repair.get("stop_reason"):
+        return True
+    for check in failed_checks:
+        if str(check.get("check_id") or "").strip().upper() == "REPAIR.PATCH.V1":
+            return True
+    return False
+
+
+_DIAG_SUMMARY_TEXT = {
+    "scenario_replay": (
+        "场景回放未通过，需核对实现与冻结场景",
+        "核对实现与冻结场景；若场景与需求冲突请走 CCR/G2 修正后开启新一轮重做",
+    ),
+    "model_or_format": (
+        "模型调用失败或输出格式/长度截断",
+        "切换健康异构模型或补充人工指导后开启新一轮重做",
+    ),
+    "contract_or_scope": (
+        "契约或写域校验未通过",
+        "修正契约/写域越界或补充人工指导后开启新一轮重做",
+    ),
+    "repair_exhausted": (
+        "自动修复回合已耗尽并升级",
+        "切换健康模型并补充修复指导后开启新一轮重做",
+    ),
+    "other": (
+        "任务待人工裁决处置",
+        "人工确认失败明细后开启新一轮重做或放弃本组",
+    ),
+}
+
+
+def build_item_diagnostic_summary(item, *, max_highlights: int = 3) -> dict:
+    """Pure derived diagnostic summary for a waiting/retry-exhausted item."""
+    try:
+        limit = max(0, int(max_highlights))
+    except (TypeError, ValueError):
+        limit = 3
+    failed_checks = _diagnostic_failed_checks(item)
+    if _check_scenario_signal(failed_checks, item):
+        category = "scenario_replay"
+    elif _check_contract_signal(failed_checks, item):
+        category = "contract_or_scope"
+    elif _check_model_or_format_signal(failed_checks, item):
+        category = "model_or_format"
+    elif _check_repair_signal(failed_checks, item):
+        category = "repair_exhausted"
+    else:
+        category = "other"
+
+    highlights = []
+    ae = item.get("last_ai_error") if isinstance(item, dict) and isinstance(item.get("last_ai_error"), dict) else {}
+    if category == "model_or_format" and ae:
+        _diag_add_highlight(highlights, ae.get("message") or ae.get("error_code"), limit)
+    for check in failed_checks:
+        if len(highlights) >= limit:
+            break
+        ev = check.get("evidence") if isinstance(check.get("evidence"), dict) else {}
+        details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+        for replay in _diag_replay_objects(check):
+            for entry in replay.get("per_scenario_results") or []:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("passed") and not entry.get("errors"):
+                    continue
+                for err in entry.get("errors") or []:
+                    _diag_add_highlight(highlights, err, limit)
+                if not entry.get("errors"):
+                    sid = str(entry.get("scenario_id") or "").strip()
+                    if sid:
+                        _diag_add_highlight(highlights, f"{sid}: 场景断言未通过", limit)
+            for err in replay.get("errors") or []:
+                _diag_add_highlight(highlights, err, limit)
+        for rec in ev.get("check_records") or []:
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("check_id") or "").upper() != "SYS.SCENARIO.REPLAY":
+                continue
+            rev = rec.get("evidence") if isinstance(rec.get("evidence"), dict) else {}
+            for entry in rev.get("per_scenario_results") or []:
+                if isinstance(entry, dict) and (not entry.get("passed") or entry.get("errors")):
+                    for err in entry.get("errors") or []:
+                        _diag_add_highlight(highlights, err, limit)
+        for err in ev.get("failed_checks") or []:
+            _diag_add_highlight(highlights, err, limit)
+        for violation in ev.get("violations") or []:
+            _diag_add_highlight(highlights, _format_diag_violation(violation), limit)
+        for err in ev.get("errors") or []:
+            _diag_add_highlight(highlights, err, limit)
+        if ev.get("last_detail"):
+            _diag_add_highlight(highlights, ev.get("last_detail"), limit)
+        for sub in ev.get("sub_reasons") or []:
+            _diag_add_highlight(highlights, sub, limit)
+        _diag_add_highlight(highlights, check.get("detail"), limit)
+        _diag_add_highlight(highlights, check.get("message"), limit)
+    if ae and not highlights:
+        _diag_add_highlight(highlights, ae.get("message") or ae.get("error_code"), limit)
+    if not highlights:
+        blk = item.get("blocking") if isinstance(item, dict) and isinstance(item.get("blocking"), dict) else {}
+        _diag_add_highlight(highlights, blk.get("reason"), limit)
+    headline_zh, recommended_action = _DIAG_SUMMARY_TEXT[category]
+    return {
+        "category": category,
+        "headline_zh": headline_zh,
+        "failed_highlights": highlights[:limit],
+        "recommended_action": recommended_action,
+    }
+
+
+def build_item_diagnostic_payload(
+    item,
+    group_id=None,
+    *,
+    project_id="",
+    project_name="",
+    spec_version="",
+    model_settings=None,
+    recent_events=None,
+    exported_at=None,
+) -> dict:
+    """Pure in-memory diagnostic whitelist payload (callers scrub secrets)."""
+    artifact = _diagnostic_artifact(item)
+    failed_checks = [copy.deepcopy(c) for c in _diagnostic_failed_checks(item)]
+    per_results, run_log, _errors = _extract_replay_payload(item)
+    files_out = []
+    for entry in artifact.get("files") or []:
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        raw_bytes = entry.get("bytes")
+        if not isinstance(raw_bytes, int):
+            text = entry.get("text")
+            raw_bytes = len(text.encode("utf-8")) if isinstance(text, str) else 0
+        files_out.append({
+            "path": str(entry.get("path") or ""),
+            "sha256": str(entry.get("sha256") or ""),
+            "bytes": raw_bytes,
+        })
+    repair = artifact.get("repair") if isinstance(artifact.get("repair"), (dict, list)) else None
+    if repair is None:
+        for check in failed_checks:
+            if str(check.get("check_id") or "").strip().upper() == "REPAIR.PATCH.V1":
+                if isinstance(check.get("evidence"), (dict, list)):
+                    repair = check["evidence"]
+                    break
+    return {
+        "ok": True,
+        "project_id": str(project_id or ""),
+        "project_name": str(project_name or project_id or ""),
+        "spec_version": str(spec_version or ""),
+        "item_id": str((item or {}).get("task_id") or ""),
+        "group_id": str(group_id or ""),
+        "state": str((item or {}).get("state") or ""),
+        "discipline": str((item or {}).get("discipline") or ""),
+        "model_settings": copy.deepcopy(model_settings) if isinstance(model_settings, dict) else {},
+        "diagnostic_summary": build_item_diagnostic_summary(item, max_highlights=3),
+        "failed_checks": failed_checks,
+        "per_scenario_results": copy.deepcopy(per_results),
+        "run_log": run_log,
+        "repair": copy.deepcopy(repair) if repair is not None else None,
+        "files": files_out,
+        "recent_events": copy.deepcopy(list(recent_events or [])),
+        "exported_at": str(exported_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+    }
 
 
 class _ServiceReviewMixin:
@@ -207,7 +897,11 @@ class _ServiceReviewMixin:
             budget = self._capacity(db, session, plan)["budget"]
             input_sha = artifact_input(group, item)
             if roster is not None:
-                return {"roster": roster, "item": item, "group": group, "budget": budget, "input_sha256": input_sha}
+                return {
+                    "roster": roster, "item": item, "group": group, "budget": budget,
+                    "input_sha256": input_sha,
+                    "state_root": str(getattr(self, "state_root", "") or ""),
+                }
             if checked_ai is not None:
                 require(input_sha == checked_ai["input_sha256"], "上游产物已变化，请重新生成。")
                 artifact = checked_ai["artifact"]
@@ -218,6 +912,27 @@ class _ServiceReviewMixin:
             artifact["input_sha256"] = input_sha
             artifact["generation"] = claim["generation"]
             item["versions"].append(artifact)
+            override_applied = item.pop("next_round_model_override", None)
+            if override_applied:
+                override_model_id = (
+                    override_applied.strip()
+                    if isinstance(override_applied, str)
+                    else str((override_applied or {}).get("model_id") or "").strip()
+                )
+                existing_override = artifact.get("model_override") if isinstance(artifact.get("model_override"), dict) else {}
+                override_audit = {**existing_override, "model_id": override_model_id}
+                artifact["model_override"] = override_audit
+                self._emit(
+                    db, key, group, "model_override_applied",
+                    {
+                        "task_id": task_id,
+                        "artifact_version": artifact.get("version"),
+                        "artifact_sha256": artifact.get("sha256"),
+                        "model_id": override_model_id,
+                        "model_override": override_audit,
+                    },
+                    actor="execution",
+                )
             repair_event = artifact.get("repair")
             if isinstance(repair_event, dict) and repair_event.get("enabled"):
                 # R-03 审计事件：无论修复通过（repaired）、无需修复（not_needed）还是
@@ -566,10 +1281,26 @@ class _ServiceReviewMixin:
         previous_streak = int(item.get("machine_failure_streak") or 0)
         require(previous > 0 or previous_streak > 0 or resettable_parked,
                 "该子项 autorun 重试计数为 0，无需重置。")
+        guidance = _validate_disposition_guidance(body)
+        override_model_id = _validate_override_model_value(body)
+        override_record = None
+        if override_model_id:
+            roster = self._roster(db, key[0])[1]
+            pool_entry = _model_pool_entry_for_id(
+                override_model_id,
+                state_root=getattr(self, "state_root", None),
+            )
+            override_record = validate_override_model_for_item(
+                roster, item.get("discipline") or "system",
+                override_model_id, pool_entry,
+            )
         record = {
             "at": _svc().utc_now_iso(), "previous_count": previous,
             "previous_machine_failure_streak": previous_streak,
             "reason": reason, "actor": "human_director",
+            "guidance": guidance,
+            "disposition_guidance": guidance,
+            **({"override_model": override_model_id} if override_model_id else {}),
         }
         item["autorun_retry_count"] = 0
         item["machine_failure_streak"] = 0
@@ -577,11 +1308,22 @@ class _ServiceReviewMixin:
             item["state"] = "QUEUED"
             item.pop("blocking", None)
         item.pop("last_ai_error", None)
+        if guidance:
+            feedback = _feedback_list(item.get("feedback"))
+            marker = f"[人工补充指导] {guidance}"
+            if marker not in feedback:
+                feedback.append(marker)
+            item["feedback"] = feedback
+        if override_model_id:
+            item["next_round_model_override"] = override_model_id
         item.setdefault("autorun_retry_resets", []).append(record)
         item["state_revision"] += 1
         group["state_revision"] += 1
         self._emit(db, key, group, "autorun_retries_reset",
-                   {"task_id": task_id, **record}, actor="human_director")
+                   {
+                       "task_id": task_id, **record,
+                       **({"override_audit": override_record} if override_record else {}),
+                   }, actor="human_director")
 
     def _restore_version(self, db, key, plan, group, session, bundle, body):
         """正式回退子项到历史版本：拷贝源版本生成新版本，不调模型。
@@ -1016,17 +1758,52 @@ class _ServiceReviewMixin:
             require(not (approval_mode == "auto"
                          and block.get("kind") in ("convergence_gate", "no_verdict", "retry_exhausted")),
                     "收敛硬闸/NO_VERDICT/重试耗尽挂起须人工裁决，自动审批不得重开。")
+            guidance = ""
+            override_model_id = ""
+            override_record = None
+            if action == "retryround":
+                guidance = _validate_disposition_guidance(body)
+                override_model_id = _validate_override_model_value(body)
+                if override_model_id:
+                    roster = self._roster(db, key[0])[1]
+                    pool_entry = _model_pool_entry_for_id(
+                        override_model_id,
+                        state_root=getattr(self, "state_root", None),
+                    )
+                    override_record = validate_override_model_for_item(
+                        roster, item.get("discipline") or "system",
+                        override_model_id, pool_entry,
+                    )
             block.update(resolved_at=_svc().utc_now_iso(), disposition="RETRY_ORIGINAL" if action == "retryround" else "ABANDON_TASK",
                          disposition_reason=reason, approval_mode=approval_mode,
                          approval_source=approval_source, disposition_by=approval_actor)
+            if action == "retryround":
+                block["disposition_guidance"] = guidance
+                if override_model_id:
+                    block["override_model"] = override_model_id
+                    if override_record is not None:
+                        block["override_audit"] = override_record
             item.setdefault("blocking_history", []).append(dict(block))
             self._emit(db, key, group, "god_disposition", block, actor=approval_actor)
             if block.get("frozen_at"):
                 self._emit(db, key, group, "downstream_frozen", {**block, "downstream_frozen": False})
             if action == "retryround":
+                existing_feedback = _feedback_list(item.get("feedback"))
+                if guidance:
+                    feedback = list(existing_feedback)
+                    guidance_marker = f"[人工补充指导] {guidance}"
+                    if guidance_marker not in feedback:
+                        feedback.append(guidance_marker)
+                elif _is_default_retryround_audit_reason(reason):
+                    # 默认审计占位说明不得把有价值的失败体检 feedback 冲掉。
+                    feedback = existing_feedback or _feedback_list(reason)
+                else:
+                    feedback = _feedback_list(reason)
                 item.update(reject_round=block["round"] + 1, round_rejects=0,
-                            feedback=_feedback_list(reason), claim=None, autorun_retry_count=0,
+                            feedback=feedback, claim=None, autorun_retry_count=0,
                             machine_failure_streak=0, failure_fingerprints=[])
+                if override_model_id:
+                    item["next_round_model_override"] = override_model_id
                 item.pop("last_ai_error", None)
                 self._transition(db, key, group, item, "REJECTED_BY_GOD", approval_actor,
                                  new_round=item["reject_round"],
@@ -1126,4 +1903,3 @@ class _ServiceReviewMixin:
             self._invalidate_candidate(db, key, group)
             self._record_human_reject(db, key, plan, group, session, item)
         group["state_revision"] += 1
-

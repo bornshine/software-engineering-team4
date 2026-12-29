@@ -76,6 +76,8 @@ const executionBoard = (() => {
   let leaseTimer;
   let capacityTimer;
   const drafts = new Map();
+  const modelOptionsCache = new Map(); // key: `${project}:${taskId}` -> { status, data, fetchedAt }
+  const selectedOverrideModels = new Map(); // key: taskId -> model_id
   let discipline = "";
   let query = "";
   let pendingOnly = false;
@@ -564,6 +566,8 @@ const executionBoard = (() => {
     error = notice = "";
     lastCommand = null;
     drafts.clear();
+    modelOptionsCache.clear();
+    selectedOverrideModels.clear();
     discipline = query = "";
     pendingOnly = false;
     producedOnly = false;
@@ -1123,6 +1127,122 @@ const executionBoard = (() => {
     return retryCnt >= threshold;
   }
 
+  const GENERIC_L1_DETAIL_RE = /^(共享编排\s*L1\s*确定性检查|L1\s*确定性检查)([（(][^）)]*[）)])?$/;
+
+  function _stripScenarioIdPrefix(text, scId) {
+    const raw = String(text || "").trim();
+    if (!raw || !scId) return raw;
+    const escaped = String(scId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return raw.replace(new RegExp(`^${escaped}\\s*[:：\\-—]\\s*`), "").trim() || raw;
+  }
+
+  function extractCheckFailureDetails(check) {
+    const row = check && typeof check === "object" ? check : { detail: String(check ?? "") };
+    const checkId = String(row.check_id || row.checkId || "").trim();
+    const ev = row.evidence && typeof row.evidence === "object" ? row.evidence : {};
+    const rawDetail = String(row.detail ?? row.summary ?? row.message ?? ev.note ?? "").trim();
+    const isGenericDetail = !rawDetail || GENERIC_L1_DETAIL_RE.test(rawDetail);
+
+    const sysReplay = ev.details && typeof ev.details === "object" && ev.details.sys_replay && typeof ev.details.sys_replay === "object"
+      ? ev.details.sys_replay
+      : (Array.isArray(ev.per_scenario_results) ? ev : null);
+    const perScen = Array.isArray(sysReplay?.per_scenario_results) ? sysReplay.per_scenario_results : [];
+
+    let scenarioStats = null;
+    let scenarioSummaryZh = "";
+    const failedScenarios = [];
+    if (perScen.length > 0) {
+      for (const entry of perScen) {
+        if (!entry || typeof entry !== "object") continue;
+        if (entry.passed === false) {
+          const scId = String(entry.scenario_id || entry.id || "未知场景").trim();
+          const errs = Array.isArray(entry.errors) ? entry.errors.filter(Boolean).map((x) => String(x).trim()) : [];
+          const firstRaw = errs[0] || String(entry.reason || entry.error || entry.detail || entry.outcome || "断言未通过").trim();
+          failedScenarios.push({
+            scenario_id: scId,
+            outcome: String(entry.outcome || "").trim(),
+            reason: _stripScenarioIdPrefix(firstRaw, scId),
+            errors: errs,
+          });
+        }
+      }
+      const total = perScen.length;
+      const failed = failedScenarios.length;
+      const failedIds = failedScenarios.map((s) => s.scenario_id);
+      scenarioStats = {
+        total,
+        failed,
+        passed: Math.max(0, total - failed),
+        failedIds,
+        failedScenarios,
+      };
+      if (failed > 0) {
+        scenarioSummaryZh = `${total} 条验收场景中 ${failed} 条未通过：${failedIds.join("、")}`;
+      }
+    }
+
+    const reasons = [];
+    const seen = new Set();
+    const pushReason = (val) => {
+      const s = String(val || "").trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      reasons.push(s);
+    };
+
+    for (const sc of failedScenarios) {
+      pushReason(`${sc.scenario_id}：${sc.reason}`);
+    }
+
+    const collectList = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const entry of arr) {
+        if (typeof entry === "string") {
+          pushReason(entry);
+        } else if (entry && typeof entry === "object") {
+          pushReason(entry.reason || entry.message || entry.detail || entry.error || "");
+        }
+      }
+    };
+    collectList(ev.failed_checks);
+    collectList(ev.violations);
+    collectList(ev.errors);
+    collectList(ev.manual_required);
+    collectList(ev.sub_reasons);
+
+    if (!isGenericDetail) {
+      pushReason(rawDetail);
+    }
+
+    const headline = scenarioSummaryZh
+      || reasons[0]
+      || (!isGenericDetail ? rawDetail : "")
+      || rawDetail
+      || "检查未通过";
+
+    const runLog = String(sysReplay?.run_log || ev.run_log || ev.last_detail || "").trim();
+    const rounds = Array.isArray(ev.rounds)
+      ? ev.rounds
+      : (ev.details && Array.isArray(ev.details.rounds) ? ev.details.rounds : null);
+
+    return {
+      checkId,
+      rawDetail,
+      isGenericDetail,
+      scenarioStats,
+      scenarioSummaryZh,
+      reasons,
+      headline,
+      runLog,
+      rounds,
+      techMeta: {
+        outcome: ev.outcome || null,
+        stop_reason: ev.stop_reason || null,
+        run_mode: row.run_mode || sysReplay?.run_mode || null,
+      },
+    };
+  }
+
   function failedChecksForItem(it) {
     const checks = Array.isArray(it?.artifact?.checks) ? it.artifact.checks : [];
     return checks.filter((c) => c && String(c.result || "").toUpperCase() === "FAIL");
@@ -1130,7 +1250,219 @@ const executionBoard = (() => {
 
   function hasScenarioOrL1ScenarioFailure(it) {
     const re = /SYS\.SCENARIO\.REPLAY|SYS\.L1\.v1/i;
-    return failedChecksForItem(it).some((c) => re.test(`${c.check_id || ""} ${c.detail || ""} ${c.message || ""}`));
+    return failedChecksForItem(it).some((c) => {
+      if (re.test(`${c.check_id || ""} ${c.detail || ""} ${c.message || ""}`)) return true;
+      const parsed = extractCheckFailureDetails(c);
+      if (parsed.scenarioStats && parsed.scenarioStats.failed > 0) return true;
+      return parsed.reasons.some((r) => /SCENARIO|SCN-|场景|回放/i.test(r));
+    });
+  }
+
+  function _classifyDispositionFault(it, kind, parsedChecks) {
+    const block = it?.blocking && !it.blocking.resolved_at ? it.blocking : null;
+    const blockKind = String(block?.kind || "");
+    const blockReason = String(block?.reason || "");
+    const repairStop = String(it?.artifact?.repair?.stop_reason || it?.artifact?.repair?.escalation?.stop_reason || "");
+    const lastAiErr = it?.last_ai_error || null;
+    const allText = [
+      blockReason,
+      repairStop,
+      lastAiErr ? `${lastAiErr.error_code || lastAiErr.code || ""} ${lastAiErr.message || lastAiErr.detail || ""}` : "",
+      ...parsedChecks.flatMap((p) => [p.checkId, p.headline, ...p.reasons.slice(0, 3)]),
+    ].join(" ");
+    const hasScenario = parsedChecks.some((p) => p.scenarioStats && p.scenarioStats.failed > 0)
+      || hasScenarioOrL1ScenarioFailure(it)
+      || /SCENARIO|SCN-|场景|回放/i.test(blockReason);
+    const hasModelOrFormat = Boolean(lastAiErr)
+      || blockKind === "no_verdict"
+      || /REPAIR\.PATCH|truncat|max_tokens|\blength\b|429|401|502|503|timeout|超时|限流|格式/i.test(allText);
+    if (hasModelOrFormat && !parsedChecks.some((p) => p.scenarioStats && p.scenarioStats.failed > 0)) {
+      return "model_or_format";
+    }
+    if (hasScenario) return "scenario_replay";
+    if (hasModelOrFormat) return "model_or_format";
+    return "generic_check";
+  }
+
+  function _humanBlockSummary(kind, blockKind, blockReason, category, parsedChecks) {
+    const firstScen = parsedChecks.find((p) => p.scenarioSummaryZh);
+    if (firstScen) {
+      return `${firstScen.scenarioSummaryZh}。确认原因后可补充修改指导重做，或前往 02 核对冻结场景。`;
+    }
+    if (blockKind === "no_verdict") {
+      return "AI 模型连续未返回有效结果（可能超时、限流或接口异常），任务已暂停；建议切换健康备选模型或稍后重做。";
+    }
+    if (/same_failure_fingerprint/i.test(blockReason) || blockKind === "convergence_gate") {
+      return category === "model_or_format"
+        ? "AI 连续多次修补均触发相同格式或模型异常，已自动暂停；建议简化要求或换一个健康模型重做。"
+        : "AI 连续多次修补仍触发相同检查错误，已自动暂停；建议查看下方失败明细并补充一条关键指导后重做。";
+    }
+    if (kind === "retry_exhausted" || blockKind === "retry_exhausted") {
+      return "该子项自动重试已达上限，自动波次已暂停推进；确认下方失败原因后可直接重做或补充指导继续。";
+    }
+    return "该任务多次返工仍未通过检查，需要你决定直接开启新一轮重做、补充指导或放弃本组。";
+  }
+
+  function _quickGuidanceChips(category) {
+    if (category === "scenario_replay") {
+      return [
+        "优先按失败场景断言修复核心状态转换，暂不改动无关逻辑",
+        "核对输出事件名、触发条件与初始状态字段是否与契约完全一致",
+        "简化实现逻辑，确保全部冻结验收场景一次通过",
+      ];
+    }
+    if (category === "model_or_format") {
+      return [
+        "简化实现结构，避免输出超长导致截断或补丁格式出错",
+        "只针对失败检查做最小必要修改，不要重写无关文件",
+      ];
+    }
+    return [
+      "严格按上述失败明细逐条修复，不要遗漏必填字段或导出",
+      "简化实现结构，优先保证构建与静态检查全部通过",
+    ];
+  }
+
+  function _modelOptionsCacheKey(pid, tid) {
+    return `${String(pid || "")}:${String(tid || "")}`;
+  }
+
+  function _ensureModelOptionsForEntries(snap, entries) {
+    if (typeof apiGet !== "function" || !selection || !snap || !Array.isArray(entries) || !entries.length) return;
+    const pid = String(snap.project_id || selection.project || "").trim();
+    if (!pid) return;
+    const now = Date.now();
+    for (const { item } of entries) {
+      const tid = String(item?.task_id || "").trim();
+      if (!tid) continue;
+      const cacheKey = _modelOptionsCacheKey(pid, tid);
+      const cached = modelOptionsCache.get(cacheKey);
+      if (cached && (cached.status === "loading" || now - Number(cached.fetchedAt || 0) < 30000)) {
+        continue;
+      }
+      modelOptionsCache.set(cacheKey, { status: "loading", data: cached?.data || null, fetchedAt: now });
+      const reqSel = selection;
+      void apiGet(`/api/projects/${encodeURIComponent(pid)}/items/${encodeURIComponent(tid)}/model-options`)
+        .then((data) => {
+          modelOptionsCache.set(cacheKey, { status: "loaded", data: data || null, fetchedAt: Date.now() });
+          if (selection === reqSel && visible && data && data.available && Array.isArray(data.options) && data.options.length > 0) {
+            render();
+          }
+        })
+        .catch(() => {
+          modelOptionsCache.set(cacheKey, { status: "error", data: null, fetchedAt: Date.now() });
+        });
+    }
+  }
+
+  function _buildDiagnosticSummaryText(snap, group, item, parsedChecks) {
+    const pid = snap?.project_id || selection?.project || "";
+    const gid = group?.group_id || "";
+    const tid = item?.task_id || "";
+    const block = item?.blocking && !item.blocking.resolved_at ? item.blocking : null;
+    const lines = [
+      `[故障诊断摘要] 项目=${pid} | 执行组=${gid} | 任务=${tid} (${item?.title || tid})`,
+      `状态=${item?.state || ""} | 工种=${item?.discipline || ""} | 重试=${Number(item?.autorun_retry_count || 0)} 次`,
+    ];
+    if (block) {
+      lines.push(`阻断类型=${block.kind || "unknown"} | 原因=${String(block.reason || "").slice(0, 300)}`);
+    }
+    if (item?.last_ai_error) {
+      const ae = item.last_ai_error;
+      lines.push(`最近AI异常=[${ae.error_code || ae.code || "AI_ERROR"}] ${String(ae.message || ae.detail || "").slice(0, 300)}`);
+    }
+    for (const p of parsedChecks) {
+      lines.push(`失败检查 ${p.checkId || "CHECK"}: ${p.headline}`);
+      for (const r of p.reasons.slice(0, 5)) {
+        lines.push(`  - ${r.slice(0, 260)}`);
+      }
+      if (p.runLog) {
+        lines.push(`  run_log(前800字): ${p.runLog.slice(0, 800)}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  function _buildDiagnosticFallbackPayload(snap, group, item, parsedChecks) {
+    const block = item?.blocking && !item.blocking.resolved_at ? item.blocking : null;
+    const lastAiErr = item?.last_ai_error
+      ? {
+          error_code: item.last_ai_error.error_code || item.last_ai_error.code || "",
+          message: String(item.last_ai_error.message || item.last_ai_error.detail || "").slice(0, 800),
+          model: item.last_ai_error.model || "",
+        }
+      : null;
+    return {
+      schema_version: "item_diagnostic_fallback/v1",
+      exported_at: new Date().toISOString(),
+      project_id: snap?.project_id || selection?.project || "",
+      spec_version: snap?.spec_version || "",
+      group_id: group?.group_id || "",
+      task_id: item?.task_id || "",
+      req_id: item?.req_id || item?.source_task_id || "",
+      title: item?.title || "",
+      discipline: item?.discipline || "",
+      state: item?.state || "",
+      autorun_retry_count: Number(item?.autorun_retry_count || 0),
+      machine_failure_streak: Number(item?.machine_failure_streak || 0),
+      blocking: block ? { block_id: block.block_id || "", kind: block.kind || "", reason: block.reason || "" } : null,
+      last_ai_error: lastAiErr,
+      repair: item?.artifact?.repair || null,
+      failed_checks: parsedChecks.map((p) => ({
+        check_id: p.checkId,
+        headline: p.headline,
+        scenario_stats: p.scenarioStats,
+        reasons: p.reasons.slice(0, 10),
+        run_log: p.runLog.slice(0, 2000),
+      })),
+    };
+  }
+
+  function buildDispositionActionBody(action, taskId, item, group, opts = {}) {
+    const getDraft = (key) => {
+      if (opts.drafts && typeof opts.drafts.get === "function") return opts.drafts.get(key) || "";
+      return drafts.get(key) || "";
+    };
+    const getOverride = (tid) => {
+      if (opts.overrideModels && typeof opts.overrideModels.get === "function") return opts.overrideModels.get(tid) || "";
+      return selectedOverrideModels.get(tid) || "";
+    };
+    const userGuidance = String(getDraft(`disposition:${taskId}`) || "").trim();
+    const overrideModel = String(getOverride(taskId) || "").trim();
+
+    if (action === "retryround") {
+      return {
+        task_id: taskId,
+        item_id: taskId,
+        expected_revision: group?.state_revision,
+        block_id: item?.blocking?.block_id || "",
+        reason: userGuidance ? "用户补充指导并开启新一轮重做" : "用户确认发起新一轮重做",
+        guidance: userGuidance,
+        ...(overrideModel ? { override_model: overrideModel } : {}),
+      };
+    }
+    if (action === "abandongroup") {
+      return {
+        task_id: taskId,
+        item_id: taskId,
+        expected_revision: group?.state_revision,
+        block_id: item?.blocking?.block_id || "",
+        reason: userGuidance || "用户确认放弃本组",
+      };
+    }
+    if (action === "reset_autorun_retries") {
+      const resetText = String(getDraft(`resetretry:${taskId}`) || "").trim();
+      const reason = resetText || (userGuidance ? "用户补充指导并重置自动重试计数" : "人工确认模型恢复并重置自动重试计数");
+      return {
+        task_id: taskId,
+        item_id: taskId,
+        expected_revision: group?.state_revision,
+        reason,
+        ...(userGuidance ? { guidance: userGuidance } : {}),
+        ...(overrideModel ? { override_model: overrideModel } : {}),
+      };
+    }
+    return {};
   }
 
   function collectDispositionEntries(snapArg) {
@@ -1161,6 +1493,9 @@ const executionBoard = (() => {
     if (!snap) return "";
     const { entries: waitingDispositionItems } = collectDispositionEntries(snap);
     if (!waitingDispositionItems.length) return "";
+    if (!opts.skipModelFetch) {
+      _ensureModelOptionsForEntries(snap, waitingDispositionItems);
+    }
     const isBusyNow = opts.busy !== undefined ? Boolean(opts.busy) : Boolean(busy);
     const inStudioIframe = opts.inStudio !== undefined
       ? Boolean(opts.inStudio)
@@ -1169,10 +1504,17 @@ const executionBoard = (() => {
       if (opts.drafts && typeof opts.drafts.get === "function") return opts.drafts.get(key) || "";
       return drafts.get(key) || "";
     };
+    const modelOptionsFor = (tid) => {
+      if (opts.modelOptionsByTask && Object.prototype.hasOwnProperty.call(opts.modelOptionsByTask, tid)) {
+        return opts.modelOptionsByTask[tid];
+      }
+      const pid = String(snap.project_id || selection?.project || "").trim();
+      return modelOptionsCache.get(_modelOptionsCacheKey(pid, tid))?.data || null;
+    };
     const _blockKindLabel = (kind) => {
-      if (kind === "convergence_gate") return "收敛硬闸";
-      if (kind === "no_verdict") return "连续未裁定 NO_VERDICT";
-      if (kind === "retry_exhausted") return "自动重试耗尽";
+      if (kind === "convergence_gate") return "重复失败已暂停";
+      if (kind === "no_verdict") return "模型连续未响应";
+      if (kind === "retry_exhausted") return "自动重试已耗尽";
       return "多次返工待处理";
     };
     const wdCount = waitingDispositionItems.filter((e) => e.kind === "waiting_disposition").length;
@@ -1182,79 +1524,155 @@ const executionBoard = (() => {
     if (retryExhaustedCount) headerBits.push(`自动重试耗尽待人工处理 ${retryExhaustedCount} 项`);
     return `<section class="game-card" style="padding:14px 16px;margin-bottom:12px;border:1px solid rgba(224,108,85,0.78);background:rgba(196,90,69,0.12);" aria-label="待人工裁决的任务">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
-            <strong style="font-size:14px;color:#ffb4a4;">⚠ 待人工处置（${waitingDispositionItems.length} 项：${esc(headerBits.join(" · "))}）— 需要你决定开启新一轮重做或放弃本组</strong>
-            <span class="exec-note">填写处理说明后执行裁决；开启新一轮会恢复制作队列；存量重试耗尽可直接一键重置并继续</span>
+            <strong style="font-size:14px;color:#ffb4a4;">⚠ 待人工处置（${waitingDispositionItems.length} 项：${esc(headerBits.join(" · "))}）— 查看失败摘要后可直接重做或补充指导</strong>
+            <span class="exec-note">修改指导为选填，留空点「开启新一轮」或「重置自动重试并继续运行」会自动记录审计说明</span>
           </div>
           <div style="display:flex;flex-direction:column;gap:12px;">
             ${waitingDispositionItems.map(({ group: gObj, item: it, kind }) => {
               const tid = it.task_id;
-              const art = it.artifact;
+              const gid = gObj.group_id || "";
+              const reqId = String(it.req_id || it.source_task_id || tid || "");
               const allFailedChecks = failedChecksForItem(it);
+              // 严格只序列化前 3 条失败检查（含折叠技术详情），绝不把第 4 条及以后写入置顶卡 HTML
               const failedChecks = allFailedChecks.slice(0, 3);
+              const extraFailedCount = Math.max(0, allFailedChecks.length - failedChecks.length);
+              const parsedChecks = failedChecks.map((c) => extractCheckFailureDetails(c));
               const lastAiErr = it.last_ai_error || null;
               const retryCnt = Number(it.autorun_retry_count || 0);
               const machineStreak = Number(it.machine_failure_streak || 0);
-              if (kind === "retry_exhausted") {
-                const stateZh = labels[it.state] || it.state || "待修正";
-                const scenarioRelated = hasScenarioOrL1ScenarioFailure(it);
-                const enabled = Boolean(gObj.mutable && snap.remote_role !== "orchestrator" && !isBusyNow);
-                return `<article style="padding:12px 14px;border-radius:10px;border:1px solid rgba(224,108,85,0.45);background:rgba(14,16,20,0.94);" data-disposition-kind="retry_exhausted">
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
-                    <div>
-                      <strong style="font-size:14px;color:var(--text);">${esc(it.title || tid)}</strong>
-                      <span class="exec-note" style="margin-left:8px;">${esc(labels[it.discipline] || it.discipline || "")} · ${esc(tid)} · ${esc(gObj.group_id || "")}</span>
-                    </div>
-                    <span class="exec-state-pill st-${esc(it.state || "SCREEN_REJECTED")}">${esc(stateZh)} · 自动重试已耗尽（${retryCnt} 次）</span>
-                  </div>
-                  <p class="exec-note" style="color:#ffd3c9;margin:4px 0 8px;">该子项自动重试已达上限，停在 <code>${esc(it.state || "")}</code>，自动波次不会继续推进；请确认失败原因后点击「重置自动重试并继续运行」，或核对失败明细与场景。</p>
-                  ${failedChecks.length ? `<ul style="margin:4px 0 8px 18px;padding:0;font-size:12px;color:var(--text-sub);line-height:1.5;">
-                    ${failedChecks.map((c) => `<li><strong>${esc(c.check_id || "CHECK")}</strong>：${esc(String(c.detail || c.message || "").slice(0, 220))}</li>`).join("")}
-                  </ul>` : ""}
-                  ${lastAiErr ? `<div class="exec-banner-warn" style="margin:6px 0;">最近 AI 调用异常：${esc(plainError(`[${lastAiErr.error_code || lastAiErr.code || "AI_ERROR"}] ${lastAiErr.message || lastAiErr.detail || ""}`))}</div>` : ""}
-                  <div class="exec-actions">
-                    <button type="button" class="primary-btn btn-xs" data-exec-action="reset_retries_and_run" data-task="${esc(tid)}" data-group="${esc(gObj.group_id || "")}" ${enabled ? "" : "disabled"}>↻ 重置自动重试并继续运行</button>
-                    <button type="button" class="quiet-btn btn-xs" data-exec-action="open_worktable" data-task="${esc(tid)}" data-group="${esc(gObj.group_id || "")}">展开工作台详情</button>
-                    ${scenarioRelated ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="goto_l2_scenario" data-group="${esc(gObj.group_id || "")}" style="border-color:rgba(212,180,117,0.65);color:#f7e4b8;white-space:nowrap;">前往 02 核对场景 →</button>` : ""}
-                  </div>
-                </article>`;
-              }
               const block = it.blocking && !it.blocking.resolved_at ? it.blocking : null;
               const blockKind = String(block?.kind || "");
-              const scenarioRe = /SCENARIO|SCN-|场景|回放/i;
-              const isScenarioBlocked = (blockKind === "convergence_gate" && (
-                scenarioRe.test(String(block?.reason || ""))
-                || allFailedChecks.some((c) => scenarioRe.test(`${c.check_id || ""} ${c.detail || ""} ${c.message || ""}`))
-              )) || hasScenarioOrL1ScenarioFailure(it);
+              const blockReason = String(block?.reason || "");
+              const category = _classifyDispositionFault(it, kind, parsedChecks);
+              const plainSummary = _humanBlockSummary(kind, blockKind, blockReason, category, parsedChecks);
+              const isRetryExhausted = kind === "retry_exhausted";
+              const stateZh = labels[it.state] || it.state || "待修正";
+              const pillText = isRetryExhausted
+                ? `${stateZh} · 自动重试已耗尽（${retryCnt} 次）`
+                : `${_blockKindLabel(blockKind)}`;
+              const pillClass = isRetryExhausted ? `st-${esc(it.state || "SCREEN_REJECTED")}` : "st-WAITING_DISPOSITION";
+              const scenarioRelated = category === "scenario_replay" || hasScenarioOrL1ScenarioFailure(it);
+              const enabled = isRetryExhausted
+                ? Boolean(gObj.mutable && snap.remote_role !== "orchestrator" && !isBusyNow)
+                : Boolean(gObj.mutable && snap.remote_role !== "orchestrator");
               const noVerdictParked = blockKind === "no_verdict";
               const canResetRetries = Boolean(!it.claim && (noVerdictParked || retryCnt > 0 || machineStreak > 0));
-              const enabled = Boolean(gObj.mutable && snap.remote_role !== "orchestrator");
-              return `<article style="padding:12px 14px;border-radius:10px;border:1px solid rgba(224,108,85,0.45);background:rgba(14,16,20,0.94);" data-disposition-kind="waiting_disposition">
+              const quickChips = _quickGuidanceChips(category);
+
+              // 条件渲染「换一个健康模型重做」下拉（仅在后端返回 available && options.length > 0 时渲染）
+              const modelOpts = modelOptionsFor(tid);
+              const validModelOptions = Boolean(modelOpts && modelOpts.available && Array.isArray(modelOpts.options) && modelOpts.options.length > 0)
+                ? modelOpts.options
+                : [];
+              const curOverride = String(selectedOverrideModels.get(tid) || "");
+              const modelSelectHtml = validModelOptions.length && enabled
+                ? `<label class="exec-feedback" style="margin:6px 0;">换一个健康模型重做（可选${modelOpts.current_model ? ` · 当前：${esc(modelOpts.current_model)}` : ""}）
+                    <select data-override-model="${esc(tid)}" data-task="${esc(tid)}" style="max-width:360px;">
+                      <option value="">保持当前模型</option>
+                      ${validModelOptions.map((opt) => {
+                        const mid = String(opt.model_id || "");
+                        const labelText = `${opt.is_recommended ? "★ 推荐 · " : ""}${opt.label || mid}${opt.provider ? ` (${opt.provider})` : ""}`;
+                        return `<option value="${esc(mid)}" ${curOverride === mid ? "selected" : ""}>${esc(labelText)}</option>`;
+                      }).join("")}
+                    </select>
+                  </label>`
+                : "";
+
+              // 共用失败检查明细列表（最多 3 条，直出场景未通过清单与真实失败原因）
+              const failedListHtml = parsedChecks.length
+                ? `<ul style="margin:6px 0 8px 18px;padding:0;font-size:12px;color:var(--text-sub);line-height:1.55;">
+                    ${parsedChecks.map((p) => {
+                      const subLines = p.scenarioStats && p.scenarioStats.failedScenarios.length
+                        ? p.scenarioStats.failedScenarios.slice(0, 4).map(
+                            (sc) => `<div style="margin-left:10px;color:#ffd3c9;">• <code>${esc(sc.scenario_id)}</code>：${esc(sc.reason.slice(0, 180))}</div>`
+                          ).join("")
+                        : p.reasons.slice(1, 3).map(
+                            (r) => `<div style="margin-left:10px;color:var(--text-muted);">• ${esc(r.slice(0, 180))}</div>`
+                          ).join("");
+                      return `<li><strong>${esc(p.checkId || "CHECK")}</strong>：${esc(p.headline.slice(0, 260))}${subLines}</li>`;
+                    }).join("")}
+                  </ul>${extraFailedCount > 0 ? `<div class="exec-note" style="margin:-4px 0 8px;font-size:11.5px;">另有 ${extraFailedCount} 项失败检查，可点「展开工作台详情」或「导出诊断 JSON」查看完整清单。</div>` : ""}`
+                : "";
+
+              // 共用最近 AI 调用异常提示
+              const aiErrHtml = lastAiErr
+                ? `<div class="exec-banner-warn" style="margin:6px 0;">最近 AI 调用异常：${esc(plainError(`[${lastAiErr.error_code || lastAiErr.code || "AI_ERROR"}] ${lastAiErr.message || lastAiErr.detail || ""}`))}</div>`
+                : "";
+
+              // 共用折叠技术详情（仅包含 block.reason / blockKind / 前 3 条检查的 run_log，绝不泄漏第 4 条+）
+              const techParts = [];
+              if (blockKind) techParts.push(`阻断类型：${blockKind}`);
+              if (blockReason) techParts.push(`原始阻断说明：${blockReason}`);
+              if (it.artifact?.repair?.stop_reason) techParts.push(`修复停止原因：${it.artifact.repair.stop_reason}`);
+              for (const p of parsedChecks) {
+                if (p.runLog) techParts.push(`[${p.checkId || "CHECK"} run_log]\n${p.runLog.slice(0, 4000)}`);
+              }
+              const techDetailsHtml = techParts.length
+                ? `<details class="exec-tech-details" style="margin:6px 0 8px;font-size:11.5px;color:var(--text-muted);">
+                    <summary style="cursor:pointer;">查看技术详情</summary>
+                    <pre style="white-space:pre-wrap;max-height:220px;overflow:auto;margin:6px 0 0;padding:8px;border-radius:6px;background:rgba(0,0,0,0.34);font-size:11px;color:var(--text-sub);">${esc(techParts.join("\n\n"))}</pre>
+                  </details>`
+                : "";
+
+              // 快捷填充芯片 + 选填指导输入框
+              const guidanceBoxHtml = enabled
+                ? `<div style="margin-top:6px;">
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;align-items:center;">
+                      <span class="exec-note" style="font-size:11px;">快捷填入：</span>
+                      ${quickChips.map((chip) => `<button type="button" class="quiet-btn btn-xs" data-exec-action="fill_guidance" data-task="${esc(tid)}" data-chip-text="${esc(chip)}" style="font-size:11px;padding:2px 8px;">+ ${esc(chip.slice(0, 26))}${chip.length > 26 ? "…" : ""}</button>`).join("")}
+                    </div>
+                    <label class="exec-feedback">给 AI 的修改指导（选填）
+                      <textarea data-review-field="disposition:${esc(tid)}" rows="2" maxlength="2000" placeholder="可选：写下给 AI 的修改提示（留空也可直接重做，系统会自动附审计说明）">${esc(draftFor(`disposition:${tid}`))}</textarea>
+                    </label>
+                  </div>`
+                : "";
+
+              const scenarioHintHtml = !isRetryExhausted && scenarioRelated
+                ? `<div style="margin:6px 0 8px;padding:8px 10px;border-radius:7px;border:1px solid rgba(212,180,117,0.55);background:rgba(212,180,117,0.12);color:#f3dca8;font-size:12px;line-height:1.5;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                    <span>提示：该任务卡在冻结场景回放。若实现符合需求但与冻结场景冲突，请前往 02 制作排程核对场景，或走变更单/G2 人工审批重冻（本层不会擅自修改验收标准）。</span>
+                    <button type="button" class="quiet-btn btn-xs" data-exec-action="goto_l2_scenario" data-group="${esc(gid)}" data-task="${esc(tid)}" data-req="${esc(reqId)}" style="border-color:rgba(212,180,117,0.65);color:#f7e4b8;white-space:nowrap;">前往 02 核对场景 →</button>
+                  </div>`
+                : "";
+
+              const actionAreaHtml = isRetryExhausted
+                ? `<div data-review-group="${esc(gid)}">
+                    ${modelSelectHtml}
+                    ${guidanceBoxHtml}
+                    <div class="exec-actions">
+                      <button type="button" class="primary-btn btn-xs" data-exec-action="reset_retries_and_run" data-task="${esc(tid)}" data-group="${esc(gid)}" ${enabled ? "" : "disabled"}>↻ 重置自动重试并继续运行</button>
+                      <button type="button" class="quiet-btn btn-xs" data-exec-action="open_worktable" data-task="${esc(tid)}" data-group="${esc(gid)}">展开工作台详情</button>
+                      ${scenarioRelated ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="goto_l2_scenario" data-group="${esc(gid)}" data-task="${esc(tid)}" data-req="${esc(reqId)}" style="border-color:rgba(212,180,117,0.65);color:#f7e4b8;white-space:nowrap;">前往 02 核对场景 →</button>` : ""}
+                    </div>
+                  </div>`
+                : (enabled ? `<div data-review-group="${esc(gid)}">
+                    ${modelSelectHtml}
+                    ${guidanceBoxHtml}
+                    <div class="exec-actions">
+                      ${_dispositionBtnHtml("retryround", tid, actionLabels.retryround, { disabled: isBusyNow })}
+                      ${_dispositionBtnHtml("abandongroup", tid, actionLabels.abandongroup, { muted: true, disabled: isBusyNow })}
+                      ${canResetRetries ? _dispositionBtnHtml("reset_autorun_retries", tid, actionLabels.reset_autorun_retries, { muted: true, disabled: isBusyNow }) : ""}
+                      <button type="button" class="quiet-btn btn-xs" data-exec-action="open_worktable" data-task="${esc(tid)}" data-group="${esc(gid)}">展开工作台详情</button>
+                    </div>
+                  </div>` : "");
+
+              return `<article style="padding:12px 14px;border-radius:10px;border:1px solid rgba(224,108,85,0.45);background:rgba(14,16,20,0.94);" data-disposition-kind="${esc(kind)}" data-fault-category="${esc(category)}">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
                   <div>
                     <strong style="font-size:14px;color:var(--text);">${esc(it.title || tid)}</strong>
-                    <span class="exec-note" style="margin-left:8px;">${esc(labels[it.discipline] || it.discipline)} · ${esc(tid)} · ${esc(gObj.group_id)}</span>
+                    <span class="exec-note" style="margin-left:8px;">${esc(labels[it.discipline] || it.discipline || "")} · ${esc(tid)} · ${esc(gid)}</span>
                   </div>
-                  <span class="exec-state-pill st-WAITING_DISPOSITION">${esc(_blockKindLabel(blockKind))}${blockKind ? ` · ${esc(blockKind)}` : ""}</span>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span class="exec-state-pill ${pillClass}">${esc(pillText)}</span>
+                    <button type="button" class="quiet-btn btn-xs" data-exec-action="copy_diagnostic" data-task="${esc(tid)}" data-group="${esc(gid)}" title="复制纯文本故障诊断摘要">复制诊断摘要</button>
+                    <button type="button" class="quiet-btn btn-xs" data-exec-action="export_diagnostic" data-task="${esc(tid)}" data-group="${esc(gid)}" title="导出脱敏 JSON 诊断包">导出诊断 JSON</button>
+                  </div>
                 </div>
-                ${block?.reason ? `<p class="exec-note" style="color:#ffd3c9;margin:4px 0 8px;">${esc(block.reason)}</p>` : ""}
-                ${failedChecks.length ? `<ul style="margin:4px 0 8px 18px;padding:0;font-size:12px;color:var(--text-sub);line-height:1.5;">
-                  ${failedChecks.map((c) => `<li><strong>${esc(c.check_id || "CHECK")}</strong>：${esc(String(c.detail || c.message || "").slice(0, 220))}</li>`).join("")}
-                </ul>` : ""}
-                ${isScenarioBlocked ? `<div style="margin:6px 0 8px;padding:8px 10px;border-radius:7px;border:1px solid rgba(212,180,117,0.55);background:rgba(212,180,117,0.12);color:#f3dca8;font-size:12px;line-height:1.5;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                  <span>提示：该任务反复卡在冻结场景回放。若实现符合需求但与冻结场景冲突，请前往『02 制作排程』核对场景或通过变更单/G2 修正重冻。</span>
-                  ${inStudioIframe ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="goto_l2_scenario" data-group="${esc(gObj.group_id || "")}" style="border-color:rgba(212,180,117,0.65);color:#f7e4b8;white-space:nowrap;">前往 02 制作排程核对场景 →</button>` : ""}
-                </div>` : ""}
-                ${lastAiErr ? `<div class="exec-banner-warn" style="margin:6px 0;">最近 AI 调用异常：${esc(plainError(`[${lastAiErr.error_code || lastAiErr.code || "AI_ERROR"}] ${lastAiErr.message || lastAiErr.detail || ""}`))}</div>` : ""}
-                ${enabled ? `<div data-review-group="${esc(gObj.group_id)}">
-                  <label class="exec-feedback">处理说明（必填）
-                    <textarea data-review-field="disposition:${esc(tid)}" rows="2" maxlength="2000" placeholder="说明本次裁决依据（例如：已修复环境/切换模型，开启新一轮；或确认放弃本组）">${esc(draftFor(`disposition:${tid}`))}</textarea>
-                  </label>
-                  <div class="exec-actions">
-                    ${_dispositionBtnHtml("retryround", tid, actionLabels.retryround, { disabled: isBusyNow })}
-                    ${_dispositionBtnHtml("abandongroup", tid, actionLabels.abandongroup, { muted: true, disabled: isBusyNow })}
-                    ${canResetRetries ? _dispositionBtnHtml("reset_autorun_retries", tid, actionLabels.reset_autorun_retries, { muted: true, disabled: isBusyNow }) : ""}
-                  </div>
-                </div>` : ""}
+                <p class="exec-note" style="color:#ffd3c9;margin:4px 0 8px;">${esc(plainSummary)}</p>
+                ${failedListHtml}
+                ${scenarioHintHtml}
+                ${aiErrHtml}
+                ${techDetailsHtml}
+                ${actionAreaHtml}
               </article>`;
             }).join("")}
           </div>
@@ -2012,7 +2430,15 @@ const executionBoard = (() => {
         ${waiting.length ? `<span>等待前置：${esc(waiting.join("、"))}</span>` : ""}
       </div>
       ${artifact ? renderRunTrace(artifact) : ""}
-      ${repairInfo ? `<div class="exec-note">自动修复轮次：${esc(repairInfo.repair_round ?? 0)}${repairInfo.escalated ? " · <strong>已升级</strong>" : ""}${repairInfo.stop_reason ? ` · 停止原因：${esc(repairInfo.stop_reason)}` : ""}</div>` : ""}
+      ${repairInfo ? (() => {
+        const roundsCnt = Array.isArray(repairInfo.rounds) ? repairInfo.rounds.length : Number(repairInfo.repair_round ?? 0);
+        const outcome = String(repairInfo.outcome || "").trim();
+        const escObj = repairInfo.escalation && typeof repairInfo.escalation === "object" ? repairInfo.escalation : null;
+        const isEscalated = Boolean(escObj || outcome === "escalated" || repairInfo.escalated);
+        const stopReason = String(repairInfo.stop_reason || escObj?.stop_reason || "").trim();
+        const escDetail = String(escObj?.detail || "").trim();
+        return `<div class="exec-note">自动修复：${esc(roundsCnt)} 轮${outcome ? `（${esc(outcome)}）` : ""}${isEscalated ? " · <strong>已升级</strong>" : ""}${stopReason ? ` · 停止原因：${esc(stopReason)}` : ""}${escDetail && escDetail !== stopReason ? `（${esc(escDetail)}）` : ""}</div>`;
+      })() : ""}
       ${lastAiErr ? `<div class="exec-banner-warn" style="margin:6px 0;">最近 AI 调用异常：${esc(plainError(`[${lastAiErr.error_code || lastAiErr.code || "AI_ERROR"}] ${lastAiErr.message || lastAiErr.detail || ""}`))}</div>` : ""}
       ${artifact ? renderVisualPreview(group.group_id, tid, artifact) : ""}
       ${item.feedback ? `<p class="exec-note">修改意见：${esc(Array.isArray(item.feedback) ? item.feedback.join("；") : item.feedback)}</p>` : ""}
@@ -2329,7 +2755,11 @@ const executionBoard = (() => {
     const reasonText = verificationReasonLabel(reasonRaw);
     const detailShown = detailText && detailText.toUpperCase() !== result ? detailText : "";
     const reasonShown = reasonText && reasonText !== detailShown ? `原因：${reasonText}` : "";
-    const body = [detailShown, reasonShown].filter(Boolean).join(" · ");
+    const parsedFail = result === "FAIL" ? extractCheckFailureDetails(row) : null;
+    const primaryDetail = parsedFail && parsedFail.scenarioSummaryZh
+      ? parsedFail.scenarioSummaryZh
+      : (parsedFail && parsedFail.isGenericDetail && parsedFail.reasons.length ? parsedFail.reasons[0] : detailShown);
+    const body = [primaryDetail, reasonShown].filter(Boolean).join(" · ");
     const checkId = row.check_id || row.checkId || "";
     const runMode = String(row.run_mode || row.runMode || "").toUpperCase();
     const meta = [];
@@ -2351,8 +2781,16 @@ const executionBoard = (() => {
       label = `? 未知状态（${esc(result)}）`;
       cls = "exec-unrun";
     }
+    const scenarioLines = parsedFail && parsedFail.scenarioStats && parsedFail.scenarioStats.failedScenarios.length
+      ? parsedFail.scenarioStats.failedScenarios.slice(0, 4).map(
+          (sc) => `<div><code>${esc(sc.scenario_id)}</code>：${esc(sc.reason.slice(0, 180))}</div>`
+        ).join("")
+      : "";
     const failedChecks = Array.isArray(row.evidence?.failed_checks)
-      ? row.evidence.failed_checks.map((failure) => `<div>${esc(failure)}</div>`).join("")
+      ? row.evidence.failed_checks
+          .filter((failure) => !scenarioLines || !String(failure || "").trim().startsWith("SYS 场景回放"))
+          .map((failure) => `<div>${esc(failure)}</div>`)
+          .join("")
       : "";
     const detailHtml = body
       ? esc(body)
@@ -2361,7 +2799,7 @@ const executionBoard = (() => {
         : "—";
     return `<li class="${cls}" data-result="${esc(result)}"${style ? ` style="${style}"` : ""}>${label}${
       meta.length ? ` ${meta.join(" ")}` : ""
-    } · ${detailHtml}${failedChecks}</li>`;
+    } · ${detailHtml}${scenarioLines}${failedChecks}</li>`;
   }
 
   function verificationModeHint(delivery, verification) {
@@ -2755,12 +3193,7 @@ const executionBoard = (() => {
         reason,
       });
     } else if (item && action === "reset_autorun_retries") {
-      const reason = (drafts.get(`resetretry:${taskId}`) || drafts.get(`disposition:${taskId}`) || "人工确认模型恢复并重置自动重试计数").trim();
-      Object.assign(body, {
-        task_id: taskId,
-        expected_revision: group.state_revision,
-        reason,
-      });
+      Object.assign(body, buildDispositionActionBody("reset_autorun_retries", taskId, item, group));
     } else if (item && action === "restore_version") {
       const ver = Number(drafts.get(`restore:${taskId}:ver`) || 0);
       const actor = (drafts.get(`restore:${taskId}:actor`) || "human_director").trim() || "human_director";
@@ -2805,18 +3238,8 @@ const executionBoard = (() => {
         },
       });
     } else if (item && ["retryround", "abandongroup"].includes(action)) {
-      Object.assign(body, {
-        task_id: taskId,
-        expected_revision: group.state_revision,
-        block_id: item.blocking?.block_id || "",
-        reason: drafts.get(`disposition:${taskId}`) || "",
-      });
-      if (!body.reason.trim()) {
-        error = "请填写处置说明。";
-        render();
-        return;
-      }
       if (action === "abandongroup" && !window.confirm(`确认放弃 ${group.group_id}？必需下游将继续阻塞。`)) return;
+      Object.assign(body, buildDispositionActionBody(action, taskId, item, group));
     } else if (item) {
       Object.assign(body, { task_id: taskId, expected_revision: item.state_revision });
       if (action === "submit") Object.assign(body, { generation: item.claim.generation, claim_token: item.claim.token });
@@ -2911,6 +3334,7 @@ const executionBoard = (() => {
         if (action === "dispatch" && snapshot.groups[taskId]) selectedGroupId = taskId;
         drafts.delete(taskId);
         drafts.delete(`disposition:${taskId}`);
+        selectedOverrideModels.delete(taskId);
         notice = data.replayed ? "操作已记录" : `${actionLabels[action] || action} · 已保存`;
       }
       await refreshAux(current);
@@ -3101,6 +3525,10 @@ const executionBoard = (() => {
   function saveDraft(event) {
     const t = event.target;
     if (t.dataset.feedback) drafts.set(t.dataset.feedback, t.value);
+    if (t.dataset.overrideModel) {
+      if (t.value) selectedOverrideModels.set(t.dataset.overrideModel, t.value);
+      else selectedOverrideModels.delete(t.dataset.overrideModel);
+    }
     if (t.dataset.reviewField) {
       if (t.type === "checkbox") {
         drafts.set(t.dataset.reviewField, t.checked ? "1" : "0");
@@ -3176,11 +3604,13 @@ const executionBoard = (() => {
       }
     } else if (action === "goto_l2_scenario") {
       const gid = button.dataset.group || "";
+      const tid = button.dataset.task || "";
+      const reqId = button.dataset.req || "";
       const pid = snapshot?.project_id || selection?.project || "";
       if (typeof window !== "undefined" && window.parent && window.parent !== window) {
         try {
           window.parent.postMessage(
-            { type: "studio:switch-layer", layer: "orchestrator", project_id: pid, group_id: gid },
+            { type: "studio:switch-layer", layer: "orchestrator", project_id: pid, group_id: gid, task_id: tid, req_id: reqId },
             window.location.origin
           );
         } catch (_) {
@@ -3188,11 +3618,91 @@ const executionBoard = (() => {
         }
       } else if (typeof window !== "undefined" && window.location) {
         try {
-          window.location.href = `/orchestrator/${pid ? `?project=${encodeURIComponent(pid)}` : ""}`;
+          const qs = new URLSearchParams();
+          if (pid) qs.set("project", pid);
+          if (tid) qs.set("task_id", tid);
+          if (reqId) qs.set("req_id", reqId);
+          const qStr = qs.toString();
+          window.location.href = `/orchestrator/${qStr ? `?${qStr}` : ""}`;
         } catch (_) {
           /* ignore */
         }
       }
+    } else if (action === "fill_guidance") {
+      const tid = button.dataset.task || "";
+      const chip = button.dataset.chipText || "";
+      if (!tid || !chip) return;
+      const key = `disposition:${tid}`;
+      const cur = String(drafts.get(key) || "").trim();
+      const nextVal = cur && !cur.includes(chip) ? `${cur}；${chip}` : chip;
+      drafts.set(key, nextVal);
+      for (const root of [liveTopSlot, board].filter(Boolean)) {
+        const ta = typeof root.querySelector === "function"
+          ? root.querySelector(`textarea[data-review-field="disposition:${tid}"]`)
+          : null;
+        if (ta) {
+          ta.value = nextVal;
+          ta.focus?.();
+        }
+      }
+    } else if (action === "copy_diagnostic") {
+      const tid = button.dataset.task || "";
+      const gid = button.dataset.group || selectedGroupId || "";
+      const gObj = snapshot?.groups?.[gid];
+      const it = gObj?.items?.[tid];
+      if (!it) return;
+      const parsed = failedChecksForItem(it).slice(0, 3).map((c) => extractCheckFailureDetails(c));
+      const text = _buildDiagnosticSummaryText(snapshot, gObj, it, parsed);
+      const onCopied = () => {
+        notice = `已复制 ${tid} 的故障诊断摘要`;
+        if (typeof showToast === "function") showToast(notice, "info");
+        render();
+      };
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        void navigator.clipboard.writeText(text).then(onCopied).catch(() => {
+          notice = "复制失败，请点击「导出诊断 JSON」获取完整排查信息";
+          render();
+        });
+      } else {
+        onCopied();
+      }
+    } else if (action === "export_diagnostic") {
+      const tid = button.dataset.task || "";
+      const gid = button.dataset.group || selectedGroupId || "";
+      const pid = snapshot?.project_id || selection?.project || "";
+      const gObj = snapshot?.groups?.[gid];
+      const it = gObj?.items?.[tid];
+      if (!pid || !tid) return;
+      const triggerDownload = (payloadObj) => {
+        if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof document === "undefined") return;
+        const blob = new Blob([JSON.stringify(payloadObj, null, 2)], { type: "application/json;charset=utf-8" });
+        const href = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = href;
+        a.download = `diagnostic-${pid}-${tid}.json`;
+        document.body?.appendChild?.(a);
+        a.click?.();
+        a.remove?.();
+        setTimeout(() => URL.revokeObjectURL?.(href), 1000);
+      };
+      const rawUrl = `/api/projects/${encodeURIComponent(pid)}/items/${encodeURIComponent(tid)}/diagnostic`;
+      const url = typeof withApiBase === "function" ? withApiBase(rawUrl) : rawUrl;
+      void fetch(url)
+        .then((resp) => (resp.ok ? resp.json() : Promise.reject(new Error(`HTTP ${resp.status}`))))
+        .then((data) => {
+          triggerDownload(data);
+          notice = `已导出 ${tid} 的脱敏诊断 JSON`;
+          if (typeof showToast === "function") showToast(notice, "info");
+          render();
+        })
+        .catch(() => {
+          if (!it) return;
+          const parsed = failedChecksForItem(it).map((c) => extractCheckFailureDetails(c));
+          triggerDownload(_buildDiagnosticFallbackPayload(snapshot, gObj, it, parsed));
+          notice = `已导出 ${tid} 的前端诊断 JSON`;
+          if (typeof showToast === "function") showToast(notice, "info");
+          render();
+        });
     } else if (action === "goto_l1") {
       if (IN_STUDIO) {
         notifyStudio("studio:switch-layer", { layer: "deliberation", project_id: selection?.project || "" });
@@ -3514,6 +4024,8 @@ const executionBoard = (() => {
       TOTAL_PACKAGE_LABELS,
       normalizeAutorunMaxRetries,
       isRetryExhaustedItem,
+      extractCheckFailureDetails,
+      buildDispositionActionBody,
       failedChecksForItem,
       hasScenarioOrL1ScenarioFailure,
       collectDispositionEntries,
