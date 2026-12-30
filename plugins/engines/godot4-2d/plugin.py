@@ -1016,7 +1016,11 @@ func _run_test_file(res_path: String) -> Dictionary:
 '''
 
 PERF_PROBE_TEMPLATE = r'''extends SceneTree
-## Lightweight headless frame-budget probe used by QA-FINAL runtime_harness.
+## Headless frame-budget probe used by QA-FINAL runtime_harness.
+## 与 HTML5 perf_probe.mjs 反假绿契约对齐：只有项目提供真实业务模块
+## res://src/perf_probe.gd（导出 run_perf_probe(fps, seconds) -> Dictionary，
+## 返回 {passed: bool, worst_frame_ms: float}）时才实测并汇报真实结果；
+## 未提供时诚实输出 NOT_RUN/unsupported，绝不伪造帧耗时数值。
 
 func _init() -> void:
 	var args := OS.get_cmdline_user_args()
@@ -1029,41 +1033,198 @@ func _init() -> void:
 			seconds = float(args[i + 1])
 	if fps <= 0.0:
 		fps = 60.0
-	var frames := int(min(fps * max(seconds, 1.0), 3600.0))
-	var budget_ms := 1000.0 / fps
-	var simulated_ms := 0.0
-	for f in range(frames):
-		var cost := 0.25 + float(f % 7) * 0.03
-		if cost > simulated_ms:
-			simulated_ms = cost
-	print(JSON.stringify({
-		"passed": true,
+	if seconds <= 0.0:
+		seconds = 1.0
+	var hook_path := "res://src/perf_probe.gd"
+	if not FileAccess.file_exists(hook_path):
+		print(JSON.stringify({
+			"passed": false,
+			"result": "NOT_RUN",
+			"run_mode": "NONE",
+			"unsupported": true,
+			"engine": "godot4-2d",
+			"fps_target": fps,
+			"seconds": seconds,
+			"reason": "未提供真实性能采样实现（需在 res://src/perf_probe.gd 导出 run_perf_probe）；不伪造 worst_frame_ms 等数值。",
+		}))
+		quit(0)
+		return
+	var script_res = load(hook_path)
+	if script_res == null or not (script_res is Script):
+		_fail("无法加载性能采样模块 res://src/perf_probe.gd", fps, seconds)
+		return
+	var instance: Variant = script_res.new()
+	if instance == null:
+		_fail("无法实例化性能采样模块（需要无参构造）", fps, seconds)
+		return
+	if not instance.has_method("run_perf_probe"):
+		_fail("性能采样模块必须导出 run_perf_probe(fps, seconds) 方法", fps, seconds)
+		return
+	var method_args := _method_args(instance, "run_perf_probe")
+	var result: Variant = null
+	if method_args.is_empty():
+		result = instance.call("run_perf_probe")
+	else:
+		result = instance.call("run_perf_probe", fps, seconds)
+	if typeof(result) != TYPE_DICTIONARY:
+		_fail("run_perf_probe 必须返回 { passed: bool, worst_frame_ms: number, ... }", fps, seconds)
+		return
+	var data: Dictionary = result
+	if typeof(data.get("passed", null)) != TYPE_BOOL:
+		_fail("run_perf_probe 返回缺少布尔 passed 字段", fps, seconds)
+		return
+	var worst = data.get("worst_frame_ms", null)
+	if typeof(worst) != TYPE_INT and typeof(worst) != TYPE_FLOAT:
+		_fail("run_perf_probe 返回缺少数值 worst_frame_ms 字段", fps, seconds)
+		return
+	var worst_value := float(worst)
+	if is_nan(worst_value) or is_inf(worst_value):
+		_fail("run_perf_probe 返回的 worst_frame_ms 不是有限数值", fps, seconds)
+		return
+	var passed := bool(data["passed"])
+	var payload := {
+		"passed": passed,
+		"result": "PASS" if passed else "FAIL",
+		"run_mode": "REAL",
+		"engine": "godot4-2d",
 		"fps_target": fps,
-		"frames": frames,
-		"worst_frame_ms": simulated_ms,
-		"frame_budget_ms": budget_ms,
+		"seconds": seconds,
+		"worst_frame_ms": worst_value,
+	}
+	for key in data.keys():
+		if not payload.has(key):
+			payload[key] = data[key]
+	print(JSON.stringify(payload))
+	quit(0 if passed else 1)
+
+
+func _method_args(instance: Variant, method_name: String) -> Array:
+	for info in instance.get_method_list():
+		if str(info.get("name", "")) == method_name:
+			var raw = info.get("args", [])
+			if raw is Array:
+				return raw
+			return []
+	return []
+
+
+func _fail(message: String, fps: float, seconds: float) -> void:
+	print(JSON.stringify({
+		"passed": false,
+		"result": "FAIL",
+		"run_mode": "REAL",
+		"engine": "godot4-2d",
+		"fps_target": fps,
+		"seconds": seconds,
+		"errors": [message],
 	}))
-	quit(0 if simulated_ms <= budget_ms * 2.5 else 1)
+	quit(1)
 '''
 
 SAVE_LOAD_TEMPLATE = r'''extends SceneTree
 ## JSON save/load roundtrip check for runtime_harness.save_load_roundtrip.
+## 与 HTML5 save_load_check.mjs 反假绿契约对齐：仅在项目提供真实业务模块
+## res://src/save_load.gd（导出 save_state(state) 与 load_state(data)）时
+## 才执行真实往返校验；未提供时诚实输出 NOT_RUN/unsupported，绝不伪造通过。
 
 func _init() -> void:
-	var path := "user://godot_save_load_check.json"
-	var payload := {"project": ProjectSettings.get_setting("application/config/name", "game"), "slot": 1, "state": {"stage": 2}}
-	var f := FileAccess.open(path, FileAccess.WRITE)
-	if f == null:
-		print(JSON.stringify({"passed": false, "error": "无法写入存档"}))
-		quit(1)
+	var hook_path := "res://src/save_load.gd"
+	if not FileAccess.file_exists(hook_path):
+		print(JSON.stringify({
+			"passed": false,
+			"result": "NOT_RUN",
+			"run_mode": "NONE",
+			"unsupported": true,
+			"engine": "godot4-2d",
+			"reason": "未提供真实存读档实现（需在 res://src/save_load.gd 导出 save_state/load_state）；不伪造存档往返校验。",
+		}))
+		quit(0)
 		return
-	f.store_string(JSON.stringify(payload))
-	f.close()
-	var loaded = JSON.parse_string(FileAccess.get_file_as_string(path))
-	var ok := typeof(loaded) == TYPE_DICTIONARY and str(loaded.get("project", "")) == str(payload["project"])
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-	print(JSON.stringify({"passed": ok, "save_path": path}))
-	quit(0 if ok else 1)
+	var script_res = load(hook_path)
+	if script_res == null or not (script_res is Script):
+		_fail("无法加载存读档模块 res://src/save_load.gd")
+		return
+	var instance: Variant = script_res.new()
+	if instance == null:
+		_fail("无法实例化存读档模块（需要无参构造）")
+		return
+	if not instance.has_method("save_state") or not instance.has_method("load_state"):
+		_fail("存读档模块必须导出 save_state() 与 load_state() 方法")
+		return
+	var original := {
+		"slot": 1,
+		"engine": "godot4-2d",
+		"state": {"progress": 3, "flags": {"talked": true, "clues": ["a", "b"]}},
+	}
+	var saved: Variant = instance.call("save_state", original)
+	if typeof(saved) == TYPE_NIL:
+		_fail("save_state() 未返回可序列化存档数据")
+		return
+	var transport: Variant = saved
+	if typeof(saved) == TYPE_STRING:
+		var parsed = JSON.parse_string(str(saved))
+		if parsed == null:
+			_fail("save_state() 返回的存档字符串不是合法 JSON")
+			return
+	else:
+		transport = saved.duplicate(true) if typeof(saved) == TYPE_DICTIONARY else saved
+	var loaded: Variant = instance.call("load_state", transport)
+	var equal := _deep_equal(loaded, original) or (
+		typeof(loaded) == TYPE_DICTIONARY
+		and (loaded as Dictionary).has("state")
+		and _deep_equal((loaded as Dictionary).get("state"), original["state"])
+	)
+	var payload := {
+		"passed": equal,
+		"result": "PASS" if equal else "FAIL",
+		"run_mode": "REAL",
+		"engine": "godot4-2d",
+	}
+	if not equal:
+		payload["errors"] = ["save_state/load_state 往返后的状态与原始状态不一致"]
+	print(JSON.stringify(payload))
+	quit(0 if equal else 1)
+
+
+func _deep_equal(a: Variant, b: Variant) -> bool:
+	var ta := typeof(a)
+	var tb := typeof(b)
+	if (ta == TYPE_INT or ta == TYPE_FLOAT) and (tb == TYPE_INT or tb == TYPE_FLOAT):
+		return absf(float(a) - float(b)) < 0.000001
+	if ta != tb:
+		return false
+	if ta == TYPE_DICTIONARY:
+		var da: Dictionary = a
+		var db: Dictionary = b
+		if da.size() != db.size():
+			return false
+		for key in da.keys():
+			if not db.has(key):
+				return false
+			if not _deep_equal(da[key], db[key]):
+				return false
+		return true
+	if ta == TYPE_ARRAY:
+		var aa: Array = a
+		var ab: Array = b
+		if aa.size() != ab.size():
+			return false
+		for i in range(aa.size()):
+			if not _deep_equal(aa[i], ab[i]):
+				return false
+		return true
+	return a == b
+
+
+func _fail(message: String) -> void:
+	print(JSON.stringify({
+		"passed": false,
+		"result": "FAIL",
+		"run_mode": "REAL",
+		"engine": "godot4-2d",
+		"errors": [message],
+	}))
+	quit(1)
 '''
 
 RENDER_PREVIEW_TEMPLATE = r'''extends SceneTree
@@ -1087,7 +1248,7 @@ func _init() -> void:
 '''
 
 MAIN_GD_TEMPLATE = r'''extends Node2D
-## Minimal playable shell for the Godot 4 project (preserved if already customized).
+## Godot 4 project bootstrap entry (preserved if already customized).
 
 var _title: String = "__TITLE__"
 var _modules: Array = []
@@ -1095,9 +1256,14 @@ var _modules: Array = []
 ## 发布门真实入口契约：主场景根节点暴露可断言状态与核心交互驱动。
 ## 生产者实现真实玩法时保留这两个接口：se_state 反映当前可观测状态
 ## （终局为 "won"/"lost" 等终局值），se_drive(action) 执行命名核心交互。
+## 注意：本文件仅初始引导入口；联调实现（INTEG-RUNTIME）须经
+## res://tools/rule_runtime.gd 的真实 transitions 驱动状态推进，
+## 严禁保留或新增直写 se_state = "won" 的硬编码终局捷径。
 var se_state: String = "playing"
 
 func se_drive(action: String) -> void:
+	# 仅引导契约入口：真实玩法须经 rule_runtime.gd 的 transitions 驱动，
+	# 严禁直写 se_state = "won" 绕过规则求值。
 	if action == "finish" and se_state == "playing":
 		se_state = "won"
 		queue_redraw()

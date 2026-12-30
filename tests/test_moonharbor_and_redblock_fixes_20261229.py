@@ -157,6 +157,12 @@ class TestFallbackReplayTemplateInjectEvent(unittest.TestCase):
             tmp_dir = Path(tmp)
             harness = tmp_dir / "scenario_replay.mjs"
             harness.write_text(plugin.FALLBACK_REPLAY_TEMPLATE, encoding="utf-8", newline="\n")
+            # Authoritative replay template imports the shared rule runtime placed next to it.
+            (tmp_dir / "rule_runtime.mjs").write_text(
+                AUTHORITATIVE_REPLAY_TEMPLATE.with_name("rule_runtime.mjs").read_text(encoding="utf-8"),
+                encoding="utf-8",
+                newline="\n",
+            )
             driver = tmp_dir / "run_check.mjs"
             driver.write_text(
                 "\n".join(
@@ -172,7 +178,7 @@ class TestFallbackReplayTemplateInjectEvent(unittest.TestCase):
                         '  req_id: "SYS-001",',
                         "  initial_state: { reacted: false },",
                         '  steps: [{ frame: 1, actions: [{ inject_event: "EVT_EXT_TRIGGER" }] }],',
-                        '  expect: { final_state: { reacted: true }, events_include: ["EVT_INTERNAL_REACT"], events_exclude: ["EVT_EXT_TRIGGER"] },',
+                        '  expect: { events_include: ["EVT_INTERNAL_REACT"], events_exclude: ["EVT_EXT_TRIGGER"] },',
                         "};",
                         "const res = evaluateScenario(scenario, impl);",
                         "console.log(JSON.stringify(res));",

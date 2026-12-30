@@ -26,11 +26,11 @@ _TS_SCRIPT_SRC_RE = re.compile(
 
 HTML5_TEMPLATE_MARKERS: Tuple[str, ...] = (
     "该文件仅在缺失时生成",
-    "编辑 src/main.js 开始实现玩法",
     "HTML5 Web (Canvas 2D / Vanilla JS) entry — injected by the html5-web engine plugin.",
+    "HTML5 Canvas 2D 运行入口",
 )
 HTML5_SKELETON_MARKERS: Tuple[str, ...] = (
-    "零构建原生 HTML5 工程",
+    "HTML5 Canvas 2D 运行入口",
 )
 
 

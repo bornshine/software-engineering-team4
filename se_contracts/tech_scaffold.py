@@ -989,7 +989,13 @@ def _render_verify_mjs(engine_id: str) -> str:
         "data/save_schema.yaml",
     ]
     if engine_id == "web-canvas-ts":
-        required.extend(["tsconfig.json", "src/main.ts", "tools/build.mjs", "tests/replay.test.mjs"])
+        required.extend([
+            "tsconfig.json",
+            "src/main.ts",
+            "tools/build.mjs",
+            "tools/run_tests.mjs",
+            "tests/replay.test.mjs",
+        ])
     else:
         required.extend(["tools/build_check.mjs", "tools/run_smoke_tests.mjs", "tools/scenario_replay.mjs"])
     return (
@@ -1088,24 +1094,15 @@ def _render_html5_build_check_mjs() -> str:
 
 
 def _render_html5_smoke_mjs() -> str:
-    return (
-        "// Standalone smoke verification for html5-web entry wiring.\n"
-        "import fs from \"node:fs\";\n"
-        "import path from \"node:path\";\n"
-        "import { fileURLToPath } from \"node:url\";\n\n"
-        "const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), \"..\");\n"
-        "const errors = [];\n"
-        "for (const rel of [\"index.html\", \"src/main.js\", \"styles.css\"]) {\n"
-        "  if (!fs.existsSync(path.join(root, rel))) errors.push(`missing: ${rel}`);\n"
-        "}\n"
-        "const htmlPath = path.join(root, \"index.html\");\n"
-        "if (fs.existsSync(htmlPath)) {\n"
-        "  const txt = fs.readFileSync(htmlPath, \"utf-8\");\n"
-        "  if (!txt.includes(\"./src/main.js\")) errors.push(\"index.html missing ./src/main.js script ref\");\n"
-        "}\n"
-        "process.stdout.write(JSON.stringify({ passed: errors.length === 0, engine: \"html5-web\", errors }) + \"\\n\");\n"
-        "process.exit(errors.length === 0 ? 0 : 1);\n"
-    )
+    """Return the authoritative HTML5 smoke runner template verbatim."""
+    template_path = Path(__file__).resolve().parent / "templates" / "run_smoke_tests.mjs"
+    return template_path.read_text(encoding="utf-8")
+
+
+def _render_web_canvas_ts_run_tests_mjs() -> str:
+    """Return the authoritative web-canvas-ts Node test runner template verbatim."""
+    template_path = Path(__file__).resolve().parent / "templates" / "web_canvas_ts_run_tests.mjs"
+    return template_path.read_text(encoding="utf-8")
 
 
 def _render_scenario_replay_mjs() -> str:
@@ -1188,7 +1185,7 @@ def _render_package_json(project_id: str, engine_id: str) -> str:
     if engine_id == "web-canvas-ts":
         scripts = {
             "build": "node tools/build.mjs",
-            "test": "node tools/verify.mjs && node --test tests/replay.test.mjs",
+            "test": "node tools/run_tests.mjs",
         }
     else:
         scripts = {
@@ -1269,6 +1266,7 @@ def build_deterministic_web_tech_scaffold(session: Any, bundle: Any, ctx: Dict[s
             ("game/src/main.ts", main_ts),
             ("game/src/main.js", _strip_ts_to_js(main_ts)),
             ("game/tools/build.mjs", _render_build_mjs()),
+            ("game/tools/run_tests.mjs", _render_web_canvas_ts_run_tests_mjs()),
         ])
     else:
         candidates.extend([
