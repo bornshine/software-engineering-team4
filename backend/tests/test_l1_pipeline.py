@@ -703,3 +703,178 @@ async def test_real_mode_invokes_exact_slots_and_never_falls_back_on_error(tmp_p
     assert state_after.stage == "STEP0_BOUNDARY"
     overview_after = projects2.get_overview(ov2.project_id)
     assert any(a.kind == "model_failure" and a.payload.get("slot") == "fast_utility" for a in overview_after.attention_items)
+
+
+async def test_two_focus_pillars_prefetch_skip_extend_and_upstream_inheritance(tmp_path: Path) -> None:
+    import asyncio
+
+    _settings, _db, _bus, projects, engine = _make_env(tmp_path)
+    ov = projects.create_project(
+        ProjectCreateRequest(
+            project_name="霓虹拆弹局",
+            idea_text="雨夜复古拆弹模拟，每剪断一根线都会改写街区回忆。",
+            execution_mode="mock",
+            time_budget_minutes=30.0,
+        )
+    )
+    pid = ov.project_id
+
+    # Step 0 with ONLY 2 focus pillars (not padded to 4)
+    s0 = await engine.confirm_boundary(
+        pid,
+        L1BoundaryRequest(
+            mode="diverge",
+            session_duration="3-5 分钟",
+            pillar_order=["gameplay", "narrative"],
+            time_budget_minutes=30.0,
+        ),
+    )
+    assert s0.hard_constraints.pillar_order == ["gameplay", "narrative"]
+
+    # Roll 1: 6 diverge cards (5 regular + 1 wildcard), 1 red filtered out, background prefetch scheduled
+    s1 = await engine.deal_cards(pid, L1DealRequest(pillar="gameplay"))
+    gp = s1.pillars["gameplay"]
+    assert len(gp.dealt_cards) == 6
+    assert sum(1 for c in gp.dealt_cards if c.is_wildcard) == 1
+    assert len(gp.seen_angles) == 6
+    assert gp.reroll_count == 0
+
+    # Let silent background prefetch complete
+    for _ in range(20):
+        st_check = engine.get_state(pid)
+        if st_check.pillars["gameplay"].prefetch_ready:
+            break
+        await asyncio.sleep(0.02)
+    assert engine.get_state(pid).pillars["gameplay"].prefetch_ready is True
+
+    # Roll 2 hits prefetch cache with fresh unseen angles
+    first_angles = set(gp.seen_angles)
+    s1_r2 = await engine.deal_cards(pid, L1DealRequest(pillar="gameplay", redraw=True))
+    gp2 = s1_r2.pillars["gameplay"]
+    assert gp2.reroll_count == 1
+    assert len(gp2.seen_angles) == 12
+    assert len(set(gp2.seen_angles) - first_angles) == 6
+
+    # Fuse 2 gameplay cards with explicit primary_card_id and lock
+    c_main = gp2.dealt_cards[0]
+    c_sub = gp2.dealt_cards[1]
+    engine.update_tray(pid, L1TrayUpdateRequest(pillar="gameplay", card_ids=[c_main.card_id, c_sub.card_id]))
+    fused = await engine.fuse_tray(
+        pid, L1FuseRequest(pillar="gameplay", primary_card_id=c_sub.card_id)
+    )
+    assert fused.pillars["gameplay"].primary_card_id == c_sub.card_id
+    assert c_sub.title in fused.pillars["gameplay"].fusion_summary
+
+    locked_gp = engine.lock_pillar(
+        pid,
+        L1LockPillarRequest(
+            pillar="gameplay",
+            card_ids=[c_main.card_id, c_sub.card_id],
+            primary_card_id=c_sub.card_id,
+        ),
+    )
+    assert locked_gp.stage == "STEP1_IDEATION"
+    assert locked_gp.current_pillar_index == 1
+
+    # Pillar 2 (narrative) MUST inherit Pillar 1's locked gameplay cards
+    s_nar = await engine.deal_cards(pid, L1DealRequest(pillar="narrative"))
+    nar_cards = s_nar.pillars["narrative"].dealt_cards
+    assert len(nar_cards) == 6
+    assert any(c_main.title in c.concrete_action or c_sub.title in c.concrete_action for c in nar_cards)
+
+    # Lock narrative with "+ 顺延加选" -> next_pillar="art"
+    locked_nar = engine.lock_pillar(
+        pid,
+        L1LockPillarRequest(
+            pillar="narrative",
+            card_ids=[nar_cards[0].card_id],
+            next_pillar="art",
+        ),
+    )
+    assert locked_nar.hard_constraints.pillar_order == ["gameplay", "narrative", "art"]
+    assert locked_nar.stage == "STEP1_IDEATION"
+    assert locked_nar.current_pillar_index == 2
+
+    # Skip "art" -> advances cleanly to STEP2_SKELETON; unselected "audio" & skipped "art" noted
+    skipped_art = engine.lock_pillar(
+        pid, L1LockPillarRequest(pillar="art", skip=True)
+    )
+    assert skipped_art.pillars["art"].skipped is True
+    assert skipped_art.stage == "STEP2_SKELETON"
+
+    drafted = await engine.draft_skeleton(pid)
+    assert drafted.skeleton.version == "v0"
+    assert any("自动直出" in d for d in drafted.skeleton.design_decisions)
+
+
+async def test_real_mode_multi_flash_parallel_dealing_and_upstream_prompt(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    flash_entries = [
+        SimpleNamespace(model_id="flash_a", display_name="Gemini Flash", family="gemini", speed_tier=5),
+        SimpleNamespace(model_id="flash_b", display_name="GPT-4o Mini", family="openai", speed_tier=5),
+        SimpleNamespace(model_id="flash_c", display_name="Claude Haiku", family="anthropic", speed_tier=4),
+    ]
+
+    class ParallelFlashFakeLLM:
+        def __init__(self) -> None:
+            self.entry_calls: list[dict[str, Any]] = []
+
+        def list_fast_flash_models(self, slot: str = "creative_review", max_models: int = 6) -> list[Any]:
+            return flash_entries[:max_models]
+
+        async def invoke_structured(
+            self, slot: str, schema: type[T], system_prompt: str, user_prompt: str, **kwargs: Any
+        ) -> tuple[T, dict[str, Any]]:
+            if schema.__name__ == "_BoundaryLLMOutput":
+                return schema.model_validate({"mode": "diverge", "session_duration": "3 分钟", "summary": "定界ok"}), {"model": "flash_a"}
+            raise AssertionError(f"Unexpected invoke_structured: {schema.__name__}")
+
+        async def invoke_structured_with_entry(
+            self, entry: Any, slot: str, schema: type[T], system_prompt: str, user_prompt: str, **kwargs: Any
+        ) -> tuple[T, dict[str, Any]]:
+            self.entry_calls.append({"model_id": entry.model_id, "user_prompt": user_prompt})
+            idx = len(self.entry_calls)
+            payload = {
+                "title": f"快闪方案-{entry.model_id}-{idx}",
+                "concrete_action": f"由 {entry.display_name} 生成的特色动作 #{idx}",
+                "tradeoff_cost": "节奏紧张需取舍",
+                "contrast_hook": "极简规则高反差体验",
+                "tier": "green",
+                "downscale_fix": "",
+            }
+            return schema.model_validate(payload), {"model": entry.display_name, "model_id": entry.model_id}
+
+    fake = ParallelFlashFakeLLM()
+    _settings, _db, _bus, projects, engine = _make_env(tmp_path, llm_client=fake)
+    ov = projects.create_project(
+        ProjectCreateRequest(
+            project_name="极速并发桌",
+            idea_text="测试多 Flash 模型并发发牌与上游承接。",
+            execution_mode="real",
+        )
+    )
+    pid = ov.project_id
+    await engine.confirm_boundary(
+        pid, L1BoundaryRequest(mode="diverge", pillar_order=["gameplay", "narrative"])
+    )
+
+    # Clear background prefetch task before asserting call counts cleanly
+    s1 = await engine.deal_cards(pid, L1DealRequest(pillar="gameplay"))
+    engine._clear_prefetch(pid)
+    gp_cards = s1.pillars["gameplay"].dealt_cards
+    assert len(gp_cards) == 6
+    assert {c.source_model for c in gp_cards} == {"Gemini Flash", "GPT-4o Mini", "Claude Haiku"}
+
+    # Lock gameplay card 0, then deal narrative and verify upstream gameplay card is injected into EVERY narrative prompt
+    picked_gp = gp_cards[0]
+    engine.lock_pillar(pid, L1LockPillarRequest(pillar="gameplay", card_ids=[picked_gp.card_id]))
+    before_nar = len(fake.entry_calls)
+    s2 = await engine.deal_cards(pid, L1DealRequest(pillar="narrative"))
+    engine._clear_prefetch(pid)
+    nar_calls = fake.entry_calls[before_nar : before_nar + 6]
+    assert len(nar_calls) == 6
+    assert len(s2.pillars["narrative"].dealt_cards) == 6
+    for call in nar_calls:
+        assert picked_gp.title in call["user_prompt"]
+        assert picked_gp.concrete_action in call["user_prompt"]

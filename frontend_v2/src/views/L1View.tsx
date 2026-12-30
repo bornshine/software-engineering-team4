@@ -33,7 +33,78 @@ const STAGE_ORDER: L1Stage[] = [
 ];
 
 const ALL_PILLARS: PillarName[] = ["gameplay", "narrative", "art", "audio"];
-const DEFAULT_PILLARS: PillarName[] = ["gameplay", "narrative", "art", "audio"];
+const DEFAULT_PILLARS: PillarName[] = ["gameplay", "narrative"];
+
+const PILLAR_CARD_LABELS: Record<
+  PillarName,
+  { action: string; cost: string; hook: string }
+> = {
+  gameplay: {
+    action: "核心操作与循环",
+    cost: "博弈代价与权衡",
+    hook: "机制记忆点",
+  },
+  narrative: {
+    action: "叙事结构与视角",
+    cost: "戏剧冲突与张力",
+    hook: "叙事钩子与余味",
+  },
+  art: {
+    action: "画风材质与构图",
+    cost: "色板情绪与反差",
+    hook: "第一眼辨识符号",
+  },
+  audio: {
+    action: "配器音色与声场",
+    cost: "听觉反差与留白",
+    hook: "标志性听觉符号",
+  },
+};
+
+const PILLAR_FUSION_UI: Record<
+  PillarName,
+  {
+    title: string;
+    requiresPrimary: boolean;
+    primaryBadge: string;
+    secondaryBadge: string;
+    setPrimaryLabel: string;
+    guide: string;
+  }
+> = {
+  gameplay: {
+    title: "玩法融合 · 主次挂载",
+    requiresPrimary: true,
+    primaryBadge: "★ 主玩法",
+    secondaryBadge: "副机制",
+    setPrimaryLabel: "设为主玩法",
+    guide: "选 1 张「核心主玩法」+ 0~2 张「副机制插件」挂载融合，严防双核操作过载",
+  },
+  narrative: {
+    title: "叙事融合 · 切面编织",
+    requiresPrimary: false,
+    primaryBadge: "叙事切面",
+    secondaryBadge: "叙事切面",
+    setPrimaryLabel: "",
+    guide: "勾选 1~3 张不同叙事切面（结构 / 视角 / 母题），直接编织成统一的故事骨架",
+  },
+  art: {
+    title: "美术融合 · 基底 + 表现层",
+    requiresPrimary: true,
+    primaryBadge: "★ 画风基底",
+    secondaryBadge: "表现层",
+    setPrimaryLabel: "设为基底",
+    guide: "定 1 张「唯一画风基底」+ 0~2 张「色彩/镜头/动效表现层」，严防画风缝合怪",
+  },
+  audio: {
+    title: "音频融合 · 底色 + 点缀层",
+    requiresPrimary: true,
+    primaryBadge: "★ 声景底色",
+    secondaryBadge: "听觉点缀",
+    setPrimaryLabel: "设为底色",
+    guide: "定 1 张「声景底色」+ 0~2 张「听觉反差/标志音效」，保持听感层次清晰",
+  },
+};
 
 const LEGACY_STEPS: { label: string; stage: L1Stage }[] = [
   { label: "写灵感", stage: "STEP0_BOUNDARY" },
@@ -128,10 +199,7 @@ function normalizePillars(input: PillarName[]): PillarName[] {
   for (const p of input) {
     if (ALL_PILLARS.includes(p) && !out.includes(p)) out.push(p);
   }
-  for (const p of ALL_PILLARS) {
-    if (!out.includes(p)) out.push(p);
-  }
-  return out;
+  return out.length > 0 ? out : [...DEFAULT_PILLARS];
 }
 
 function parseList(value: string): string[] {
@@ -153,10 +221,6 @@ function recordFallback(rec: Record<string, string>): string {
   return Object.entries(rec)
     .map(([k, v]) => `${k}：${v}`)
     .join(" · ");
-}
-
-function fitSvgMarkup(svg: string): string {
-  return svg.replace("<svg", '<svg style="min-width:0;width:100%;height:auto"');
 }
 
 function formatDateTime(iso: string): string {
@@ -240,9 +304,18 @@ export function L1View() {
   const [selectedPillar, setSelectedPillar] = useState<PillarName | null>(null);
   const [showEliminated, setShowEliminated] = useState(false);
   const [cardModal, setCardModal] = useState<IdeationCard | null>(null);
+  const [upstreamInspect, setUpstreamInspect] = useState<PillarName | null>(null);
+  const [trayPrimaryByPillar, setTrayPrimaryByPillar] = useState<
+    Partial<Record<PillarName, string>>
+  >({});
+  const [fusedSigByPillar, setFusedSigByPillar] = useState<
+    Partial<Record<PillarName, string>>
+  >({});
+  const [extraMenuOpen, setExtraMenuOpen] = useState(false);
 
   // Step 2
   const [conflictNotes, setConflictNotes] = useState<Record<string, string>>({});
+  const [pitchAlignedVersion, setPitchAlignedVersion] = useState<string | null>(null);
 
   // Step 3
   const [reqTab, setReqTab] = useState<ReqTab>("system");
@@ -299,7 +372,12 @@ export function L1View() {
     setSelectedPillar(null);
     setShowEliminated(false);
     setCardModal(null);
+    setUpstreamInspect(null);
+    setTrayPrimaryByPillar({});
+    setFusedSigByPillar({});
+    setExtraMenuOpen(false);
     setConflictNotes({});
+    setPitchAlignedVersion(null);
     setReqTab("system");
     setReqStrengthFilter("all");
     setReqSearch("");
@@ -460,6 +538,7 @@ export function L1View() {
   const openDesignModal = (boardId?: string) => {
     soundTone("pick");
     setCardModal(null);
+    setUpstreamInspect(null);
     setPlanModalOpen(false);
     const boards = l1State.whiteboards;
     const found = boardId ? boards.find((b) => b.board_id === boardId) : undefined;
@@ -471,20 +550,31 @@ export function L1View() {
   const openCardDetail = (card: IdeationCard) => {
     soundTone("pick");
     setDesignModalOpen(false);
+    setUpstreamInspect(null);
     setPlanModalOpen(false);
     setCardModal(card);
+  };
+
+  const openUpstreamModal = (pillar: PillarName) => {
+    soundTone("pick");
+    setDesignModalOpen(false);
+    setCardModal(null);
+    setPlanModalOpen(false);
+    setUpstreamInspect(pillar);
   };
 
   const openPlanModal = () => {
     soundTone("pick");
     setDesignModalOpen(false);
     setCardModal(null);
+    setUpstreamInspect(null);
     setPlanModalOpen(true);
   };
 
   const closeModal = () => {
     setDesignModalOpen(false);
     setCardModal(null);
+    setUpstreamInspect(null);
     setPlanModalOpen(false);
   };
 
@@ -556,12 +646,24 @@ export function L1View() {
     if (next) {
       setL1State(next);
       setPillarOrderDraft(null);
-      // Stay on Step 0 so the three generated SVG whiteboards are visible
-      setViewStage("STEP0_BOUNDARY");
-      setSelectedPillar(null);
-      await refreshOverview(selectedProjectId);
+      const firstPillar = normalizePillars(next.hard_constraints.pillar_order)[0];
+      setSelectedPillar(firstPillar);
       soundTone("stamp");
-      pushToast("已锁定灵感定界，3 张白板设计图已生成", "ok");
+      // 1:1 对齐老版体验：锁定边界后立刻发首柱创意牌并直接进入 Step 1 选牌牌桌，不在 Step 0 展示白板图/HUD 线框图
+      const dealt = await runAction(
+        () => apiClient.dealL1Cards(selectedProjectId, { pillar: firstPillar }),
+        "首柱发牌失败"
+      );
+      if (dealt) {
+        setL1State(dealt);
+        setViewStage("STEP1_IDEATION");
+        await refreshOverview(selectedProjectId);
+        soundTone("deal");
+        pushToast(`已锁定边界并为「${PILLAR_LABELS[firstPillar]}」发出第一批创意牌`, "ok");
+      } else {
+        setViewStage("STEP1_IDEATION");
+        await refreshOverview(selectedProjectId);
+      }
     }
   };
 
@@ -625,41 +727,81 @@ export function L1View() {
     }
   };
 
-  const handleFuseTray = async () => {
+  const handleFuseTray = async (overridePrimaryId?: string) => {
     if (!currentPillar) return;
-    if (currentPillar.tray_card_ids.length < 2) {
-      pushToast("至少选择 2 张卡片再做两两融合检验", "warn");
+    const openFusionNotes = openNotes.filter((n) => n.scope === "fusion").length;
+    if (
+      currentPillar.tray_card_ids.length < 2 &&
+      !(currentPillar.tray_card_ids.length === 1 && openFusionNotes > 0)
+    ) {
+      pushToast("至少选择 2 张卡片（或写下融合发言）再做融合检验", "warn");
       return;
     }
+    const fUi = PILLAR_FUSION_UI[currentPillarName];
+    const resolvedPrimary = fUi.requiresPrimary
+      ? overridePrimaryId ||
+        trayPrimaryByPillar[currentPillarName] ||
+        currentPillar.primary_card_id ||
+        currentPillar.tray_card_ids[0] ||
+        ""
+      : "";
     const next = await runAction(
-      () => apiClient.fuseL1Tray(selectedProjectId, { pillar: currentPillarName }),
+      () =>
+        apiClient.fuseL1Tray(selectedProjectId, {
+          pillar: currentPillarName,
+          primary_card_id: resolvedPrimary || undefined,
+        }),
       "两两融合检验失败"
     );
     if (next) {
       setL1State(next);
-      soundTone("fuse");
+      const sig = `${[...currentPillar.tray_card_ids].sort().join(",")}|${resolvedPrimary}`;
+      setFusedSigByPillar((prev) => ({ ...prev, [currentPillarName]: sig }));
+      const hasReject = (next.pillars[currentPillarName]?.fusion_results ?? []).some(
+        (r) => r.verdict === "mutually_exclusive"
+      );
+      soundTone(hasReject ? "reject" : "fuse");
       pushToast(
-        next.pillars[currentPillarName]?.fusion_summary || "两两融合检验已完成",
-        "ok"
+        next.pillars[currentPillarName]?.fusion_summary || "融合检验已完成",
+        hasReject ? "warn" : "ok"
       );
     }
   };
 
-  const handleLockPillar = async () => {
+  const handleLockPillar = async (opts?: {
+    nextPillar?: PillarName;
+    skip?: boolean;
+  }) => {
     if (!currentPillar) return;
     if (currentPillar.locked) return;
-    if (currentPillar.tray_card_ids.length === 0) {
-      pushToast("请先把中意卡片放入选牌托盘，再锁定本柱", "warn");
+    const isSkip = Boolean(opts?.skip);
+    if (!isSkip && currentPillar.tray_card_ids.length === 0) {
+      pushToast("请先把中意卡片放入融合区，再锁定本维", "warn");
       return;
     }
     const pillar = currentPillarName;
+    const fUi = PILLAR_FUSION_UI[pillar];
+    const resolvedPrimary = fUi.requiresPrimary
+      ? trayPrimaryByPillar[pillar] ||
+        currentPillar.primary_card_id ||
+        currentPillar.tray_card_ids[0] ||
+        ""
+      : "";
+    setExtraMenuOpen(false);
     const next = await runAction(
       () =>
-        apiClient.lockL1Pillar(selectedProjectId, {
-          pillar,
-          card_ids: currentPillar.tray_card_ids,
-        }),
-      "锁定支柱失败"
+        apiClient.lockL1Pillar(
+          selectedProjectId,
+          isSkip
+            ? { pillar, skip: true }
+            : {
+                pillar,
+                card_ids: currentPillar.tray_card_ids,
+                primary_card_id: resolvedPrimary || undefined,
+                next_pillar: opts?.nextPillar ?? undefined,
+              }
+        ),
+      isSkip ? "跳过本维度失败" : "锁定维度失败"
     );
     if (next) {
       setL1State(next);
@@ -669,19 +811,89 @@ export function L1View() {
       soundTone("stamp");
       if (next.stage === "STEP2_SKELETON") {
         setViewStage("STEP2_SKELETON");
-        pushToast("四大支柱已全部锁定，进入 Step 2 评审方案", "ok");
+        const unselectedLabels = ALL_PILLARS.filter(
+          (p) =>
+            !next.hard_constraints.pillar_order.includes(p) ||
+            next.pillars[p]?.skipped
+        ).map((p) => PILLAR_LABELS[p]);
+        const autoNote = unselectedLabels.length
+          ? `（${unselectedLabels.join("、")}将由主策划承接核心方向自动直出）`
+          : "";
+        pushToast(
+          `重点维度已全部定调${autoNote}，正在起草骨架 v0 并召集四方圆桌盲评…`,
+          "ok"
+        );
+        const drafted = await runAction(
+          () => apiClient.draftL1Skeleton(selectedProjectId),
+          "起草唯一骨架失败"
+        );
+        if (drafted) {
+          setL1State(drafted);
+          await refreshOverview(selectedProjectId);
+          const reviewed = await runAction(
+            () => apiClient.reviewL1Skeleton(selectedProjectId),
+            "四方圆桌盲评失败"
+          );
+          if (reviewed) {
+            setL1State(reviewed);
+            await refreshOverview(selectedProjectId);
+            soundTone("fuse");
+            const openCnt = reviewed.conflicts.filter((c) => c.status === "open").length;
+            pushToast(
+              `骨架 v0 与四方盲评已就绪：建议 ${reviewed.review_tickets.length} 条 · 分歧 ${openCnt} 项`,
+              "ok"
+            );
+          }
+        }
       } else {
         setViewStage("STEP1_IDEATION");
         const nextOrder = normalizePillars(next.hard_constraints.pillar_order);
         const nextPillar =
+          opts?.nextPillar ??
           nextOrder[Math.min(next.current_pillar_index, nextOrder.length - 1)];
+        const existingCards = nextPillar
+          ? next.pillars[nextPillar]?.dealt_cards ?? []
+          : [];
+        if (nextPillar) setSelectedPillar(nextPillar);
+        if (nextPillar && existingCards.length === 0) {
+          const dealtNext = await runAction(
+            () => apiClient.dealL1Cards(selectedProjectId, { pillar: nextPillar }),
+            `为「${PILLAR_LABELS[nextPillar]}」发牌失败`
+          );
+          if (dealtNext) {
+            setL1State(dealtNext);
+            setSelectedPillar(nextPillar);
+            soundTone("deal");
+          }
+        }
         pushToast(
           nextPillar
-            ? `已锁定「${PILLAR_LABELS[pillar]}」，进入「${PILLAR_LABELS[nextPillar]}」`
-            : `已锁定「${PILLAR_LABELS[pillar]}」`,
+            ? `已${isSkip ? "跳过" : "锁定"}「${PILLAR_LABELS[pillar]}」，已承接前置定调为「${PILLAR_LABELS[nextPillar]}」发牌`
+            : `已${isSkip ? "跳过" : "锁定"}「${PILLAR_LABELS[pillar]}」`,
           "ok"
         );
       }
+    }
+  };
+
+  const handleAcceptAllPileA = async () => {
+    const openTickets = l1State.review_tickets.filter(
+      (t) => t.pile === "A" && t.status === "open"
+    );
+    if (openTickets.length === 0) return;
+    const actions: Record<string, "accepted"> = {};
+    for (const t of openTickets) actions[t.ticket_id] = "accepted";
+    const next = await runAction(
+      () =>
+        apiClient.resolveL1Skeleton(selectedProjectId, {
+          ticket_actions: actions,
+        }),
+      "批量采纳修改建议失败"
+    );
+    if (next) {
+      setL1State(next);
+      soundTone("stamp");
+      pushToast(`已一次性采纳全部 ${openTickets.length} 条修改建议`, "ok");
     }
   };
 
@@ -788,7 +1000,19 @@ export function L1View() {
       setViewStage("STEP3_FILL");
       await refreshOverview(selectedProjectId);
       soundTone("stamp");
-      pushToast("已合稿冻结骨架 v1，刷新白板图并进入 Step 3 并行详设", "ok");
+      pushToast("已合稿冻结骨架 v1，正在并行展开详细设计…", "ok");
+      const filled = await runAction(
+        () => apiClient.fillL1Detail(selectedProjectId),
+        "并行展开详设失败"
+      );
+      if (filled) {
+        setL1State(filled);
+        setViewStage("STEP3_FILL");
+        await refreshOverview(selectedProjectId);
+        soundTone("fuse");
+        setReqTab("system");
+        pushToast("详细设计已生成，可查看四张需求表、文案与理解复述", "ok");
+      }
     }
   };
 
@@ -1032,24 +1256,82 @@ export function L1View() {
     .map((id) => dealtCards.find((card) => card.card_id === id))
     .filter((card): card is IdeationCard => Boolean(card));
   const fusionResults = currentPillar?.fusion_results ?? [];
-  const trayDockCls =
-    fusionResults.length === 0
-      ? ""
-      : fusionResults.some((r) => r.verdict === "mutually_exclusive")
-        ? " rejected"
-        : fusionResults.every((r) => r.verdict === "compatible")
-          ? " compatible"
-          : "";
+  const fusionUI = PILLAR_FUSION_UI[currentPillarName];
+  const resolvedPrimaryId = fusionUI.requiresPrimary
+    ? (trayPrimaryByPillar[currentPillarName] &&
+        trayIds.includes(trayPrimaryByPillar[currentPillarName] as string)
+        ? (trayPrimaryByPillar[currentPillarName] as string)
+        : currentPillar?.primary_card_id &&
+            trayIds.includes(currentPillar.primary_card_id)
+          ? currentPillar.primary_card_id
+          : trayIds[0] ?? "")
+    : "";
+  const openFusionNotesCount = openNotes.filter((n) => n.scope === "fusion").length;
+  const currentTraySig = `${[...trayIds].sort().join(",")}|${resolvedPrimaryId}`;
+  const expectedPairs = (trayIds.length * (trayIds.length - 1)) / 2;
+  const serverFusionMatches =
+    Boolean(currentPillar?.fusion_summary) &&
+    (trayIds.length === 1 ||
+      (fusionResults.length === expectedPairs &&
+        fusionResults.every(
+          (r) => trayIds.includes(r.card_a_id) && trayIds.includes(r.card_b_id)
+        ))) &&
+    (!fusionUI.requiresPrimary ||
+      !currentPillar?.primary_card_id ||
+      currentPillar.primary_card_id === resolvedPrimaryId);
+  const fusionMatches =
+    trayIds.length > 0 &&
+    (fusedSigByPillar[currentPillarName] === currentTraySig ||
+      serverFusionMatches);
+  const isFusionRejected =
+    fusionMatches &&
+    fusionResults.some((r) => r.verdict === "mutually_exclusive");
+  const needsFusionBeforeLock =
+    trayCards.length > 0 &&
+    !fusionMatches &&
+    (trayCards.length >= 2 || openFusionNotesCount > 0);
+  const canCommitNow =
+    trayCards.length > 0 &&
+    !currentPillar?.locked &&
+    !needsFusionBeforeLock &&
+    !isFusionRejected;
+
+  const trayDockCls = !fusionMatches
+    ? ""
+    : isFusionRejected
+      ? " rejected"
+      : fusionResults.every((r) => r.verdict === "compatible")
+        ? " compatible"
+        : "";
   const nextUnlockedAfterLock = pillarOrder.find(
     (p) => p !== currentPillarName && !l1State.pillars[p]?.locked
   );
+  const extraPillars = ALL_PILLARS.filter((p) => !pillarOrder.includes(p));
   const lockLabel = nextUnlockedAfterLock
     ? `锁定「${PILLAR_LABELS[currentPillarName]}」→ 进入「${PILLAR_LABELS[nextUnlockedAfterLock]}」`
     : `锁定「${PILLAR_LABELS[currentPillarName]}」→ 进入评审`;
-  const trayGuide =
-    "点击卡片收入选牌托盘，可多次随机 Roll 跨轮挑牌；对托盘内 2 张以上卡片做两两融合检验后锁定本柱";
+  const primaryTrayBtnLabel =
+    trayCards.length === 0
+      ? "点击上方卡牌收入融合区"
+      : needsFusionBeforeLock
+        ? trayCards.length === 1 && openFusionNotesCount > 0
+          ? "按我的发言融合预览 (1 张)"
+          : fusionUI.requiresPrimary
+            ? `按主次融合检验 (${trayCards.length} 张)`
+            : `编织叙事定调 (${trayCards.length} 张)`
+        : isFusionRejected
+          ? "重新检验"
+          : lockLabel;
+  const trayGuide = fusionUI.guide;
+  const rollRound = (currentPillar?.reroll_count ?? 0) + 1;
+  const seenAnglesCount =
+    (currentPillar?.seen_angles?.length ?? 0) || dealtCards.length;
+  const prefetchReady = Boolean(currentPillar?.prefetch_ready);
   const lockedPillars = pillarOrder.filter(
-    (p) => l1State.pillars[p]?.locked && p !== currentPillarName
+    (p) =>
+      l1State.pillars[p]?.locked &&
+      !l1State.pillars[p]?.skipped &&
+      p !== currentPillarName
   );
   const lastLockedOther =
     lockedPillars.length > 0 ? lockedPillars[lockedPillars.length - 1] : null;
@@ -1302,13 +1584,16 @@ export function L1View() {
   const drawerSubtitle = `${overview?.project_name || l1State.revision_history[0]?.project_id || selectedProjectId || "项目"} · ${specVersion}`;
 
   // Modal derived
-  const modalKind: "design" | "card" | "plan" | null = designModalOpen
-    ? "design"
-    : cardModal
-      ? "card"
-      : planModalOpen
-        ? "plan"
-        : null;
+  const modalKind: "design" | "card" | "upstream" | "plan" | null =
+    designModalOpen
+      ? "design"
+      : cardModal
+        ? "card"
+        : upstreamInspect
+          ? "upstream"
+          : planModalOpen
+            ? "plan"
+            : null;
   const activeBoard =
     l1State.whiteboards.find((b) => b.board_id === designBoardId) ??
     l1State.whiteboards[0];
@@ -1317,17 +1602,21 @@ export function L1View() {
       ? "白板设计图 · 当前方案长什么样"
       : modalKind === "card"
         ? cardModal?.title ?? "卡片详情"
-        : modalKind === "plan"
-          ? "完整策划案预览"
-          : "方案详情";
+        : modalKind === "upstream" && upstreamInspect
+          ? `已承接 · ${PILLAR_LABELS[upstreamInspect]}定调`
+          : modalKind === "plan"
+            ? "完整策划案预览"
+            : "方案详情";
   const modalSubtitle =
     modalKind === "design"
       ? activeBoard?.title || "静态白板草图，随方案实时刷新"
       : modalKind === "card" && cardModal
-        ? `${PILLAR_LABELS[cardModal.pillar]} · ${CARD_TIER_LABELS[cardModal.tier]}`
-        : modalKind === "plan"
-          ? "完整的玩法、剧情与视听方案总览"
-          : "";
+        ? `${PILLAR_LABELS[cardModal.pillar]} · ${cardModal.angle_name ? `切入视角：${cardModal.angle_name} · ` : ""}${CARD_TIER_LABELS[cardModal.tier]}`
+        : modalKind === "upstream"
+          ? "当前维度的抽牌与融合均已自动承接此定调"
+          : modalKind === "plan"
+            ? "完整的玩法、剧情与视听方案总览"
+            : "";
 
   return (
     <div id="app" className="app-shell">
@@ -1447,15 +1736,17 @@ export function L1View() {
         </nav>
 
         <div className="top-right">
-          <button
-            id="btn-design-boards-top"
-            type="button"
-            className="quiet-btn"
-            title="查看白板设计图：当前方案的概念总览、首屏线框与场景路线"
-            onClick={() => openDesignModal()}
-          >
-            设计图
-          </button>
+          {stageIdx >= 2 && l1State.whiteboards.length > 0 && (
+            <button
+              id="btn-design-boards-top"
+              type="button"
+              className="quiet-btn"
+              title="查看白板设计图：当前方案的概念总览、首屏线框与场景路线"
+              onClick={() => openDesignModal()}
+            >
+              设计图
+            </button>
+          )}
           <button
             id="btn-human-note"
             type="button"
@@ -1583,8 +1874,8 @@ export function L1View() {
                         setModeDraft(e.target.value as IdeationMode)
                       }
                     >
-                      <option value="refine">按原设细化（忠实原设不推翻）</option>
-                      <option value="diverge">多角度发散（拓展高反差方案）</option>
+                      <option value="diverge">头脑风暴（每批 6 张 · 多 Flash 并发 + 预加载）</option>
+                      <option value="refine">紧扣原设（每批 3 张 · 按原设细化）</option>
                     </select>
                   </div>
                   <div className="field">
@@ -1656,9 +1947,9 @@ export function L1View() {
                   </div>
                   <div className="field full">
                     <label>
-                      支柱顺序
+                      重点选牌方向
                       <span className="field-note">
-                        （4 柱按顺序逐维定调；点击已选支柱取消，点击未选支柱顺延）
+                        （默认选 1~2 个重点逐维定调，其余维度自动承接直出，也可在牌桌「+ 顺延加选」）
                       </span>
                     </label>
                     <div className="pillar-picker">
@@ -1715,9 +2006,7 @@ export function L1View() {
                   <span className="panel-hint">
                     {isL1Frozen
                       ? "策划案已冻结；如需变更请使用 Step 5 受控升版（v1.x）。"
-                      : l1State.whiteboards.length > 0
-                        ? `已生成 ${l1State.whiteboards.length} 张白板设计图`
-                        : "提交后将生成 3 张原始 SVG 白板设计图（概念结构板 / HUD 线框图 / 关卡动线图）"}
+                      : "确认边界后将直接进入 Step 1 创意发牌牌桌；概念板与 HUD 线框图会在 Step 2 骨架成型后按需查看。"}
                   </span>
                   <div className="stage-bar-tools">
                     {canEnterStep1 && (
@@ -1738,51 +2027,13 @@ export function L1View() {
                       {isL1Frozen
                         ? "已冻结"
                         : l1State.stage === "STEP0_BOUNDARY"
-                          ? "锁定边界 · 生成白板图 →"
-                          : "重新定界 · 刷新白板图 →"}
+                          ? "生成创意牌 →"
+                          : "保存边界并重新发牌 →"}
                     </button>
                   </div>
                 </div>
               </form>
             </section>
-
-            {l1State.whiteboards.length > 0 && (
-              <div className="table-section">
-                <div className="section-label-row">
-                  <h3>白板设计图（{l1State.whiteboards.length} 张）</h3>
-                  <button
-                    type="button"
-                    className="quiet-btn btn-xs gold-outline"
-                    onClick={() => openDesignModal()}
-                  >
-                    放大查看 / 批注 →
-                  </button>
-                </div>
-                <div className="card-table-grid cols-3">
-                  {l1State.whiteboards.map((wb) => (
-                    <article
-                      key={wb.board_id}
-                      className="game-card interactive draft-summary-card"
-                      title="点击放大查看并批注"
-                      onClick={() => openDesignModal(wb.board_id)}
-                    >
-                      <div className="ds-head">
-                        <span className="ds-badge">
-                          {WHITEBOARD_KIND_LABELS[wb.kind] || wb.kind}
-                        </span>
-                        <span className="panel-hint">{wb.title}</span>
-                      </div>
-                      <div
-                        className="db-canvas"
-                        dangerouslySetInnerHTML={{
-                          __html: fitSvgMarkup(wb.svg_markup),
-                        }}
-                      />
-                    </article>
-                  ))}
-                </div>
-              </div>
-            )}
           </>
         )}
 
@@ -1804,6 +2055,7 @@ export function L1View() {
                         </span>
                       ) : null;
                     if (isLocked) {
+                      const isSkipped = Boolean(sel?.skipped);
                       const lockedTitles = (sel?.locked_card_ids ?? [])
                         .map(
                           (id) =>
@@ -1816,17 +2068,25 @@ export function L1View() {
                           <button
                             type="button"
                             className={`pillar-step pillar-${p} done${isCurrent ? " active" : ""}`}
-                            title={`已定调：${lockedTitles.length ? lockedTitles.join(" + ") : PILLAR_LABELS[p]}（点击查看本柱卡片详情）`}
+                            title={
+                              isSkipped
+                                ? `已跳过「${PILLAR_LABELS[p]}」（将由主策划承接自动直出；点击可回溯重选）`
+                                : `已定调：${lockedTitles.length ? lockedTitles.join(" + ") : PILLAR_LABELS[p]}（点击查看或解锁回溯）`
+                            }
                             onClick={() => {
                               soundTone("pick");
                               setSelectedPillar(p);
                             }}
                           >
-                            <span className="ps-badge done">✓</span>
+                            <span className="ps-badge done">
+                              {isSkipped ? "↷" : "✓"}
+                            </span>
                             <span>
                               {pSuit} {PILLAR_LABELS[p]}
                             </span>
-                            <span className="ps-state">已定调</span>
+                            <span className="ps-state">
+                              {isSkipped ? "已跳过" : "已定调"}
+                            </span>
                           </button>
                         </Fragment>
                       );
@@ -1868,18 +2128,36 @@ export function L1View() {
                   })}
                 </div>
                 <span className="dev-hours-badge">⏱ 预算 {hc.time_budget_minutes} 分钟</span>
-                <span className="stage-tag">
-                  「{PILLAR_LABELS[currentPillarName]}」候选 {dealtCards.length} 张 · 托盘 {trayCards.length} 张 · 已筛除 {eliminatedCards.length} 张
+                <span
+                  className="stage-tag"
+                  title={`「${PILLAR_LABELS[currentPillarName]}」视角池：30 个常规视角 + 18 个脑洞视角`}
+                >
+                  第 {rollRound} 次 Roll · 「{PILLAR_LABELS[currentPillarName]}」已看 {seenAnglesCount}/48 视角（30 常规 + 18 脑洞）
                 </span>
               </div>
               <div className="stage-bar-tools">
-                <button
-                  type="button"
-                  className="quiet-btn"
-                  onClick={() => openDesignModal()}
-                >
-                  看白板设计图
-                </button>
+                {stageIdx >= 2 && l1State.whiteboards.length > 0 && (
+                  <button
+                    type="button"
+                    className="quiet-btn"
+                    onClick={() => openDesignModal()}
+                  >
+                    看白板设计图
+                  </button>
+                )}
+                {!currentPillar?.locked &&
+                  lockedPillars.length > 0 &&
+                  !isL1Frozen && (
+                    <button
+                      type="button"
+                      className="quiet-btn"
+                      disabled={isBusy}
+                      title={`跳过「${PILLAR_LABELS[currentPillarName]}」选牌，由主策划承接已锁定方向自动直出`}
+                      onClick={() => void handleLockPillar({ skip: true })}
+                    >
+                      跳过此维 →
+                    </button>
+                  )}
                 {currentPillar?.locked ? (
                   <button
                     type="button"
@@ -1903,10 +2181,16 @@ export function L1View() {
                     type="button"
                     className="quiet-btn gold-outline"
                     disabled={isBusy || isL1Frozen}
-                    title="在本维度内随机重抽一批全新视角，托盘已挑卡牌不会丢失"
+                    title={
+                      prefetchReady
+                        ? "下一批全新视角已由 Flash 小模型在后台预加载完毕，点击秒换！融合区已挑卡牌不会丢失"
+                        : "在本维度内随机重抽一批全新视角，融合区已挑卡牌不会丢失"
+                    }
                     onClick={() => void handleDeal(true)}
                   >
-                    ↻ 随机 Roll 一批
+                    {prefetchReady
+                      ? "⚡ ↻ 随机 Roll 一批（已预加载）"
+                      : "↻ 随机 Roll 一批"}
                   </button>
                 )}
                 {eliminatedCards.length > 0 && (
@@ -1944,11 +2228,8 @@ export function L1View() {
                           key={p}
                           type="button"
                           className={`ur-chip pillar-${p}`}
-                          title={`点击查看已锁定的「${PILLAR_LABELS[p]}」卡片详情`}
-                          onClick={() => {
-                            soundTone("pick");
-                            setSelectedPillar(p);
-                          }}
+                          title={`点击查看已锁定的「${PILLAR_LABELS[p]}」定调详情（当前抽牌已承接此方向）`}
+                          onClick={() => openUpstreamModal(p)}
                         >
                           <span className="ur-suit">
                             {PILLAR_SUIT[p]} {PILLAR_LABELS[p]}
@@ -1982,10 +2263,19 @@ export function L1View() {
             )}
 
             {dealtCards.length > 0 && (
-              <section className="card-table-grid">
+              <section
+                className={
+                  dealtCards.length <= 3
+                    ? "card-table-grid cols-3"
+                    : "card-table-grid"
+                }
+              >
                 {dealtCards.map((card, idx) => {
                   const inTray = trayIds.includes(card.card_id);
                   const dotCls = card.tier === "green" ? "ok" : "warn";
+                  const compactPitch = card.contrast_hook
+                    ? `${card.concrete_action} ${card.contrast_hook}`
+                    : card.concrete_action;
                   return (
                     <article
                       key={card.card_id}
@@ -2001,44 +2291,38 @@ export function L1View() {
                     >
                       <div className="card-top">
                         <span className="angle-tag">
-                          {PILLAR_SUIT[card.pillar]} {PILLAR_LABELS[card.pillar]}
-                          {card.source_model ? ` · ${card.source_model}` : ""}
+                          {PILLAR_SUIT[card.pillar]}{" "}
+                          {card.angle_name || PILLAR_LABELS[card.pillar]}
+                          {card.is_wildcard ? " · 脑洞" : ""}
                         </span>
                         <span
                           className={`status-dot ${dotCls}`}
-                          title={CARD_TIER_LABELS[card.tier]}
+                          title={
+                            card.tier === "green"
+                              ? "体量合适，可直接落地"
+                              : "创意出彩，建议精简范围落地"
+                          }
                         />
                       </div>
                       <div className="card-mid">
                         <div className="card-title">{card.title}</div>
                         <div className="card-hairline" />
-                        <p className="card-pitch">
-                          <strong>具体动作：</strong>
-                          {card.concrete_action}
-                        </p>
-                        <p className="card-pitch">
-                          <strong>博弈代价：</strong>
-                          {card.tradeoff_cost}
-                        </p>
-                        <p className="card-pitch">
-                          <strong>反差钩子：</strong>
-                          {card.contrast_hook}
-                        </p>
-                        {card.tier === "yellow" && card.downscale_fix && (
-                          <div className="opinion-more-body">
-                            缩水建议：{card.downscale_fix}
-                          </div>
-                        )}
+                        <p className="card-pitch">{compactPitch}</p>
                       </div>
                       <div className="card-foot">
                         {inTray ? (
-                          <span className="card-role-mark">✓ 已在托盘</span>
+                          <span className="card-role-mark">✓ 已在融合区</span>
                         ) : (
                           <span
                             className={`card-status ${dotCls}`}
-                            title={CARD_TIER_LABELS[card.tier]}
+                            title={
+                              card.source_model
+                                ? `由 ${card.source_model} 生成 · ${CARD_TIER_LABELS[card.tier]}`
+                                : CARD_TIER_LABELS[card.tier]
+                            }
                           >
-                            {CARD_TIER_LABELS[card.tier]}
+                            {card.tier === "green" ? "易落地" : "需精简"}
+                            {card.source_model ? ` · ${card.source_model}` : ""}
                           </span>
                         )}
                         <div className="card-mini-actions">
@@ -2051,7 +2335,7 @@ export function L1View() {
                               void handleToggleTray(card.card_id);
                             }}
                           >
-                            {inTray ? "移出" : "+ 进托盘"}
+                            {inTray ? "移出" : "+ 进融合区"}
                           </button>
                           <button
                             type="button"
@@ -2172,52 +2456,136 @@ export function L1View() {
                       title={trayGuide}
                     >
                       <span>
-                        {PILLAR_SUIT[currentPillarName]} 选牌托盘
+                        {PILLAR_SUIT[currentPillarName]} {fusionUI.title}
                       </span>
-                      <span className="tz-cnt">{trayCards.length} 张</span>
+                      <span className="tz-cnt">{trayCards.length}/6</span>
                     </div>
                     <div className="tray-cards">
-                      {trayCards.map((tc) => (
-                        <div
-                          key={tc.card_id}
-                          className={`tray-chip pillar-${tc.pillar} checked`}
-                          title="点击查看卡片详情"
-                          onClick={() => openCardDetail(tc)}
-                        >
-                          <span className="tc-check">✓</span>
-                          <span>{tc.title}</span>
-                          <span className="tc-round">
-                            {tc.tier === "yellow" ? "黄卡" : "绿卡"}
-                          </span>
-                          <button
-                            type="button"
-                            className="rm"
-                            title="从选牌托盘移出"
-                            disabled={Boolean(currentPillar?.locked) || isBusy}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleToggleTray(tc.card_id);
-                            }}
+                      {trayCards.map((tc) => {
+                        const isPrimary =
+                          fusionUI.requiresPrimary &&
+                          tc.card_id === resolvedPrimaryId;
+                        return (
+                          <div
+                            key={tc.card_id}
+                            className={`tray-chip pillar-${tc.pillar} checked${isPrimary ? " is-primary" : ""}`}
+                            title="点击查看卡片详情"
+                            onClick={() => openCardDetail(tc)}
                           >
-                            ×
-                          </button>
-                        </div>
-                      ))}
+                            <span className="tc-check">✓</span>
+                            {fusionUI.requiresPrimary ? (
+                              isPrimary ? (
+                                <span className="tc-role primary">
+                                  {fusionUI.primaryBadge}
+                                </span>
+                              ) : (
+                                <>
+                                  <span className="tc-role sub">
+                                    {fusionUI.secondaryBadge}
+                                  </span>
+                                  {!currentPillar?.locked && (
+                                    <button
+                                      type="button"
+                                      className="tc-promote"
+                                      title={fusionUI.setPrimaryLabel}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        soundTone("pick");
+                                        setTrayPrimaryByPillar((prev) => ({
+                                          ...prev,
+                                          [currentPillarName]: tc.card_id,
+                                        }));
+                                      }}
+                                    >
+                                      设为主
+                                    </button>
+                                  )}
+                                </>
+                              )
+                            ) : (
+                              <span className="tc-role facet">
+                                {tc.angle_name || fusionUI.primaryBadge}
+                              </span>
+                            )}
+                            <span>{tc.title}</span>
+                            <span className="tc-round">
+                              R{tc.round_index || 1}
+                            </span>
+                            <button
+                              type="button"
+                              className="rm"
+                              title="从融合区移出"
+                              disabled={Boolean(currentPillar?.locked) || isBusy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleToggleTray(tc.card_id);
+                              }}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                     <div className="tray-actions">
-                      <button
-                        type="button"
-                        className="quiet-btn gold-outline"
-                        disabled={
-                          trayCards.length < 2 ||
-                          Boolean(currentPillar?.locked) ||
-                          isBusy
-                        }
-                        title="对托盘中卡片做两两兼容检验"
-                        onClick={() => void handleFuseTray()}
-                      >
-                        两两融合检验 ({trayCards.length})
-                      </button>
+                      {!nextUnlockedAfterLock &&
+                        extraPillars.length > 0 &&
+                        canCommitNow && (
+                          <div
+                            className="extra-pillar-wrap"
+                            id="extra-pillar-wrap"
+                          >
+                            <button
+                              type="button"
+                              className="quiet-btn"
+                              id="btn-extra-pillar"
+                              disabled={isBusy}
+                              title="锁定当前维度后，继续承接进入另一个未选维度选牌"
+                              onClick={() => {
+                                soundTone("pick");
+                                setExtraMenuOpen((v) => !v);
+                              }}
+                            >
+                              + 顺延加选 ▾
+                            </button>
+                            <div
+                              className={`extra-pillar-menu${extraMenuOpen ? "" : " hidden"}`}
+                              id="extra-pillar-menu"
+                            >
+                              <div className="epm-head">
+                                锁定「{PILLAR_LABELS[currentPillarName]}」并继续选下一维度
+                              </div>
+                              {extraPillars.map((ep) => (
+                                <button
+                                  key={ep}
+                                  type="button"
+                                  className={`epm-item pillar-${ep}`}
+                                  onClick={() =>
+                                    void handleLockPillar({ nextPillar: ep })
+                                  }
+                                >
+                                  <span className="epm-suit">
+                                    {PILLAR_SUIT[ep]}
+                                  </span>
+                                  <span>顺延进入「{PILLAR_LABELS[ep]}」</span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      {fusionMatches &&
+                        trayCards.length >= 2 &&
+                        !currentPillar?.locked && (
+                          <button
+                            type="button"
+                            className="quiet-btn"
+                            disabled={isBusy}
+                            title="重新按当前主次关系检验融合"
+                            onClick={() => void handleFuseTray()}
+                          >
+                            重新检验
+                          </button>
+                        )}
                       {currentPillar?.locked ? (
                         <button
                           type="button"
@@ -2231,10 +2599,17 @@ export function L1View() {
                         <button
                           type="button"
                           className="primary-btn"
+                          id="btn-tray-main"
                           disabled={trayCards.length === 0 || isBusy}
-                          onClick={() => void handleLockPillar()}
+                          onClick={() => {
+                            if (needsFusionBeforeLock || isFusionRejected) {
+                              void handleFuseTray();
+                            } else {
+                              void handleLockPillar();
+                            }
+                          }}
                         >
-                          {lockLabel}
+                          {primaryTrayBtnLabel}
                         </button>
                       )}
                     </div>
@@ -2251,7 +2626,7 @@ export function L1View() {
                 <div className="quiet-guide">
                   {dealtCards.length === 0
                     ? "点击右上角「开始发牌 →」为当前支柱抽取第一批创意思路牌"
-                    : `${trayGuide} · 点击卡片收入托盘，可多次随机 Roll 跨批挑牌`}
+                    : trayGuide}
                 </div>
               )}
             </footer>
@@ -2274,13 +2649,15 @@ export function L1View() {
                 </span>
               </div>
               <div className="stage-bar-tools">
-                <button
-                  type="button"
-                  className="quiet-btn"
-                  onClick={() => openDesignModal()}
-                >
-                  看白板设计图
-                </button>
+                {stageIdx >= 2 && l1State.whiteboards.length > 0 && (
+                  <button
+                    type="button"
+                    className="quiet-btn"
+                    onClick={() => openDesignModal()}
+                  >
+                    看白板设计图
+                  </button>
+                )}
                 <button
                   type="button"
                   className="quiet-btn"
@@ -2337,6 +2714,39 @@ export function L1View() {
               <p className="pitch-text">
                 {skel.pitch_10s || "主策划尚未起草骨架 v0，请点击上方「起草骨架 v0」。"}
               </p>
+              {hasSkeleton && (
+                <div className="pitch-align-bar">
+                  <span className="pitch-align-question">
+                    {pitchAlignedVersion === (skel.version || "v0")
+                      ? "✓ 已确认：我们要做的就是这个游戏。"
+                      : "先对一下：这和你想做的游戏是一回事吗？"}
+                  </span>
+                  <div className="pitch-align-actions">
+                    {pitchAlignedVersion !== (skel.version || "v0") && (
+                      <button
+                        type="button"
+                        className="quiet-btn gold-outline"
+                        onClick={() => {
+                          soundTone("pick");
+                          setPitchAlignedVersion(skel.version || "v0");
+                          pushToast("已记录：游戏速览与你的想法一致", "ok");
+                        }}
+                      >
+                        ✓ 对，就是这个
+                      </button>
+                    )}
+                    {!skel.frozen && (
+                      <button
+                        type="button"
+                        className="quiet-btn"
+                        onClick={() => openNotePanel("review")}
+                      >
+                        有出入，我要补充
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </section>
 
             {skel.experience_beats.length > 0 && (
@@ -2468,9 +2878,21 @@ export function L1View() {
             <div>
               <div className="section-label-row">
                 <h3>修改建议</h3>
-                <span className="panel-hint">
-                  采纳＝下一版按这条改 · 暂不采用＝留作以后备选 · 有争议＝交大家讨论
-                </span>
+                <div className="stage-bar-tools">
+                  <span className="panel-hint">
+                    采纳＝下一版按这条改 · 暂不采用＝留作以后备选 · 有争议＝交大家讨论
+                  </span>
+                  {pendingACount > 1 && !skel.frozen && !isL1Frozen && (
+                    <button
+                      type="button"
+                      className="quiet-btn btn-xs gold-outline"
+                      disabled={isBusy}
+                      onClick={() => void handleAcceptAllPileA()}
+                    >
+                      ✓ 全部采纳 ({pendingACount})
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="opinion-spread">
                 {pileA.length === 0 ? (
@@ -2588,7 +3010,7 @@ export function L1View() {
                         )}
                       </div>
                       <div className="duel-arena">
-                        <div className="duel-side-card">
+                        <div className="duel-side-card" style={{ display: "flex", flexDirection: "column" }}>
                           <div className="opinion-head">
                             <span className="opinion-role">
                               {SEATS.find((s) => s.label === c.left_seat)?.suit || "✦"}{" "}
@@ -2598,9 +3020,25 @@ export function L1View() {
                           </div>
                           <div className="opinion-kicker">主张</div>
                           <div className="opinion-body">{c.left_position}</div>
+                          {!resolved && (
+                            <button
+                              type="button"
+                              className="quiet-btn gold-outline btn-xs"
+                              style={{ marginTop: 10, alignSelf: "flex-start" }}
+                              disabled={isBusy || isL1Frozen}
+                              onClick={() =>
+                                void handleResolveConflict(c.conflict_id, {
+                                  mode: "left",
+                                  resolution: c.left_position,
+                                })
+                              }
+                            >
+                              ✓ 直接采用这一方
+                            </button>
+                          )}
                         </div>
                         <div className="duel-vs">VS</div>
-                        <div className="duel-side-card">
+                        <div className="duel-side-card" style={{ display: "flex", flexDirection: "column" }}>
                           <div className="opinion-head">
                             <span className="opinion-role">
                               {SEATS.find((s) => s.label === c.right_seat)?.suit || "◈"}{" "}
@@ -2610,6 +3048,22 @@ export function L1View() {
                           </div>
                           <div className="opinion-kicker">主张</div>
                           <div className="opinion-body">{c.right_position}</div>
+                          {!resolved && (
+                            <button
+                              type="button"
+                              className="quiet-btn gold-outline btn-xs"
+                              style={{ marginTop: 10, alignSelf: "flex-start" }}
+                              disabled={isBusy || isL1Frozen}
+                              onClick={() =>
+                                void handleResolveConflict(c.conflict_id, {
+                                  mode: "right",
+                                  resolution: c.right_position,
+                                })
+                              }
+                            >
+                              ✓ 直接采用这一方
+                            </button>
+                          )}
                         </div>
                       </div>
                       <div className="duel-exits">
@@ -2789,13 +3243,15 @@ export function L1View() {
                 </span>
               </div>
               <div className="stage-bar-tools">
-                <button
-                  type="button"
-                  className="quiet-btn"
-                  onClick={() => openDesignModal()}
-                >
-                  看白板设计图
-                </button>
+                {stageIdx >= 2 && l1State.whiteboards.length > 0 && (
+                  <button
+                    type="button"
+                    className="quiet-btn"
+                    onClick={() => openDesignModal()}
+                  >
+                    看白板设计图
+                  </button>
+                )}
                 {detailFilled && (
                   <button
                     type="button"
@@ -2807,18 +3263,26 @@ export function L1View() {
                 )}
                 <button
                   type="button"
-                  className="primary-btn"
+                  className={detailFilled ? "quiet-btn" : "primary-btn"}
                   disabled={isBusy || isL1Frozen}
                   title={isL1Frozen ? "策划案已冻结，无法重新展开详设" : "并行展开四类详设、文案与理解复述"}
                   onClick={() => void handleFillDetail()}
                 >
-                  {detailFilled ? "重新生成详细设计 →" : "生成详细设计 →"}
+                  {detailFilled ? "重新生成详细设计" : "生成详细设计 →"}
                 </button>
                 {detailFilled && (
                   <button
                     type="button"
-                    className="quiet-btn gold-outline"
-                    onClick={() => setViewStage("STEP4_AUDIT")}
+                    className="primary-btn"
+                    disabled={isBusy}
+                    onClick={() => {
+                      if (auditHasRun || isL1Frozen) {
+                        soundTone("pick");
+                        setViewStage("STEP4_AUDIT");
+                      } else {
+                        void handleRunAudit();
+                      }
+                    }}
                   >
                     质量体检 →
                   </button>
@@ -3226,13 +3690,15 @@ export function L1View() {
                 </span>
               </div>
               <div className="stage-bar-tools">
-                <button
-                  type="button"
-                  className="quiet-btn"
-                  onClick={() => openDesignModal()}
-                >
-                  看白板设计图
-                </button>
+                {stageIdx >= 2 && l1State.whiteboards.length > 0 && (
+                  <button
+                    type="button"
+                    className="quiet-btn"
+                    onClick={() => openDesignModal()}
+                  >
+                    看白板设计图
+                  </button>
+                )}
                 <button
                   type="button"
                   className="quiet-btn"
@@ -4662,56 +5128,125 @@ export function L1View() {
             </>
           )}
 
-          {modalKind === "card" && cardModal && (
-            <>
-              <div className="card-meta-pills">
-                <span className="meta-pill">
-                  {PILLAR_SUIT[cardModal.pillar]} {PILLAR_LABELS[cardModal.pillar]}
-                </span>
-                <span
-                  className={`meta-pill${cardModal.tier === "green" ? " gold" : ""}`}
-                >
-                  {CARD_TIER_LABELS[cardModal.tier]}
-                </span>
-                {cardModal.source_model && (
-                  <span className="meta-pill">
-                    来源模型 · {cardModal.source_model}
-                  </span>
+          {modalKind === "upstream" && upstreamInspect && (() => {
+            const up = l1State.pillars[upstreamInspect];
+            const upCards = (up?.locked_card_ids ?? [])
+              .map((id) => up?.dealt_cards.find((c) => c.card_id === id))
+              .filter((c): c is IdeationCard => Boolean(c));
+            const labels = PILLAR_CARD_LABELS[upstreamInspect];
+            return (
+              <>
+                {up?.fusion_summary && (
+                  <div
+                    className="kv-card"
+                    style={{ borderColor: "var(--gold-border-soft)" }}
+                  >
+                    <div className="k" style={{ color: "var(--gold)" }}>
+                      {PILLAR_SUIT[upstreamInspect]} 融合定调摘要
+                    </div>
+                    <div className="v">{up.fusion_summary}</div>
+                  </div>
                 )}
-              </div>
-              <div
-                className="kv-card"
-                style={{ borderColor: "var(--gold-border-soft)" }}
-              >
-                <div className="k" style={{ color: "var(--gold)" }}>
-                  具体动作
+                {upCards.length > 0 ? (
+                  upCards.map((c) => {
+                    const isMain = c.card_id === (up?.primary_card_id || upCards[0].card_id);
+                    return (
+                      <div
+                        key={c.card_id}
+                        className="kv-card"
+                        style={{ borderColor: isMain ? "var(--gold-border-soft)" : undefined }}
+                      >
+                        <div className="k" style={{ color: isMain ? "var(--gold)" : undefined }}>
+                          {PILLAR_SUIT[upstreamInspect]}{" "}
+                          {isMain && PILLAR_FUSION_UI[upstreamInspect].requiresPrimary
+                            ? `${PILLAR_FUSION_UI[upstreamInspect].primaryBadge} · `
+                            : ""}
+                          {c.title}
+                          {c.angle_name ? ` · ${c.angle_name}` : ""}
+                        </div>
+                        <div className="v">
+                          <strong>{labels.action}：</strong>
+                          {c.concrete_action}
+                          <br />
+                          <strong>{labels.cost}：</strong>
+                          {c.tradeoff_cost}
+                          <br />
+                          <strong>{labels.hook}：</strong>
+                          {c.contrast_hook}
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="kv-card">
+                    <div className="v">已锁定定调</div>
+                  </div>
+                )}
+              </>
+            );
+          })()}
+
+          {modalKind === "card" && cardModal && (() => {
+            const cLabels =
+              PILLAR_CARD_LABELS[cardModal.pillar] ?? PILLAR_CARD_LABELS.gameplay;
+            return (
+              <>
+                <div className="card-meta-pills">
+                  <span className="meta-pill">
+                    {PILLAR_SUIT[cardModal.pillar]} {PILLAR_LABELS[cardModal.pillar]}
+                  </span>
+                  {cardModal.angle_name && (
+                    <span className={`meta-pill${cardModal.is_wildcard ? " gold" : ""}`}>
+                      {cardModal.is_wildcard ? "✦ 脑洞 · " : "视角 · "}
+                      {cardModal.angle_name}
+                    </span>
+                  )}
+                  <span
+                    className={`meta-pill${cardModal.tier === "green" ? " gold" : ""}`}
+                  >
+                    {cardModal.tier === "green" ? "易落地" : "需精简"}
+                  </span>
+                  {cardModal.source_model && (
+                    <span className="meta-pill">
+                      发牌模型 · {cardModal.source_model}
+                    </span>
+                  )}
+                  <span className="meta-pill">第 {cardModal.round_index || 1} 轮 Roll</span>
                 </div>
-                <div className="v">{cardModal.concrete_action || "—"}</div>
-              </div>
-              <div className="kv-card">
-                <div className="k">博弈代价</div>
-                <div className="v">{cardModal.tradeoff_cost || "—"}</div>
-              </div>
-              <div className="kv-card">
-                <div className="k">反差钩子</div>
-                <div className="v">{cardModal.contrast_hook || "—"}</div>
-              </div>
-              {cardModal.tier === "yellow" && cardModal.downscale_fix && (
                 <div
                   className="kv-card"
-                  style={{ borderColor: "rgba(207,160,88,0.4)" }}
+                  style={{ borderColor: "var(--gold-border-soft)" }}
                 >
-                  <div className="k" style={{ color: "var(--warn)" }}>
-                    缩水建议
+                  <div className="k" style={{ color: "var(--gold)" }}>
+                    {cLabels.action}
                   </div>
-                  <div className="v">{cardModal.downscale_fix}</div>
+                  <div className="v">{cardModal.concrete_action || "—"}</div>
                 </div>
-              )}
-              <div className="panel-hint">
-                卡片编号：{cardModal.card_id}
-              </div>
-            </>
-          )}
+                <div className="kv-card">
+                  <div className="k">{cLabels.cost}</div>
+                  <div className="v">{cardModal.tradeoff_cost || "—"}</div>
+                </div>
+                <div className="kv-card">
+                  <div className="k">{cLabels.hook}</div>
+                  <div className="v">{cardModal.contrast_hook || "—"}</div>
+                </div>
+                {cardModal.tier === "yellow" && cardModal.downscale_fix && (
+                  <div
+                    className="kv-card"
+                    style={{ borderColor: "rgba(207,160,88,0.4)" }}
+                  >
+                    <div className="k" style={{ color: "var(--warn)" }}>
+                      轻量化落地建议
+                    </div>
+                    <div className="v">{cardModal.downscale_fix}</div>
+                  </div>
+                )}
+                <div className="panel-hint">
+                  卡片编号：{cardModal.card_id}
+                </div>
+              </>
+            );
+          })()}
 
           {modalKind === "plan" && (
             <pre className="code-block">

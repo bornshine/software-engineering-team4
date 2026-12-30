@@ -146,7 +146,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   >({});
   const [sseMode, setSseMode] = useState<SseConnectionMode>("idle");
 
-  const [activeLayer, setActiveLayer] = useState<LayerName>("l1");
+  const [activeLayer, setActiveLayerRaw] = useState<LayerName>("l1");
   const [banners, setBanners] = useState<BannerMessage[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastTimersRef = useRef<number[]>([]);
@@ -161,6 +161,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     () => new Set()
   );
   const [busyCount, setBusyCount] = useState(0);
+
+  const setActiveLayer = useCallback((layer: LayerName) => {
+    setModelCenterOpenRaw(false);
+    setEngineCenterOpenRaw(false);
+    setProjectsDrawerOpen(false);
+    setActiveLayerRaw(layer);
+  }, []);
 
   const setModelCenterOpen = useCallback((open: boolean) => {
     setModelCenterOpenRaw(open);
@@ -347,8 +354,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       try {
         const data = await apiClient.getL1State(target);
         if (selectedIdRef.current === target) {
-          setL1State(data);
-          l1RevRef.current = data.revision;
+          setL1State((prev) =>
+            prev && prev.revision > data.revision ? prev : data
+          );
+          l1RevRef.current = Math.max(l1RevRef.current, data.revision);
         }
       } catch (err) {
         reportError(err, "加载 L1 策划状态失败");
@@ -364,8 +373,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       try {
         const data = await apiClient.getL2State(target);
         if (selectedIdRef.current === target) {
-          setL2State(data);
-          l2RevRef.current = data.revision;
+          setL2State((prev) =>
+            prev && prev.revision > data.revision ? prev : data
+          );
+          l2RevRef.current = Math.max(l2RevRef.current, data.revision);
         }
       } catch (err) {
         reportError(err, "加载 L2 排程状态失败");
@@ -381,8 +392,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       try {
         const data = await apiClient.getL3State(target);
         if (selectedIdRef.current === target) {
-          setL3State(data);
-          l3RevRef.current = data.revision;
+          setL3State((prev) =>
+            prev && prev.revision > data.revision ? prev : data
+          );
+          l3RevRef.current = Math.max(l3RevRef.current, data.revision);
         }
       } catch (err) {
         reportError(err, "加载 L3 执行状态失败");
@@ -486,16 +499,22 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         reportError(ovRes.reason, "加载项目总览失败");
       }
       if (l1Res.status === "fulfilled") {
-        setL1State(l1Res.value);
-        l1RevRef.current = l1Res.value.revision;
+        setL1State((prev) =>
+          prev && prev.revision > l1Res.value.revision ? prev : l1Res.value
+        );
+        l1RevRef.current = Math.max(l1RevRef.current, l1Res.value.revision);
       }
       if (l2Res.status === "fulfilled") {
-        setL2State(l2Res.value);
-        l2RevRef.current = l2Res.value.revision;
+        setL2State((prev) =>
+          prev && prev.revision > l2Res.value.revision ? prev : l2Res.value
+        );
+        l2RevRef.current = Math.max(l2RevRef.current, l2Res.value.revision);
       }
       if (l3Res.status === "fulfilled") {
-        setL3State(l3Res.value);
-        l3RevRef.current = l3Res.value.revision;
+        setL3State((prev) =>
+          prev && prev.revision > l3Res.value.revision ? prev : l3Res.value
+        );
+        l3RevRef.current = Math.max(l3RevRef.current, l3Res.value.revision);
       }
       if (evRes.status === "fulfilled") {
         setEvents(evRes.value.items);
@@ -537,8 +556,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         } else if (layer === "l3" && revision > l3RevRef.current) {
           void refreshL3(pid);
         } else if (layer === activeLayerRef.current) {
-          // Ensure stale view always stays fresh even if revision reset
-          if (layer === "l1" && revision !== l1RevRef.current) void refreshL1(pid);
+          // Ensure active layer reflects background prefetch_ready & state updates even on same revision
+          if (layer === "l1") void refreshL1(pid);
           if (layer === "l2" && revision !== l2RevRef.current) void refreshL2(pid);
           if (layer === "l3" && revision !== l3RevRef.current) void refreshL3(pid);
         }

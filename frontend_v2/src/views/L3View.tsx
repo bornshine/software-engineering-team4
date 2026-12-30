@@ -444,6 +444,37 @@ export function L3View() {
           </div>
         </div>
 
+        {l3State.status === "READY" && l3State.receipts.length === 0 && (
+          <section
+            className="screen-card"
+            style={{
+              borderColor: "var(--gold-border)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 14,
+              flexWrap: "wrap",
+            }}
+          >
+            <div>
+              <h2 style={{ marginBottom: 4 }}>
+                ✦ 垂直切片排期已放行，随时可以开工产出
+              </h2>
+              <div className="sub">
+                共 {totalGroupCount} 个切片组已就绪；点击右侧按钮启动连续波次执行（自动完成脚手架、核心逻辑、资产合成、接缝校验与无头运行硬门）。
+              </div>
+            </div>
+            <button
+              type="button"
+              className="primary-btn"
+              disabled={isBusy}
+              onClick={() => void handleRunWaves()}
+            >
+              ▶ 立即运行就绪波次
+            </button>
+          </section>
+        )}
+
         <PreviewDock
           key={selectedProjectId}
           projectId={selectedProjectId}

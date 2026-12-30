@@ -134,6 +134,8 @@ export function TopBar() {
   }
 
   const switchLayer = (layer: LayerName) => {
+    setModelCenterOpen(false);
+    setEngineCenterOpen(false);
     setProjectsDrawerOpen(false);
     setActiveLayer(layer);
   };

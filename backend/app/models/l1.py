@@ -61,6 +61,9 @@ class IdeationCard(BaseModel):
     tier: CardTier
     downscale_fix: str = ""
     source_model: str = ""
+    angle_name: str = ""
+    is_wildcard: bool = False
+    round_index: int = 1
 
 
 class FusionPairVerdict(BaseModel):
@@ -74,12 +77,17 @@ class FusionPairVerdict(BaseModel):
 class PillarSelection(BaseModel):
     pillar: PillarName
     locked: bool = False
+    skipped: bool = False
     dealt_cards: list[IdeationCard] = Field(default_factory=list)
     eliminated_cards: list[IdeationCard] = Field(default_factory=list)
     tray_card_ids: list[str] = Field(default_factory=list)
+    primary_card_id: str = ""
     fusion_results: list[FusionPairVerdict] = Field(default_factory=list)
     fusion_summary: str = ""
     locked_card_ids: list[str] = Field(default_factory=list)
+    reroll_count: int = 0
+    seen_angles: list[str] = Field(default_factory=list)
+    prefetch_ready: bool = False
 
 
 class ExperienceBeat(BaseModel):
@@ -271,11 +279,15 @@ class L1TrayUpdateRequest(BaseModel):
 
 class L1FuseRequest(BaseModel):
     pillar: PillarName
+    primary_card_id: str = ""
 
 
 class L1LockPillarRequest(BaseModel):
     pillar: PillarName
-    card_ids: list[str] = Field(..., min_length=1)
+    card_ids: list[str] = Field(default_factory=list)
+    primary_card_id: str = ""
+    next_pillar: PillarName | None = None
+    skip: bool = False
 
 
 class L1UnlockPillarRequest(BaseModel):

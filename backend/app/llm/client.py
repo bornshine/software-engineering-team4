@@ -129,6 +129,72 @@ class LLMClient:
                     avoid.add(prod.family)
         return avoid
 
+    def list_fast_flash_models(
+        self,
+        slot: str = "creative_review",
+        max_models: int = 6,
+    ) -> list[ModelEntry]:
+        return self._pool.list_fast_flash_models(slot=slot, max_models=max_models)
+
+    async def invoke_structured_with_entry(
+        self,
+        entry: ModelEntry,
+        slot: CapabilitySlot,
+        schema: type[T],
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        project_id: str | None = None,
+        temperature: float = 0.7,
+        reasoning_effort: str | None = "low",
+    ) -> tuple[T, dict[str, Any]]:
+        """Invoke a specific fast/flash pool model directly (for parallel multi-model Roll dealing
+        and roundtable review), recording stats and falling back cleanly to slot-level
+        invoke_structured on failure.
+        """
+        schema_hint = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+        full_system = (
+            f"{system_prompt.strip()}\n\n"
+            "必须严格返回合法 JSON（不要 Markdown 围栏、不要多余解释），满足以下 JSON Schema：\n"
+            f"{schema_hint}"
+        )
+        try:
+            resp, _retries = await self._call_with_transport_retries(
+                entry,
+                full_system,
+                user_prompt,
+                json_mode=entry.supports_json_mode,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                max_transport_retries=1,
+            )
+            payload_str = extract_json_payload(resp.text)
+            parsed = schema.model_validate_json(payload_str)
+            self._db.record_model_stat(
+                model_id=entry.model_id,
+                slot=slot,
+                latency_sec=resp.latency_sec,
+                first_pass=True,
+                last_error="",
+            )
+            return parsed, {
+                "model_id": entry.model_id,
+                "model": entry.model_name or entry.display_name,
+                "family": entry.family,
+                "latency_sec": resp.latency_sec,
+                "repair_rounds": 0,
+                "switched_from": "",
+            }
+        except Exception:
+            return await self.invoke_structured(
+                slot,
+                schema,
+                system_prompt,
+                user_prompt,
+                project_id=project_id,
+                temperature=temperature,
+            )
+
     async def _call_with_transport_retries(
         self,
         entry: ModelEntry,
@@ -137,6 +203,7 @@ class LLMClient:
         *,
         json_mode: bool,
         temperature: float,
+        reasoning_effort: str | None = None,
         max_transport_retries: int = 2,
     ) -> tuple[LLMResponse, int]:
         """Run transport call retrying empty-200 / transient network errors WITHOUT
@@ -152,6 +219,7 @@ class LLMClient:
                         user_prompt,
                         json_mode=json_mode,
                         temperature=temperature,
+                        reasoning_effort=reasoning_effort,
                     )
                 return resp, retries
             except TruncationError:
@@ -295,12 +363,16 @@ class LLMClient:
 
             while True:
                 try:
+                    slot_reasoning = (
+                        "low" if slot in ("creative_review", "fast_utility") else None
+                    )
                     resp, t_retries = await self._call_with_transport_retries(
                         current,
                         initial_system,
                         prompt_for_round,
                         json_mode=True,
                         temperature=temperature,
+                        reasoning_effort=slot_reasoning,
                     )
                     total_transport_retries += t_retries
                     total_latency += resp.latency_sec

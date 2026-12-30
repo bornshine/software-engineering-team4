@@ -39,9 +39,9 @@ const PROVIDER_DEFAULTS: Record<ProviderKind, { baseUrl: string; keyEnv: string;
 
 const SLOT_DESCRIPTIONS: Record<CapabilitySlot, string> = {
   architect: "统筹唯一骨架、10 秒卖点与分段排期，是三层工作的总设计师",
-  creative_review: "发牌、圆桌评审与亮点锚点检验，负责把灵感变成可玩的承诺",
+  creative_review: "多模型 Flash 并发 Roll 牌、预加载、融合检验与圆桌评审（默认优先高速 Flash 小模型）",
   independent_qa: "跨家族独立审校与终验，必须与生产槽位保持不同模型家族",
-  fast_utility: "轻量文案、摘要、命名与短任务工具助手",
+  fast_utility: "灵感定界、轻量摘要与辅助工具（默认优先高速 Flash 小模型）",
   system_code: "程序系统、玩法逻辑、HUD 与构建实现（L3 生产主力）",
   content_design: "内容、场景、SVG 矢量美术、WAV 音频与文案实现",
 };
@@ -1099,14 +1099,14 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
                         )}
                         {boundEntry && !boundUsable && (
                           <option value={boundEntry.model_id}>
-                            当前绑定：{boundEntry.display_name || boundEntry.model_id}（{bindingStateText(boundEntry)}）
+                            {compactModelName(boundEntry)} · {boundEntry.key_present === false ? "缺密钥" : boundEntry.last_probe_ok === false ? "实测失败" : "未入池"}
                           </option>
                         )}
                         {selectable.map((m) => (
                           <option key={m.model_id} value={m.model_id}>
-                            指定：{m.display_name || m.model_id}
+                            {compactModelName(m)}
                             {isCliEntry(m) ? " [CLI]" : ""} ({sourceLabelOf(m)})
-                            {m.last_probe_ok === true ? " · 已实测" : ""}
+                            {m.last_probe_ok === true ? " · 已通" : ""}
                           </option>
                         ))}
                         {selectable.length === 0 && (

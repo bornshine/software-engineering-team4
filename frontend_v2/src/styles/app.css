@@ -624,3 +624,17 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------- 细节修复：下拉文本防截断 & 模型中心自定义反代单行对齐 ---------- */
+.legacy-l1 .select-box {
+  padding-right: 34px;
+  text-overflow: ellipsis;
+}
+
+#panel-models .sp-inline-form {
+  flex-wrap: nowrap;
+}
+
+#panel-models .sp-inline-form .sp-input {
+  min-width: 260px;
+}

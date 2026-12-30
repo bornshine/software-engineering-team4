@@ -208,8 +208,13 @@ export function AttentionModal() {
                     );
                     if (next) {
                       setL2State(next);
+                      pushToast(`已选定引擎：${chosenEngine}，正在自动生成垂直切片排期…`, "ok");
+                      const planned = await runAction(
+                        () => apiClient.generateL2Plan(selectedProjectId),
+                        "生成垂直切片排期失败"
+                      );
+                      if (planned) setL2State(planned);
                       await afterAction();
-                      pushToast(`已选定引擎：${chosenEngine}，门禁 1 已通过`, "ok");
                     }
                   }}
                 >

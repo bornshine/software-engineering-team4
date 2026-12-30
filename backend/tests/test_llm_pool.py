@@ -910,3 +910,90 @@ def test_auto_strategy_distributes_distinct_usable_models_across_slots(
     emap = {e.model_id: e for e in cfg.entries}
     prod_families = {emap[cfg.slots.system_code].family.lower(), emap[cfg.slots.content_design].family.lower()}
     assert emap[cfg.slots.independent_qa].family.lower() not in prod_families
+
+
+def test_list_fast_flash_models_prioritizes_flash_across_families_over_heavy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_provider_keys(monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "sk-g")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-o")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-a")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-d")
+
+    settings, db, _ = _make_env(tmp_path)
+    pool = ModelPoolManager(settings, db)
+    pool.update_pool(
+        ModelPoolUpdateRequest(
+            entries=[
+                ModelEntry(
+                    model_id="gemini_flash",
+                    display_name="Gemini 2.5 Flash",
+                    provider="gemini",
+                    family="gemini",
+                    model_name="gemini-2.5-flash",
+                    api_key_env="GEMINI_API_KEY",
+                    enabled=True,
+                    quality_tier=4,
+                    speed_tier=5,
+                ),
+                ModelEntry(
+                    model_id="gemini_flash_lite",
+                    display_name="Gemini 2.0 Flash Lite",
+                    provider="gemini",
+                    family="gemini",
+                    model_name="gemini-2.0-flash-lite",
+                    api_key_env="GEMINI_API_KEY",
+                    enabled=True,
+                    quality_tier=3,
+                    speed_tier=5,
+                ),
+                ModelEntry(
+                    model_id="openai_mini",
+                    display_name="GPT-4o Mini",
+                    provider="openai",
+                    family="openai",
+                    model_name="gpt-4o-mini",
+                    api_key_env="OPENAI_API_KEY",
+                    enabled=True,
+                    quality_tier=4,
+                    speed_tier=5,
+                ),
+                ModelEntry(
+                    model_id="claude_opus",
+                    display_name="Claude Opus Heavy",
+                    provider="anthropic",
+                    family="anthropic",
+                    model_name="claude-opus-4",
+                    api_key_env="ANTHROPIC_API_KEY",
+                    enabled=True,
+                    quality_tier=5,
+                    speed_tier=2,
+                ),
+                ModelEntry(
+                    model_id="deepseek_reasoner",
+                    display_name="DeepSeek Reasoner",
+                    provider="deepseek",
+                    family="deepseek",
+                    model_name="deepseek-reasoner",
+                    api_key_env="DEEPSEEK_API_KEY",
+                    enabled=True,
+                    quality_tier=5,
+                    speed_tier=2,
+                ),
+            ]
+        )
+    )
+
+    flash_list = pool.list_fast_flash_models("creative_review", max_models=6)
+    ids = [e.model_id for e in flash_list]
+    assert set(ids) == {"gemini_flash", "gemini_flash_lite", "openai_mini"}
+    assert "claude_opus" not in ids
+    assert "deepseek_reasoner" not in ids
+    # First two entries must span distinct families (gemini & openai) before repeating gemini
+    assert {flash_list[0].family, flash_list[1].family} == {"gemini", "openai"}
+
+    # balanced_cross_family should also assign Flash models to creative_review and fast_utility
+    cfg = pool.apply_strategy("balanced_cross_family")
+    assert cfg.slots.creative_review in {"gemini_flash", "gemini_flash_lite", "openai_mini"}
+    assert cfg.slots.fast_utility in {"gemini_flash", "gemini_flash_lite", "openai_mini"}

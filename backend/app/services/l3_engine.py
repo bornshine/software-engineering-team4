@@ -654,12 +654,43 @@ def _mock_core_game_js(project_name: str, idea_text: str) -> str:
     return canvas;
   }}
 
+  window.__GAMECRAFT_CUSTOM_LOOP__ = true;
+  if (window.EngineLoop && typeof window.EngineLoop.stop === "function") {{
+    try {{ window.EngineLoop.stop(); }} catch (_) {{}}
+  }}
+
   function ensureHud() {{
+    const existingBar = document.getElementById("hud-bar");
+    if (existingBar) {{
+      const titleEl = existingBar.querySelector(".hud-title");
+      if (titleEl) titleEl.textContent = GAME_TITLE;
+      let restartBtn = document.getElementById("hud-restart");
+      if (!restartBtn) {{
+        restartBtn = document.createElement("button");
+        restartBtn.id = "hud-restart";
+        restartBtn.type = "button";
+        restartBtn.textContent = "重新开始";
+        restartBtn.style.cssText =
+          "cursor:pointer;background:#d4b475;color:#151412;border:none;border-radius:7px;padding:4px 11px;font-weight:600;font-size:12px;margin-left:10px;";
+        existingBar.appendChild(restartBtn);
+      }}
+      let statsSpan = document.getElementById("hud-stats");
+      if (!statsSpan) {{
+        const statsWrap = existingBar.querySelector(".hud-stats");
+        if (statsWrap) {{
+          statsSpan = document.createElement("span");
+          statsSpan.id = "hud-stats";
+          statsSpan.style.color = "#e6c97a";
+          statsWrap.prepend(statsSpan);
+        }}
+      }}
+      return existingBar;
+    }}
     let hud = document.getElementById("gamecraft-hud");
     if (!hud) {{
       hud = document.createElement("div");
       hud.id = "gamecraft-hud";
-      hud.style.maxWidth = "760px";
+      hud.style.width = "min(100%, 960px)";
       hud.style.margin = "0 auto 8px";
       hud.style.display = "flex";
       hud.style.justifyContent = "space-between";

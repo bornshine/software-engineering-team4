@@ -635,24 +635,104 @@ class ModelPoolManager:
         avoid = {f.lower() for f in (avoid_families or set()) if f}
         avoid_ids = avoid_model_ids or set()
 
-        def score(entry: ModelEntry) -> tuple[int, int, int, int, int, int, int, int]:
+        def score(entry: ModelEntry) -> tuple[int, int, int, int, int, int, int, int, int]:
             capable = 1 if (slot in entry.capabilities or not entry.capabilities) else 0
             ready = 1 if entry.key_present else 0
             not_failed = 1 if entry.last_probe_ok is not False else 0
             not_avoided = 1 if entry.family.lower() not in avoid else 0
             not_used = 0 if entry.model_id in avoid_ids else 1
             vision = 1 if (slot == "independent_qa" and entry.supports_vision) else 0
+            is_flash_slot = slot in ("creative_review", "fast_utility")
+            flash_hint = 1 if self._is_fast_flash_model(entry) else 0
             if strategy == "quality_first":
+                slot_pref = 0
                 primary, secondary = entry.quality_tier, entry.speed_tier
             elif strategy == "fast_budget":
+                slot_pref = flash_hint
+                primary, secondary = entry.speed_tier, entry.quality_tier
+            elif is_flash_slot:
+                # 创意发牌与轻量工具优先选用高速 Flash / 小模型以支撑并发 Roll 牌与预加载
+                slot_pref = flash_hint
                 primary, secondary = entry.speed_tier, entry.quality_tier
             else:
-                primary = entry.quality_tier + entry.speed_tier
-                secondary = entry.quality_tier
-            return (ready, not_failed, capable, not_avoided, not_used, vision, primary, secondary)
+                # 主架构 / 程序 / 内容 / 独立审校优先高质主力模型，避免抢占 Flash 发牌小模型
+                slot_pref = 1 - flash_hint
+                primary, secondary = entry.quality_tier, entry.speed_tier
+            return (ready, not_failed, capable, not_avoided, slot_pref, not_used, vision, primary, secondary)
 
         ranked = sorted(enabled, key=score, reverse=True)
         return ranked[0] if ranked else None
+
+    @staticmethod
+    def _is_fast_flash_model(entry: ModelEntry) -> bool:
+        hay = f"{entry.model_id} {entry.model_name} {entry.display_name}".lower()
+        fast_tokens = (
+            "flash",
+            "mini",
+            "haiku",
+            "lite",
+            "nano",
+            "fast",
+            "turbo",
+            "small",
+            "8b",
+            "7b",
+            "4b",
+            "3b",
+            "instant",
+            "spark",
+        )
+        return entry.speed_tier >= 4 or any(tok in hay for tok in fast_tokens)
+
+    def list_fast_flash_models(
+        self,
+        slot: str = "creative_review",
+        max_models: int = 6,
+    ) -> list[ModelEntry]:
+        """Return enabled, ready, non-cooled-down models ordered with Flash/fast small models first
+        and spread across distinct families for parallel multi-model Roll-card dealing.
+        """
+        with self._lock:
+            cfg = self._config.model_copy(deep=True)
+            self._refresh_runtime_fields(cfg)
+            candidates = [
+                e
+                for e in cfg.entries
+                if e.enabled
+                and e.key_present
+                and e.last_probe_ok is not False
+                and not self.is_cooled_down(e)
+            ]
+            if not candidates:
+                return []
+
+            primary_id = getattr(cfg.slots, slot, "") if hasattr(cfg.slots, slot) else ""
+
+            def rank(entry: ModelEntry) -> tuple[int, int, int, int, int]:
+                flash_score = 1 if self._is_fast_flash_model(entry) else 0
+                capable = 1 if (slot in entry.capabilities or not entry.capabilities) else 0
+                probed_ok = 1 if entry.last_probe_ok is True else 0
+                is_primary = 1 if entry.model_id == primary_id else 0
+                return (flash_score, probed_ok, capable, entry.speed_tier, is_primary + entry.quality_tier)
+
+            ranked = sorted(candidates, key=rank, reverse=True)
+            flash_only = [e for e in ranked if self._is_fast_flash_model(e)]
+            pool_slice = flash_only if flash_only else ranked
+
+            # Round-robin across families first for richer multi-model creative diversity,
+            # while strictly keeping Flash/fast small models ahead of heavy models.
+            selected: list[ModelEntry] = []
+            seen_families: set[str] = set()
+            remainder: list[ModelEntry] = []
+            for entry in pool_slice:
+                fam = (entry.family or entry.provider or "").lower()
+                if fam not in seen_families:
+                    selected.append(entry)
+                    seen_families.add(fam)
+                else:
+                    remainder.append(entry)
+            selected.extend(remainder)
+            return selected[: max(1, max_models)]
 
     def apply_strategy(self, strategy: RoutingStrategy, single_model_id: str = "") -> ModelPoolConfig:
         with self._lock:

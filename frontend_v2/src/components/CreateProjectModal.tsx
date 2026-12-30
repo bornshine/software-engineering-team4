@@ -1,17 +1,28 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { apiClient } from "../api/client";
-import type { ExecutionMode } from "../api/types";
+import type { ExecutionMode, IdeationMode, PillarName } from "../api/types";
 import { useWorkspace } from "../state/WorkspaceContext";
+import { PILLAR_LABELS } from "../utils/labels";
+
+const ALL_PILLARS: PillarName[] = ["gameplay", "narrative", "art", "audio"];
+const PILLAR_SUIT: Record<PillarName, string> = {
+  gameplay: "◆",
+  narrative: "✦",
+  art: "◈",
+  audio: "♪",
+};
 
 const EMPTY_FORM = {
   projectName: "",
   ideaText: "",
   executionMode: "real" as ExecutionMode,
+  ideationMode: "diverge" as IdeationMode,
   timeBudget: 45,
   artStyleLock: "",
   sessionDuration: "3-5 分钟",
   references: "",
   taboos: "",
+  pickedPillars: ["gameplay", "narrative"] as PillarName[],
 };
 
 export function CreateProjectModal() {
@@ -20,6 +31,8 @@ export function CreateProjectModal() {
     setCreateProjectOpen,
     refreshProjects,
     selectProject,
+    setL1State,
+    refreshOverview,
     setActiveLayer,
     runAction,
     pushToast,
@@ -40,35 +53,74 @@ export function CreateProjectModal() {
       pushToast("请填写中文项目名称与核心游戏想法", "err");
       return;
     }
+    const refList = form.references
+      .split(/[,，、\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const tabooList = form.taboos
+      .split(/[,，、\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const budgetMinutes = Number(form.timeBudget) || 45;
     setSubmitting(true);
-    const created = await runAction(
-      () =>
-        apiClient.createProject({
-          project_name: form.projectName.trim(),
-          idea_text: form.ideaText.trim(),
-          execution_mode: form.executionMode,
-          time_budget_minutes: Number(form.timeBudget) || 45,
-          art_style_lock: form.artStyleLock.trim(),
-          session_duration: form.sessionDuration.trim(),
-          reference_works: form.references
-            .split(/[,，、\n]/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-          taboos: form.taboos
-            .split(/[,，、\n]/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        }),
-      "创建项目失败"
-    );
-    setSubmitting(false);
-    if (created) {
+    try {
+      const created = await runAction(
+        () =>
+          apiClient.createProject({
+            project_name: form.projectName.trim(),
+            idea_text: form.ideaText.trim(),
+            execution_mode: form.executionMode,
+            time_budget_minutes: budgetMinutes,
+            art_style_lock: form.artStyleLock.trim(),
+            session_duration: form.sessionDuration.trim(),
+            reference_works: refList,
+            taboos: tabooList,
+          }),
+        "创建项目失败"
+      );
+      if (!created) return;
+
+      // 同步老版单步体验：先完成定界与首柱发牌再切换选中项目，避免初始加载 GET 竞态覆盖已发好的卡牌
+      const focusPillars: PillarName[] =
+        form.pickedPillars.length > 0 ? form.pickedPillars : ["gameplay", "narrative"];
+      const afterBoundary = await runAction(
+        () =>
+          apiClient.submitL1Boundary(created.project_id, {
+            mode: form.ideationMode,
+            reference_works: refList,
+            session_duration: form.sessionDuration.trim() || "3-5 分钟",
+            art_style_lock: form.artStyleLock.trim(),
+            taboos: tabooList,
+            pillar_order: focusPillars,
+            time_budget_minutes: budgetMinutes,
+          }),
+        "锁定边界失败"
+      );
+      const firstPillar = focusPillars[0];
+      const dealt = afterBoundary
+        ? await runAction(
+            () => apiClient.dealL1Cards(created.project_id, { pillar: firstPillar }),
+            "首柱发牌失败"
+          )
+        : null;
+
       await refreshProjects();
       selectProject(created.project_id);
       setActiveLayer("l1");
+      if (dealt ?? afterBoundary) {
+        setL1State(dealt ?? afterBoundary);
+      }
       setForm(EMPTY_FORM);
       setCreateProjectOpen(false);
-      pushToast(`已创建项目「${created.project_name}」，进入 L1 Step 0 灵感定界`, "ok");
+      await refreshOverview(created.project_id);
+      if (dealt) {
+        pushToast(
+          `已创建「${created.project_name}」并为「${PILLAR_LABELS[firstPillar]}」生成第一批创意牌`,
+          "ok"
+        );
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -174,8 +226,59 @@ export function CreateProjectModal() {
                 />
               </label>
             </div>
+            <div className="studio-form-grid two">
+              <label className="studio-form-field">
+                <span>创意方式</span>
+                <select
+                  className="sp-select"
+                  value={form.ideationMode}
+                  onChange={(e) => setForm({ ...form, ideationMode: e.target.value as IdeationMode })}
+                >
+                  <option value="diverge">头脑风暴（每批 6 张 · 多 Flash 并发 + 预加载）</option>
+                  <option value="refine">紧扣原设（每批 3 张 · 按原设细化）</option>
+                </select>
+              </label>
+              <div className="studio-form-field">
+                <span>重点选牌维度（默认 2 项，其余直出或顺延加选）</span>
+                <div className="pillar-picker" style={{ marginTop: 4 }}>
+                  {form.pickedPillars.map((p, idx) => (
+                    <Fragment key={p}>
+                      {idx > 0 && <span className="pillar-sep">&gt;</span>}
+                      <button
+                        type="button"
+                        className="pillar-chip picked"
+                        disabled={form.pickedPillars.length <= 1}
+                        onClick={() =>
+                          setForm({
+                            ...form,
+                            pickedPillars: form.pickedPillars.filter((x) => x !== p),
+                          })
+                        }
+                      >
+                        {idx + 1}. {PILLAR_SUIT[p]} {PILLAR_LABELS[p]}
+                      </button>
+                    </Fragment>
+                  ))}
+                  {ALL_PILLARS.filter((p) => !form.pickedPillars.includes(p)).length > 0 && (
+                    <span className="pillar-sep">|</span>
+                  )}
+                  {ALL_PILLARS.filter((p) => !form.pickedPillars.includes(p)).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      className="pillar-chip"
+                      onClick={() =>
+                        setForm({ ...form, pickedPillars: [...form.pickedPillars, p] })
+                      }
+                    >
+                      {PILLAR_SUIT[p]} {PILLAR_LABELS[p]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
             <div className="studio-form-hint">
-              项目创建后进入 L1 Step 0 灵感定界；切到制作排程 / 执行产出若尚未到达，将展示沉静引导空态而不是报错。
+              创建后直接进入 Step 1 创意牌桌；重点维度锁完后，其余维度自动承接直出，也可随时在牌桌「+ 顺延加选」或「跳过此维」。
             </div>
           </div>
           <div className="studio-attn-foot">

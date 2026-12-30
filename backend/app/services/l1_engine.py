@@ -51,6 +51,7 @@ from app.models.l1 import (
     UserNote,
     WhiteboardSvg,
 )
+from app.services.l1_angles import pick_angles_for_roll
 from app.services.locks import LockManager
 from app.services.projects import ProjectService
 
@@ -509,31 +510,78 @@ class L1Engine:
         self.projects = projects
         self.llm_client = llm_client
         self._last_producer_families: dict[str, set[str]] = {}
+        # (project_id, pillar) -> (raw_cards, used_angles)
+        self._prefetch_cache: dict[tuple[str, str], tuple[list[IdeationCard], list[str]]] = {}
+        self._prefetch_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
 
     # --- State & Helpers ---
 
     def get_state(self, project_id: str) -> L1State:
         _row, l1, _l2, _l3 = self.projects.load_all(project_id)
         self._ensure_pillars(l1)
+        for p, sel in l1.pillars.items():
+            sel.prefetch_ready = (project_id, p) in self._prefetch_cache
         return l1
 
     def _ensure_pillars(self, l1: L1State) -> None:
         order = self._normalize_pillar_order(l1.hard_constraints.pillar_order)
         l1.hard_constraints.pillar_order = order
-        for p in order:
+        for p in ALL_PILLARS:
             if p not in l1.pillars:
                 l1.pillars[p] = PillarSelection(pillar=p)
 
     @staticmethod
     def _normalize_pillar_order(raw_order: list[PillarName]) -> list[PillarName]:
+        """Preserve user's chosen 1-4 focus pillars without forcing all 4.
+        Remaining unselected pillars are auto-derived in Step 2 or optionally added via +顺延加选.
+        """
         result: list[PillarName] = []
         for p in raw_order:
             if p in ALL_PILLARS and p not in result:
                 result.append(p)
-        for p in ALL_PILLARS:
-            if p not in result:
-                result.append(p)
+        if not result:
+            return ["gameplay", "narrative"]
         return result
+
+    def _clear_prefetch(self, project_id: str, pillar: str | None = None) -> None:
+        keys = [
+            k
+            for k in list(self._prefetch_cache.keys()) + list(self._prefetch_tasks.keys())
+            if k[0] == project_id and (pillar is None or k[1] == pillar)
+        ]
+        for k in set(keys):
+            self._prefetch_cache.pop(k, None)
+            task = self._prefetch_tasks.pop(k, None)
+            if task is not None and not task.done():
+                task.cancel()
+
+    def _format_upstream_context(self, l1: L1State, current_pillar: PillarName) -> tuple[str, list[str]]:
+        """Collect all previously locked pillars' cards & fusion summaries so downstream
+        card dealing & fusion strictly inherit and build upon earlier user choices.
+        """
+        lines: list[str] = []
+        titles: list[str] = []
+        for p in l1.hard_constraints.pillar_order:
+            if p == current_pillar:
+                break
+            sel = l1.pillars.get(p)
+            if not sel or not sel.locked or sel.skipped:
+                continue
+            cmap = {c.card_id: c for c in sel.dealt_cards}
+            picked = [cmap[cid] for cid in sel.locked_card_ids if cid in cmap]
+            if not picked:
+                continue
+            primary_id = sel.primary_card_id or picked[0].card_id
+            card_bits: list[str] = []
+            for c in picked:
+                role = "【主卡】" if c.card_id == primary_id else "【辅卡】"
+                titles.append(c.title)
+                card_bits.append(
+                    f"{role}《{c.title}》（动作：{c.concrete_action}；代价：{c.tradeoff_cost}；钩子：{c.contrast_hook}）"
+                )
+            fusion_bit = f"｜融合定调：{sel.fusion_summary}" if sel.fusion_summary else ""
+            lines.append(f"- 已锁「{PILLAR_LABELS[p]}」：{' + '.join(card_bits)}{fusion_bit}")
+        return ("\n".join(lines) if lines else "（当前为首个重点维度，尚无前置锁定定调）"), titles
 
     @staticmethod
     def _peek_open_notes(l1: L1State, scopes: set[NoteScope]) -> list[UserNote]:
@@ -738,7 +786,15 @@ class L1Engine:
             idea_text=row["idea_text"],
             constraints=l1.hard_constraints,
         )
+        self._clear_prefetch(project_id)
         self._ensure_pillars(l1)
+        for p_sel in l1.pillars.values():
+            if not p_sel.locked:
+                p_sel.skipped = False
+                p_sel.reroll_count = 0
+                p_sel.seen_angles = []
+                p_sel.prefetch_ready = False
+                p_sel.primary_card_id = ""
         l1.current_pillar_index = 0
         l1.stage = "STEP1_IDEATION"
         self._consume_open_notes(l1, {"whiteboard"})
@@ -791,6 +847,9 @@ class L1Engine:
         constraints: HardConstraints,
         pillar: PillarName,
         batch_tag: str,
+        seen_angles: list[str] | None = None,
+        upstream_titles: list[str] | None = None,
+        round_index: int = 1,
     ) -> list[IdeationCard]:
         short_idea = _short_text(idea_text, 22)
         p_label = PILLAR_LABELS[pillar]
@@ -933,21 +992,292 @@ class L1Engine:
             ],
         }
         cards: list[IdeationCard] = []
-        for idx, (title, action, cost, hook, tier, fix) in enumerate(catalog[pillar], start=1):
+        target_count = 6 if constraints.mode == "diverge" else 3
+        picked_angles = pick_angles_for_roll(
+            pillar,
+            count=target_count,
+            seen_angles=seen_angles or [],
+            include_wildcard=(constraints.mode == "diverge"),
+            seed_key=f"{project_name}:{pillar}:{batch_tag}:{round_index}",
+        )
+        upstream_hook = f"承接前置「{' + '.join(upstream_titles[:2])}」：" if upstream_titles else ""
+        base_items = list(catalog[pillar])
+        green_yellow = [item for item in base_items if item[4] != "red"]
+        red_items = [item for item in base_items if item[4] == "red"]
+
+        for idx, (angle_name, is_wild) in enumerate(picked_angles, start=1):
+            tpl_title, tpl_action, tpl_cost, tpl_hook, tpl_tier, tpl_fix = green_yellow[
+                (idx - 1 + round_index) % len(green_yellow)
+            ]
+            if round_index == 1 and idx <= len(green_yellow):
+                card_title = f"{tpl_title} · {angle_name}" if is_wild else (
+                    f"{tpl_title}（承接{upstream_titles[0][:8]}）" if upstream_titles and idx == 1 else tpl_title
+                )
+            else:
+                card_title = f"{angle_name} · {p_label}"
+            action_text = f"{upstream_hook}围绕「{angle_name}」设计：{tpl_action}" if (upstream_hook or round_index > 1 or idx > len(green_yellow)) else tpl_action
+            hook_base = f"脑洞反差（{angle_name}）：{tpl_hook}" if is_wild else tpl_hook
+            hook_text = f"与「{upstream_titles[0][:10]}」联动：{hook_base}" if upstream_titles else hook_base
             cards.append(
                 IdeationCard(
                     card_id=f"card_{pillar}_{batch_tag}_{idx}",
                     pillar=pillar,
-                    title=f"{title} · {p_label}" if idx == 1 and batch_tag != "b1" else title,
-                    concrete_action=action,
-                    tradeoff_cost=cost,
-                    contrast_hook=hook,
-                    tier=tier,
-                    downscale_fix=fix,
-                    source_model="mock-dealer",
+                    title=card_title,
+                    concrete_action=action_text,
+                    tradeoff_cost=tpl_cost,
+                    contrast_hook=hook_text,
+                    tier="yellow" if is_wild else tpl_tier,
+                    downscale_fix=(tpl_fix or "限定为单局 1 处高光机制以控制范围。") if (is_wild or tpl_tier == "yellow") else "",
+                    source_model="mock-flash",
+                    angle_name=angle_name,
+                    is_wildcard=is_wild,
+                    round_index=round_index,
+                )
+            )
+        # Include 1 over-scope red card so 0-token feasibility screening stays active on Roll 1
+        if red_items and round_index == 1:
+            r_title, r_action, r_cost, r_hook, r_tier, r_fix = red_items[0]
+            cards.append(
+                IdeationCard(
+                    card_id=f"card_{pillar}_{batch_tag}_red",
+                    pillar=pillar,
+                    title=r_title,
+                    concrete_action=r_action,
+                    tradeoff_cost=r_cost,
+                    contrast_hook=r_hook,
+                    tier=r_tier,
+                    downscale_fix=r_fix,
+                    source_model="mock-flash",
+                    angle_name="超预算体量风险",
+                    is_wildcard=False,
+                    round_index=round_index,
                 )
             )
         return cards
+
+    async def _generate_roll_batch(
+        self,
+        *,
+        project_id: str,
+        row: dict[str, Any],
+        l1: L1State,
+        pillar: PillarName,
+        seen_angles: list[str],
+        round_index: int,
+        redraw: bool,
+        batch_tag: str,
+        notes: list[UserNote],
+        silent_prefetch: bool = False,
+    ) -> tuple[list[IdeationCard], list[str]]:
+        """Generate one Roll batch (6 cards in diverge / 3 cards in refine).
+        In real mode, fans out in parallel across multiple fast/Flash small models in the pool,
+        injecting upstream locked pillar choices so every downstream card inherits prior picks.
+        """
+        target_count = 6 if l1.hard_constraints.mode == "diverge" else 3
+        picked_angles = pick_angles_for_roll(
+            pillar,
+            count=target_count,
+            seen_angles=seen_angles,
+            include_wildcard=(l1.hard_constraints.mode == "diverge"),
+            seed_key=f"{project_id}:{pillar}:{batch_tag}:{round_index}",
+        )
+        angle_names = [a for a, _ in picked_angles]
+        upstream_text, upstream_titles = self._format_upstream_context(l1, pillar)
+
+        if row["execution_mode"] != "real":
+            cards = self._mock_cards_for_pillar(
+                project_name=row["project_name"],
+                idea_text=row["idea_text"],
+                constraints=l1.hard_constraints,
+                pillar=pillar,
+                batch_tag=batch_tag,
+                seen_angles=seen_angles,
+                upstream_titles=upstream_titles,
+                round_index=round_index,
+            )
+            used = [c.angle_name for c in cards if c.angle_name and c.tier != "red"]
+            return cards, used or angle_names
+
+        # Real mode: prefer parallel fan-out across fast/Flash small models in the pool
+        list_flash_fn = getattr(self.llm_client, "list_fast_flash_models", None)
+        invoke_entry_fn = getattr(self.llm_client, "invoke_structured_with_entry", None)
+        flash_models = list_flash_fn("creative_review", target_count) if callable(list_flash_fn) else []
+
+        if flash_models and callable(invoke_entry_fn):
+            async def _deal_one(
+                idx: int,
+                angle_name: str,
+                is_wild: bool,
+                entry: Any,
+            ) -> IdeationCard | None:
+                wild_hint = "这是一张【脑洞反差视角】卡，鼓励打破常规但仍要能在 2D 小体量内落地。" if is_wild else "这是一张【常规高可读视角】卡，强调易上手与清晰反馈。"
+                try:
+                    item, meta = await invoke_entry_fn(
+                        entry,
+                        "creative_review",
+                        _CardLLMItem,
+                        (
+                            "你是游策工作台的高速创意发牌小模型。请严格围绕给定切入视角，"
+                            "并紧密承接用户已锁定的前置维度定调，只产出 1 张高质量概念卡。"
+                            "必须包含 title、concrete_action（具体动作）、tradeoff_cost（博弈代价）、"
+                            "contrast_hook（反差钩子）与 tier（green/yellow/red；yellow 必须附 downscale_fix）。"
+                            "严禁提及任何游戏引擎或代码实现。"
+                        ),
+                        (
+                            f"项目名称：{row['project_name']}\n"
+                            f"灵感：{row['idea_text']}\n"
+                            f"当前维度：{PILLAR_LABELS[pillar]} ({pillar})\n"
+                            f"指定切入视角：{angle_name}（{wild_hint}）\n"
+                            f"已锁定前置维度（必须承接并呼应）：\n{upstream_text}\n"
+                            f"锁定硬条件：{l1.hard_constraints.model_dump(mode='json')}\n"
+                            f"用户未落实注记：\n{self._format_notes_prompt(notes)}"
+                        ),
+                        project_id=project_id,
+                        temperature=0.82 if (is_wild or redraw) else 0.65,
+                    )
+                    src = str(meta.get("model") or meta.get("model_id") or entry.display_name)
+                    return IdeationCard(
+                        card_id=f"card_{pillar}_{batch_tag}_{idx}",
+                        pillar=pillar,
+                        title=item.title.strip(),
+                        concrete_action=item.concrete_action.strip(),
+                        tradeoff_cost=item.tradeoff_cost.strip(),
+                        contrast_hook=item.contrast_hook.strip(),
+                        tier=item.tier,
+                        downscale_fix=(item.downscale_fix.strip() or "收窄变体数量，保留单一核心体验。")
+                        if item.tier == "yellow"
+                        else item.downscale_fix.strip(),
+                        source_model=src,
+                        angle_name=angle_name,
+                        is_wildcard=is_wild,
+                        round_index=round_index,
+                    )
+                except WorkbenchError:
+                    raise
+                except Exception:
+                    return None
+
+            coros = [
+                _deal_one(i, angle_name, is_wild, flash_models[(i - 1) % len(flash_models)])
+                for i, (angle_name, is_wild) in enumerate(picked_angles, start=1)
+            ]
+            results = await asyncio.gather(*coros, return_exceptions=True)
+            cards_ok: list[IdeationCard] = []
+            first_wb_err: WorkbenchError | None = None
+            for res in results:
+                if isinstance(res, IdeationCard):
+                    cards_ok.append(res)
+                elif isinstance(res, WorkbenchError) and first_wb_err is None:
+                    first_wb_err = res
+            if cards_ok:
+                return cards_ok, angle_names
+            if first_wb_err is not None and not silent_prefetch:
+                self.projects.record_model_failure_attention(
+                    project_id, layer="l1", slot="creative_review", error=first_wb_err
+                )
+                raise first_wb_err
+
+        # Single structured call fallback (also used by unit-test stubs)
+        angles_prompt = "、".join(
+            f"{a}（{'脑洞' if w else '常规'}）" for a, w in picked_angles
+        )
+        parsed, meta = await self._invoke_llm(
+            project_id=project_id,
+            slot="creative_review",
+            schema=_DealCardsLLMOutput,
+            system_prompt=(
+                f"你是游策工作台的创意发牌师与可行性判官。请为指定设计支柱生成 {target_count} 张候选概念卡，"
+                "必须紧密承接前置已锁定维度定调并呼应各自切入视角；每张卡包含 concrete_action（具体动作）、"
+                "tradeoff_cost（博弈代价）、contrast_hook（反差钩子），并标注 tier（green/yellow/red）。"
+                "yellow 必须附一句 downscale_fix 缩水改法；严禁提及任何具体引擎或代码实现。"
+            ),
+            user_prompt=(
+                f"项目名称：{row['project_name']}\n"
+                f"灵感：{row['idea_text']}\n"
+                f"当前支柱：{PILLAR_LABELS[pillar]} ({pillar})\n"
+                f"本批切入视角：{angles_prompt}\n"
+                f"已锁定前置维度（必须承接并影响本批卡牌设计）：\n{upstream_text}\n"
+                f"是否重抽：{redraw}\n"
+                f"锁定硬条件：{l1.hard_constraints.model_dump(mode='json')}\n"
+                f"未落实注记：\n{self._format_notes_prompt(notes)}"
+            ),
+            temperature=0.75 if redraw else 0.55,
+        )
+        source_model = str(meta.get("model_id") or meta.get("model") or "creative_review")
+        raw_cards: list[IdeationCard] = []
+        for i, c in enumerate(parsed.cards, start=1):
+            ang_name, is_wild = picked_angles[(i - 1) % len(picked_angles)]
+            raw_cards.append(
+                IdeationCard(
+                    card_id=f"card_{pillar}_{batch_tag}_{i}",
+                    pillar=pillar,
+                    title=c.title.strip(),
+                    concrete_action=c.concrete_action.strip(),
+                    tradeoff_cost=c.tradeoff_cost.strip(),
+                    contrast_hook=c.contrast_hook.strip(),
+                    tier=c.tier,
+                    downscale_fix=(c.downscale_fix.strip() or "收窄变体数量，保留单一核心体验。")
+                    if c.tier == "yellow"
+                    else c.downscale_fix.strip(),
+                    source_model=source_model,
+                    angle_name=ang_name,
+                    is_wildcard=is_wild,
+                    round_index=round_index,
+                )
+            )
+        return raw_cards, angle_names
+
+    def _schedule_prefetch(self, project_id: str, pillar: PillarName, next_round: int) -> None:
+        key = (project_id, pillar)
+        if key in self._prefetch_cache:
+            return
+        existing = self._prefetch_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+
+        async def _bg() -> None:
+            try:
+                row, l1_cur, _l2, _l3 = self.projects.load_all(project_id)
+                if l1_cur.stage != "STEP1_IDEATION":
+                    return
+                self._ensure_pillars(l1_cur)
+                sel_cur = l1_cur.pillars.get(pillar)
+                if not sel_cur or sel_cur.locked:
+                    return
+                # In real mode, only background-prefetch when fast/flash models are actually ready
+                if row["execution_mode"] == "real":
+                    list_flash_fn = getattr(self.llm_client, "list_fast_flash_models", None)
+                    if not callable(list_flash_fn) or not list_flash_fn("creative_review", 4):
+                        return
+                notes = self._peek_open_notes(l1_cur, {"fusion", "global"})
+                cards, used_angles = await self._generate_roll_batch(
+                    project_id=project_id,
+                    row=row,
+                    l1=l1_cur,
+                    pillar=pillar,
+                    seen_angles=list(sel_cur.seen_angles),
+                    round_index=next_round,
+                    redraw=True,
+                    batch_tag=uuid.uuid4().hex[:4],
+                    notes=notes,
+                    silent_prefetch=True,
+                )
+                if cards:
+                    self._prefetch_cache[key] = (cards, used_angles)
+                    self.event_bus.emit_layer_sync(project_id, "l1", l1_cur.revision)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                return
+            finally:
+                if self._prefetch_tasks.get(key) is asyncio.current_task():
+                    self._prefetch_tasks.pop(key, None)
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._prefetch_tasks[key] = loop.create_task(_bg())
+        except RuntimeError:
+            return
 
     async def deal_cards(self, project_id: str, req: L1DealRequest) -> L1State:
         row, l1, _l2, _l3 = self.projects.load_all(project_id)
@@ -964,54 +1294,53 @@ class L1Engine:
             tray_set = set(sel.tray_card_ids)
             preserved_tray_cards = [c for c in sel.dealt_cards if c.card_id in tray_set]
 
-        batch_tag = uuid.uuid4().hex[:4]
-        notes = self._peek_open_notes(l1, {"fusion", "global"})
-        if row["execution_mode"] == "real":
-            parsed, meta = await self._invoke_llm(
+        if req.redraw:
+            sel.reroll_count += 1
+        round_index = sel.reroll_count + 1
+        key = (project_id, pillar)
+        used_prefetch = False
+        raw_cards: list[IdeationCard] = []
+        used_angles: list[str] = []
+
+        if req.redraw:
+            cached = self._prefetch_cache.pop(key, None)
+            if cached is not None:
+                raw_cards, used_angles = cached
+                used_prefetch = True
+            else:
+                inflight = self._prefetch_tasks.get(key)
+                if inflight is not None and not inflight.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(inflight), timeout=25.0)
+                    except Exception:
+                        pass
+                    cached2 = self._prefetch_cache.pop(key, None)
+                    if cached2 is not None:
+                        raw_cards, used_angles = cached2
+                        used_prefetch = True
+
+        if not raw_cards:
+            batch_tag = uuid.uuid4().hex[:4]
+            notes = self._peek_open_notes(l1, {"fusion", "global"})
+            raw_cards, used_angles = await self._generate_roll_batch(
                 project_id=project_id,
-                slot="creative_review",
-                schema=_DealCardsLLMOutput,
-                system_prompt=(
-                    "你是游策工作台的创意发牌师与可行性判官。"
-                    "请为指定设计支柱生成 4 张候选概念卡，每张卡必须包含 concrete_action（具体动作）、"
-                    "tradeoff_cost（博弈代价）、contrast_hook（反差钩子），并标注可行性等级 tier（green/yellow/red）。"
-                    "yellow 必须附一句 downscale_fix 缩水改法；严禁提及任何具体引擎或代码实现。"
-                ),
-                user_prompt=(
-                    f"项目名称：{row['project_name']}\n"
-                    f"灵感：{row['idea_text']}\n"
-                    f"当前支柱：{PILLAR_LABELS[pillar]} ({pillar})\n"
-                    f"是否重抽：{req.redraw}\n"
-                    f"锁定硬条件：{l1.hard_constraints.model_dump(mode='json')}\n"
-                    f"未落实注记：\n{self._format_notes_prompt(notes)}"
-                ),
-                temperature=0.75 if req.redraw else 0.55,
-            )
-            source_model = str(meta.get("model_id") or meta.get("model") or "creative_review")
-            raw_cards = [
-                IdeationCard(
-                    card_id=f"card_{pillar}_{batch_tag}_{i}",
-                    pillar=pillar,
-                    title=c.title.strip(),
-                    concrete_action=c.concrete_action.strip(),
-                    tradeoff_cost=c.tradeoff_cost.strip(),
-                    contrast_hook=c.contrast_hook.strip(),
-                    tier=c.tier,
-                    downscale_fix=(c.downscale_fix.strip() or "收窄变体数量，保留单一核心体验。")
-                    if c.tier == "yellow"
-                    else c.downscale_fix.strip(),
-                    source_model=source_model,
-                )
-                for i, c in enumerate(parsed.cards, start=1)
-            ]
-        else:
-            raw_cards = self._mock_cards_for_pillar(
-                project_name=row["project_name"],
-                idea_text=row["idea_text"],
-                constraints=l1.hard_constraints,
+                row=row,
+                l1=l1,
                 pillar=pillar,
+                seen_angles=list(sel.seen_angles),
+                round_index=round_index,
+                redraw=req.redraw,
                 batch_tag=batch_tag,
+                notes=notes,
             )
+
+        for c in raw_cards:
+            c.round_index = round_index
+        seen_set = set(sel.seen_angles)
+        for ang in used_angles:
+            if ang and ang not in seen_set:
+                sel.seen_angles.append(ang)
+                seen_set.add(ang)
 
         # 0-token feasibility filter: red cards go straight to eliminated_cards
         kept: list[IdeationCard] = list(preserved_tray_cards)
@@ -1033,19 +1362,26 @@ class L1Engine:
         # Keep tray_card_ids valid and persistent across redraws
         valid_ids = {c.card_id for c in sel.dealt_cards}
         sel.tray_card_ids = [cid for cid in sel.tray_card_ids if cid in valid_ids]
+        if sel.primary_card_id not in sel.tray_card_ids:
+            sel.primary_card_id = sel.tray_card_ids[0] if sel.tray_card_ids else ""
+        sel.prefetch_ready = False
 
         if l1.stage == "STEP0_BOUNDARY":
             l1.stage = "STEP1_IDEATION"
         l1 = self.projects.save_l1(project_id, l1)
+
+        # Schedule silent background prefetch of the next Roll batch so next Reroll is instant!
+        self._schedule_prefetch(project_id, pillar, round_index + 1)
+
         self.event_bus.emit_event(
             project_id=project_id,
             layer="l1",
             kind="l1_cards_dealt",
-            actor="创意发牌师",
-            title=f"Step 1 · 「{PILLAR_LABELS[pillar]}」{'重抽' if req.redraw else '发牌'}完成",
+            actor="创意发牌小组",
+            title=f"Step 1 · 「{PILLAR_LABELS[pillar]}」{'秒换预加载批' if used_prefetch else ('重抽' if req.redraw else '发牌')}完成",
             message=(
-                f"保留 {len(sel.dealt_cards)} 张候选卡（含托盘保留 {len(preserved_tray_cards)} 张），"
-                f"0-Token 初筛移除 {len(sel.eliminated_cards)} 张超范围红卡。"
+                f"第 {round_index} 轮保留 {len(sel.dealt_cards)} 张候选卡（托盘保留 {len(preserved_tray_cards)} 张），"
+                f"已看 {len(sel.seen_angles)}/48 视角，0-Token 初筛移除 {len(sel.eliminated_cards)} 张红卡。"
             ),
         )
         return l1
@@ -1062,6 +1398,8 @@ class L1Engine:
             if cid in valid_ids and cid not in deduped:
                 deduped.append(cid)
         sel.tray_card_ids = deduped
+        if sel.primary_card_id not in deduped:
+            sel.primary_card_id = deduped[0] if deduped else ""
         l1 = self.projects.save_l1(project_id, l1)
         self.event_bus.emit_event(
             project_id=project_id,
@@ -1087,12 +1425,21 @@ class L1Engine:
             )
 
         notes = self._peek_open_notes(l1, {"fusion"})
+        primary_id = (
+            req.primary_card_id
+            if req.primary_card_id and req.primary_card_id in sel.tray_card_ids
+            else (sel.primary_card_id if sel.primary_card_id in sel.tray_card_ids else tray_cards[0].card_id)
+        )
+        sel.primary_card_id = primary_id
+        upstream_text, upstream_titles = self._format_upstream_context(l1, req.pillar)
+
         if len(tray_cards) == 1:
             sel.fusion_results = []
-            sel.fusion_summary = f"当前托盘聚焦单卡「{tray_cards[0].title}」，可直接锁定该支柱或再添一卡检验张力。"
+            up_tail = f"，并承接前置「{upstream_titles[0]}」" if upstream_titles else ""
+            sel.fusion_summary = f"当前托盘聚焦单卡「{tray_cards[0].title}」{up_tail}，可直接锁定该支柱或再添一卡检验张力。"
         elif row["execution_mode"] == "real":
             cards_desc = "\n".join(
-                f"- {c.card_id}《{c.title}》（{c.tier}）：动作={c.concrete_action}；代价={c.tradeoff_cost}；钩子={c.contrast_hook}"
+                f"- {'【主卡】' if c.card_id == primary_id else '【辅卡】'} {c.card_id}《{c.title}》（{c.tier}）：动作={c.concrete_action}；代价={c.tradeoff_cost}；钩子={c.contrast_hook}"
                 for c in tray_cards
             )
             parsed, _meta = await self._invoke_llm(
@@ -1100,13 +1447,14 @@ class L1Engine:
                 slot="creative_review",
                 schema=_FusionLLMOutput,
                 system_prompt=(
-                    "你是游策工作台的卡片融合判官。请对托盘中卡片做两两兼容检验，"
+                    "你是游策工作台的卡片融合判官。请结合已锁定前置维度定调，对托盘中的主卡与辅卡做两两兼容检验，"
                     "verdict 仅允许 compatible / adjustable_with_constraint / mutually_exclusive，"
                     "并给出 concise fusion_summary 定调摘要。禁止提及任何具体游戏引擎实现。"
                 ),
                 user_prompt=(
                     f"项目：{row['project_name']}\n"
                     f"支柱：{PILLAR_LABELS[req.pillar]}\n"
+                    f"已锁定前置维度（必须兼容并承接）：\n{upstream_text}\n"
                     f"托盘卡片：\n{cards_desc}\n"
                     f"融合注记：\n{self._format_notes_prompt(notes)}"
                 ),
@@ -1116,6 +1464,7 @@ class L1Engine:
             sel.fusion_summary = parsed.fusion_summary.strip()
         else:
             pairs: list[FusionPairVerdict] = []
+            primary_card = card_map.get(primary_id, tray_cards[0])
             for i in range(len(tray_cards)):
                 for j in range(i + 1, len(tray_cards)):
                     ca, cb = tray_cards[i], tray_cards[j]
@@ -1126,7 +1475,7 @@ class L1Engine:
                                 card_b_id=cb.card_id,
                                 verdict="adjustable_with_constraint",
                                 reason=f"「{ca.title}」与「{cb.title}」体验互补，但须收束并发复杂度以保住单局节奏。",
-                                constraint_tip="保留主轴机制作为前台核心，次机制降为阶段性触发。",
+                                constraint_tip=f"以「{primary_card.title}」为主轴前台，次机制降为阶段性触发。",
                             )
                         )
                     else:
@@ -1141,8 +1490,9 @@ class L1Engine:
                         )
             sel.fusion_results = pairs
             note_tail = f"（已吸纳融合注记 {len(notes)} 条）" if notes else ""
+            up_tail = f"，并紧密承接「{upstream_titles[0]}」" if upstream_titles else ""
             sel.fusion_summary = (
-                f"「{PILLAR_LABELS[req.pillar]}」共完成 {len(pairs)} 组两两兼容检验，"
+                f"以「{primary_card.title}」为主轴完成 {len(pairs)} 组融合检验{up_tail}，"
                 f"整体可协同成型并保留核心辨识度{note_tail}。"
             )
 
@@ -1163,32 +1513,76 @@ class L1Engine:
         if l1.stage == "FROZEN":
             raise WorkbenchError("INVALID_STATE", layer="l1", meaning="策划案已冻结，无法重新锁定支柱。")
         self._ensure_pillars(l1)
-        sel = l1.pillars[req.pillar]
-        valid_ids = {c.card_id for c in sel.dealt_cards}
-        chosen = [cid for cid in dict.fromkeys(req.card_ids) if cid in valid_ids]
-        if not chosen:
-            raise WorkbenchError(
-                "INVALID_STATE",
-                layer="l1",
-                meaning="所选卡片不在当前候选池中，请先发牌后再锁定支柱。",
-            )
-        sel.locked = True
-        sel.locked_card_ids = chosen
-        sel.tray_card_ids = list(dict.fromkeys(list(sel.tray_card_ids) + chosen))
-
         order = l1.hard_constraints.pillar_order
+        if req.pillar not in order:
+            order.append(req.pillar)
+        sel = l1.pillars[req.pillar]
+
+        if req.skip:
+            # 跳过当前维度（由主策划承接已锁定维度自动直出补全）
+            has_other_locked = any(
+                l1.pillars[p].locked and not l1.pillars[p].skipped
+                for p in order
+                if p != req.pillar
+            )
+            if not has_other_locked and len(order) <= 1:
+                raise WorkbenchError(
+                    "INVALID_STATE",
+                    layer="l1",
+                    meaning="至少需要先锁定 1 个核心重点维度，其余维度方可跳过直出。",
+                )
+            sel.locked = True
+            sel.skipped = True
+            sel.locked_card_ids = []
+            sel.primary_card_id = ""
+        else:
+            valid_ids = {c.card_id for c in sel.dealt_cards}
+            chosen = [cid for cid in dict.fromkeys(req.card_ids) if cid in valid_ids]
+            if not chosen:
+                raise WorkbenchError(
+                    "INVALID_STATE",
+                    layer="l1",
+                    meaning="所选卡片不在当前候选池中，请先发牌后再锁定支柱。",
+                )
+            sel.locked = True
+            sel.skipped = False
+            sel.locked_card_ids = chosen
+            sel.tray_card_ids = list(dict.fromkeys(list(sel.tray_card_ids) + chosen))
+            if req.primary_card_id and req.primary_card_id in chosen:
+                sel.primary_card_id = req.primary_card_id
+            elif sel.primary_card_id not in chosen:
+                sel.primary_card_id = chosen[0]
+
+        # Clear stale prefetch for this pillar (and any downstream pillars whose context just changed!)
+        cur_idx = order.index(req.pillar)
+        for p_clear in order[cur_idx:]:
+            self._clear_prefetch(project_id, p_clear)
+            l1.pillars[p_clear].prefetch_ready = False
+
+        # Support "+ 顺延加选" optional extra pillar extension
+        if req.next_pillar and req.next_pillar in ALL_PILLARS:
+            if req.next_pillar not in order:
+                order.append(req.next_pillar)
+            else:
+                l1.pillars[req.next_pillar].locked = False
+                l1.pillars[req.next_pillar].skipped = False
+            self._clear_prefetch(project_id, req.next_pillar)
+
         next_unlocked = next(
             (i for i, p in enumerate(order) if not l1.pillars[p].locked),
             None,
         )
         if next_unlocked is None:
             l1.stage = "STEP2_SKELETON"
-            l1.current_pillar_index = len(order) - 1
-            msg = "四大支柱已全部锁定，自动推进至 Step 2 唯一骨架与圆桌评审。"
+            l1.current_pillar_index = max(0, len(order) - 1)
+            unselected = [PILLAR_LABELS[p] for p in ALL_PILLARS if p not in order or l1.pillars[p].skipped]
+            extra_note = f"（{'、'.join(unselected)} 将由主策划承接核心方向自动直出）" if unselected else ""
+            msg = f"全部重点维度已锁定{extra_note}，自动推进至 Step 2 唯一骨架与圆桌评审。"
         else:
             l1.current_pillar_index = next_unlocked
             l1.stage = "STEP1_IDEATION"
-            msg = f"已锁定「{PILLAR_LABELS[req.pillar]}」，下一支柱为「{PILLAR_LABELS[order[next_unlocked]]}」。"
+            action_verb = "跳过" if req.skip else "锁定"
+            msg = f"已{action_verb}「{PILLAR_LABELS[req.pillar]}」，下一维度为「{PILLAR_LABELS[order[next_unlocked]]}」。"
 
         l1 = self.projects.save_l1(project_id, l1)
         self.event_bus.emit_event(
@@ -1196,7 +1590,7 @@ class L1Engine:
             layer="l1",
             kind="l1_pillar_locked",
             actor="用户",
-            title=f"已锁定支柱 · {PILLAR_LABELS[req.pillar]}",
+            title=f"已{'跳过' if req.skip else '锁定'}维度 · {PILLAR_LABELS[req.pillar]}",
             message=msg,
         )
         return l1
@@ -1211,12 +1605,17 @@ class L1Engine:
             )
         self._ensure_pillars(l1)
         order = l1.hard_constraints.pillar_order
+        if req.pillar not in order:
+            order.append(req.pillar)
         idx = order.index(req.pillar)
         unlocked_names: list[str] = []
         for downstream in order[idx:]:
             dsel = l1.pillars[downstream]
             dsel.locked = False
+            dsel.skipped = False
             dsel.locked_card_ids = []
+            dsel.prefetch_ready = False
+            self._clear_prefetch(project_id, downstream)
             unlocked_names.append(PILLAR_LABELS[downstream])
         l1.current_pillar_index = idx
         l1.stage = "STEP1_IDEATION"
@@ -1241,10 +1640,21 @@ class L1Engine:
             sel = l1.pillars.get(p)
             if not sel:
                 continue
+            if sel.skipped:
+                lines.append(f"- {PILLAR_LABELS[p]}：用户选择跳过，请主策划承接其他已锁定重点自动直出补全")
+                continue
             cmap = {c.card_id: c for c in sel.dealt_cards}
             picked = [cmap[cid] for cid in sel.locked_card_ids if cid in cmap]
-            summary = "、".join(f"{c.title}（{c.concrete_action}）" for c in picked) or "未锁定"
-            lines.append(f"- {PILLAR_LABELS[p]}：{summary}")
+            primary_id = sel.primary_card_id or (picked[0].card_id if picked else "")
+            summary = "、".join(
+                f"{'【主卡】' if c.card_id == primary_id else '【辅卡】'}{c.title}（{c.concrete_action}）"
+                for c in picked
+            ) or "未锁定"
+            fusion_tail = f"｜融合定调：{sel.fusion_summary}" if sel.fusion_summary else ""
+            lines.append(f"- {PILLAR_LABELS[p]}：{summary}{fusion_tail}")
+        unselected = [p for p in ALL_PILLARS if p not in l1.hard_constraints.pillar_order]
+        for p in unselected:
+            lines.append(f"- {PILLAR_LABELS[p]}：未单独选牌（重点聚焦其他维度），请主策划承接上方核心定调直接推导补全")
         return "\n".join(lines)
 
     async def draft_skeleton(self, project_id: str) -> L1State:
@@ -1253,7 +1663,7 @@ class L1Engine:
             raise WorkbenchError(
                 "INVALID_STATE",
                 layer="l1",
-                meaning="尚未完成四大支柱选牌锁定，不能起草唯一骨架。",
+                meaning="尚未完成重点维度选牌锁定，不能起草唯一骨架。",
             )
         if l1.stage == "FROZEN":
             raise WorkbenchError("INVALID_STATE", layer="l1", meaning="策划案已冻结，无法重新起草骨架。")
@@ -1293,10 +1703,30 @@ class L1Engine:
             name = row["project_name"]
             idea_short = _short_text(row["idea_text"], 28)
             style = l1.hard_constraints.art_style_lock or "暖金深炭风格化矢量"
+            picked_summary_bits: list[str] = []
+            for p in l1.hard_constraints.pillar_order:
+                psel = l1.pillars.get(p)
+                if psel and psel.locked and not psel.skipped:
+                    cmap = {c.card_id: c for c in psel.dealt_cards}
+                    titles = [cmap[cid].title for cid in psel.locked_card_ids if cid in cmap]
+                    if titles:
+                        picked_summary_bits.append(f"{PILLAR_LABELS[p]}「{' + '.join(titles)}」")
+            auto_derived_pillars = [
+                PILLAR_LABELS[p]
+                for p in ALL_PILLARS
+                if p not in l1.hard_constraints.pillar_order or l1.pillars.get(p, PillarSelection(pillar=p)).skipped
+            ]
+            picked_clause = f"，融合{'与'.join(picked_summary_bits)}" if picked_summary_bits else ""
+            derived_decision = (
+                f"重点聚焦「{'、'.join(PILLAR_LABELS[p] for p in l1.hard_constraints.pillar_order if not l1.pillars.get(p, PillarSelection(pillar=p)).skipped)}」，"
+                f"其余维度（{'、'.join(auto_derived_pillars)}）由主策划承接核心定调自动直出对齐。"
+                if auto_derived_pillars
+                else "四维度已全部完成逐维承接定调。"
+            )
             l1.skeleton = SkeletonDraft(
                 version="v0",
                 pitch_10s=(
-                    f"《{name}》是一款主打「{idea_short}」的 {l1.hard_constraints.session_duration} 轻策略体验："
+                    f"《{name}》是一款主打「{idea_short}」的 {l1.hard_constraints.session_duration} 轻策略体验{picked_clause}："
                     f"开局 3 秒看懂操作，以高对比 {style} 视觉和递进音效反馈托举每一次风险与回报抉择。"
                 ),
                 experience_beats=[
@@ -1386,6 +1816,7 @@ class L1Engine:
                     ),
                 ],
                 design_decisions=[
+                    derived_decision,
                     f"保持单局时长在 {l1.hard_constraints.session_duration} 内，拒绝臃肿外围系统。",
                     "所有美术与音频均通过逻辑资产标识关联，与具体运行载体解耦。",
                 ],
@@ -1417,28 +1848,87 @@ class L1Engine:
         conflicts: list[ConflictItem] = []
 
         if row["execution_mode"] == "real":
+            list_flash_fn = getattr(self.llm_client, "list_fast_flash_models", None)
+            invoke_entry_fn = getattr(self.llm_client, "invoke_structured_with_entry", None)
+            flash_models = (
+                list_flash_fn("creative_review", len(_SEAT_ORDER))
+                if callable(list_flash_fn)
+                else []
+            )
+            completed_seats = 0
+
+            # Build compact skeleton digest so reasoning/flash reviewers answer fast without length truncation
+            skel_brief = {
+                "pitch_10s": l1.skeleton.pitch_10s,
+                "beats": [
+                    f"{b.beat_index}.{b.stage_label}: {b.player_action} -> {b.system_feedback}"
+                    for b in l1.skeleton.experience_beats
+                ],
+                "modules": [
+                    {"id": m.module_id, "name": m.name, "summary": m.summary}
+                    for m in l1.skeleton.modules
+                ],
+                "anchors": [
+                    {"id": a.anchor_id, "title": a.title, "hint": a.player_check_hint}
+                    for a in l1.skeleton.highlight_anchors
+                ],
+            }
+
             async def _review_seat(
+                seat_idx: int,
                 seat: Literal["player_experience", "narrative", "engineering_feasibility", "art_scope"],
             ) -> tuple[str, _SeatReviewLLMOutput]:
-                parsed, _meta = await self._invoke_llm(
+                nonlocal completed_seats
+                sys_prompt = (
+                    f"你是游策工作台圆桌评审团的「{SEAT_LABELS[seat]}」，请独立盲审方案骨架并提出 1-2 条精炼修改单"
+                    "（每条 issue/suggestion 简明扼要，控制在 50 字内，勿长篇大论）。"
+                    "若存在跨部门硬冲突请设 is_cross_conflict=true 并填写 conflict_title、left_position、"
+                    "right_position、ai_compromise、pillar_rule_proposal。禁止提及任何引擎实现细节。"
+                )
+                usr_prompt = (
+                    f"项目：{row['project_name']}\n"
+                    f"单局时长：{l1.hard_constraints.session_duration}｜时间预算：{l1.hard_constraints.time_budget_minutes:.0f} 分钟\n"
+                    f"画风锁：{l1.hard_constraints.art_style_lock or '不限'}｜禁忌：{l1.hard_constraints.taboos}\n"
+                    f"骨架摘要：{json.dumps(skel_brief, ensure_ascii=False)}"
+                )
+                if flash_models and callable(invoke_entry_fn):
+                    entry = flash_models[seat_idx % len(flash_models)]
+                    try:
+                        parsed, _meta = await invoke_entry_fn(
+                            entry,
+                            "creative_review",
+                            _SeatReviewLLMOutput,
+                            sys_prompt,
+                            usr_prompt,
+                            project_id=project_id,
+                            temperature=0.4,
+                        )
+                    except WorkbenchError as err:
+                        self.projects.record_model_failure_attention(
+                            project_id, layer="l1", slot="creative_review", error=err
+                        )
+                        raise
+                else:
+                    parsed, _meta = await self._invoke_llm(
+                        project_id=project_id,
+                        slot="creative_review",
+                        schema=_SeatReviewLLMOutput,
+                        system_prompt=sys_prompt,
+                        user_prompt=usr_prompt,
+                        temperature=0.4,
+                    )
+                completed_seats += 1
+                self.event_bus.emit_event(
                     project_id=project_id,
-                    slot="creative_review",
-                    schema=_SeatReviewLLMOutput,
-                    system_prompt=(
-                        f"你是游策工作台圆桌评审团的「{SEAT_LABELS[seat]}」，请独立盲审以下方案骨架并提出修改单。"
-                        "若存在跨部门硬冲突请设 is_cross_conflict=true 并填写 conflict_title、left_position、"
-                        "right_position、ai_compromise、pillar_rule_proposal。禁止提及任何引擎实现细节。"
-                    ),
-                    user_prompt=(
-                        f"项目：{row['project_name']}\n"
-                        f"硬条件：{l1.hard_constraints.model_dump(mode='json')}\n"
-                        f"骨架：{l1.skeleton.model_dump(mode='json')}"
-                    ),
-                    temperature=0.4,
+                    layer="l1",
+                    kind="l1_seat_reviewed",
+                    actor=SEAT_LABELS[seat],
+                    title=f"圆桌盲评进度 ({completed_seats}/{len(_SEAT_ORDER)})",
+                    message=f"{SEAT_LABELS[seat]}已完成评审，提出 {len(parsed.tickets)} 条意见。",
                 )
                 return seat, parsed
 
-            results = await asyncio.gather(*(_review_seat(s) for s in _SEAT_ORDER))
+            results = await asyncio.gather(*(_review_seat(i, s) for i, s in enumerate(_SEAT_ORDER)))
             t_idx = 1
             c_idx = 1
             for seat, out in results:
@@ -1855,136 +2345,152 @@ class L1Engine:
         if l1.stage == "FROZEN":
             raise WorkbenchError("INVALID_STATE", layer="l1", meaning="策划案已冻结，无法重新执行详设。")
 
-        async with self.locks.exclusive_job(
-            project_id=project_id,
-            layer="l1",
-            operation="并行展开详细设计",
-            actor="详设产线",
-        ):
-            notes = self._peek_open_notes(l1, {"detail", "global"})
-            self.event_bus.emit_stream_delta(
-                project_id, layer="l1", track="systems", label="系统规则详设", progress=0.15, detail="启动展开系统模块规则", active_actor="程序系统生产"
-            )
-            self.event_bus.emit_stream_delta(
-                project_id, layer="l1", track="scenes", label="场景与美术音频", progress=0.15, detail="启动展开场景绑定需求", active_actor="内容与 SVG 美术生产"
-            )
-            self.event_bus.emit_stream_delta(
-                project_id, layer="l1", track="copywriting", label="文案与角色名册", progress=0.1, detail="等待场景锚定", active_actor="文案主笔"
-            )
-            self.event_bus.emit_stream_delta(
-                project_id, layer="l1", track="restatements", label="四工种理解复述", progress=0.05, detail="等待归并", active_actor="归并引擎"
-            )
-
-            if row["execution_mode"] == "real":
-                sys_task = self._invoke_llm(
-                    project_id=project_id,
-                    slot="system_code",
-                    schema=_SystemDetailLLMOutput,
-                    system_prompt=(
-                        "你是游策工作台的系统规则策划。请基于冻结骨架产出纯系统需求表（system_requirements）"
-                        "与系统理解复述（system_restatement）。req_id 唯一，module_id 必须引用骨架中的真实模块，"
-                        "acceptance_criteria 必须非空。严禁出现任何引擎名、脚本后缀或代码 API。"
-                    ),
-                    user_prompt=(
-                        f"项目：{row['project_name']}\n"
-                        f"灵感：{row['idea_text']}\n"
-                        f"骨架：{l1.skeleton.model_dump(mode='json')}\n"
-                        f"注记：\n{self._format_notes_prompt(notes)}"
-                    ),
-                    temperature=0.35,
-                )
-                scene_task = self._invoke_llm(
-                    project_id=project_id,
-                    slot="content_design",
-                    schema=_SceneDetailLLMOutput,
-                    system_prompt=(
-                        "你是游策工作台的内容、美术、音频与文案策划。请基于冻结骨架产出场景/美术/音频三张纯需求表、"
-                        "统一文案包（copywriting）、以及美术/音频/叙事三份理解复述。"
-                        "req_id 全部唯一，module_id 必须引用骨架模块，acceptance_criteria 必须非空，"
-                        "资产使用逻辑 asset_ids。严禁提及任何具体引擎实现。"
-                    ),
-                    user_prompt=(
-                        f"项目：{row['project_name']}\n"
-                        f"灵感：{row['idea_text']}\n"
-                        f"硬条件：{l1.hard_constraints.model_dump(mode='json')}\n"
-                        f"骨架：{l1.skeleton.model_dump(mode='json')}\n"
-                        f"注记：\n{self._format_notes_prompt(notes)}"
-                    ),
-                    temperature=0.45,
-                )
-                (sys_out, sys_meta), (scene_out, scene_meta) = await asyncio.gather(sys_task, scene_task)
-                families: set[str] = set()
-                for m in (sys_meta, scene_meta):
-                    fam = str(m.get("family") or m.get("provider") or "").strip()
-                    if fam:
-                        families.add(fam)
-                self._last_producer_families[project_id] = families
-
-                self.event_bus.emit_stream_delta(
-                    project_id, layer="l1", track="systems", label="系统规则详设", progress=1.0, detail=f"产出 {len(sys_out.system_requirements)} 条系统需求", active_actor="程序系统生产"
-                )
-                self.event_bus.emit_stream_delta(
-                    project_id, layer="l1", track="scenes", label="场景与美术音频", progress=1.0, detail="三张内容需求表就绪", active_actor="内容与 SVG 美术生产"
-                )
-                self.event_bus.emit_stream_delta(
-                    project_id, layer="l1", track="copywriting", label="文案与角色名册", progress=1.0, detail="文案包已统一归并", active_actor="文案主笔"
-                )
-
-                detail = DetailDesignPack(
-                    system_requirements=sys_out.system_requirements,
-                    scene_requirements=scene_out.scene_requirements,
-                    art_requirements=scene_out.art_requirements,
-                    audio_requirements=scene_out.audio_requirements,
-                    copywriting=scene_out.copywriting,
-                    restatements=[
-                        sys_out.system_restatement,
-                        scene_out.art_restatement,
-                        scene_out.audio_restatement,
-                        scene_out.narrative_restatement,
-                    ],
-                    golden_sparks=scene_out.golden_sparks,
-                )
-                detail.master_plan_markdown = self._build_master_plan_markdown(
-                    project_name=row["project_name"],
-                    idea_text=row["idea_text"],
-                    constraints=l1.hard_constraints,
-                    skeleton=l1.skeleton,
-                    detail=detail,
-                )
-                self.event_bus.emit_stream_delta(
-                    project_id, layer="l1", track="restatements", label="四工种理解复述", progress=1.0, detail="4 份理解复述已完成", active_actor="归并引擎"
-                )
-            else:
-                detail = self._build_mock_detail_pack(row, l1, notes)
-                self.event_bus.emit_stream_delta(
-                    project_id, layer="l1", track="systems", label="系统规则详设", progress=1.0, detail=f"产出 {len(detail.system_requirements)} 条系统需求", active_actor="程序系统生产"
-                )
-                self.event_bus.emit_stream_delta(
-                    project_id, layer="l1", track="scenes", label="场景与美术音频", progress=1.0, detail=f"产出场景/美术/音频共 {len(detail.scene_requirements) + len(detail.art_requirements) + len(detail.audio_requirements)} 条需求", active_actor="内容与 SVG 美术生产"
-                )
-                self.event_bus.emit_stream_delta(
-                    project_id, layer="l1", track="copywriting", label="文案与角色名册", progress=1.0, detail="角色名册、短对白与提示文案已就绪", active_actor="文案主笔"
-                )
-                self.event_bus.emit_stream_delta(
-                    project_id, layer="l1", track="restatements", label="四工种理解复述", progress=1.0, detail="4 份工种理解复述已完成", active_actor="归并引擎"
-                )
-
-            l1.detail_pack = detail
-            self._consume_open_notes(l1, {"detail", "global"})
-            l1.stage = "STEP4_AUDIT"
-            l1 = self.projects.save_l1(project_id, l1)
-            self.event_bus.emit_event(
+        try:
+            async with self.locks.exclusive_job(
                 project_id=project_id,
                 layer="l1",
-                kind="l1_details_filled",
+                operation="并行展开详细设计",
                 actor="详设产线",
-                title="Step 3 · 并行详设与归并完成",
-                message=(
-                    f"已生成总策划案及 4 张纯需求表（共 {len(self._all_requirements(detail))} 条），"
-                    "进入 Step 4 双轨体检。"
-                ),
-            )
+            ):
+                try:
+                    self.event_bus.emit_overview(
+                        project_id,
+                        self.projects.get_overview(project_id).model_dump(mode="json"),
+                    )
+                except Exception:
+                    pass
+                notes = self._peek_open_notes(l1, {"detail", "global"})
+                self.event_bus.emit_stream_delta(
+                    project_id, layer="l1", track="systems", label="系统规则详设", progress=0.15, detail="启动展开系统模块规则", active_actor="程序系统生产"
+                )
+                self.event_bus.emit_stream_delta(
+                    project_id, layer="l1", track="scenes", label="场景与美术音频", progress=0.15, detail="启动展开场景绑定需求", active_actor="内容与 SVG 美术生产"
+                )
+                self.event_bus.emit_stream_delta(
+                    project_id, layer="l1", track="copywriting", label="文案与角色名册", progress=0.1, detail="等待场景锚定", active_actor="文案主笔"
+                )
+                self.event_bus.emit_stream_delta(
+                    project_id, layer="l1", track="restatements", label="四工种理解复述", progress=0.05, detail="等待归并", active_actor="归并引擎"
+                )
+
+                if row["execution_mode"] == "real":
+                    sys_task = self._invoke_llm(
+                        project_id=project_id,
+                        slot="system_code",
+                        schema=_SystemDetailLLMOutput,
+                        system_prompt=(
+                            "你是游策工作台的系统规则策划。请基于冻结骨架产出纯系统需求表（system_requirements）"
+                            "与系统理解复述（system_restatement）。req_id 唯一，module_id 必须引用骨架中的真实模块，"
+                            "acceptance_criteria 必须非空。严禁出现任何引擎名、脚本后缀或代码 API。"
+                        ),
+                        user_prompt=(
+                            f"项目：{row['project_name']}\n"
+                            f"灵感：{row['idea_text']}\n"
+                            f"骨架：{l1.skeleton.model_dump(mode='json')}\n"
+                            f"注记：\n{self._format_notes_prompt(notes)}"
+                        ),
+                        temperature=0.35,
+                    )
+                    scene_task = self._invoke_llm(
+                        project_id=project_id,
+                        slot="content_design",
+                        schema=_SceneDetailLLMOutput,
+                        system_prompt=(
+                            "你是游策工作台的内容、美术、音频与文案策划。请基于冻结骨架产出场景/美术/音频三张纯需求表、"
+                            "统一文案包（copywriting）、以及美术/音频/叙事三份理解复述。"
+                            "req_id 全部唯一，module_id 必须引用骨架模块，acceptance_criteria 必须非空，"
+                            "资产使用逻辑 asset_ids。严禁提及任何具体引擎实现。"
+                        ),
+                        user_prompt=(
+                            f"项目：{row['project_name']}\n"
+                            f"灵感：{row['idea_text']}\n"
+                            f"硬条件：{l1.hard_constraints.model_dump(mode='json')}\n"
+                            f"骨架：{l1.skeleton.model_dump(mode='json')}\n"
+                            f"注记：\n{self._format_notes_prompt(notes)}"
+                        ),
+                        temperature=0.45,
+                    )
+                    (sys_out, sys_meta), (scene_out, scene_meta) = await asyncio.gather(sys_task, scene_task)
+                    families: set[str] = set()
+                    for m in (sys_meta, scene_meta):
+                        fam = str(m.get("family") or m.get("provider") or "").strip()
+                        if fam:
+                            families.add(fam)
+                    self._last_producer_families[project_id] = families
+
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="systems", label="系统规则详设", progress=1.0, detail=f"产出 {len(sys_out.system_requirements)} 条系统需求", active_actor="程序系统生产"
+                    )
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="scenes", label="场景与美术音频", progress=1.0, detail="三张内容需求表就绪", active_actor="内容与 SVG 美术生产"
+                    )
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="copywriting", label="文案与角色名册", progress=1.0, detail="文案包已统一归并", active_actor="文案主笔"
+                    )
+
+                    detail = DetailDesignPack(
+                        system_requirements=sys_out.system_requirements,
+                        scene_requirements=scene_out.scene_requirements,
+                        art_requirements=scene_out.art_requirements,
+                        audio_requirements=scene_out.audio_requirements,
+                        copywriting=scene_out.copywriting,
+                        restatements=[
+                            sys_out.system_restatement,
+                            scene_out.art_restatement,
+                            scene_out.audio_restatement,
+                            scene_out.narrative_restatement,
+                        ],
+                        golden_sparks=scene_out.golden_sparks,
+                    )
+                    detail.master_plan_markdown = self._build_master_plan_markdown(
+                        project_name=row["project_name"],
+                        idea_text=row["idea_text"],
+                        constraints=l1.hard_constraints,
+                        skeleton=l1.skeleton,
+                        detail=detail,
+                    )
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="restatements", label="四工种理解复述", progress=1.0, detail="4 份理解复述已完成", active_actor="归并引擎"
+                    )
+                else:
+                    detail = self._build_mock_detail_pack(row, l1, notes)
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="systems", label="系统规则详设", progress=1.0, detail=f"产出 {len(detail.system_requirements)} 条系统需求", active_actor="程序系统生产"
+                    )
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="scenes", label="场景与美术音频", progress=1.0, detail=f"产出场景/美术/音频共 {len(detail.scene_requirements) + len(detail.art_requirements) + len(detail.audio_requirements)} 条需求", active_actor="内容与 SVG 美术生产"
+                    )
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="copywriting", label="文案与角色名册", progress=1.0, detail="角色名册、短对白与提示文案已就绪", active_actor="文案主笔"
+                    )
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="restatements", label="四工种理解复述", progress=1.0, detail="4 份工种理解复述已完成", active_actor="归并引擎"
+                    )
+
+                l1.detail_pack = detail
+                self._consume_open_notes(l1, {"detail", "global"})
+                l1.stage = "STEP4_AUDIT"
+                l1 = self.projects.save_l1(project_id, l1)
+                self.event_bus.emit_event(
+                    project_id=project_id,
+                    layer="l1",
+                    kind="l1_details_filled",
+                    actor="详设产线",
+                    title="Step 3 · 并行详设与归并完成",
+                    message=(
+                        f"已生成总策划案及 4 张纯需求表（共 {len(self._all_requirements(detail))} 条），"
+                        "进入 Step 4 双轨体检。"
+                    ),
+                )
             return l1
+        finally:
+            try:
+                self.event_bus.emit_overview(
+                    project_id,
+                    self.projects.get_overview(project_id).model_dump(mode="json"),
+                )
+            except Exception:
+                pass
 
     # --- Step 4: Dual-Track Audit (4A 0-Token Rules + 4B Independent QA) ---
 

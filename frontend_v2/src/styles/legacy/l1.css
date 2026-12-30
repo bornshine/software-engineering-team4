@@ -593,15 +593,26 @@
 .legacy-l1 .card-table-grid {
   width: 100%;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
   align-items: stretch;
-  padding: 12px 0 6px;
+  padding: 10px 0 6px;
 }
 .legacy-l1 .card-table-grid.cols-3 {
-  max-width: 880px;
+  max-width: 960px;
   margin: 0 auto;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.legacy-l1 .play-card .card-pitch {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.legacy-l1 .play-card .card-chip-btn,
+.legacy-l1 .play-card .card-role-mark,
+.legacy-l1 .play-card .card-status {
+  white-space: nowrap;
 }
 .legacy-l1 .pillar-stepper {
   display: inline-flex;

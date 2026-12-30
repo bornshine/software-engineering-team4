@@ -86,13 +86,16 @@ body {
   color: #f3ead8;
   font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
   min-height: 100vh;
+  padding: 12px;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 10px;
 }
 
 #app {
-  width: min(96vw, 1020px);
+  width: min(100%, 980px);
   display: flex;
   flex-direction: column;
   gap: 10px;

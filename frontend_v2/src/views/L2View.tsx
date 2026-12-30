@@ -142,23 +142,26 @@ export function L2View() {
   const scenarios = l2State?.acceptance_scenarios ?? [];
   const scenariosLength = scenarios.length;
 
+  const activeNodes = nodes.filter((n) => n.status !== "cut");
   const mergedCount = nodes.filter(
     (n) => n.status === "merged" || n.status === "cut"
   ).length;
   const totalNodes = nodes.length;
-  const overallPct = totalNodes > 0 ? Math.round((mergedCount / totalNodes) * 100) : 0;
+  const overallPct =
+    status === "RELEASED"
+      ? 100
+      : totalNodes > 0
+        ? Math.round((mergedCount / totalNodes) * 100)
+        : 0;
+  const criticalNodes = activeNodes.filter((n) => n.is_critical);
+  const cpTarget = criticalNodes.length > 0 ? criticalNodes : activeNodes;
+  const cpMerged = cpTarget.filter((n) => n.status === "merged").length;
   const cpPct =
-    schedule && schedule.estimated_total_minutes > 0
-      ? Math.min(
-          100,
-          Math.max(
-            0,
-            Math.round(
-              (schedule.elapsed_minutes / Math.max(0.01, schedule.estimated_total_minutes)) * 100
-            )
-          )
-        )
-      : overallPct;
+    status === "RELEASED"
+      ? 100
+      : cpTarget.length > 0
+        ? Math.round((cpMerged / cpTarget.length) * 100)
+        : overallPct;
   const totalWorkMinutes = nodes.reduce((sum, n) => sum + n.est_minutes, 0);
 
   const gate1Open = status === "AWAITING_ENGINE";
@@ -243,7 +246,22 @@ export function L2View() {
     );
     if (next) {
       setL2State(next);
-      pushToast(`已选定交付引擎：${engineLabel(next.selected_engine, engines)}`, "ok");
+      pushToast(
+        `已选定交付引擎：${engineLabel(next.selected_engine, engines)}，正在自动拆解垂直切片排期与验收考卷…`,
+        "ok"
+      );
+      const planned = await runAction(
+        () => apiClient.generateL2Plan(selectedProjectId),
+        "生成垂直切片排期失败"
+      );
+      if (planned) {
+        setL2State(planned);
+        if (planned.status === "AWAITING_ADJUDICATION") {
+          pushToast("预计总耗时超出预算，已自动开启紧急裁决室，请拍板方案", "warn");
+        } else {
+          pushToast("垂直切片排期与验收场景考卷已就绪，请核对批准", "ok");
+        }
+      }
       await afterSync();
     }
   };
@@ -1289,10 +1307,10 @@ export function L2View() {
           </div>
           <div className="kpi-sub num" id="kpi-cp-detail">
             {schedule
-              ? `预计耗时：${formatHours(schedule.estimated_total_minutes)} · 已耗时：${formatHours(
+              ? `预计总耗时：${formatMin(schedule.estimated_total_minutes)} · 已耗时：${formatMin(
                   schedule.elapsed_minutes
                 )}${schedule.over_budget ? " · ⚠ 超出预算" : ""}`
-              : "预计耗时：—"}
+              : "预计总耗时：—"}
           </div>
         </div>
 

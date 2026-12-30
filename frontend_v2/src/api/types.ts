@@ -522,6 +522,9 @@ export interface IdeationCard {
   tier: CardTier;
   downscale_fix: string;
   source_model: string;
+  angle_name?: string;
+  is_wildcard?: boolean;
+  round_index?: number;
 }
 
 export interface FusionPairVerdict {
@@ -535,12 +538,17 @@ export interface FusionPairVerdict {
 export interface PillarSelection {
   pillar: PillarName;
   locked: boolean;
+  skipped?: boolean;
   dealt_cards: IdeationCard[];
   eliminated_cards: IdeationCard[];
   tray_card_ids: string[];
+  primary_card_id?: string;
   fusion_results: FusionPairVerdict[];
   fusion_summary: string;
   locked_card_ids: string[];
+  reroll_count?: number;
+  seen_angles?: string[];
+  prefetch_ready?: boolean;
 }
 
 export interface ExperienceBeat {
@@ -731,11 +739,15 @@ export interface L1TrayUpdateRequest {
 
 export interface L1FuseRequest {
   pillar: PillarName;
+  primary_card_id?: string;
 }
 
 export interface L1LockPillarRequest {
   pillar: PillarName;
-  card_ids: string[];
+  card_ids?: string[];
+  primary_card_id?: string;
+  next_pillar?: PillarName | null;
+  skip?: boolean;
 }
 
 export interface L1UnlockPillarRequest {
