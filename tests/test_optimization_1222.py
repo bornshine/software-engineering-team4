@@ -377,8 +377,8 @@ class KeyFileExcerptBudgetTests(unittest.TestCase):
         names = self._package(9354)
         ctx = self._ctx([self.KEY])
         budget = qa._l2_excerpt_budget(ctx, self.root, names)
-        self.assertEqual(budget["max_chars_per_file"], 24000)
-        self.assertEqual(budget["max_total_chars"], 90000)
+        self.assertEqual(budget["max_chars_per_file"], 64000)
+        self.assertEqual(budget["max_total_chars"], 160000)
         self.assertEqual(budget["priority_paths"][0], self.KEY)
         excerpts, _ = qa.collect_artifact_excerpts(self.root, names, **budget)
         by_path = {e["path"]: e for e in excerpts}
@@ -387,7 +387,7 @@ class KeyFileExcerptBudgetTests(unittest.TestCase):
         self.assertFalse(key["truncated"])
         self.assertEqual(len(key["content"]), 9354)
         self.assertEqual(key["excerpt_chars"], 9354)
-        self.assertLessEqual(sum(len(e["content"]) for e in excerpts), 90000)
+        self.assertLessEqual(sum(len(e["content"]) for e in excerpts), 160000)
         gate = self._grounding(ctx, names, excerpts)
         status = {s["path"]: s for s in gate["key_file_excerpt_status"]}
         self.assertFalse(status[self.KEY]["truncated"])
@@ -396,7 +396,7 @@ class KeyFileExcerptBudgetTests(unittest.TestCase):
         self.assertEqual(gate["violations"], [])
         # 总预算收紧时：关键文件仍全量，剩余 20000-9354=10646 均分 20 个小文件。
         tight, _ = qa.collect_artifact_excerpts(
-            self.root, names, max_chars_per_file=24000,
+            self.root, names, max_chars_per_file=64000,
             max_total_chars=20000, priority_paths=[self.KEY])
         tight_by_path = {e["path"]: e for e in tight}
         self.assertFalse(tight_by_path[self.KEY]["truncated"])
@@ -407,22 +407,22 @@ class KeyFileExcerptBudgetTests(unittest.TestCase):
         self.assertEqual(sum(len(e["content"]) for e in tight), 20000)
 
     def test_key_file_over_hard_cap_still_truncated(self):
-        # 防误放行：关键文件 30000 > 单文件硬上限 24000，必须标截断并被门拒绝，
+        # 防误放行：关键文件 70000 > 单文件硬上限 64000，必须标截断并被门拒绝，
         # 不能因为优先分配就当作完整可见。
-        names = self._package(30000)
+        names = self._package(70000)
         ctx = self._ctx([self.KEY])
         excerpts, _ = qa.collect_artifact_excerpts(
             self.root, names, **qa._l2_excerpt_budget(ctx, self.root, names))
         by_path = {e["path"]: e for e in excerpts}
         key = by_path[self.KEY]
         self.assertTrue(key["truncated"])
-        self.assertEqual(len(key["content"]), 24000)
-        self.assertEqual(key["excerpt_limit"], 24000)
-        self.assertLessEqual(sum(len(e["content"]) for e in excerpts), 90000)
+        self.assertEqual(len(key["content"]), 64000)
+        self.assertEqual(key["excerpt_limit"], 64000)
+        self.assertLessEqual(sum(len(e["content"]) for e in excerpts), 160000)
         gate = self._grounding(ctx, names, excerpts)
         status = {s["path"]: s for s in gate["key_file_excerpt_status"]}
         self.assertTrue(status[self.KEY]["truncated"])
-        self.assertEqual(status[self.KEY]["excerpt_chars"], 24000)
+        self.assertEqual(status[self.KEY]["excerpt_chars"], 64000)
         self.assertEqual(gate["precheck"]["truncated_key_files"], [self.KEY])
         self.assertTrue(any(self.KEY in v and "截断" in v
                             for v in gate["violations"]), gate["violations"])

@@ -3600,16 +3600,22 @@
       : Array.from(new Set(qaFindings.map((f) => String(f.group_id || "").trim()).filter(Boolean)));
     const qaSummary = String(qaFinalObj?.l2_summary || "").trim();
     const qaReviewer = String(qaFinalObj?.reviewer_model || "").trim();
-    const integStateUpper = String(integObj?.state || link?.l3_state || "").toUpperCase();
-    const qaIsStale = qaFinalObj?.stale === true;
-    const qaStaleInRework = Boolean(
-      qaIsStale &&
-      (integStateUpper === "REWORK" || integStateUpper === "COLLECTING")
+    const qaIsStale = Boolean(qaFinalObj && qaFinalObj.stale === true);
+    const qaVerdict = String(qaFinalObj?.verdict || "").trim().toUpperCase();
+    const qaHasFailureDetail = Boolean(
+      qaBlockers.length || qaReleaseBlockers.length || qaL2Err || qaGateErr || qaFindings.length
+    );
+    // Item 36：任何状态下过期终检报告都不生成 qa_failed 弹窗；仅当有效终检
+    // 结论为 REJECT（或旧快照缺 verdict 但 passed=false 且有失败明细）时告警。
+    const qaActiveReject = Boolean(
+      qaFinalObj &&
+      !qaIsStale &&
+      (qaVerdict === "REJECT" || (!qaVerdict && qaFinalObj.passed === false && qaHasFailureDetail))
     );
     if (
-      !qaStaleInRework && (
+      !qaIsStale && (
         link?.l2_state === "QA_FAILED" ||
-        (qaFinalObj && qaFinalObj.passed === false && (qaBlockers.length || qaReleaseBlockers.length || qaL2Err || qaGateErr || qaFindings.length))
+        (qaActiveReject && (qaFinalObj.passed === false || qaVerdict === "REJECT"))
       )
     ) {
       items.push({

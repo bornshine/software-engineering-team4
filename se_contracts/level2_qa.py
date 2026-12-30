@@ -1403,7 +1403,7 @@ def collect_artifact_excerpts(
     预算分配（2026-12-22 opt_wave7-15 实证修复）：``priority_paths`` 是关键
     文件（契约必备/运行时入口/声明测试，见 ``_l2_excerpt_budget``），按
     ``priority_paths`` 顺序优先全量摘录，单文件硬上限为
-    ``max_chars_per_file``（契约口径 24K，验收绑定时按既有上限放大）；
+    ``max_chars_per_file``（契约口径 64K）；
     剩余总预算再均分给非关键文本文件。总预算 ``max_total_chars`` 不变。
     此前 O1b 把总预算按文件数均分，关键入口 game/src/main.gd（9166–9354
     字节）被均分上限截断、L2 QA 连续两波以无法核验拒绝 INTEG。
@@ -3367,8 +3367,10 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
 L2_CONTRACT_GATE_VERSION = "l2-contract-gate-v1"
 # 2026-12-21 真跑实证：旧值 10000/30000 名为放大实则小于默认 12000/60000，
 # 联调集成测试 10115 字节被截断，L2 QA 以无法核验连续两版打回 INTEG。
-_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 24000
-_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 90000
+# Item 36：面向任意 2D 游戏，常见 25~60 KB 主入口脚本（main.gd/main.js/main.tscn/
+# index.html）必须完整呈现给 L2 QA 与 QA-FINAL；关键文件超出 64K 仍按既有规则标截断阻断。
+_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 64000
+_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 160000
 # 运行时入口文件名（与 evaluate_l2_contract_grounding 的 runtime_entry_files
 # 推导同口径）：摘录预算与关键文件状态必须认同一批关键文件，否则入口
 # 没被优先摘录却被按截断拒绝（2026-12-22 main.gd 实证）。
@@ -3398,8 +3400,9 @@ def _l2_excerpt_budget(ctx: Dict[str, Any], workdir=None, paths=()) -> Dict[str,
     关键文件（priority_paths，有序）与 contract_grounding 的 key_paths
     同口径：契约必备文件 → 候选清单里的运行时入口 → 声明测试文件 →
     AC 点名路径。所有契约路径都带优先级（此前只有验收绑定分支带，
-    其余契约审阅的关键入口会被均分预算截断）；验收绑定分支另按既有
-    上限放大单文件/总预算（48K/150K）并绑定源文件摘要。
+    其余契约审阅的关键入口会被均分预算截断）；验收绑定分支绑定源文件摘要，
+    并使用同一套 64K 单文件 / 160K 总预算（关键入口按最高优先级先分配完整
+    摘录，不被次要辅助文件挤占）。
     """
     if isinstance(ctx, dict) and isinstance(ctx.get("output_contract"), dict):
         output = ctx["output_contract"]
@@ -3434,16 +3437,11 @@ def _l2_excerpt_budget(ctx: Dict[str, Any], workdir=None, paths=()) -> Dict[str,
                 _add_priorities(_extract_paths(ac.get("text") or ""))
         budget["priority_paths"] = priorities
         if ctx.get("acceptance_contract_sha256") and workdir is not None:
-            root = workdir.resolve()
-            sizes = []
-            for rel in set(paths):
-                path = (root / _norm_rel_path(rel)).resolve()
-                if (path.is_relative_to(root) and path.suffix.lower() in TEXT_ARTIFACT_SUFFIXES
-                        and path.is_file()):
-                    sizes.append(path.stat().st_size)
-            budget.update(max_chars_per_file=min(48000, max([budget["max_chars_per_file"], *sizes])),
-                          max_total_chars=min(150000, max(budget["max_total_chars"], sum(sizes))),
-                          bind_source=True)
+            budget.update(
+                max_chars_per_file=_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE,
+                max_total_chars=_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS,
+                bind_source=True,
+            )
         return budget
     return {}
 
