@@ -830,4 +830,90 @@ const MOCK_QA_REPORT = {
   assert.ok(!l1Src.includes("试玩反馈高危警示偏晚"), "L1 RFC 默认文案不得残留西游题材硬编码");
 }
 
+/* ------------------------------------------------------------------ *
+ * 12. Item 26 回归：接缝全通过 + 未跑终检严禁误报「存在发布阻塞项」；
+ *     真实阻塞项展示中文摘要 + 可点击详情弹窗（中文原因/原码/建议/跳转 03）
+ * ------------------------------------------------------------------ */
+{
+  const { ui, document } = loadStudioApp();
+
+  // 12a. 8/8 组全合流、XINTEG-STATIC-01 PASS、qa_final=null、state=RUNNING -> 严禁出现红色「存在发布阻塞项」
+  const seamPassOnlyView = ui.buildProjectTruthView(
+    "proj-generic-2d",
+    "RUNNING",
+    { qa_final_report_ref: null, qa_final_report: null, evidence: { QA_FINAL_REPORT: [] } },
+    { project_id: "proj-generic-2d", project_name: "通用2D试玩项目", project_state: "RUNNING" },
+    { project_id: "proj-generic-2d", project_name: "通用2D试玩项目", l2_state: "RUNNING", l3_state: "QA_FINAL_RUNNING" },
+    {
+      integration: {
+        state: "QA_FINAL_RUNNING",
+        expected_total: 8,
+        expected_merged: 8,
+        counts: { merged: 8, rejected: 1, dirty: 0 },
+        qa_final: null,
+        completion_blockers: null,
+        release_blockers: null,
+        seam_receipts: [{ checkpoint_id: "XINTEG-STATIC-01", status: "PASS" }],
+      },
+    }
+  );
+  assert.equal(seamPassOnlyView.has_blocker, false, "接缝全 PASS 且无阻塞字段时 has_blocker 必须为 false");
+  assert.equal(seamPassOnlyView.has_data, false, "仅有前置接缝 PASS 且无终检报告时 has_data 必须为 false");
+  assert.equal(seamPassOnlyView.seam_only_passed, true);
+  assert.equal(ui.shouldShowVerificationBanner(seamPassOnlyView), false, "制作中待终检且无真实阻塞时应隐藏验收横幅");
+  const seamPassHtml = ui.renderProjectTruthBanner(seamPassOnlyView);
+  assert.equal(seamPassHtml, "", "不得渲染任何错误横幅");
+  assert.ok(!seamPassHtml.includes("存在发布阻塞项"), "接缝全通过时严禁误报「存在发布阻塞项」");
+  const hiddenBanner = ui.applyVerificationBanner(seamPassOnlyView);
+  assert.equal(hiddenBanner.classList.contains("hidden"), true);
+
+  // 12b. 真实阻塞项（blocking_reasons + completion_blockers + release_blockers + seam_failed）
+  const realBlockerView = ui.buildProjectTruthView(
+    "proj-blocked-2d",
+    "RUNNING",
+    { qa_final_report: null },
+    { project_id: "proj-blocked-2d", project_name: "阻断校验项目", project_state: "RUNNING" },
+    { project_id: "proj-blocked-2d", project_name: "阻断校验项目", l2_state: "RUNNING", l3_state: "COLLECTING" },
+    {
+      integration: {
+        state: "COLLECTING",
+        expected_total: 6,
+        expected_merged: 6,
+        counts: { merged: 6, dirty: 1 },
+        qa_final: {
+          passed: false,
+          verification_mode: "real",
+          release_eligible: false,
+          blocking_reasons: ["real_entry_failed"],
+          release_blockers: ["RELEASE_CONTRACT_REQUIRED"],
+          l2_error: { error_code: "ERR_QA_TIMEOUT", message: "独立 QA 评审超时" },
+        },
+        completion_blockers: { DIRTY_PACKAGES: ["TG-M03"] },
+        seam_receipts: [{ checkpoint_id: "XINTEG-STATIC-01", status: "FAILED" }],
+      },
+    }
+  );
+  assert.equal(realBlockerView.has_blocker, true);
+  assert.ok(realBlockerView.blocker_details.length >= 4, "应汇总所有真实阻塞项明细");
+  const blockerBannerHtml = ui.renderProjectTruthBanner(realBlockerView);
+  assert.ok(blockerBannerHtml.includes("查看阻塞详情"), `横幅必须包含可点击详情入口：${blockerBannerHtml}`);
+  assert.ok(blockerBannerHtml.includes('data-truth-act="open-blocker-modal"'), blockerBannerHtml);
+  assert.ok(blockerBannerHtml.includes("真实入口运行未通过"), blockerBannerHtml);
+
+  // 打开阻塞详情弹窗：核实中文原因、原始码、操作建议与跳转 03 按钮
+  const modal = ui.openBlockerDetailsModal(realBlockerView);
+  assert.ok(modal && !modal.classList.contains("hidden"), "阻塞详情弹窗打开后应可见");
+  assert.ok(modal.innerHTML.includes("真实入口运行未通过"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("real_entry_failed"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("RELEASE_CONTRACT_REQUIRED"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("DIRTY_PACKAGES"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("跨模块接缝核验失败"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("独立 QA 评审超时"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("建议处理："), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes('data-blocker-act="goto-exec-total"'), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("前往 03 执行产出处理"), modal.innerHTML);
+  ui.closeBlockerDetailsModal();
+  assert.equal(modal.classList.contains("hidden"), true, "关闭后应隐藏阻塞详情弹窗");
+}
+
 console.log("ui_truth_frontend_ok");

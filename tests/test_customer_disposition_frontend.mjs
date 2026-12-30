@@ -1029,6 +1029,113 @@ function loadStudio() {
   });
   assert.ok(htmlBlockersEmptyMissing.includes("跨模块接缝验证未通过"), htmlBlockersEmptyMissing);
   assert.ok(!htmlBlockersEmptyMissing.includes("未合流必需组"), "missing_expected_groups 为空时不得展示 未合流必需组");
+
+  // 6h. Item 26 回归：QA_FINAL_RUNNING 下区分「待运行终检」vs「终检中」，且 Studio 顶部条展示等待运行终检与高亮 CTA
+  const { ui: studioUi, document: studioDoc } = loadStudio();
+  studioUi.setStudioStatusForTest({
+    links: [
+      {
+        project_id: "proj-qa-ready",
+        project_name: "终检就绪项目",
+        l2_state: "RUNNING",
+        l3_state: "QA_FINAL_RUNNING",
+        l3_total_groups: 8,
+        l3_merged_groups: 8,
+      },
+    ],
+  });
+  studioUi.setActiveProject("proj-qa-ready", { broadcast: false, persist: false });
+  studioUi.setLiveStatusForTest({
+    project_id: "proj-qa-ready",
+    busy: false,
+    active_autoruns: [],
+    total_groups: 8,
+    merged_groups: 8,
+    total_tasks: 14,
+    approved_tasks: 14,
+    executing: [],
+    pending_reviews: [],
+    waiting_dispositions: [],
+    rejected_packages: [],
+    ai_errors: [],
+    runnable_groups: [],
+    next_runnable: null,
+    integration: { state: "QA_FINAL_RUNNING", qa_final: null },
+  });
+  studioUi.renderStudioLiveStrip();
+  const stripEl = studioDoc.getElementById("studio-live-strip");
+  assert.ok(stripEl, "应存在 #studio-live-strip");
+  assert.ok(stripEl.innerHTML.includes("等待运行终检（QA-FINAL）"), `全组合流待终检时应显示等待运行终检：${stripEl.innerHTML}`);
+  assert.ok(stripEl.innerHTML.includes('data-studio-live-act="goto-exec-total"'), stripEl.innerHTML);
+  assert.ok(stripEl.innerHTML.includes("前往 03 运行终检"), stripEl.innerHTML);
+  assert.ok(!stripEl.innerHTML.includes("当前空闲"), `待运行终检时不得误导显示 当前空闲：${stripEl.innerHTML}`);
+
+  // 当 busy=true（终检真正运行中）时，Studio 顶部条显示忙碌态，不误报待运行终检或空闲
+  studioUi.setLiveStatusForTest({
+    project_id: "proj-qa-ready",
+    busy: true,
+    active_autoruns: ["qa_final"],
+    total_groups: 8,
+    merged_groups: 8,
+    total_tasks: 14,
+    approved_tasks: 14,
+    executing: [],
+    pending_reviews: [],
+    waiting_dispositions: [],
+    rejected_packages: [],
+    ai_errors: [],
+    runnable_groups: [],
+    next_runnable: null,
+    integration: { state: "QA_FINAL_RUNNING", qa_final: null },
+  });
+  studioUi.renderStudioLiveStrip();
+  assert.ok(stripEl.innerHTML.includes("AI 正在后台执行"), stripEl.innerHTML);
+  assert.ok(!stripEl.innerHTML.includes("当前空闲"), stripEl.innerHTML);
+
+  // 03 总工程卡片：QA_FINAL_RUNNING + qa_final=null + busy=false -> 「待运行终检」+ 主样式 run_qa_final 按钮
+  const htmlQaIdle = exec.renderTotalIntegration({
+    remote_role: "execution",
+    busy: false,
+    active_autoruns: [],
+    groups: {},
+    integration: {
+      state: "QA_FINAL_RUNNING",
+      expected_total: 8,
+      expected_merged: 8,
+      counts: { merged: 8 },
+      packages: [],
+      qa_final: null,
+    },
+  });
+  assert.ok(htmlQaIdle.includes("总工程进度 · 待运行终检"), `空闲待终检应显示 待运行终检：${htmlQaIdle}`);
+  assert.ok(htmlQaIdle.includes("终检尚未启动"), htmlQaIdle);
+  assert.ok(
+    htmlQaIdle.includes('class="primary-btn btn-xs" data-exec-action="run_qa_final"'),
+    `待运行终检时 run_qa_final 应升级为高亮主按钮：${htmlQaIdle}`
+  );
+  assert.equal(exec.TOTAL_STATE_LABELS.QA_FINAL_RUNNING, "终检中", "对外导出的 TOTAL_STATE_LABELS 保持兼容不变");
+
+  // 03 总工程卡片：busy=true（终检真正运行中）-> 切回「终检中」+ 终检正在运行中
+  const htmlQaRunning = exec.renderTotalIntegration({
+    remote_role: "execution",
+    busy: true,
+    active_autoruns: ["qa_final"],
+    groups: {},
+    integration: {
+      state: "QA_FINAL_RUNNING",
+      expected_total: 8,
+      expected_merged: 8,
+      counts: { merged: 8 },
+      packages: [],
+      qa_final: null,
+    },
+  });
+  assert.ok(htmlQaRunning.includes("总工程进度 · 终检中"), `运行中应显示 终检中：${htmlQaRunning}`);
+  assert.ok(htmlQaRunning.includes("终检正在运行中"), htmlQaRunning);
+  assert.ok(
+    htmlQaRunning.includes('class="quiet-btn btn-xs" data-exec-action="run_qa_final"'),
+    `运行中 run_qa_final 应保持次要样式：${htmlQaRunning}`
+  );
 }
 
 console.log("customer_disposition_frontend_ok");

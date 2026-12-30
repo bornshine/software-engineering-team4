@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>沉静牌桌 · 全链路工作台</title>
   <link rel="stylesheet" href="theme.css?v=7.6.1" />
-  <link rel="stylesheet" href="styles.css?v=7.6.8" />
+  <link rel="stylesheet" href="styles.css?v=7.6.9" />
 </head>
 <body>
   <div class="studio-shell">
@@ -111,11 +111,14 @@
     <!-- 全局停机/人工审核大弹窗（任意层停留时，任务一暂停/待审/卡住立刻弹出） -->
     <div id="studio-attention-modal" class="studio-attn-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="studio-attn-title"></div>
 
+    <!-- 发布阻塞与验收详情弹窗（点击顶部验收警示条/查看阻塞详情按钮展开） -->
+    <div id="studio-blocker-modal" class="studio-attn-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="studio-blocker-title"></div>
+
     <!-- 跨层 L2/L3 多 Agent 实时实况聊天室（仅在制作排程/执行产出层且有激活项目时展示） -->
     <aside id="agent-chat-shell" class="chat-shell hidden" aria-label="多 Agent 实时协作实况室"></aside>
   </div>
 
-<script src="app.js?v=7.6.19"></script>
+<script src="app.js?v=7.6.20"></script>
   <script src="agent_chat.js?v=7.6.2"></script>
 </body>
 </html>

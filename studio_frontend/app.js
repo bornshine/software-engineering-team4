@@ -89,6 +89,8 @@
     // 项目验收真实性摘要（从 L2 /evidence 与 /session 读取，接口缺省时优雅降级为“未知”）
     projectEvidence: {},
     evidenceInFlight: {},
+    lastTruthView: null,
+    blockerModalOpen: false,
     // 动态模型中心状态
     poolData: null,
     poolProjectId: "",
@@ -146,6 +148,17 @@
     real_entry_failed: "真实入口运行未通过",
     build_smoke_failed: "构建冒烟失败",
     build_command_failed: "构建命令执行失败",
+    RELEASE_CONTRACT_REQUIRED: "缺少终检发布合同（需确认发布契约与批准场景）",
+    SCENARIO_APPROVAL_REQUIRED: "尚有验收场景未获 G2 审批",
+    SEAM_RECEIPTS_MISSING_OR_FAILED: "跨模块接缝核验未通过",
+    DIRTY_PACKAGES: "存在待重新合流的脏任务包",
+    MISSING_EXPECTED_GROUPS: "尚有必需执行组未合流",
+    REJECTED_PACKAGES: "存在已退回的任务包",
+    SUSPENDED_REQ_DEFECT: "存在需求缺陷挂起的任务包",
+    UPSTREAM_MOCK_GROUPS: "上游存在仿真（Mock）产出的任务组",
+    TOTAL_NOT_COMPLETE: "总工程尚未满足完成/终检条件",
+    TOTAL_STATE_CONFLICT: "总工程前置条件未满足",
+    TOTAL_MOCK_NOT_RELEASABLE: "Mock 证据不可直接发布",
   };
 
   function formatBlockingReasonZh(raw) {
@@ -156,6 +169,123 @@
     if (s.startsWith("seam_failed")) return `接缝核验失败（${s.split("=")[1] || "存在失败项"}）`;
     if (s.startsWith("real_entry")) return "真实入口验收未通过";
     return s;
+  }
+
+  function formatQaErrorValue(errVal) {
+    if (!errVal) return "";
+    if (typeof errVal === "string") return errVal.trim();
+    if (typeof errVal === "object") {
+      const code = String(errVal.error_code || errVal.reason || errVal.code || "").trim();
+      const msg = String(errVal.message || errVal.detail || errVal.error || "").trim();
+      return `${code ? `[${code}] ` : ""}${msg}`.trim();
+    }
+    return String(errVal).trim();
+  }
+
+  function describeReleaseBlocker(raw, source = "") {
+    const code = String(raw || "").trim();
+    if (!code) return null;
+    const title = formatBlockingReasonZh(code);
+    if (code === "mock_mode_not_release_eligible" || code === "TOTAL_MOCK_NOT_RELEASABLE" || code === "UPSTREAM_MOCK_GROUPS") {
+      return {
+        code,
+        title,
+        source: source || "真实验收模式",
+        action: "请前往「模型中心」配置并启用真实 API 模型，然后在 03 执行产出重新运行终检（QA-FINAL）。",
+      };
+    }
+    if (code === "mock_mode_skipped_real_build_smoke" || code.startsWith("build_smoke_not_real") || code === "build_smoke_failed" || code === "build_command_failed") {
+      return {
+        code,
+        title,
+        source: source || "构建冒烟",
+        action: "请前往 03 执行产出查看构建冒烟详情，修复工程构建或启动异常后重新运行终检。",
+      };
+    }
+    if (code === "l2_qa_not_passed" || code === "l2_error") {
+      return {
+        code,
+        title,
+        source: source || "独立终检（L2 QA）",
+        action: "请前往 03 执行产出查看独立终检评审结论与报错，修复缺陷组后重跑终检。",
+      };
+    }
+    if (code === "real_entry_failed" || code.startsWith("real_entry")) {
+      return {
+        code,
+        title,
+        source: source || "真实入口验收",
+        action: "请前往 03 执行产出排查真实入口运行/试玩异常，修复后重新运行终检。",
+      };
+    }
+    if (code === "SEAM_RECEIPTS_MISSING_OR_FAILED" || code.startsWith("seam_failed")) {
+      return {
+        code,
+        title,
+        source: source || "跨模块接缝核验",
+        action: "请前往 03 执行产出查看失败的接缝检查点，修复跨模块契约问题并重新合流。",
+      };
+    }
+    if (code === "RELEASE_CONTRACT_REQUIRED" || code === "SCENARIO_APPROVAL_REQUIRED") {
+      return {
+        code,
+        title,
+        source: source || "终检前置门禁",
+        action: "请前往 02 制作排程确认验收场景已获 G2 审批且发布契约完整，再回 03 运行终检。",
+      };
+    }
+    if (code === "DIRTY_PACKAGES") {
+      return {
+        code,
+        title,
+        source: source || "总合流器",
+        action: "请前往 03 执行产出总工程进度区，对标脏（DIRTY）执行组点击「复验清脏」后再运行终检。",
+      };
+    }
+    if (code === "MISSING_EXPECTED_GROUPS") {
+      return {
+        code,
+        title,
+        source: source || "总合流器",
+        action: "请前往 03 执行产出推进剩余任务组完成合流，或核对总任务清单。",
+      };
+    }
+    if (code === "SUSPENDED_REQ_DEFECT") {
+      return {
+        code,
+        title,
+        source: source || "需求缺陷挂起",
+        action: "存在需求冲突，无法自动返工；请前往 02 制作排程发起需求变更回流 01 修改策划。",
+      };
+    }
+    if (code === "REJECTED_PACKAGES") {
+      return {
+        code,
+        title,
+        source: source || "总合流器",
+        action: "请前往 03 执行产出查看被退回的任务包并触发返工修复，合流通过后再运行终检。",
+      };
+    }
+    return {
+      code,
+      title,
+      source: source || "发布门禁",
+      action: "请前往 03 执行产出「总工程进度」区核对阻断详情，处理完毕后重新运行终检。",
+    };
+  }
+
+  function extractCompletionBlockersList(l3Integration) {
+    if (!l3Integration || typeof l3Integration !== "object") return [];
+    const expectedTotal = Number(l3Integration.expected_total || 0);
+    const countsMerged = Number(l3Integration.counts?.merged ?? l3Integration.expected_merged ?? 0);
+    const allExpectedAlreadyMerged = expectedTotal > 0 && countsMerged >= expectedTotal;
+    const raw = l3Integration.completion_blockers;
+    const keys = Array.isArray(raw)
+      ? raw.map((x) => String(x || "").trim()).filter(Boolean)
+      : raw && typeof raw === "object"
+        ? Object.keys(raw).map((k) => String(k || "").trim()).filter(Boolean)
+        : [];
+    return keys.filter((k) => !(k === "MISSING_EXPECTED_GROUPS" && allExpectedAlreadyMerged));
   }
 
   function formatBuildSmokeZh(result, runMode, reason) {
@@ -445,7 +575,22 @@
       sessRaw.blocking_reasons,
       l.blocking_reasons
     );
-    const blocking_reasons = Array.isArray(blockingRaw) ? blockingRaw.map((x) => String(x)) : [];
+    const blocking_reasons = Array.isArray(blockingRaw) ? blockingRaw.map((x) => String(x)).filter(Boolean) : [];
+    const releaseBlockersRaw = firstPresent(
+      r.release_blockers,
+      l3Qa ? l3Qa.release_blockers : undefined,
+      l3Integration ? l3Integration.release_blockers : undefined,
+      extra.release_blockers
+    );
+    const release_blockers = Array.isArray(releaseBlockersRaw)
+      ? releaseBlockersRaw.map((x) => String(x)).filter(Boolean)
+      : [];
+    const completion_blockers = extractCompletionBlockersList(l3Integration);
+    const qa_l2_error = formatQaErrorValue(firstPresent(r.l2_error, l3Qa ? l3Qa.l2_error : undefined, extra.l2_error));
+    const qa_release_gate_error = formatQaErrorValue(
+      firstPresent(r.release_gate_error, l3Qa ? l3Qa.release_gate_error : undefined, extra.release_gate_error)
+    );
+    const l3_state = String(firstPresent(l3Integration ? l3Integration.state : undefined, l.l3_state) || "").toUpperCase();
     const passedRaw = firstPresent(r.passed, l3Qa ? l3Qa.passed : undefined, extra.passed);
     const qa_passed = typeof passedRaw === "boolean" ? passedRaw : null;
     const eligibleRaw = firstPresent(r.release_eligible, l3Qa ? l3Qa.release_eligible : undefined, extra.release_eligible);
@@ -460,7 +605,7 @@
       ? {
           total: seamReceiptsRaw.length,
           passed: seamReceiptsRaw.filter((sr) => String(sr.status || "").toUpperCase() === "PASS").length,
-          failed: seamReceiptsRaw.filter((sr) => String(sr.status || "").toUpperCase() === "FAILED").length,
+          failed: seamReceiptsRaw.filter((sr) => ["FAIL", "FAILED"].includes(String(sr.status || "").toUpperCase())).length,
         }
       : null;
     // 证据目录索引：/evidence 会列出已归档报告文件，即使报告正文未随接口返回
@@ -492,23 +637,16 @@
     if (real_entry && real_entry.passed === false) negatives.push("real_entry=FAIL");
     if (seam_summary && seam_summary.failed > 0) negatives.push(`seam_failed=${seam_summary.failed}`);
     if (blocking_reasons.length) negatives.push("blocking_reasons");
+    if (release_blockers.length) negatives.push("release_blockers");
+    if (completion_blockers.length) negatives.push("completion_blockers");
+    if (qa_l2_error) negatives.push("l2_error");
+    if (qa_release_gate_error) negatives.push("release_gate_error");
     if (qa_passed === false) negatives.push("qa_passed=false");
     if (release_eligible === false) negatives.push("release_eligible=false");
     let truth = "unknown";
     if (negatives.length) truth = "non_real";
     else if (verification_mode === "real") truth = "real";
 
-    const has_data = Boolean(
-      report ||
-        verification_mode !== "unknown" ||
-        build_smoke_result ||
-        l2_reviewer ||
-        l2_reviewed_files !== null ||
-        blocking_reasons.length ||
-        qa_passed !== null ||
-        real_entry ||
-        seam_summary
-    );
     const stateKey = stateName || sessRaw.project_state || l.l2_state || "";
     const resolvedPid = pid || sessRaw.project_id || l.project_id || "";
     const resolvedName = resolveProjectDisplayName(resolvedPid, l, sessRaw, execRaw, ev);
@@ -516,14 +654,99 @@
       stateKey === "QA_FAILED" ||
         qa_passed === false ||
         blocking_reasons.length > 0 ||
+        release_blockers.length > 0 ||
+        completion_blockers.length > 0 ||
+        Boolean(qa_l2_error) ||
+        Boolean(qa_release_gate_error) ||
         (seam_summary && seam_summary.failed > 0) ||
         (real_entry && real_entry.passed === false)
     );
+    const blocker_details = [];
+    const seenBlockerKeys = new Set();
+    const pushBlockerDetail = (entry) => {
+      if (!entry || !entry.title) return;
+      const dedupKey = `${entry.code || ""}::${entry.title}`;
+      if (seenBlockerKeys.has(dedupKey)) return;
+      seenBlockerKeys.add(dedupKey);
+      blocker_details.push(entry);
+    };
+    for (const raw of blocking_reasons) pushBlockerDetail(describeReleaseBlocker(raw, "终检阻断"));
+    for (const raw of release_blockers) pushBlockerDetail(describeReleaseBlocker(raw, "发布阻断"));
+    for (const raw of completion_blockers) pushBlockerDetail(describeReleaseBlocker(raw, "终检前置"));
+    if (qa_l2_error) {
+      pushBlockerDetail({
+        code: "l2_error",
+        title: `独立终检报错：${qa_l2_error}`,
+        source: "独立终检（L2 QA）",
+        action: "请前往 03 执行产出查看独立终检报错，确认独立 QA 模型可用后重跑终检。",
+      });
+    }
+    if (qa_release_gate_error) {
+      pushBlockerDetail({
+        code: "release_gate_error",
+        title: `发布门禁阻断：${qa_release_gate_error}`,
+        source: "发布门禁",
+        action: "请前往 03 执行产出总工程进度区补齐发布前置条件后重跑终检。",
+      });
+    }
+    if (real_entry && real_entry.passed === false) {
+      const reReason = String(real_entry.reason || real_entry.summary || "").trim();
+      pushBlockerDetail({
+        code: "real_entry_failed",
+        title: reReason ? `真实入口验收未通过：${reReason}` : "真实入口验收未通过",
+        source: "真实入口验收",
+        action: "请前往 03 执行产出检查试玩入口报错并修复，之后重新运行终检。",
+      });
+    }
+    if (seam_summary && seam_summary.failed > 0) {
+      pushBlockerDetail({
+        code: `seam_failed=${seam_summary.failed}`,
+        title: `跨模块接缝核验失败 ${seam_summary.failed} 项`,
+        source: "跨模块接缝核验",
+        action: "请前往 03 执行产出查看失败的接缝回执，修复跨模块契约问题并重新合流。",
+      });
+    }
+    if (verification_mode === "mock" && !blocker_details.some((d) => d.code === "mock_mode_not_release_eligible")) {
+      pushBlockerDetail(describeReleaseBlocker("mock_mode_not_release_eligible", "真实验收模式"));
+    }
+    if (
+      (build_smoke_result === "FAIL" || build_smoke_result === "NOT_RUN") &&
+      !blocker_details.some((d) => String(d.code || "").includes("build_smoke"))
+    ) {
+      pushBlockerDetail(
+        describeReleaseBlocker(
+          build_smoke_result === "FAIL" ? "build_smoke_failed" : "build_smoke_not_real",
+          "构建冒烟"
+        )
+      );
+    }
+
+    // 区分“真正的终检/验收数据”与“仅前置接缝全部 PASS 且尚无终检报告”：
+    // 接缝 XINTEG-STATIC-01 全通过不应在制作中/待运行终检阶段把横幅推入红色“存在发布阻塞项”。
+    const has_qa_data = Boolean(
+      report ||
+        verification_mode !== "unknown" ||
+        build_smoke_result ||
+        l2_reviewer ||
+        l2_reviewed_files !== null ||
+        qa_passed !== null ||
+        real_entry ||
+        has_blocker
+    );
+    const seam_only_passed = Boolean(
+      !has_qa_data &&
+        !has_blocker &&
+        seam_summary &&
+        seam_summary.total > 0 &&
+        seam_summary.failed === 0
+    );
+    const has_data = has_qa_data;
     const truthTone = truth === "real" ? modeTone("live") : truth === "non_real" || has_blocker ? modeTone("mixed") : modeTone("unknown");
     return {
       project_id: resolvedPid,
       project_name: resolvedName,
       state: stateKey,
+      l3_state,
       stateLabel: projectStateLabel(stateKey, truth),
       truth,
       truthLabel: VERIFICATION_TRUTH_ZH[truth],
@@ -538,13 +761,21 @@
       l2_reviewer: l2_reviewer || "",
       l2_reviewed_files,
       blocking_reasons,
+      release_blockers,
+      completion_blockers,
+      qa_l2_error,
+      qa_release_gate_error,
+      blocker_details,
       qa_passed,
       release_eligible,
       real_entry,
       seam_summary,
+      seam_only_passed,
       report_ref,
       qa_report_files,
       verified_at,
+      has_qa_report: Boolean(report),
+      has_qa_data,
       has_data,
       has_blocker,
       is_released_unverified: stateKey === "RELEASED" && truth !== "real",
@@ -572,12 +803,17 @@
       "padding:1px 8px; border-radius:999px; border:1px solid rgba(108,184,140,0.4); background:rgba(108,184,140,0.1); color:var(--ok, #6fbf95); white-space:nowrap;";
 
     const chips = [];
-    const readableBlockers = (v.blocking_reasons || []).map(formatBlockingReasonZh).filter(Boolean);
-    if (v.real_entry && v.real_entry.passed === false && !readableBlockers.some((b) => b.includes("真实入口"))) {
-      readableBlockers.unshift("真实入口验收未通过");
-    }
-    if (v.seam_summary && v.seam_summary.failed > 0) {
-      readableBlockers.unshift(`接缝核验失败 ${v.seam_summary.failed} 项`);
+    const detailItems = Array.isArray(v.blocker_details) ? v.blocker_details : [];
+    const readableBlockers = detailItems.length
+      ? detailItems.map((d) => d.title).filter(Boolean)
+      : (v.blocking_reasons || []).map(formatBlockingReasonZh).filter(Boolean);
+    if (!detailItems.length) {
+      if (v.real_entry && v.real_entry.passed === false && !readableBlockers.some((b) => b.includes("真实入口"))) {
+        readableBlockers.unshift("真实入口验收未通过");
+      }
+      if (v.seam_summary && v.seam_summary.failed > 0) {
+        readableBlockers.unshift(`接缝核验失败 ${v.seam_summary.failed} 项`);
+      }
     }
 
     // 状态 1：真实验收通过（极简绿色信任条，绝不输出“未知”或英文内部键）
@@ -624,14 +860,21 @@
     }
 
     // 状态 3 & 4：非真实验收（Mock/跳检）或存在真实阻塞/终检失败
+    // 铁律：无真实阻塞且非 non_real 时绝不得误落“存在发布阻塞项”兜底！
     const isReleasedFake = v.state === "RELEASED" && v.truth === "non_real";
+    const isQaFailed = v.state === "QA_FAILED" || v.qa_passed === false;
+    if (!isReleasedFake && !isQaFailed && v.truth !== "non_real" && !v.has_blocker) {
+      return "";
+    }
     const headline = isReleasedFake
       ? "⚠ 已发布但未经真实验收"
-      : v.state === "QA_FAILED" || v.qa_passed === false
+      : isQaFailed
         ? "⚠ 终检未通过"
-        : v.truth === "non_real"
+        : v.truth === "non_real" && !v.has_blocker
           ? "⚠ 非真实验收（不可正式发布）"
-          : "⚠ 存在发布阻塞项";
+          : v.has_blocker && v.truth === "non_real" && v.verification_mode === "mock"
+            ? "⚠ 非真实验收（不可正式发布）"
+            : "⚠ 存在发布阻塞项";
 
     if (v.verification_mode === "mock") {
       chips.push(`<span class="studio-truth-chip" data-field="verification_mode" style="${warnChipStyle}">仿真模式（Mock）</span>`);
@@ -646,21 +889,109 @@
         `<span class="studio-truth-chip" data-field="l2_qa" style="${chipStyle}">${reviewerHint} ${esc(v.l2_reviewed_files)} 份文件</span>`
       );
     }
+    const fullTip = readableBlockers.length
+      ? `${readableBlockers.join("；")}（点击查看阻塞详情与处理建议）`
+      : `${headline}（点击查看详情与处理建议）`;
     if (readableBlockers.length) {
       const shown = readableBlockers.slice(0, 2);
       const extraCount = readableBlockers.length - shown.length;
-      const fullTip = readableBlockers.join("；");
       chips.push(
         `<span class="studio-truth-chip" data-field="blocking_reasons" title="${esc(fullTip)}" style="${warnChipStyle}">阻塞：${esc(
           shown.join(" · ")
         )}${extraCount > 0 ? ` 等 ${readableBlockers.length} 项` : ""}</span>`
       );
     }
+    chips.push(
+      `<button type="button" class="studio-truth-detail-btn" data-truth-act="open-blocker-modal" title="${esc(fullTip)}">查看阻塞详情${
+        readableBlockers.length ? `（${readableBlockers.length}）` : ""
+      }</button>`
+    );
     return `<div class="studio-truth-inner" data-truth="${esc(v.truth || "non_real")}" style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; max-width:100%;">
       <span class="studio-truth-title" title="项目标识：${esc(v.project_id)}" style="font-weight:600; color:var(--text);">${esc(displayName)}</span>
-      <span class="studio-truth-warning" style="font-weight:600; color:#f0b3a6;">${esc(headline)}</span>
+      <button type="button" class="studio-truth-warning studio-truth-warning-btn" data-truth-act="open-blocker-modal" title="${esc(fullTip)}" style="font-weight:600; color:#f0b3a6;">${esc(headline)}</button>
       ${chips.join("")}
     </div>`;
+  }
+
+  function ensureBlockerDetailsModal() {
+    if (typeof document === "undefined") return null;
+    let el = document.getElementById("studio-blocker-modal");
+    if (el) return el;
+    const shell = document.querySelector(".studio-shell") || document.body;
+    if (!shell) return null;
+    el = document.createElement("div");
+    el.id = "studio-blocker-modal";
+    el.className = "studio-attn-backdrop hidden";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-labelledby", "studio-blocker-title");
+    shell.appendChild(el);
+    return el;
+  }
+
+  function renderBlockerDetailsModal(view) {
+    const v = view || state.lastTruthView || {};
+    const displayName = v.project_name || v.project_id || "当前项目";
+    const items = Array.isArray(v.blocker_details) && v.blocker_details.length
+      ? v.blocker_details
+      : (v.blocking_reasons || []).map((raw) => describeReleaseBlocker(raw, "发布阻断")).filter(Boolean);
+    const listHtml = items.length
+      ? items
+          .map(
+            (d, idx) => `<div class="studio-blocker-row">
+              <div class="studio-blocker-meta">
+                <span class="studio-blocker-idx">${idx + 1}</span>
+                <span class="studio-blocker-src">${esc(d.source || "发布门禁")}</span>
+                ${d.code ? `<code class="studio-blocker-code">${esc(d.code)}</code>` : ""}
+              </div>
+              <div class="studio-blocker-title">${esc(d.title || d.code || "未满足发布条件")}</div>
+              <div class="studio-blocker-action"><strong>建议处理：</strong>${esc(d.action || "请前往 03 执行产出总工程进度区核对并处理后重跑终检。")}</div>
+            </div>`
+          )
+          .join("")
+      : `<div class="studio-blocker-row">
+          <div class="studio-blocker-title">当前验收状态尚未达到正式发布条件。</div>
+          <div class="studio-blocker-action"><strong>建议处理：</strong>请前往 03 执行产出「总工程进度」查看终检报告并重新运行真实模式终检。</div>
+        </div>`;
+    return `<div class="studio-attn-card is-danger">
+      <div class="studio-attn-head">
+        <div>
+          <h3 id="studio-blocker-title">⚠ ${esc(displayName)} · 发布阻塞与验收详情${items.length ? `（${items.length} 项）` : ""}</h3>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">以下为当前未通过或未满足正式发布条件的真实原因与处理指引：</div>
+        </div>
+        <button type="button" class="studio-btn" data-blocker-act="close" aria-label="关闭弹窗">✕ 关闭</button>
+      </div>
+      <div class="studio-attn-body">
+        <div class="studio-blocker-list">${listHtml}</div>
+      </div>
+      <div class="studio-attn-foot">
+        <span style="font-size:12px;color:var(--text-muted);">处理完成后在 03 执行产出重新运行终检即可清除阻塞项。</span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="studio-btn" data-blocker-act="close">稍后处理</button>
+          <button type="button" class="sls-cta-attn" data-blocker-act="goto-exec-total">✦ 前往 03 执行产出处理 →</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function openBlockerDetailsModal(viewOverride = null) {
+    const v = viewOverride || state.lastTruthView;
+    const modal = ensureBlockerDetailsModal();
+    if (!modal || !v) return modal;
+    state.lastTruthView = v;
+    state.blockerModalOpen = true;
+    modal.innerHTML = renderBlockerDetailsModal(v);
+    modal.classList.remove("hidden");
+    return modal;
+  }
+
+  function closeBlockerDetailsModal() {
+    state.blockerModalOpen = false;
+    const modal = typeof document !== "undefined" ? document.getElementById("studio-blocker-modal") : null;
+    if (modal) {
+      modal.classList.add("hidden");
+      modal.innerHTML = "";
+    }
   }
 
   function ensureVerificationBanner() {
@@ -766,6 +1097,7 @@
   function applyVerificationBanner(view, noteHtml = "") {
     const el = ensureVerificationBanner();
     if (!el) return null;
+    state.lastTruthView = view || null;
     const html = renderProjectTruthBanner(view);
     if (!html) {
       el.classList.add("hidden");
@@ -3434,6 +3766,14 @@
     const totalAccItem = items.find((x) => x.kind === "l3_total_acceptance") || null;
     const errCnt = items.filter((x) => ["ai_error", "rejected_pkg", "group_review", "budget_blocked", "qa_failed", "l2_blocked"].includes(x.kind)).length;
     const gateCnt = items.filter((x) => x.kind === "l2_gate" || x.kind === "l3_total_acceptance").length;
+    const readyForQaFinal = Boolean(
+      !isWorking &&
+      totalGroups > 0 &&
+      mergedGroups >= totalGroups &&
+      ls?.integration?.state === "QA_FINAL_RUNNING" &&
+      !ls?.integration?.qa_final &&
+      items.length === 0
+    );
     const allGroupsMergedCollecting = Boolean(
       !isWorking &&
       totalGroups > 0 &&
@@ -3500,6 +3840,10 @@
       stripCls = "is-blocked";
       pillCls = "blocked";
       pillText = `⚠ 已暂停：${errCnt} 项异常待处理`;
+    } else if (readyForQaFinal) {
+      stripCls = "is-attention";
+      pillCls = "attention";
+      pillText = `✦ 全部 ${mergedGroups}/${totalGroups} 组已合流，等待运行终检（QA-FINAL）`;
     } else if (allGroupsMergedCollecting) {
       stripCls = "is-attention";
       pillCls = "attention";
@@ -3552,8 +3896,10 @@
     const runActionHtml = !isWorking
       ? budgetItem
         ? ""
+        : readyForQaFinal
+        ? `<button type="button" class="sls-cta-attn" data-studio-live-act="goto-exec-total">▶ 前往 03 运行终检 →</button>`
         : allGroupsMergedCollecting
-        ? `<button type="button" class="sls-cta-attn" data-studio-live-act="goto-exec">✦ 前往 03 宣布交完 / 运行终检 →</button>`
+        ? `<button type="button" class="sls-cta-attn" data-studio-live-act="goto-exec-total">✦ 前往 03 宣布交完 / 运行终检 →</button>`
         : runnableGroups.length >= 2
         ? `<button type="button" class="sls-cta-run ${isWaveBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-wave" ${state.attentionBusy ? "disabled" : ""}>${isWaveBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在启动自动制作…` : `▶ 持续自动制作（并行 ${Math.min(4, runnableGroups.length)} 组 · 遇中断自动停）`}</button>`
         : nextRun
@@ -4196,6 +4542,15 @@
       dismissAttentionModal();
       return;
     }
+    if (action === "goto-exec-total") {
+      dismissAttentionModal();
+      closeBlockerDetailsModal();
+      switchLayer("execution", { projectId: pid });
+      setTimeout(() => {
+        postToFrame("frame-execution", { type: "studio:focus-total", project_id: pid });
+      }, 80);
+      return;
+    }
     if (action === "goto-exec") {
       dismissAttentionModal();
       switchLayer("execution", { projectId: pid, groupId: groupId || "" });
@@ -4490,6 +4845,42 @@
   }
 
   function bindAttentionEvents() {
+    const verifBanner = ensureVerificationBanner();
+    if (verifBanner && !verifBanner._truthBound) {
+      verifBanner._truthBound = true;
+      verifBanner.addEventListener("click", (ev) => {
+        const trigger = ev.target?.closest?.("[data-truth-act]");
+        if (!trigger) return;
+        if (trigger.dataset?.truthAct === "open-blocker-modal") {
+          openBlockerDetailsModal();
+        }
+      });
+    }
+    const blockerModal = ensureBlockerDetailsModal();
+    if (blockerModal && !blockerModal._blockerBound) {
+      blockerModal._blockerBound = true;
+      blockerModal.addEventListener("click", (ev) => {
+        if (ev.target === blockerModal) {
+          closeBlockerDetailsModal();
+          return;
+        }
+        const btn = ev.target?.closest?.("[data-blocker-act]");
+        if (!btn) return;
+        const act = btn.dataset?.blockerAct;
+        if (act === "close") {
+          closeBlockerDetailsModal();
+        } else if (act === "goto-exec-total") {
+          void handleStudioLiveAction("goto-exec-total", "", "");
+        }
+      });
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", (ev) => {
+        if (ev?.key === "Escape" && state.blockerModalOpen) {
+          closeBlockerDetailsModal();
+        }
+      });
+    }
     const strip = $("studio-live-strip");
     if (strip) {
       strip.addEventListener("click", (ev) => {
@@ -4585,8 +4976,13 @@
     buildProjectTruthView,
     shouldShowVerificationBanner,
     formatBlockingReasonZh,
+    describeReleaseBlocker,
     renderProjectTruthBanner,
     applyVerificationBanner,
+    renderBlockerDetailsModal,
+    openBlockerDetailsModal,
+    closeBlockerDetailsModal,
+    renderStudioLiveStrip,
     collectVerificationExtra,
     setActiveProject,
     switchLayer,

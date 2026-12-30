@@ -2999,7 +2999,7 @@ const executionBoard = (() => {
     const snap = overrideSnapshot && typeof overrideSnapshot === "object" ? overrideSnapshot : snapshot;
     const integ = snap?.integration;
     if (!integ) {
-      return `<section class="game-card exec-section" aria-label="总工程进度">
+      return `<section id="exec-total-integration" class="game-card exec-section" aria-label="总工程进度">
         <div class="exec-section-head"><h2>总工程进度</h2></div>
         <p class="exec-note">总合流器状态尚未接入（执行层未提供 snapshot.integration 投影）。</p>
       </section>`;
@@ -3013,14 +3013,30 @@ const executionBoard = (() => {
     const pct = expectedTotal
       ? Math.min(100, Math.round((expectedMerged / expectedTotal) * 100))
       : inFlight ? Math.round((merged / inFlight) * 100) : 0;
-    const stateLabel = TOTAL_STATE_LABELS[integ.state] || integ.state || "—";
+    const qa = integ.qa_final;
+    const localQaFinalInFlight = Boolean(
+      _isBtnBusy("run_qa_final", "") ||
+      (busyAction && busyAction.action === "run_qa_final")
+    );
+    const snapBusy = Boolean(
+      snap?.busy ||
+      (Array.isArray(snap?.active_autoruns) && snap.active_autoruns.length > 0)
+    );
+    const isQaFinalRunningNow = Boolean(snapBusy || localQaFinalInFlight);
+    const isQaFinalIdle = Boolean(
+      integ.state === "QA_FINAL_RUNNING" &&
+      !qa &&
+      !isQaFinalRunningNow
+    );
+    const stateLabel = isQaFinalIdle
+      ? "待运行终检"
+      : (TOTAL_STATE_LABELS[integ.state] || integ.state || "—");
     const chips = TOTAL_COUNT_KEYS
       .map(([key, status]) => `<span class="exec-inspect-chip ${key === "merged" ? "is-ok" : ["rejected", "suspended_req_defect", "dirty"].includes(key) && counts[key] ? "is-alert" : ""}">${TOTAL_PACKAGE_LABELS[status]} <strong>${Number(counts[key] || 0)}</strong></span>`)
       .join("");
     const completion = integ.completion
       ? `<div class="exec-total-summary-item">完成信号：${integ.completion.mode === "declared" ? "已宣布全部交完" : "总任务清单已齐"} · ${esc(integ.completion.by || "")} · ${esc(integ.completion.at || "")}</div>`
       : "";
-    const qa = integ.qa_final;
     const qaVerdict = qa?.verdict || (qa?.passed ? "PASS" : "REJECT");
     const qaModeLabel = !qa
       ? ""
@@ -3214,7 +3230,9 @@ const executionBoard = (() => {
         </div>
       </div>`;
     } else if (integ.state === "QA_FINAL_RUNNING") {
-      ops = `<div class="exec-total-ops"><p class="exec-note">终检运行中，完成后进入总验收。</p><div class="exec-actions">${btn("run_qa_final", "", true)}</div></div>`;
+      ops = isQaFinalIdle
+        ? `<div class="exec-total-ops"><p class="exec-note">全部任务组已合流，终检尚未启动；请点击下方「运行终检」开始历史包复验与最终质量验收。</p><div class="exec-actions">${btn("run_qa_final", "", false)}</div></div>`
+        : `<div class="exec-total-ops"><p class="exec-note">终检正在运行中（含历史合流包复验与总 QA 终审），完成后进入总验收，请耐心等待。</p><div class="exec-actions">${btn("run_qa_final", "", true)}</div></div>`;
     } else if (integ.state === "AWAITING_TOTAL_ACCEPTANCE") {
       // Mock 证据不可发布：只有真 API QA-FINAL（real + release_eligible + non-stale）
       // 才给总验收通过入口；real 但不可发布或 mock 时清晰区分提示。
@@ -3247,7 +3265,7 @@ const executionBoard = (() => {
     } else if (integ.state === "RELEASED") {
       ops = `<div class="exec-total-ops"><div class="exec-total-summary-item is-ok">总验收已通过，完整游戏已发布。</div></div>`;
     }
-    return `<section class="game-card exec-section" aria-label="总工程进度">
+    return `<section id="exec-total-integration" class="game-card exec-section" aria-label="总工程进度">
       <div class="exec-section-head">
         <div>
           <h2>总工程进度 · ${esc(stateLabel)}</h2>
@@ -4440,6 +4458,23 @@ const executionBoard = (() => {
       } else if (msg.type === "studio:refresh-execution") {
         if (visible && selection) {
           void refresh(true);
+        }
+      } else if (msg.type === "studio:focus-total") {
+        studioLayerActive = true;
+        const focusTotalSection = () => {
+          const sec = typeof document !== "undefined" ? document.getElementById("exec-total-integration") : null;
+          if (sec && typeof sec.scrollIntoView === "function") {
+            sec.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+          const qaBtn = sec?.querySelector?.('[data-exec-action="run_qa_final"]');
+          if (qaBtn && !qaBtn.disabled && typeof qaBtn.focus === "function") {
+            qaBtn.focus();
+          }
+        };
+        if (visible && selection && !snapshot) {
+          void refresh(true).then(() => setTimeout(focusTotalSection, 60));
+        } else {
+          setTimeout(focusTotalSection, 40);
         }
       } else if (msg.type === "studio:focus-group") {
         const gid = _extractGroupIdFromMsg(msg);
