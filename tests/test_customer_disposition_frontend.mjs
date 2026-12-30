@@ -1385,6 +1385,82 @@ function loadStudio() {
   assert.ok(attnModalEl.innerHTML.includes("点击主按钮未推进核心压力阀状态机"), attnModalEl.innerHTML);
   assert.ok(attnModalEl.innerHTML.includes("TG-M01") && attnModalEl.innerHTML.includes("TG-INTEG-RUNTIME"), attnModalEl.innerHTML);
   assert.ok(attnModalEl.innerHTML.includes('data-attn-act="goto-exec-total"'), attnModalEl.innerHTML);
+
+  // 6m. Item 28 轨道 F 回归：REWORK + rework_authorization_required / mutable=false 展示一键同步按钮 + reject_total 自动联动 + 版本号 >= 7.6.17
+  const reworkBlockedSnap = {
+    remote_role: "execution",
+    busy: false,
+    groups: {
+      "TG-M01": {
+        group_id: "TG-M01",
+        mutable: false,
+        authorization_blocker: "rework_authorization_required",
+        items: { "SYS-001": { task_id: "SYS-001", state: "QUEUED" } },
+      },
+      "TG-INTEG-RUNTIME": {
+        group_id: "TG-INTEG-RUNTIME",
+        mutable: false,
+        items: { "INTEG-RUNTIME": { task_id: "INTEG-RUNTIME", state: "QUEUED" } },
+      },
+    },
+    integration: {
+      state: "REWORK",
+      expected_total: 8,
+      expected_merged: 6,
+      counts: { merged: 6 },
+      packages: [],
+    },
+  };
+  const reworkAuthState = exec.collectReworkAuthBlockedGroups(reworkBlockedSnap);
+  assert.equal(reworkAuthState.needsSync, true);
+  assert.deepEqual(Array.from(reworkAuthState.blockedGroupIds), ["TG-M01", "TG-INTEG-RUNTIME"]);
+  const htmlReworkSync = exec.renderTotalIntegration(reworkBlockedSnap);
+  assert.ok(htmlReworkSync.includes('data-rework-auth-sync="1"'), htmlReworkSync);
+  assert.ok(htmlReworkSync.includes('data-total-action="sync_l2_rework"'), htmlReworkSync);
+  assert.ok(htmlReworkSync.includes("同步编排层并重派返工授权"), htmlReworkSync);
+  assert.ok(htmlReworkSync.includes("TG-M01") && htmlReworkSync.includes("TG-INTEG-RUNTIME"), htmlReworkSync);
+
+  // 代理模式下 syncOrchestratorExecutionForRework 自动 POST /orchestrator/api/projects/<pid>/execution/sync
+  const syncCalls = [];
+  const syncOkRes = await exec.syncOrchestratorExecutionForRework("proj-rework-demo", {
+    inStudio: true,
+    fetchImpl: async (url, init) => {
+      syncCalls.push({ url, method: init?.method });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ dispatched_groups: ["TG-M01", "TG-INTEG-RUNTIME"], errors: [] }),
+      };
+    },
+  });
+  assert.equal(syncOkRes.ok, true);
+  assert.deepEqual(Array.from(syncOkRes.dispatched_groups), ["TG-M01", "TG-INTEG-RUNTIME"]);
+  assert.equal(syncCalls.length, 1);
+  assert.equal(syncCalls[0].url, "/orchestrator/api/projects/proj-rework-demo/execution/sync");
+  assert.equal(syncCalls[0].method, "POST");
+
+  // 独立无代理模式安全降级不抛异常、不发网络请求
+  let standaloneCalled = false;
+  const syncSkipRes = await exec.syncOrchestratorExecutionForRework("proj-rework-demo", {
+    inStudio: false,
+    fetchImpl: async () => {
+      standaloneCalled = true;
+      throw new Error("should not call fetch in standalone mode");
+    },
+  });
+  assert.equal(syncSkipRes.ok, false);
+  assert.equal(syncSkipRes.skipped, true);
+  assert.equal(standaloneCalled, false);
+
+  // 核实 frontend/index.html execution.js?v= >= 7.6.17
+  const execIndexHtml = fs.readFileSync(path.join(REPO_ROOT, "frontend", "index.html"), "utf8");
+  const execVerMatch = execIndexHtml.match(/execution\.js\?v=(\d+)\.(\d+)\.(\d+)/);
+  assert.ok(execVerMatch, "frontend/index.html must load versioned execution.js");
+  const execVer = [Number(execVerMatch[1]), Number(execVerMatch[2]), Number(execVerMatch[3])];
+  assert.ok(
+    execVer[0] > 7 || (execVer[0] === 7 && (execVer[1] > 6 || (execVer[1] === 6 && execVer[2] >= 17))),
+    `execution.js cache version must be >= 7.6.17, got ${execVer.join(".")}`
+  );
 }
 
 console.log("customer_disposition_frontend_ok");

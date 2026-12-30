@@ -9,7 +9,7 @@ import sys
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from se_contracts.hashing import stable_json_sha256
-from se_contracts.schemas import HandoffBundle, OrchestratorError
+from se_contracts.schemas import HandoffBundle, OrchestratorError, TaskStatus
 
 
 def _eng():
@@ -214,6 +214,63 @@ REWORK_STOP_TASK_ATTEMPTS = "TASK_ATTEMPTS_EXHAUSTED"
 # ---------------------------------------------------------------------------
 REWORK_SYNC_SOURCE_STATUSES = frozenset({"MILESTONE_ACTIVE", "TECH_ACCEPTED", "DELIVERED"})
 REWORK_SYNC_INTEGRATION_STATES = frozenset({"REWORK", "COLLECTING"})
+
+
+def is_l3_reject_total_rework(record: Any) -> bool:
+    """Whether a dispatched record is a pending l3_reject_total rework group.
+
+    A mixed group can contain both rejected tasks and already-approved
+    ``SUCCEEDED`` siblings; callers use this predicate to treat the record as a
+    re-dispatch candidate rather than requiring every sibling to be retryable.
+    """
+    if not isinstance(record, dict):
+        return False
+    if str(record.get("status") or "") != "REWORK_REQUESTED":
+        return False
+    rework = record.get("rework") if isinstance(record.get("rework"), dict) else {}
+    return rework.get("source") == "l3_reject_total" or bool(record.get("rework_task_ids"))
+
+
+def heal_pending_rework_tasks(
+    session: Any,
+    dispatched: Dict[str, Any],
+    group_ids: Optional[Iterable[str]] = None,
+) -> Dict[str, List[str]]:
+    """Normalize stale FAILED rework tasks back to READY for pending rework groups.
+
+    Older code marked ``reject_total`` rework tasks as ``TaskStatus.FAILED``,
+    which wrongly tripped ``pilot_task_failed`` and kept readiness blocked.  Only
+    tasks that are still ``FAILED`` and explicitly named by the group's
+    ``rework_task_ids`` (or its ``rework.task_ids``) are normalized; approved
+    siblings and unrelated tasks are untouched.
+    """
+    changed: Dict[str, List[str]] = {}
+    if not isinstance(dispatched, dict):
+        return changed
+    tasks = getattr(session, "tasks", None) or {}
+    if not isinstance(tasks, dict):
+        return changed
+    wanted = {str(g) for g in group_ids} if group_ids is not None else None
+    for gid, rec in dispatched.items():
+        if not isinstance(rec, dict):
+            continue
+        if wanted is not None and str(gid) not in wanted:
+            continue
+        if not is_l3_reject_total_rework(rec):
+            continue
+        rework = rec.get("rework") if isinstance(rec.get("rework"), dict) else {}
+        rework_ids = [str(t) for t in (rec.get("rework_task_ids") or []) if str(t)]
+        if not rework_ids:
+            rework_ids = [str(t) for t in (rework.get("task_ids") or []) if str(t)]
+        healed: List[str] = []
+        for tid in rework_ids:
+            task = tasks.get(tid)
+            if task is not None and getattr(task, "state", None) == TaskStatus.FAILED:
+                task.state = TaskStatus.READY
+                healed.append(tid)
+        if healed:
+            changed[str(gid)] = healed
+    return changed
 
 
 def apply_l3_rework_sync(

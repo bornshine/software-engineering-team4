@@ -18,6 +18,7 @@ const executionBoard = (() => {
     declare_complete: "宣布全部交完", run_qa_final: "运行终检",
     accept_total: "总验收通过", reject_total: "总验收打回",
     set_expected_groups: "保存总任务清单",
+    sync_l2_rework: "↻ 同步编排层并重派返工授权",
     rejectpackage: "退回任务包", rejectmilestone: "退回重验", resolve: "确认处理",
     retryround: "开启新一轮", abandongroup: "放弃本组",
     rebind_baseline: "确认重绑基线", reset_autorun_retries: "重置自动重试计数",
@@ -236,6 +237,149 @@ const executionBoard = (() => {
       return raw;
     }
     return `${currentUrl}/jobs/${encodeURIComponent(String(jobId || ""))}`;
+  }
+
+  function _isReworkAuthBlocker(ab) {
+    if (!ab) return false;
+    if (typeof ab === "string") return ab.includes("rework_authorization_required");
+    if (typeof ab === "object") {
+      const code = String(ab.code || ab.reason || ab.error_code || ab.kind || "");
+      return code.includes("rework_authorization_required");
+    }
+    return false;
+  }
+
+  function collectReworkAuthBlockedGroups(snap) {
+    if (!snap || typeof snap !== "object") {
+      return { needsSync: false, blockedGroupIds: [], reason: "" };
+    }
+    const groupsObj = snap.groups && typeof snap.groups === "object" ? snap.groups : {};
+    const blockedSet = new Set();
+    let hasQueuedTask = false;
+    let hasRunnableGroup = false;
+
+    for (const [gid, g] of Object.entries(groupsObj)) {
+      if (!g || typeof g !== "object") continue;
+      const items = Object.values(g.items || {}).filter((it) => it && typeof it === "object");
+      const groupHasQueued = items.some((it) => String(it.state || "").toUpperCase() === "QUEUED");
+      const groupHasWorkable = items.some((it) =>
+        ["QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"].includes(String(it.state || "").toUpperCase())
+      );
+      const groupStatusQueued = String(g.status || "").toUpperCase() === "QUEUED";
+      if (groupHasQueued) hasQueuedTask = true;
+      if (g.mutable !== false && groupHasWorkable && !g.delivery && !g.pending_review) {
+        hasRunnableGroup = true;
+      }
+      if (_isReworkAuthBlocker(g.authorization_blocker)) {
+        blockedSet.add(gid);
+      } else if (g.mutable === false && (groupHasQueued || groupStatusQueued)) {
+        blockedSet.add(gid);
+      }
+    }
+
+    const integState = String(snap.integration?.state || "").toUpperCase();
+    const explicitRunnable = Array.isArray(snap.runnable_groups) ? snap.runnable_groups : null;
+    const noRunnable = explicitRunnable !== null ? explicitRunnable.length === 0 : !hasRunnableGroup;
+    const reworkQueuedStalled = Boolean(
+      integState === "REWORK" &&
+      hasQueuedTask &&
+      noRunnable &&
+      !snap.busy
+    );
+    const blockedGroupIds = Array.from(blockedSet);
+    const needsSync = blockedGroupIds.length > 0 || reworkQueuedStalled;
+    const reason = blockedGroupIds.length > 0
+      ? "rework_authorization_required"
+      : (reworkQueuedStalled ? "rework_queued_no_runnable" : "");
+    return { needsSync, blockedGroupIds, reason };
+  }
+
+  function _extractSyncedGroupsFromL2(data) {
+    if (!data || typeof data !== "object") return [];
+    const candidates = [
+      data.dispatched_groups,
+      data.dispatched?.dispatched_groups,
+      data.reauthorized_groups,
+      data.rework_dispatched,
+      data.rework_groups,
+      data.groups_dispatched,
+      data.synced_groups,
+    ];
+    const out = [];
+    for (const list of candidates) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        const gid = typeof item === "string" ? item : String(item?.group_id || "");
+        if (gid && !out.includes(gid)) out.push(gid);
+      }
+    }
+    return out;
+  }
+
+  async function syncOrchestratorExecutionForRework(projectId, opts = {}) {
+    const pid = String(projectId || "").trim();
+    if (!pid) {
+      return { ok: false, skipped: true, reason: "missing_project_id", dispatched_groups: [], errors: [], message: "" };
+    }
+    const fetcher = typeof opts.fetchImpl === "function"
+      ? opts.fetchImpl
+      : (typeof fetch === "function" ? fetch : null);
+    if (!fetcher) {
+      return { ok: false, skipped: true, reason: "fetch_unavailable", dispatched_groups: [], errors: [], message: "" };
+    }
+    const hasStudioProxy = typeof opts.inStudio === "boolean"
+      ? opts.inStudio
+      : Boolean((typeof API_BASE !== "undefined" && API_BASE === "/execution") || (typeof IN_STUDIO !== "undefined" && IN_STUDIO));
+    if (!hasStudioProxy) return { ok: false, skipped: true, reason: "standalone_no_orchestrator_proxy", dispatched_groups: [], errors: [], message: "" };
+    const url = `/orchestrator/api/projects/${encodeURIComponent(pid)}/execution/sync`;
+    try {
+      const resp = await fetcher(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = resp && typeof resp.json === "function" ? await resp.json().catch(() => ({})) : {};
+      if (!resp || !resp.ok) {
+        const errMsg = String(data?.message || data?.error || (resp ? `HTTP ${resp.status}` : "同步失败")).trim();
+        return {
+          ok: false,
+          skipped: false,
+          status: resp?.status || 0,
+          dispatched_groups: [],
+          errors: [errMsg],
+          message: errMsg,
+          raw: data,
+        };
+      }
+      const dispatched = _extractSyncedGroupsFromL2(data);
+      const rawErrors = Array.isArray(data?.errors)
+        ? data.errors
+        : (Array.isArray(data?.settled?.errors) ? data.settled.errors : []);
+      const errors = rawErrors.map((e) =>
+        typeof e === "string" ? e : String(e?.message || e?.error || e?.reason || JSON.stringify(e))
+      ).filter(Boolean);
+      const msg = String(data?.message || data?.reason || data?.dispatched?.reason || "").trim();
+      return {
+        ok: true,
+        skipped: false,
+        status: resp.status || 200,
+        dispatched_groups: dispatched,
+        errors,
+        message: msg,
+        raw: data,
+      };
+    } catch (err) {
+      const errMsg = String(err?.message || err || "网络异常").trim();
+      return {
+        ok: false,
+        skipped: false,
+        status: 0,
+        dispatched_groups: [],
+        errors: [errMsg],
+        message: errMsg,
+        raw: null,
+      };
+    }
   }
 
   function renderLastTotalRejectionHtml(rej) {
@@ -3444,7 +3588,22 @@ const executionBoard = (() => {
           </tbody></table>
         </details>`
       : "";
-    const summariesHtml = `${urgentAlertHtml}${(completion || qaHtml || finHtml || blockersHtml || seamHtml || pkgTableHtml)
+    const reworkAuthState = collectReworkAuthBlockedGroups(snap);
+    const isSyncReworkBusy = _isBtnBusy("sync_l2_rework", "");
+    const reworkAuthAlertHtml = reworkAuthState.needsSync && snap.remote_role !== "orchestrator"
+      ? `<div style="margin:10px 0 12px;padding:12px 15px;border-radius:12px;border:1px solid rgba(212,180,117,0.75);background:rgba(212,180,117,0.12);color:var(--text,#f2efe8);" role="alert" data-rework-auth-sync="1">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:13.5px;color:var(--gold-bright,#e0b35c);">↻ 返工组等待编排层重新授权${reworkAuthState.blockedGroupIds.length ? `（${esc(reworkAuthState.blockedGroupIds.join("、"))}）` : ""}</strong>
+              <div class="exec-note" style="margin-top:4px;color:var(--text-sub,#d8d4ca);">打回返工后需要同步编排层重派新授权，点击右侧按钮一键同步解卡后即可直接开始制作。</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="primary-btn btn-xs${isSyncReworkBusy ? " exec-btn-loading" : ""}" data-exec-action="sync_l2_rework" data-total-action="sync_l2_rework" ${busy ? "disabled" : ""}>${isSyncReworkBusy ? `<span class="exec-btn-spinner" aria-hidden="true"></span>正在同步编排层并重派授权…` : `↻ 同步编排层并重派返工授权`}</button>
+            </div>
+          </div>
+        </div>`
+      : "";
+    const summariesHtml = `${reworkAuthAlertHtml}${urgentAlertHtml}${(completion || qaHtml || finHtml || blockersHtml || seamHtml || pkgTableHtml)
       ? `<div class="exec-total-summary-list">${completion}${qaHtml}${finHtml}${blockersHtml}</div>${seamHtml}${pkgTableHtml}`
       : ""}`;
     const field = (name) => `total:${name}`;
@@ -4090,6 +4249,33 @@ const executionBoard = (() => {
         }
         selectedOverrideModels.delete(taskId);
         notice = data.replayed ? "操作已记录" : `${actionLabels[action] || action} · 已保存`;
+        if (action === "reject_total" && !data.replayed) {
+          notice = "已打回返工，正在自动同步编排层重派返工授权…";
+          render();
+          const syncRes = await syncOrchestratorExecutionForRework(current.project);
+          if (current !== selection) return;
+          if (syncRes.ok) {
+            await refresh(true);
+            if (current !== selection) return;
+            const stillBlocked = collectReworkAuthBlockedGroups(snapshot);
+            if (syncRes.dispatched_groups.length > 0) {
+              notice = `已打回返工并同步编排层授权重派（${syncRes.dispatched_groups.join("、")}），可直接开始制作。`;
+            } else if (syncRes.errors.length > 0) {
+              notice = `已打回返工并同步编排层，但存在待处理提示：${syncRes.errors[0]}`;
+            } else if (stillBlocked.needsSync) {
+              notice = "已打回返工并完成一次同步，仍有待授权返工组，请点击上方「↻ 同步编排层并重派返工授权」重试。";
+            } else {
+              notice = "已打回返工并已同步编排层授权，可直接继续制作。";
+            }
+            if (typeof showToast === "function") showToast(notice, syncRes.errors.length ? "warn" : "ok");
+          } else if (syncRes.skipped) {
+            notice = "已打回返工（独立执行层模式，请前往编排层同步以重派返工授权）。";
+            if (typeof showToast === "function") showToast(notice, "info");
+          } else {
+            notice = `已打回返工，但自动同步编排层未完成（${syncRes.message || `HTTP ${syncRes.status || "网络异常"}`}），请点击「↻ 同步编排层并重派返工授权」重试。`;
+            if (typeof showToast === "function") showToast(notice, "warn");
+          }
+        }
       }
       await refreshAux(current);
       emitL3Summary();
@@ -4359,6 +4545,60 @@ const executionBoard = (() => {
     } else if (action === "dirty_reverify") {
       selectedGroupId = button.dataset.task;
       void apply("receive", button.dataset.task);
+    } else if (action === "sync_l2_rework") {
+      if (busy || !selection) return;
+      const currentSel = selection;
+      busy = true;
+      error = "";
+      errorCode = "";
+      notice = "正在同步编排层并重派返工授权…";
+      _setBusyAction("sync_l2_rework", "", "正在同步编排层并重派返工授权…");
+      render();
+      void (async () => {
+        try {
+          const syncRes = await syncOrchestratorExecutionForRework(currentSel.project);
+          if (selection !== currentSel) return;
+          if (syncRes.ok) {
+            await refresh(true);
+            await refreshAux(currentSel);
+            if (selection !== currentSel) return;
+            const stillBlocked = collectReworkAuthBlockedGroups(snapshot);
+            if (syncRes.dispatched_groups.length > 0) {
+              notice = `已同步编排层并重派返工授权（${syncRes.dispatched_groups.join("、")}），现在可直接开始制作！`;
+              if (typeof showToast === "function") showToast(notice, "ok");
+            } else if (syncRes.errors.length > 0) {
+              error = `编排层同步返回阻断：${syncRes.errors.join("；")}`;
+              notice = "";
+            } else if (stillBlocked.needsSync) {
+              notice = syncRes.message
+                ? `已完成编排层同步（${syncRes.message}），若仍未解卡请检查 02 制作排程待确认关口。`
+                : "已完成编排层同步，当前仍有组等待返工授权，请检查 02 制作排程是否存在待处理关口。";
+              if (typeof showToast === "function") showToast(notice, "warn");
+            } else {
+              notice = "已同步编排层，所有返工授权已就绪，可直接开始制作！";
+              if (typeof showToast === "function") showToast(notice, "ok");
+            }
+          } else if (syncRes.skipped) {
+            notice = syncRes.message || "独立执行层模式未连接编排层代理，请前往 02 制作排程点击同步。";
+            if (typeof showToast === "function") showToast(notice, "info");
+          } else {
+            error = `同步编排层失败：${syncRes.message || `HTTP ${syncRes.status || "网络异常"}`}`;
+            notice = "";
+          }
+          emitL3Summary();
+        } catch (err) {
+          if (selection === currentSel) {
+            error = `同步编排层失败：${err?.message || err}`;
+            notice = "";
+          }
+        } finally {
+          if (selection === currentSel) {
+            busy = false;
+            _clearBusyAction();
+            render();
+          }
+        }
+      })();
     } else if (action === "g1" || action === "goto_l2") {
       if (IN_STUDIO) {
         notifyStudio("studio:switch-layer", { layer: "orchestrator", project_id: selection?.project || "" });
@@ -4923,6 +5163,8 @@ const executionBoard = (() => {
       normalizeQaFinalJobUrl,
       formatAsyncQaFinalError,
       resolveAsyncQaFinalOutcome,
+      collectReworkAuthBlockedGroups,
+      syncOrchestratorExecutionForRework,
       detectBackendWorkForSnapshot: (snap) => {
         const prev = snapshot;
         snapshot = snap;

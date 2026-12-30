@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from se_contracts.schemas import OrchestratorError, ProjectState, SessionState, TaskStatus
 
-from ._engine_helpers import _eng
+from ._engine_helpers import _eng, heal_pending_rework_tasks, is_l3_reject_total_rework
 
 
 class _EngineProjectionMixin:
@@ -551,7 +551,79 @@ class _EngineProjectionMixin:
                     _eng().logger.warning("Failed to emit L3_PROJECTION_ISSUE_DETECTED [group=%s]: %s", gid, exc)
             grant = (state.get("dispatched") or {}).get(gid)
             snap_group = snap_groups.get(gid) if isinstance(snap_groups, dict) else None
-            if not isinstance(grant, dict) or not isinstance(snap_group, dict):
+            if not isinstance(grant, dict):
+                continue
+            if reason == "rework_authorization_required":
+                rework_pending = (
+                    str(grant.get("status") or "") == "REWORK_REQUESTED"
+                    or is_l3_reject_total_rework(grant)
+                )
+                snapshot_rework = isinstance(snap_group, dict) and bool(
+                    snap_group.get("release_rework_receipt")
+                    or snap_group.get("rework_scope")
+                )
+                if rework_pending or snapshot_rework:
+                    # Legal pending rework re-authorization state: never fall
+                    # through to the generic unhandled_projection_issue branch.
+                    # Clear any stale human escalation left by the old buggy
+                    # path so already-stuck projects can self-heal.
+                    for _container in (escalations, grant.get("projection_escalations")):
+                        if not isinstance(_container, dict):
+                            continue
+                        _stale = _container.get(key)
+                        if (isinstance(_stale, dict) and _stale.get("human_required")
+                                and not _stale.get("resolved_at")):
+                            _stale["human_required"] = False
+                            _stale["resolved_at"] = now_iso
+                            _stale["resolved_by"] = "rework_authorization_redispatch"
+                            _stale["action"] = "resolved"
+                            result["changed"] = True
+                    if rework_pending:
+                        healed = heal_pending_rework_tasks(
+                            session, state.get("dispatched") or {}, [gid])
+                        if healed:
+                            self.store.save_session(session)
+                            result["changed"] = True
+                        if gid not in result["redispatch_groups"]:
+                            result["redispatch_groups"].append(gid)
+                        recovery_map = grant.get("projection_recovery")
+                        if not isinstance(recovery_map, dict):
+                            recovery_map = {}
+                            grant["projection_recovery"] = recovery_map
+                        _prior = recovery_map.get(key)
+                        if not (isinstance(_prior, dict)
+                                and _prior.get("action") == "accept_rework_authorization_pending"):
+                            record = {
+                                "group_id": gid, "reason": reason,
+                                "attempt": int(attempts.get(key, 0)) + 1,
+                                "action": "accept_rework_authorization_pending",
+                                "actor": "system_auto_recovery",
+                                "at": now_iso,
+                                "before": deepcopy(issue),
+                                "after": {
+                                    "status": grant.get("status"),
+                                    "rework_task_ids": list(
+                                        grant.get("rework_task_ids") or []),
+                                },
+                                "issue_key": key,
+                            }
+                            recovery_map[key] = {
+                                "action": record["action"],
+                                "at": now_iso,
+                                "actor": record["actor"],
+                            }
+                            audit_log.append(record)
+                            result["audit"].append(record)
+                            result["changed"] = True
+                            try:
+                                self._emit(
+                                    session, "L3_PROJECTION_AUTO_RECOVERED", payload=record)
+                            except Exception as exc:
+                                _eng().logger.warning(
+                                    "Failed to emit L3_PROJECTION_AUTO_RECOVERED "
+                                    "[group=%s]: %s", gid, exc)
+                    continue
+            if not isinstance(snap_group, dict):
                 continue
             existing_escalation = (grant.get("projection_escalations") or {}).get(key)
             if (isinstance(existing_escalation, dict)
@@ -876,7 +948,7 @@ class _EngineProjectionMixin:
                 self._release_group_budget_reservation(session, state, _tr["group_id"])
                 for _tid in _tr["task_ids"]:
                     if _tid in session.tasks:
-                        session.tasks[_tid].state = TaskStatus.FAILED
+                        session.tasks[_tid].state = TaskStatus.READY
                 self._emit(session, "GROUP_REWORK_SYNCED", payload={
                     "group_id": _tr["group_id"],
                     "task_ids": _tr["task_ids"],

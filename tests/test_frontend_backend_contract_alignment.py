@@ -839,6 +839,18 @@ console.log(JSON.stringify({
             f"execution_plane/server.py /live-status qa_compact is missing contract qa_final_fields: {missing}",
         )
 
+    def test_item28_rework_authorization_sync_and_reject_total_autolink(self) -> None:
+        exec_js = (ROOT / "frontend" / "execution.js").read_text(encoding="utf-8")
+        self.assertIn("rework_authorization_required", exec_js)
+        self.assertIn("sync_l2_rework", exec_js)
+        self.assertIn("syncOrchestratorExecutionForRework", exec_js)
+        self.assertIn("/orchestrator/api/projects/", exec_js)
+        self.assertIn('action === "reject_total" && !data.replayed', exec_js)
+        self.assertIn("同步编排层并重派返工授权", exec_js)
+
+        orch_srv = (ROOT / "orchestrator" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("/api/projects/([^/]+)/execution/sync", orch_srv)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,12 @@ from se_contracts.schemas import (
     TaskStatus,
 )
 
-from ._engine_helpers import _ScenarioAuthoringRequired, _eng
+from ._engine_helpers import (
+    _ScenarioAuthoringRequired,
+    _eng,
+    heal_pending_rework_tasks,
+    is_l3_reject_total_rework,
+)
 
 
 def urlopen(req, timeout=30.0):
@@ -661,9 +666,26 @@ class _EngineDispatchMixin:
                 ):
                     continue
                 rework_ids = set(cur.get("rework_task_ids") or []) if cur else set()
+                cur_rework = (
+                    cur.get("rework")
+                    if isinstance(cur, dict) and isinstance(cur.get("rework"), dict)
+                    else {}
+                )
+                replaces_inflight = bool(
+                    cur and (
+                        cur.get("criteria_change_id")
+                        or (
+                            cur.get("status") == "REWORK_REQUESTED"
+                            and (
+                                cur_rework.get("source") == "l3_reject_total"
+                                or bool(cur.get("rework_task_ids"))
+                            )
+                        )
+                    )
+                )
                 is_ready = _eng().group_is_ready(
                     session, entry, active_groups, rework_ids=rework_ids or None,
-                    replaces_inflight=bool(cur and cur.get("criteria_change_id")),
+                    replaces_inflight=replaces_inflight,
                 )
                 if not is_ready:
                     blockers[gid] = {
@@ -1776,6 +1798,33 @@ class _EngineDispatchMixin:
                                     _rework_sync.get("rework_generation"))
             if _rework_sync.get("synced_at") and _rework_marker_after != _rework_marker_before:
                 result["rework_groups"] = list(_rework_sync.get("groups") or [])
+            # Idempotent self-heal for projects already synced before the fix:
+            # a group may already be REWORK_REQUESTED with failed rework tasks
+            # while L3 still reports rework_authorization_required.  Re-collect
+            # those groups from the fresh projection issues, normalize stale
+            # FAILED rework tasks to READY, and re-dispatch this sync pass.
+            if l3_qa_sync is not None:
+                _issues = (
+                    state.get("l3_projection_issues")
+                    if isinstance(state.get("l3_projection_issues"), dict)
+                    else {}
+                )
+                projection_rework = [
+                    str(_gid)
+                    for _gid, _grant in (state.get("dispatched") or {}).items()
+                    if isinstance(_grant, dict)
+                    and isinstance(_issues.get(_gid), dict)
+                    and str(_issues[_gid].get("reason") or "") == "rework_authorization_required"
+                    and is_l3_reject_total_rework(_grant)
+                ]
+                if projection_rework:
+                    healed = heal_pending_rework_tasks(
+                        session, state.get("dispatched") or {}, projection_rework)
+                    if healed:
+                        self.store.save_session(session)
+                        result["rework_healed_tasks"] = healed
+                    result["rework_groups"] = sorted(
+                        set(result.get("rework_groups", ())) | set(projection_rework))
             criteria_rework = [gid for gid, grant in state["dispatched"].items()
                                if ((grant.get("criteria_change_id") and grant.get("status") == "REWORK_REQUESTED")
                                    or ((grant.get("pending_event") or {}).get("payload") or {}).get(
