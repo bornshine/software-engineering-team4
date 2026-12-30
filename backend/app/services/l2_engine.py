@@ -5,6 +5,7 @@ import inspect
 import json
 import re
 import uuid
+import copy
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,11 @@ from app.models.l2 import (
     WaveTaskPackage,
 )
 from app.models.l3 import MergeAndVerifyReceipt
-from app.services.audio_contract import build_audio_contract
+from app.services.audio_contract import (
+    audio_kind_for_id,
+    build_audio_contract,
+    is_audio_asset_id,
+)
 from app.services.governance import (
     authorize_budget,
     budget_context,
@@ -891,6 +896,13 @@ class L2Engine:
             all_req_texts = self._collect_req_texts(bundle)
             checked_scenarios = self_check_acceptance_scenarios(scenarios, all_req_texts)
 
+            # Preserve previously frozen slice contracts so an unchanged slice
+            # keeps its contract_version/digest/frozen_at across plan rebuilds.
+            old_slice_contracts = {
+                n.node_id: copy.deepcopy(n.slice_contract)
+                for n in l2.nodes
+                if isinstance(n.slice_contract, dict)
+            }
             l2.nodes = nodes
             l2.edges = edges
             l2.schedule = schedule
@@ -899,6 +911,14 @@ class L2Engine:
             # REV-04 / REV-05 / ST-02: every node and task is bound to the spec
             # version (and revision, when present) it was planned from.
             self._bind_plan_sources(l2, bundle)
+            # Freeze deterministic slice contracts for every planned node;
+            # unchanged slices reuse the previous frozen contract verbatim.
+            self._freeze_slice_contracts(
+                l2,
+                bundle,
+                now=utc_now_iso(),
+                previous_contracts=old_slice_contracts,
+            )
             # ST-02: regenerating a plan always invalidates any previous gate-2 approval
             # and any earlier human decision bound to the old plan snapshot.
             if l2.plan_approved_at or l2.plan_approved_by or l2.plan_approval_spec_version:
@@ -967,7 +987,7 @@ class L2Engine:
     # ---- Gate 2: Approve Plan ----
 
     def approve_plan(self, project_id: str, req: L2GatePlanRequest) -> L2State:
-        row, _, l2, l3 = self.projects.load_all(project_id)
+        row, l1, l2, l3 = self.projects.load_all(project_id)
         if req.expected_revision is not None and l2.revision != req.expected_revision:
             raise WorkbenchError(
                 "STATE_CONFLICT",
@@ -1041,6 +1061,11 @@ class L2Engine:
         l2.plan_approved_at = utc_now_iso()
         l2.plan_approved_by = req.actor or "人类导演"
         l2.plan_approval_spec_version = l2.spec_version
+        # Slice freeze point: ensure every node carries a frozen slice_contract
+        # (legacy plans without one get contract_version=1 at approval time;
+        # unchanged slices reuse their previously frozen contract).
+        if l1.frozen_bundle is not None:
+            self._freeze_slice_contracts(l2, l1.frozen_bundle, now=l2.plan_approved_at)
 
         # Strictly unlock ONLY Wave 0 foundation; keep Wave 2+ locked behind pilot slice gate.
         for node in l2.nodes:
@@ -1731,6 +1756,11 @@ class L2Engine:
             t.source_spec_version = l2.spec_version
             t.source_revision_id = l2.current_revision_id
             t.execution_mode = "micro_tweak"
+        # The raw tweak requirement and its clause are part of the frozen slice
+        # contract: the digest/version must change with this substantive edit.
+        node.slice_contract = self._freeze_slice_contract(
+            l2, node, bundle, node.tasks, order.created_at
+        )
         node.status = "dirty"
         node.execution_mode = "micro_tweak"
         node.open_tweak_order_id = order.order_id
@@ -2062,6 +2092,11 @@ class L2Engine:
                 # REV-04: refresh the node requirement summary from the new bundle
                 # so downstream prompts/tests see the new requirement text in full.
                 self._refresh_node_requirement_summary(node, bundle)
+                # Freeze the revised slice contract against the new spec/revision
+                # and rebuilt tasks (version/digest change with substantive edits).
+                node.slice_contract = self._freeze_slice_contract(
+                    l2, node, bundle, node.tasks, now
+                )
                 if node.status in ("merged", "awaiting_inspect", "blocked"):
                     node.status = "dirty"
                 elif node.status in ("ready",):
@@ -4336,6 +4371,360 @@ class L2Engine:
             case.options.append(e_option)
         e_option.projected_total_minutes = projected
 
+    # ------------------------------------------------------------------
+    # Frozen slice contract (single source of truth for L3 prompts + QA)
+    # ------------------------------------------------------------------
+    _CONTRACT_NUMERIC_RE = re.compile(
+        r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\s*(>=|<=|==|!=|>|<|≥|≤)\s*"
+        r"(-?\d+(?:\.\d+)?)\s*(分钟|秒|毫秒|次|个|颗|张|条|波|星|%|分|帧|像素|px|ms|s)?"
+    )
+    _CONTRACT_COPY_MARKER_RE = re.compile(
+        r"(?:文案键|文案\s*key|copy[_ ]?key)\s*[:：=]\s*`?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`?"
+    )
+    _CONTRACT_BACKTICK_RE = re.compile(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`")
+    _CONTRACT_SNAKE_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+
+    @classmethod
+    def _contract_numeric_entries(cls, text: str, source: str) -> list[dict[str, str]]:
+        entries: list[dict[str, str]] = []
+        for m in cls._CONTRACT_NUMERIC_RE.finditer(text or ""):
+            entries.append(
+                {
+                    "name": m.group(1),
+                    "value": m.group(3),
+                    "unit": m.group(4) or "",
+                    "source": source,
+                }
+            )
+        return entries
+
+    @staticmethod
+    def _contract_asset_path(
+        scopes: list[str],
+        index: int,
+        count: int,
+        ext: str,
+        default_stem: str,
+        default_dir: str,
+    ) -> str:
+        ext_l = ext.lower()
+        norm = [str(s).replace("\\", "/").strip() for s in (scopes or [])]
+        exact = [
+            s
+            for s in norm
+            if s.lower().endswith(ext_l) and "*" not in s and "?" not in s
+        ]
+        if exact:
+            if len(exact) == count and 0 <= index < count:
+                return exact[index]
+            return exact[0]
+        wildcard = [s for s in norm if s.lower().endswith(ext_l)]
+        if wildcard:
+            return wildcard[0].replace("*", default_stem).replace("?", default_stem)
+        clean = re.sub(r"[^A-Za-z0-9_.-]", "_", default_stem) or "asset"
+        return f"{default_dir}/{clean}{ext_l}"
+
+    @staticmethod
+    def _slice_contract_digest(contract: dict[str, Any]) -> str:
+        payload = {k: v for k, v in contract.items() if k != "digest"}
+        raw = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    @classmethod
+    def _slice_contract_content_digest(cls, contract: dict[str, Any]) -> str:
+        content = {
+            k: v
+            for k, v in contract.items()
+            if k not in ("contract_version", "digest", "frozen_at")
+        }
+        return cls._slice_contract_digest(content)
+
+    @classmethod
+    def _copy_key_referrers(cls, key: str, tasks: list[TaskSpec]) -> str:
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])")
+        refs: list[str] = []
+        for t in tasks:
+            text = " ".join(
+                [
+                    t.title or "",
+                    t.requirement_summary or "",
+                    *(t.acceptance_clauses or []),
+                ]
+            )
+            if pat.search(text):
+                refs.append(t.task_id)
+        if not refs:
+            refs = [t.task_id for t in tasks if t.discipline == "narrative"]
+        if not refs:
+            refs = [t.task_id for t in tasks]
+        return ",".join(sorted(dict.fromkeys(refs)))
+
+    def _build_slice_contract_content(
+        self,
+        l2: L2State,
+        node: TaskGraphNode,
+        bundle: Any,
+        tasks: list[TaskSpec],
+    ) -> dict[str, Any]:
+        req_by_id = self._bundle_reqs_by_id(bundle) if bundle is not None else {}
+        reqs = [req_by_id[rid] for rid in node.req_ids if rid in req_by_id]
+        audio_contract = build_audio_contract(bundle) if bundle is not None else []
+        audio_map = {item.asset_id: item for item in audio_contract}
+        ordered_tasks = sorted(tasks or [], key=lambda t: t.task_id)
+
+        audio_assets: list[dict[str, str]] = []
+        file_assets: list[dict[str, str]] = []
+        all_asset_ids: set[str] = set()
+        for task in ordered_tasks:
+            all_asset_ids.update(task.asset_ids or [])
+            if task.discipline == "audio":
+                ids = list(dict.fromkeys(task.asset_ids or []))
+                for idx, aid in enumerate(ids):
+                    path = self._contract_asset_path(
+                        task.write_scopes, idx, len(ids), ".wav", aid, "assets/audio"
+                    )
+                    item = audio_map.get(aid)
+                    audio_assets.append(
+                        {
+                            "asset_id": aid,
+                            "path": path,
+                            "kind": item.kind if item is not None else audio_kind_for_id(aid),
+                            "label": item.label if item is not None else task.title,
+                        }
+                    )
+            elif task.discipline in ("art", "narrative"):
+                if task.discipline == "art":
+                    ext, kind, default_dir = ".svg", "svg", "assets/svg"
+                else:
+                    ext, kind, default_dir = ".json", "narrative", "data"
+                ids = list(dict.fromkeys(task.asset_ids or []))
+                if not ids and task.discipline == "narrative":
+                    ids = ["copy_" + re.sub(r"[^A-Za-z0-9_]", "_", task.task_id)]
+                if not ids:
+                    ids = [f"svg_{task.task_id}"]
+                label = task.title
+                if task.discipline == "art" and task.req_ids:
+                    r0 = req_by_id.get(task.req_ids[0])
+                    if r0 is not None and str(getattr(r0, "title", "") or "").strip():
+                        label = str(r0.title)
+                for idx, aid in enumerate(ids):
+                    path = self._contract_asset_path(
+                        task.write_scopes, idx, len(ids), ext, aid, default_dir
+                    )
+                    file_assets.append(
+                        {"asset_id": aid, "path": path, "kind": kind, "label": label}
+                    )
+        audio_assets.sort(key=lambda e: (e["asset_id"], e["path"]))
+        file_assets.sort(key=lambda e: (e["asset_id"], e["path"]))
+        all_asset_ids.update(e["asset_id"] for e in audio_assets)
+        all_asset_ids.update(e["asset_id"] for e in file_assets)
+        for r in reqs:
+            all_asset_ids.update(getattr(r, "asset_ids", []) or [])
+
+        numeric_seen: set[tuple[str, str, str]] = set()
+        numeric: list[dict[str, str]] = []
+
+        def _add_numeric(entries: list[dict[str, str]]) -> None:
+            for e in entries:
+                key = (e["name"], e["value"], e["unit"])
+                if key in numeric_seen:
+                    continue
+                numeric_seen.add(key)
+                numeric.append(e)
+
+        for r in reqs:
+            rtext = " ".join(
+                str(getattr(r, fld, "") or "")
+                for fld in ("title", "description", "acceptance_criteria")
+            )
+            _add_numeric(
+                self._contract_numeric_entries(rtext, str(getattr(r, "req_id", "")))
+            )
+        for task in ordered_tasks:
+            ttext = "；".join(task.acceptance_clauses or [])
+            _add_numeric(self._contract_numeric_entries(ttext, task.task_id))
+        numeric.sort(key=lambda e: (e["name"], e["value"], e["source"]))
+        numeric_names = {e["name"] for e in numeric}
+
+        copy_keys: dict[str, str] = {}
+
+        def _maybe_add_copy_key(key: str) -> None:
+            k = (key or "").strip()
+            if not k or not self._CONTRACT_SNAKE_RE.match(k):
+                return
+            if k in numeric_names or k in all_asset_ids or is_audio_asset_id(k):
+                return
+            if k in copy_keys:
+                return
+            copy_keys[k] = self._copy_key_referrers(k, ordered_tasks)
+
+        # A copy key belongs to a slice only when this slice's requirements or
+        # tasks actually reference it.  Global ui_hints are NOT blindly copied
+        # into every contract: the frozen contract is an acceptance oracle for
+        # the slice, and every listed key must be produced by the slice's
+        # narrative deliverable.
+        slice_text = " ".join(
+            [
+                *(
+                    " ".join(
+                        str(getattr(r, fld, "") or "")
+                        for fld in ("title", "description", "acceptance_criteria")
+                    )
+                    for r in reqs
+                ),
+                *(
+                    " ".join(
+                        [t.title or "", t.requirement_summary or "", *(t.acceptance_clauses or [])]
+                    )
+                    for t in ordered_tasks
+                ),
+            ]
+        )
+        copywriting = (
+            getattr(bundle, "copywriting", None) if bundle is not None else None
+        )
+        for hint in getattr(copywriting, "ui_hints", None) or []:
+            if isinstance(hint, dict) and hint.get("key"):
+                key = str(hint["key"]).strip()
+                if key and re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])", slice_text
+                ):
+                    _maybe_add_copy_key(key)
+        for r in reqs:
+            rtext = " ".join(
+                str(getattr(r, fld, "") or "")
+                for fld in ("title", "description", "acceptance_criteria")
+            )
+            for m in self._CONTRACT_COPY_MARKER_RE.finditer(rtext):
+                _maybe_add_copy_key(m.group(1))
+            for m in self._CONTRACT_BACKTICK_RE.finditer(rtext):
+                _maybe_add_copy_key(m.group(1))
+        for task in ordered_tasks:
+            ttext = " ".join(
+                [task.requirement_summary or "", *(task.acceptance_clauses or [])]
+            )
+            for m in self._CONTRACT_COPY_MARKER_RE.finditer(ttext):
+                _maybe_add_copy_key(m.group(1))
+            for m in self._CONTRACT_BACKTICK_RE.finditer(ttext):
+                _maybe_add_copy_key(m.group(1))
+        copy_entries = [
+            {"key": k, "referenced_by": copy_keys[k]} for k in sorted(copy_keys)
+        ]
+
+        clauses: list[dict[str, str]] = []
+        for task in ordered_tasks:
+            for idx, raw_text in enumerate(task.acceptance_clauses or [], start=1):
+                text = str(raw_text).strip()
+                if not text:
+                    continue
+                clauses.append(
+                    {
+                        "id": f"ac_{task.task_id}_{idx}",
+                        "discipline": task.discipline,
+                        "text": text,
+                    }
+                )
+
+        return {
+            "group_id": node.node_id,
+            "spec_version": node.source_spec_version
+            or l2.spec_version
+            or (bundle.spec_version if bundle is not None else "v1.0.0"),
+            "revision_id": node.source_revision_id or l2.current_revision_id or "",
+            "audio_assets": audio_assets,
+            "copy_keys": copy_entries,
+            "numeric_constants": numeric,
+            "file_assets": file_assets,
+            "acceptance_clauses": clauses,
+        }
+
+    def _freeze_slice_contract(
+        self,
+        l2: L2State,
+        node: TaskGraphNode,
+        bundle: Any,
+        tasks: list[TaskSpec],
+        now: str,
+    ) -> dict[str, Any]:
+        content = self._build_slice_contract_content(l2, node, bundle, tasks)
+        content_digest = self._slice_contract_digest(content)
+        existing = node.slice_contract if isinstance(node.slice_contract, dict) else None
+        if existing:
+            try:
+                existing_self_ok = existing.get("digest") == self._slice_contract_digest(
+                    existing
+                )
+            except Exception:
+                existing_self_ok = False
+            if (
+                existing_self_ok
+                and self._slice_contract_content_digest(existing) == content_digest
+            ):
+                return copy.deepcopy(existing)
+        version = 1
+        if existing:
+            try:
+                version = max(1, int(existing.get("contract_version") or 0) + 1)
+            except (TypeError, ValueError):
+                version = 1
+        frozen_at = now or (
+            str(existing.get("frozen_at") or "") if existing else ""
+        )
+        contract: dict[str, Any] = {
+            "contract_version": version,
+            **content,
+            "frozen_at": frozen_at,
+        }
+        contract["digest"] = self._slice_contract_digest(contract)
+        return contract
+
+    def _freeze_slice_contracts(
+        self,
+        l2: L2State,
+        bundle: Any,
+        *,
+        now: str,
+        node_ids: set[str] | None = None,
+        previous_contracts: dict[str, Any] | None = None,
+    ) -> None:
+        for node in l2.nodes:
+            if node_ids is not None and node.node_id not in node_ids:
+                continue
+            if previous_contracts is not None:
+                prev = previous_contracts.get(node.node_id)
+                node.slice_contract = copy.deepcopy(prev) if isinstance(prev, dict) else None
+            node.slice_contract = self._freeze_slice_contract(
+                l2, node, bundle, node.tasks, now
+            )
+
+    def _resolve_slice_contract(
+        self,
+        l2: L2State,
+        node: TaskGraphNode,
+        bundle: Any,
+        tasks: list[TaskSpec],
+    ) -> dict[str, Any]:
+        existing = node.slice_contract if isinstance(node.slice_contract, dict) else None
+        content = self._build_slice_contract_content(l2, node, bundle, tasks)
+        content_digest = self._slice_contract_digest(content)
+        if existing:
+            try:
+                self_ok = existing.get("digest") == self._slice_contract_digest(existing)
+            except Exception:
+                self_ok = False
+            if self_ok and self._slice_contract_content_digest(existing) == content_digest:
+                return copy.deepcopy(existing)
+        fallback_now = str(existing.get("frozen_at") or "") if existing else ""
+        if not fallback_now:
+            fallback_now = (
+                l2.plan_approved_at
+                or str(getattr(bundle, "signed_at", "") or "")
+                or ""
+            )
+        return self._freeze_slice_contract(l2, node, bundle, tasks, fallback_now)
+
     def _build_package_from_state(
         self,
         row: dict[str, Any],
@@ -4409,11 +4798,24 @@ class L2Engine:
         package_audio_contract = (
             audio_contract if any(t.discipline == "audio" for t in tasks) else []
         )
+        slice_contract: dict[str, Any] | None = None
+        if bundle is not None:
+            slice_contract = self._resolve_slice_contract(l2, node, bundle, tasks)
 
         return WaveTaskPackage(
             project_id=row["project_id"],
-            spec_version=l2.spec_version or (bundle.spec_version if bundle else "v1.0.0"),
-            source_revision_id=l2.current_revision_id,
+            # The package must declare the version the node's own tasks were
+            # derived from (and that its frozen slice_contract was bound to).
+            # Unaffected nodes keep their original tasks/state across a
+            # controlled revision, so after an unrelated revision their
+            # packages legitimately still carry the older source version; a
+            # dirty/rederived node carries the new revision id.  Package and
+            # contract use the exact same derivation so L3's binding check
+            # (L3_SLICE_CONTRACT_MISMATCH) cannot drift.
+            spec_version=node.source_spec_version
+            or l2.spec_version
+            or (bundle.spec_version if bundle else "v1.0.0"),
+            source_revision_id=node.source_revision_id or l2.current_revision_id or "",
             engine_id=l2.selected_engine,
             group_id=node.node_id,
             title=node.title,
@@ -4430,4 +4832,5 @@ class L2Engine:
             write_scopes=write_scopes,
             acceptance_clauses=acceptance_clauses,
             audio_contract=package_audio_contract,
+            slice_contract=slice_contract,
         )

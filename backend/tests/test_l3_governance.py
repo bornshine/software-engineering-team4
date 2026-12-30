@@ -5,8 +5,11 @@ Every test is tagged with the rule id(s) it guards.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -3102,3 +3105,678 @@ async def test_twk04_failed_attempt_only_counts_and_blocks_responsible_disciplin
     assert audio_task.status not in ("blocked", "rework")
     assert "核心玩法循环" not in audio_task.last_feedback
     assert audio_task.current_version == 0
+
+
+# ---------------------------------------------------------------------------
+# 切片冻结契约 / 结构化 QA 缺陷 / 确定性硬门（lead m03448 第二轮）
+# ---------------------------------------------------------------------------
+
+
+def _make_frozen_slice_contract(**overrides: Any) -> dict[str, Any]:
+    """构造与 l2_engine.generate_slice_contract 相同 digest 口径的冻结契约。"""
+    payload: dict[str, Any] = {
+        "contract_version": 1,
+        "group_id": "grp_pilot",
+        "spec_version": "v1.0.0",
+        "revision_id": "",
+        "frozen_at": "2026-01-01T00:00:00+00:00",
+        "audio_assets": [],
+        "copy_keys": [],
+        "numeric_constants": [],
+        "file_assets": [],
+        "acceptance_clauses": [],
+    }
+    payload.update(overrides)
+    digest = hashlib.sha256(
+        json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    payload["digest"] = digest
+    return payload
+
+
+def test_twk04_twk06_hum02_hum08_slice_contract_digest_and_identity_validation() -> None:
+    """[TWK-04][TWK-06][HUM-02][HUM-08] 冻结契约优先：无契约回退旧推导；
+    合规模板通过摘要校验；内容被篡改或版本/分组/需求版本不一致必须显式失败。
+    """
+    engine = object.__new__(L3Engine)
+    base = SimpleNamespace(
+        group_id="grp_pilot",
+        spec_version="v1.0.0",
+        source_revision_id="",
+        slice_contract=None,
+    )
+    assert engine._resolve_slice_contract(base) is None
+
+    valid = _make_frozen_slice_contract()
+    ok_pkg = SimpleNamespace(**{**base.__dict__, "slice_contract": valid})
+    resolved = engine._resolve_slice_contract(ok_pkg)
+    assert resolved is not None and resolved["digest"] == valid["digest"]
+
+    tampered = json.loads(json.dumps(valid))
+    tampered["copy_keys"] = [{"key": "hud_title", "referenced_by": "task_pilot_sys"}]
+    with pytest.raises(WorkbenchError) as digest_exc:
+        engine._resolve_slice_contract(
+            SimpleNamespace(**{**base.__dict__, "slice_contract": tampered})
+        )
+    assert digest_exc.value.envelope.code == "L3_SLICE_CONTRACT_DIGEST_MISMATCH"
+
+    wrong_group = _make_frozen_slice_contract(group_id="grp_other")
+    with pytest.raises(WorkbenchError) as group_exc:
+        engine._resolve_slice_contract(
+            SimpleNamespace(**{**base.__dict__, "slice_contract": wrong_group})
+        )
+    assert group_exc.value.envelope.code == "L3_SLICE_CONTRACT_MISMATCH"
+
+    wrong_revision = _make_frozen_slice_contract(revision_id="rev_abc")
+    with pytest.raises(WorkbenchError) as rev_exc:
+        engine._resolve_slice_contract(
+            SimpleNamespace(**{**base.__dict__, "slice_contract": wrong_revision})
+        )
+    assert rev_exc.value.envelope.code == "L3_SLICE_CONTRACT_MISMATCH"
+
+
+@pytest.mark.asyncio
+async def test_twk04_twk06_hum02_frozen_slice_contract_drives_producer_and_qa_prompts(
+    tmp_path: Path,
+) -> None:
+    """[TWK-04][TWK-06][HUM-02] 冻结契约是全工种提示与独立 QA 的唯一真相源：
+    提示中必须逐字出现冻结摘要、编号条款、冻结资产路径，而不是 L3 自行推导的旧口径。
+    """
+    from test_l3_pipeline import FakeLLMResult
+    from app.services.l3_engine import GeneratedCodeOutput, QAReviewOutput
+
+    async def handler(slot: str, **kwargs: Any) -> Any:
+        if slot == "system_code":
+            return FakeLLMResult(
+                GeneratedCodeOutput(
+                    file_path="src/modules/core_game.js",
+                    code="window.GAME = { started: true };\n",
+                ),
+                model_id="coder-real",
+                family="family_c",
+            )
+        if slot == "independent_qa":
+            return FakeLLMResult(
+                QAReviewOutput(passed=True, summary="冻结契约一致"),
+                model_id="qa-real",
+                family="family_q",
+            )
+        raise AssertionError(f"Unexpected slot in frozen contract test: {slot}")
+
+    settings, projects, plugin, llm, l2_engine, l3, pid = _build_env(
+        tmp_path, execution_mode="real", llm_handler=handler
+    )
+    _, _, l2_state, _ = projects.load_all(pid)
+    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
+    pilot.tasks = [pilot.tasks[0], pilot.tasks[2]]
+    contract = _make_frozen_slice_contract(
+        audio_assets=[
+            {
+                "asset_id": aid,
+                "path": f"assets/audio/{aid}.wav",
+                "kind": "sfx",
+                "label": f"音效 {aid}",
+            }
+            for aid in ("sfx_collect", "sfx_hit", "sfx_click")
+        ],
+        file_assets=[
+            {
+                "asset_id": "core_game",
+                "path": "src/modules/core_game.js",
+                "kind": "js",
+                "label": "核心程序",
+            }
+        ],
+        acceptance_clauses=[
+            {
+                "id": "ac_task_pilot_sys_1",
+                "discipline": "system",
+                "text": "冻结条款：星核收集计数必须可核对",
+            },
+            {
+                "id": "ac_task_pilot_audio_1",
+                "discipline": "audio",
+                "text": "冻结音频条款：WAV 必须为非静音 PCM",
+            },
+        ],
+    )
+    pilot.slice_contract = contract
+    projects.save_l2(pid, l2_state)
+
+    state = await l3.rerun_group(pid, "grp_pilot", L3RerunGroupRequest())
+
+    assert state.tasks["task_pilot_sys"].status == "merged"
+    assert state.tasks["task_pilot_audio"].status == "merged"
+    system_prompts = [
+        kwargs["user_prompt"] for slot, kwargs in llm.calls if slot == "system_code"
+    ]
+    assert system_prompts
+    for prompt in system_prompts:
+        assert "【切片冻结契约（唯一真相源 · 全工种与验收唯一口径）】" in prompt
+        assert "digest=" + contract["digest"] in prompt
+        assert "- [ac_task_pilot_sys_1] (system) 冻结条款：星核收集计数必须可核对" in prompt
+        assert "- [ac_task_pilot_audio_1] (audio) 冻结音频条款：WAV 必须为非静音 PCM" in prompt
+        assert "assets/audio/sfx_collect.wav" in prompt
+        assert "冻结文案键" in prompt
+    qa_prompts = [
+        kwargs["user_prompt"] for slot, kwargs in llm.calls if slot == "independent_qa"
+    ]
+    assert qa_prompts
+    for prompt in qa_prompts:
+        assert "【切片冻结契约（唯一真相源 · 全工种与验收唯一口径）】" in prompt
+        assert "digest=" + contract["digest"] in prompt
+        assert "冻结条款：星核收集计数必须可核对" in prompt
+        assert "冻结音频条款：WAV 必须为非静音 PCM" in prompt
+
+
+@pytest.mark.asyncio
+async def test_hum02_hum08_con07_tampered_frozen_contract_fails_loudly_without_fake_running(
+    tmp_path: Path,
+) -> None:
+    """[HUM-02][HUM-08][CON-07] 已冻结契约被篡改时不得静默继续生产，
+    必须在调用模型之前显式失败，且失败后不得把 L3 留在假的 RUNNING 运行态。
+    """
+    from test_l3_pipeline import FakeLLMResult
+    from app.services.l3_engine import GeneratedCodeOutput
+
+    async def handler(slot: str, **kwargs: Any) -> Any:
+        raise AssertionError("contract validation must happen before model calls")
+
+    settings, projects, plugin, llm, l2_engine, l3, pid = _build_env(
+        tmp_path, execution_mode="real", llm_handler=handler
+    )
+    _, _, l2_state, _ = projects.load_all(pid)
+    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
+    pilot.tasks = [pilot.tasks[0], pilot.tasks[2]]
+    contract = _make_frozen_slice_contract(
+        audio_assets=[
+            {
+                "asset_id": aid,
+                "path": f"assets/audio/{aid}.wav",
+                "kind": "sfx",
+                "label": aid,
+            }
+            for aid in ("sfx_collect", "sfx_hit", "sfx_click")
+        ]
+    )
+    # 冻结后有人偷偷改了契约内容但没有重算摘要：L3 必须拒绝而不是照单执行。
+    contract["acceptance_clauses"] = [
+        {"id": "ac_evil_1", "discipline": "system", "text": "被篡改的条款"}
+    ]
+    pilot.slice_contract = contract
+    projects.save_l2(pid, l2_state)
+
+    with pytest.raises(WorkbenchError) as exc:
+        await l3.rerun_group(pid, "grp_pilot", L3RerunGroupRequest())
+    assert exc.value.envelope.code == "L3_SLICE_CONTRACT_DIGEST_MISMATCH"
+    assert llm.calls == []
+
+    _, _, _, after = projects.load_all(pid)
+    assert after.status != "RUNNING" or bool(getattr(after, "recovery", None))
+    # 读取状态时对账后不得显示为正常运行/自动推进。
+    fresh = l3.get_state(pid)
+    assert fresh.status != "RUNNING"
+
+
+def _seed_mechanical_sandbox(
+    tmp_path: Path,
+    *,
+    extra_file_assets: list[dict[str, Any]] | None = None,
+    narrative_copy: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    settings, projects, plugin, llm, l2_engine, l3, pid = _build_env(tmp_path)
+    _, _, l2_state, _ = projects.load_all(pid)
+    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
+    pilot.tasks = [pilot.tasks[0], pilot.tasks[2], pilot.tasks[3]]
+    narrative_spec = pilot.tasks[2]
+    audio_spec = pilot.tasks[1]
+    narrative_rel = "data/narrative/pilot_copy.json"
+    file_assets = [
+        {"asset_id": "index_entry", "path": "index.html", "kind": "html", "label": "试玩入口"},
+        {"asset_id": "core_game", "path": "src/modules/core_game.js", "kind": "js", "label": "核心程序"},
+        {
+            "asset_id": l3._narrative_asset_id(narrative_spec),
+            "path": narrative_rel,
+            "kind": "narrative",
+            "label": "核心文案",
+        },
+    ] + list(extra_file_assets or [])
+    contract = _make_frozen_slice_contract(
+        audio_assets=[
+            {
+                "asset_id": aid,
+                "path": f"assets/audio/{aid}.wav",
+                "kind": "sfx",
+                "label": aid,
+            }
+            for aid in ("sfx_collect", "sfx_hit", "sfx_click")
+        ],
+        copy_keys=[
+            {"key": "hud_title", "referenced_by": "task_pilot_sys"},
+            {"key": "hud_hint", "referenced_by": "task_pilot_sys"},
+        ],
+        numeric_constants=[
+            {"name": "CORE_HP", "value": "100", "unit": "点", "source": "task_pilot_sys"}
+        ],
+        file_assets=file_assets,
+    )
+    pilot.slice_contract = contract
+    projects.save_l2(pid, l2_state)
+    pkg = l2_engine.build_wave_task_package(pid, "grp_pilot")
+    assert pkg.audio_contract is not None
+
+    sandbox = tmp_path / "mech_sandbox"
+    (sandbox / "src" / "modules").mkdir(parents=True)
+    (sandbox / "data" / "narrative").mkdir(parents=True)
+    (sandbox / "index.html").write_text(
+        '<!doctype html><html><head></head><body>'
+        '<script src="src/modules/core_game.js"></script></body></html>\n',
+        encoding="utf-8",
+    )
+    core_rel = "src/modules/core_game.js"
+    (sandbox / core_rel).write_text(
+        'const CORE_HP = 100;\n'
+        'const INTERACTION_COPY_KEYS = ["hud_title", "hud_hint"];\n'
+        'window.GAME = { hp: CORE_HP, sfx: ["sfx_collect"], keys: INTERACTION_COPY_KEYS };\n',
+        encoding="utf-8",
+    )
+    (sandbox / narrative_rel).write_text(
+        json.dumps(
+            {"interaction_copy": narrative_copy or {"hud_title": "夜海灯塔", "hud_hint": "收集星核"}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    from app.services.l3_engine import update_manifest_entry
+    from app.models.l3 import TaskExecutionRecord
+
+    update_manifest_entry(
+        sandbox / "asset_manifest.json",
+        l3._narrative_asset_id(narrative_spec),
+        narrative_rel,
+        "narrative",
+        "核心文案",
+    )
+    rec = TaskExecutionRecord(
+        task_id="task_pilot_audio",
+        group_id="grp_pilot",
+        discipline="audio",
+        title="核心 WAV 音效",
+        status="running",
+    )
+    l3._produce_audio_assets(sandbox, pkg, audio_spec, rec)
+    audio_paths = [f"assets/audio/{aid}.wav" for aid in ("sfx_collect", "sfx_hit", "sfx_click")]
+    changed = [core_rel, narrative_rel, *audio_paths]
+    return {
+        "engine": l3,
+        "pkg": pkg,
+        "sandbox": sandbox,
+        "changed": changed,
+        "core_rel": core_rel,
+        "narrative_rel": narrative_rel,
+        "tmp_path": tmp_path,
+    }
+
+
+def test_twk04_twk06_con07_frozen_slice_contract_mechanical_gates_are_deterministic(
+    tmp_path: Path,
+) -> None:
+    """[TWK-04][TWK-06][CON-07] 合流前的确定性硬门逐项可判：冻结资产/文案键/数值/
+    入口可加载/音效注册必须由机械检查直接给出结论与证据，而不是依赖 LLM 自述。
+    """
+    fx = _seed_mechanical_sandbox(tmp_path)
+    l3 = fx["engine"]
+    pkg = fx["pkg"]
+    sandbox: Path = fx["sandbox"]
+    changed = fx["changed"]
+
+    def run(use_pkg: Any = None, files: list[str] | None = None) -> dict[str, Any]:
+        checks = l3._run_mechanical_checks(
+            sandbox_dir=sandbox,
+            changed_files=changed if files is None else files,
+            pkg=pkg if use_pkg is None else use_pkg,
+            platform_paths=[],
+            execution_mode="real",
+        )
+        return {c.name: c for c in checks}
+
+    baseline = run()
+    for name in (
+        "slice_contract_copy_keys",
+        "slice_contract_audio_registry",
+        "slice_contract_svg_registry",
+        "slice_contract_file_assets",
+        "slice_contract_numeric_consistency",
+        "slice_contract_entry_loadable",
+    ):
+        assert name in baseline, f"missing deterministic gate: {name}"
+        assert baseline[name].passed is True, f"{name}: {baseline[name].detail}"
+    assert baseline["js_or_script_syntax"].passed is True
+
+    core_path = sandbox / fx["core_rel"]
+    original_core = core_path.read_text(encoding="utf-8")
+
+    # 1) 程序引用了未在冻结音频契约 / asset_manifest 登记的音频 ID。
+    core_path.write_text(original_core.replace("sfx_collect", "sfx_ghost"), encoding="utf-8")
+    checks = run()
+    assert checks["slice_contract_audio_registry"].passed is False
+    assert "sfx_ghost" in checks["slice_contract_audio_registry"].detail
+    core_path.write_text(original_core, encoding="utf-8")
+
+    # 2) 叙事资源缺少冻结契约声明的文案键。
+    nar_path = sandbox / fx["narrative_rel"]
+    original_nar = nar_path.read_text(encoding="utf-8")
+    nar_path.write_text(
+        json.dumps({"interaction_copy": {"hud_title": "夜海灯塔"}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    checks = run()
+    assert checks["slice_contract_copy_keys"].passed is False
+    assert "hud_hint" in checks["slice_contract_copy_keys"].detail
+    nar_path.write_text(original_nar, encoding="utf-8")
+
+    # 3) 跨越工种共享的数值常量被改写。
+    core_path.write_text(original_core.replace("CORE_HP = 100;", "CORE_HP = 80;"), encoding="utf-8")
+    checks = run()
+    assert checks["slice_contract_numeric_consistency"].passed is False
+    assert "CORE_HP" in checks["slice_contract_numeric_consistency"].detail
+    assert "80" in checks["slice_contract_numeric_consistency"].detail
+    core_path.write_text(original_core, encoding="utf-8")
+
+    # 4) 冻结契约声明的交付文件缺失。
+    missing_contract = _make_frozen_slice_contract(
+        audio_assets=[
+            {"asset_id": aid, "path": f"assets/audio/{aid}.wav", "kind": "sfx", "label": aid}
+            for aid in ("sfx_collect", "sfx_hit", "sfx_click")
+        ],
+        copy_keys=[
+            {"key": "hud_title", "referenced_by": "task_pilot_sys"},
+            {"key": "hud_hint", "referenced_by": "task_pilot_sys"},
+        ],
+        numeric_constants=[
+            {"name": "CORE_HP", "value": "100", "unit": "点", "source": "task_pilot_sys"}
+        ],
+        file_assets=[
+            {"asset_id": "index_entry", "path": "index.html", "kind": "html", "label": "试玩入口"},
+            {"asset_id": "core_game", "path": "src/modules/core_game.js", "kind": "js", "label": "核心程序"},
+            {"asset_id": "copy_narrative", "path": fx["narrative_rel"], "kind": "narrative", "label": "核心文案"},
+            {"asset_id": "missing_data", "path": "data/missing.json", "kind": "data", "label": "缺失文件"},
+        ],
+    )
+    missing_pkg = pkg.model_copy(update={"slice_contract": missing_contract})
+    checks = run(use_pkg=missing_pkg)
+    assert checks["slice_contract_file_assets"].passed is False
+    assert "data/missing.json" in checks["slice_contract_file_assets"].detail
+
+    # 5) 试玩入口引用不存在的本地脚本资源。
+    index_path = sandbox / "index.html"
+    original_index = index_path.read_text(encoding="utf-8")
+    index_path.write_text(
+        original_index.replace("</head>", '<script src="src/modules/missing.js"></script></head>'),
+        encoding="utf-8",
+    )
+    checks = run()
+    assert checks["slice_contract_entry_loadable"].passed is False
+    assert "src/modules/missing.js" in checks["slice_contract_entry_loadable"].detail
+    index_path.write_text(original_index, encoding="utf-8")
+
+    # 6) JS 文件语法损坏必须被确定性门拦截。
+    core_path.write_text("function broken( {\n", encoding="utf-8")
+    checks = run()
+    assert checks["js_or_script_syntax"].passed is False
+    core_path.write_text(original_core, encoding="utf-8")
+
+    # 恢复后所有硬门重新通过（故障隔离、对账可恢复）。
+    restored = run()
+    assert all(restored[name].passed for name in baseline), {
+        name: restored[name].detail for name in baseline if not restored[name].passed
+    }
+
+
+@pytest.mark.asyncio
+async def test_twk04_twk08_structured_qa_defect_only_redoes_responsible_discipline_real(
+    tmp_path: Path,
+) -> None:
+    """[TWK-04][TWK-08] real 非 replay 分支同样只按结构化缺陷的文件归因重做责任工种，
+    其他工种版本、返工计数与反馈保持不变；重做推进旧工程时必须带上 QA 缺陷证据。
+    """
+    from test_l3_pipeline import FakeLLMResult
+    from app.services.l3_engine import (
+        GeneratedCodeOutput,
+        QADefectItem,
+        QAReviewOutput,
+    )
+
+    code_outputs = iter(
+        [
+            "window.GAME = { started: true };\n",
+            "const CORE_HP = 100;\nwindow.GAME = { started: true, hp: CORE_HP };\n",
+        ]
+    )
+    qa_calls = {"count": 0}
+
+    async def handler(slot: str, **kwargs: Any) -> Any:
+        if slot == "system_code":
+            return FakeLLMResult(
+                GeneratedCodeOutput(
+                    file_path="src/modules/core_game.js", code=next(code_outputs)
+                ),
+                model_id="coder-real",
+                family="family_c",
+            )
+        if slot == "independent_qa":
+            qa_calls["count"] += 1
+            if qa_calls["count"] == 1:
+                return FakeLLMResult(
+                    QAReviewOutput(
+                        passed=False,
+                        summary="程序缺陷",
+                        defects=[
+                            QADefectItem(
+                                file="src/modules/core_game.js",
+                                requirement_id="ac_task_pilot_sys_1",
+                                severity="error",
+                                evidence="缺少核心玩法循环",
+                            )
+                        ],
+                    ),
+                    model_id="qa-real",
+                    family="family_q",
+                )
+            return FakeLLMResult(
+                QAReviewOutput(passed=True, summary="缺陷已修复"),
+                model_id="qa-real",
+                family="family_q",
+            )
+        raise AssertionError(f"Unexpected slot in structured QA test: {slot}")
+
+    settings, projects, plugin, llm, l2_engine, l3, pid = _build_env(
+        tmp_path, execution_mode="real", llm_handler=handler
+    )
+    _, _, l2_state, _ = projects.load_all(pid)
+    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
+    pilot.tasks = [pilot.tasks[0], pilot.tasks[2]]
+    pilot.slice_contract = _make_frozen_slice_contract(
+        audio_assets=[
+            {
+                "asset_id": aid,
+                "path": f"assets/audio/{aid}.wav",
+                "kind": "sfx",
+                "label": aid,
+            }
+            for aid in ("sfx_collect", "sfx_hit", "sfx_click")
+        ],
+        file_assets=[
+            {
+                "asset_id": "core_game",
+                "path": "src/modules/core_game.js",
+                "kind": "js",
+                "label": "核心程序",
+            }
+        ],
+        acceptance_clauses=[
+            {
+                "id": "ac_task_pilot_sys_1",
+                "discipline": "system",
+                "text": "核心玩法循环必须可运行并可核对",
+            }
+        ],
+    )
+    projects.save_l2(pid, l2_state)
+
+    state = await l3.rerun_group(pid, "grp_pilot", L3RerunGroupRequest())
+
+    system_task = state.tasks["task_pilot_sys"]
+    audio_task = state.tasks["task_pilot_audio"]
+    assert system_task.status == "merged"
+    assert system_task.rework_count == 1
+    assert "缺少核心玩法循环" in system_task.last_feedback
+    assert audio_task.status == "merged"
+    assert audio_task.rework_count == 0
+    assert "缺少核心玩法循环" not in audio_task.last_feedback
+    system_prompts = [
+        kwargs["user_prompt"] for slot, kwargs in llm.calls if slot == "system_code"
+    ]
+    assert len(system_prompts) == 2
+    assert "缺少核心玩法循环" in system_prompts[1]
+    qa_prompts = [
+        kwargs["user_prompt"] for slot, kwargs in llm.calls if slot == "independent_qa"
+    ]
+    assert len(qa_prompts) == 2
+    assert "ac_task_pilot_sys_1" in qa_prompts[0]
+    qa_sys_prompts = [
+        kwargs["system_prompt"] for slot, kwargs in llm.calls if slot == "independent_qa"
+    ]
+    assert len(qa_sys_prompts) == 2
+    assert "结构化缺陷" in qa_sys_prompts[0]
+    assert "requirement_id" in qa_sys_prompts[0]
+    assert "evidence" in qa_sys_prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_twk04_con07_naming_only_defect_gets_repair_list_without_human_adjudication(
+    tmp_path: Path,
+) -> None:
+    """[TWK-04][CON-07] 纯命名类问题（未登记音频 ID 等）只生成命名修复清单定向重做，
+    不熔断、不升人工裁决；其他工种不被重做，修复后正常合流。
+    """
+    from test_l3_pipeline import FakeLLMResult
+    from app.models.l2 import AudioAssetContractItem
+    from app.services.l3_engine import GeneratedCodeOutput, QAReviewOutput
+
+    code_outputs = iter(
+        [
+            'window.SFX = { ghost: "sfx_ghost" };\n',
+            'window.SFX = { collect: "sfx_collect" };\nwindow.GAME = { started: true };\n',
+        ]
+    )
+
+    async def handler(slot: str, **kwargs: Any) -> Any:
+        if slot == "system_code":
+            return FakeLLMResult(
+                GeneratedCodeOutput(
+                    file_path="src/modules/core_game.js", code=next(code_outputs)
+                ),
+                model_id="coder-real",
+                family="family_c",
+            )
+        if slot == "independent_qa":
+            return FakeLLMResult(
+                QAReviewOutput(passed=True, summary="命名修复后可用"),
+                model_id="qa-real",
+                family="family_q",
+            )
+        raise AssertionError(f"Unexpected slot in naming repair test: {slot}")
+
+    settings, projects, plugin, llm, l2_engine, l3, pid = _build_env(
+        tmp_path, execution_mode="real", llm_handler=handler
+    )
+    l2_engine.audio_contract = [
+        AudioAssetContractItem(asset_id="sfx_collect", label="收集"),
+        AudioAssetContractItem(asset_id="sfx_hit", label="主动命中"),
+        AudioAssetContractItem(asset_id="sfx_click", label="点击"),
+    ]
+    _, _, l2_state, _ = projects.load_all(pid)
+    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
+    pilot.tasks = [pilot.tasks[0], pilot.tasks[2]]
+    projects.save_l2(pid, l2_state)
+
+    state = await l3.rerun_group(pid, "grp_pilot", L3RerunGroupRequest())
+
+    system_task = state.tasks["task_pilot_sys"]
+    audio_task = state.tasks["task_pilot_audio"]
+    assert system_task.status == "merged"
+    assert system_task.rework_count == 1
+    assert "sfx_ghost" in system_task.last_feedback
+    assert audio_task.status == "merged"
+    assert audio_task.rework_count == 0
+    assert state.status != "BLOCKED"
+    receipts = state.receipts or []
+    assert receipts
+    assert receipts[-1].circuit_breaker_tripped is False
+    events = projects.list_events(pid, limit=200).items
+    kinds = [e.kind for e in events]
+    assert "l3_naming_repair" in kinds
+    assert "l3_circuit_breaker" not in kinds
+    system_prompts = [
+        kwargs["user_prompt"] for slot, kwargs in llm.calls if slot == "system_code"
+    ]
+    assert len(system_prompts) == 2
+    assert "命名修复清单" in system_prompts[1]
+    assert "sfx_ghost" in system_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_twk04_hum04_con07_mock_core_uses_registered_audio_ids_from_frozen_contract(
+    tmp_path: Path,
+) -> None:
+    """[TWK-04][HUM-04][CON-07] mock 程序也必须引用冻结契约里已登记的音频 ID，
+    不能硬编码 sfx_* 而被未登记音频 ID 硬门判死；真实 L1 包使用 wav_action_hit /
+    wav_combo_up 时 mock 三轮产出与合流仍然通过。
+    """
+    settings, projects, plugin, llm, l2_engine, l3, pid = _build_env(tmp_path)
+    _, _, l2_state, _ = projects.load_all(pid)
+    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
+    pilot.tasks = [pilot.tasks[0], pilot.tasks[2]]
+    # 与真实 L2 冻结一致：audio 任务的 asset_ids 即契约登记的真实 WAV ID。
+    pilot.tasks[1].asset_ids = ["wav_action_hit", "wav_combo_up"]
+    pilot.slice_contract = _make_frozen_slice_contract(
+        audio_assets=[
+            {
+                "asset_id": "wav_action_hit",
+                "path": "assets/audio/wav_action_hit.wav",
+                "kind": "sfx",
+                "label": "主动命中",
+            },
+            {
+                "asset_id": "wav_combo_up",
+                "path": "assets/audio/wav_combo_up.wav",
+                "kind": "sfx",
+                "label": "连击提升",
+            },
+        ],
+        file_assets=[
+            {
+                "asset_id": "core_game",
+                "path": "src/modules/core_game.js",
+                "kind": "js",
+                "label": "核心程序",
+            }
+        ],
+    )
+    projects.save_l2(pid, l2_state)
+
+    state = await l3.rerun_group(pid, "grp_pilot", L3RerunGroupRequest())
+
+    assert state.tasks["task_pilot_sys"].status == "merged"
+    assert state.tasks["task_pilot_audio"].status == "merged"
+    ws = settings.workspaces_dir / pid
+    core = (ws / "src" / "modules" / "core_game.js").read_text(encoding="utf-8")
+    assert "wav_action_hit" in core and "wav_combo_up" in core
+    assert "sfx_click" not in core and "sfx_collect" not in core and "sfx_defeat" not in core
+    assert (ws / "assets" / "audio" / "wav_action_hit.wav").is_file()
+    assert (ws / "assets" / "audio" / "wav_combo_up.wav").is_file()
+    kinds = [e.kind for e in projects.list_events(pid, limit=200).items]
+    assert "l3_circuit_breaker" not in kinds

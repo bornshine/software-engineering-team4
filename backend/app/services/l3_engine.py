@@ -223,11 +223,76 @@ class GeneratedNarrativeOutput(BaseModel):
     ending_copy: dict[str, str] = Field(default_factory=dict)
 
 
+class QADefectItem(BaseModel):
+    file: str = ""
+    requirement_id: str = ""
+    severity: str = "error"
+    evidence: str = ""
+
+
 class QAReviewOutput(BaseModel):
     passed: bool
     summary: str
-    defects: list[str] = Field(default_factory=list)
+    # Structured defects are preferred; plain strings are still tolerated so
+    # legacy prompts/providers keep working.
+    defects: list[QADefectItem | str] = Field(default_factory=list)
     spec_defect_suspected: bool = False
+
+
+def _normalize_qa_defects(
+    defects: list[Any] | None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Tolerantly normalize QA defects into (texts, structured_items)."""
+    texts: list[str] = []
+    items: list[dict[str, str]] = []
+    for raw in list(defects or []):
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+            texts.append(text)
+            items.append({
+                "file": "",
+                "requirement_id": "",
+                "severity": "error",
+                "evidence": text,
+                "text": text,
+            })
+            continue
+        if isinstance(raw, QADefectItem):
+            data = raw.model_dump()
+        elif isinstance(raw, dict):
+            data = raw
+        else:
+            text = str(raw).strip()
+            if text:
+                texts.append(text)
+                items.append({
+                    "file": "",
+                    "requirement_id": "",
+                    "severity": "error",
+                    "evidence": text,
+                    "text": text,
+                })
+            continue
+        file_rel = str(data.get("file") or "").strip()
+        req_id = str(data.get("requirement_id") or "").strip()
+        severity = str(data.get("severity") or "error").strip() or "error"
+        evidence = str(
+            data.get("evidence") or data.get("text") or data.get("summary") or ""
+        ).strip()
+        if not evidence and not file_rel:
+            continue
+        text = evidence or "；".join(part for part in (file_rel, req_id) if part)
+        texts.append(text)
+        items.append({
+            "file": file_rel,
+            "requirement_id": req_id,
+            "severity": severity,
+            "evidence": evidence,
+            "text": text,
+        })
+    return texts, items
 
 
 # ---------------------------------------------------------------------------
@@ -761,10 +826,65 @@ def _mock_svg_markup(asset_id: str, project_name: str) -> str:
 """
 
 
-def _mock_core_game_js(project_name: str, idea_text: str, image_ids: list[str]) -> str:
+def _mock_audio_role_ids(audio_ids: list[str] | None) -> dict[str, str]:
+    """Pick registered audio ids for the mock core's semantic SFX roles.
+
+    The mock core used to hardcode sfx_* names that do not exist in real L1
+    packages (e.g. wav_action_hit / wav_combo_up).  The naming gate then
+    correctly rejected the mock output as unregistered audio ids.  Resolve
+    every role against the package's registered audio ledger instead.
+    """
+    ids = list(
+        dict.fromkeys(
+            str(aid).strip() for aid in (audio_ids or []) if str(aid).strip()
+        )
+    )
+    roles = ("click", "collect", "upgrade", "victory", "hit", "defeat")
+    if not ids:
+        return {role: "" for role in roles}
+    role_tokens = {
+        "click": ("click", "tap", "press", "button"),
+        "collect": ("collect", "pickup", "pick_up", "coin", "orb"),
+        "upgrade": ("upgrade", "combo", "power", "level", "wave"),
+        "victory": ("victory", "win", "clear"),
+        "hit": ("hit", "hurt", "damage", "impact", "action"),
+        "defeat": ("defeat", "fail", "lose", "death", "gameover"),
+    }
+    chosen: dict[str, str] = {}
+    used: set[str] = set()
+    for role in roles:
+        match = next(
+            (
+                aid
+                for aid in ids
+                if aid not in used
+                and any(token in aid.lower() for token in role_tokens[role])
+            ),
+            "",
+        )
+        if match:
+            chosen[role] = match
+            used.add(match)
+    fallback = ids[0]
+    return {role: chosen.get(role) or fallback for role in roles}
+
+
+def _mock_core_game_js(
+    project_name: str,
+    idea_text: str,
+    image_ids: list[str],
+    audio_ids: list[str] | None = None,
+) -> str:
     title_js = json.dumps(project_name, ensure_ascii=False)
     idea_short = idea_text.replace("\n", " ").strip()[:60]
     idea_js = json.dumps(idea_short, ensure_ascii=False)
+    sfx_roles = _mock_audio_role_ids(audio_ids)
+    sfx_click_js = json.dumps(sfx_roles["click"], ensure_ascii=False)
+    sfx_collect_js = json.dumps(sfx_roles["collect"], ensure_ascii=False)
+    sfx_upgrade_js = json.dumps(sfx_roles["upgrade"], ensure_ascii=False)
+    sfx_victory_js = json.dumps(sfx_roles["victory"], ensure_ascii=False)
+    sfx_hit_js = json.dumps(sfx_roles["hit"], ensure_ascii=False)
+    sfx_defeat_js = json.dumps(sfx_roles["defeat"], ensure_ascii=False)
     return f"""/* 游策工作台 · 可玩 HTML5 Canvas 2D 核心切片 (mock) */
 (function () {{
   "use strict";
@@ -1019,7 +1139,7 @@ def _mock_core_game_js(project_name: str, idea_text: str, image_ids: list[str]) 
       for (let i = 0; i < 2; i++) spawnHazard();
       if (isUserRestart) {{
         state.restartCount += 1;
-        playSfx("sfx_click");
+        playSfx({sfx_click_js});
       }}
       window.__GAMECRAFT_TEST__.restartCount = state.restartCount;
     }}
@@ -1067,7 +1187,7 @@ def _mock_core_game_js(project_name: str, idea_text: str, image_ids: list[str]) 
       state.pointerTarget = {{ x: (e.clientX - rect.left) * sx, y: (e.clientY - rect.top) * sy }};
       window.__GAMECRAFT_TEST__.lastInputAt = Date.now();
       window.__GAMECRAFT_TEST__.started = true;
-      playSfx("sfx_click");
+      playSfx({sfx_click_js});
       if (state.mode !== "playing") {{
         resetGame(true);
       }}
@@ -1126,7 +1246,7 @@ def _mock_core_game_js(project_name: str, idea_text: str, image_ids: list[str]) 
             state.comboTimer = 3.2;
             state.score += 1;
             burst(orb.x, orb.y, "#5cd6b3", 12);
-            playSfx("sfx_collect");
+            playSfx({sfx_collect_js});
             spawnOrb();
             const nextWave = Math.min(5, 1 + Math.floor(state.score / 3));
             if (nextWave > state.wave) {{
@@ -1134,12 +1254,12 @@ def _mock_core_game_js(project_name: str, idea_text: str, image_ids: list[str]) 
               spawnHazard();
               state.banner = "进入第 " + state.wave + " 波挑战！";
               state.bannerTimer = 2.4;
-              playSfx("sfx_upgrade");
+              playSfx({sfx_upgrade_js});
             }}
             if (state.score >= state.targetScore) {{
               state.mode = "victory";
               state.banner = "恭喜通关！点击画布或空格重新挑战";
-              playSfx("sfx_victory");
+              playSfx({sfx_victory_js});
             }}
           }}
         }}
@@ -1157,13 +1277,13 @@ def _mock_core_game_js(project_name: str, idea_text: str, image_ids: list[str]) 
             state.combo = 0;
             state.flash = 1.0;
             burst(state.player.x, state.player.y, "#e05a5a", 16);
-            playSfx("sfx_hit");
+            playSfx({sfx_hit_js});
             state.hazards.splice(i, 1);
             spawnHazard();
             if (state.hp <= 0) {{
               state.mode = "gameover";
               state.banner = "能量耗尽！点击画布或空格重开";
-              playSfx("sfx_defeat");
+              playSfx({sfx_defeat_js});
             }}
           }}
         }}
@@ -4951,11 +5071,15 @@ class L3Engine:
                 changed_files: list[str] = []
                 producer_families: set[str] = set()
                 retry_task_ids: set[str] | None = None
+                naming_only = False
+                naming_repair_exhausted = False
+                last_naming_repair_list: list[str] = []
+                frozen_contract = self._resolve_slice_contract(pkg)
 
-                for attempt in range(MAX_REWORK_ATTEMPTS):
+                for attempt in range(MAX_REWORK_ATTEMPTS + 2):
                     # Produce all tasks in group
                     for spec, rec, is_targeted in active_tasks:
-                        if not is_targeted and attempt == 0 and force_rework:
+                        if not is_targeted and (force_rework or attempt > 0):
                             continue
                         if retry_task_ids is not None and rec.task_id not in retry_task_ids:
                             continue
@@ -5026,6 +5150,14 @@ class L3Engine:
                                      "checks": [check.model_dump() for check in runtime_results]},
                         )
 
+                    runtime_failed = bool(runtime_results and any(not c.passed for c in runtime_results))
+                    deterministic_defects = self._collect_deterministic_defects(
+                        sandbox_dir=sandbox_dir,
+                        changed_files=changed_files,
+                        pkg=pkg,
+                        execution_mode=execution_mode,
+                    )
+
                     # Stage 1B: Single Cross-Family Independent QA (ONLY if mechanical checks pass)
                     if mech_ok:
                         last_qa = await self._run_single_independent_qa(
@@ -5048,23 +5180,76 @@ class L3Engine:
                                 rec.last_error_fingerprint = ""
                         break
 
-                    # Compute error fingerprint & apply circuit breaker
+                    # Compute error fingerprint + structured defect attribution.
+                    # Deterministic mechanical defects and structured QA defects
+                    # share ONE ownership pipeline, in BOTH real and mock modes
+                    # (not only replay): each defect line is attributed to the
+                    # responsible discipline/task and only those are reworked.
                     fp = compute_error_fingerprint(last_mech_checks, last_qa)
+                    failed_check_names = [c.name for c in last_mech_checks if not c.passed]
                     failed_msgs = [c.detail for c in last_mech_checks if not c.passed]
                     if last_qa and not last_qa.passed:
                         failed_msgs.extend(last_qa.defects or [last_qa.summary])
+                    structured: list[dict[str, Any]] = []
+                    if not mech_ok and not runtime_failed:
+                        structured.extend(deterministic_defects)
+                    if last_qa and not last_qa.passed:
+                        for item in last_qa.defect_items or []:
+                            row = dict(item)
+                            row["kind"] = "qa_structured"
+                            row["naming_repairable"] = False
+                            row["owner_task_id"] = ""
+                            structured.append(row)
+                    attributed_rows, addressed = self._attribute_structured_defects(
+                        defects=structured,
+                        active_tasks=active_tasks,
+                        contract=frozen_contract,
+                        changed_files=changed_files,
+                    )
+                    if runtime_failed:
+                        # Real runtime failures are integration-level: the system
+                        # discipline owns the executable entry/behaviour fix.
+                        addressed = {
+                            rec.task_id
+                            for sp, rec, is_targeted in active_tasks
+                            if is_targeted and sp.discipline in ("system", "foundation")
+                        }
+                        attributed_rows = []
+                    elif not addressed:
+                        # Legacy fallback (plain-text QA defects / non-structured
+                        # mechanical failures): attribute by changed-file path
+                        # mentioned in the failure text.
+                        addressed = {
+                            rec.task_id
+                            for sp, rec, is_targeted in active_tasks
+                            if is_targeted
+                            and any(
+                                rel in message and self._file_belongs_to_task(rel, sp)
+                                for message in failed_msgs
+                                for rel in changed_files
+                            )
+                        }
+                    retry_task_ids = set(addressed) or None
+                    non_naming_failed = [
+                        name for name in failed_check_names
+                        if name not in self._NAMING_MECH_CHECK_NAMES
+                    ]
+                    naming_only = (
+                        not runtime_failed
+                        and bool(attributed_rows)
+                        and all(self._is_naming_defect(row) for row in attributed_rows)
+                        and not non_naming_failed
+                    )
                     attempt_feedback = "；".join(failed_msgs) or "质检未通过"
+                    last_naming_repair_list = self._build_naming_repair_list(attributed_rows)
+                    if naming_only and last_naming_repair_list:
+                        attempt_feedback = (
+                            "【命名修复清单（仅定向修复以下命名类问题，不要改动业务逻辑）】\n"
+                            + "\n".join(last_naming_repair_list)
+                            + "\n"
+                            + attempt_feedback
+                        )
                     error_summary = attempt_feedback
-                    if use_replay:
-                        if runtime_results and not mech_ok:
-                            retry_task_ids = {rec.task_id for sp, rec, _ in active_tasks if sp.discipline == "system"}
-                        else:
-                            addressed = {
-                                rec.task_id for sp, rec, _ in active_tasks
-                                if any(rel in message and self._file_belongs_to_task(rel, sp)
-                                       for message in failed_msgs for rel in changed_files)
-                            }
-                            retry_task_ids = addressed or None
 
                     # Capture rejected file contents for next rework attempt
                     prior_contents = {}
@@ -5074,6 +5259,7 @@ class L3Engine:
                             with p.open(encoding="utf-8", errors="replace") as previous:
                                 prior_contents[rel] = previous.read(48_001)
 
+                    naming_repeat_hit = False
                     for _, rec, is_targeted in active_tasks:
                         if is_targeted or not force_rework:
                             # TWK-04: only the disciplines responsible for the failed
@@ -5094,7 +5280,13 @@ class L3Engine:
                                 rec.last_error_fingerprint = fp
                                 rec.consecutive_same_error = 1
                             if rec.consecutive_same_error >= SAME_ERROR_BREAKER_THRESHOLD:
-                                circuit_tripped = True
+                                if naming_only:
+                                    # Naming-class problems are deterministically
+                                    # fixable: switch to directed repair instead of
+                                    # escalating to human adjudication.
+                                    naming_repeat_hit = True
+                                else:
+                                    circuit_tripped = True
 
                     if circuit_tripped:
                         for _, rec, is_targeted in active_tasks:
@@ -5113,6 +5305,57 @@ class L3Engine:
                             message=f"连续 {SAME_ERROR_BREAKER_THRESHOLD} 次命中相同错误指纹 ({fp})，已拦截合流并上报 L2 紧急裁决室。",
                             payload={"group_id": pkg.group_id, "error_fingerprint": fp, "error_summary": error_summary},
                         )
+                        break
+
+                    if naming_only and not circuit_tripped:
+                        repair_messages, repaired_rows = self._apply_naming_autorepairs(
+                            sandbox_dir=sandbox_dir,
+                            pkg=pkg,
+                            rows=attributed_rows,
+                        )
+                        repaired_ids = {id(row) for row in repaired_rows}
+                        remaining_rows = [row for row in attributed_rows if id(row) not in repaired_ids]
+                        if repair_messages:
+                            self.event_bus.emit_event(
+                                project_id=project_id,
+                                layer="l3",
+                                kind="l3_naming_autorepair",
+                                actor="命名修复守卫",
+                                title=f"自动补齐命名缺口 · {pkg.title}",
+                                message="；".join(repair_messages),
+                                payload={
+                                    "group_id": pkg.group_id,
+                                    "attempt": attempt + 1,
+                                    "repairs": repair_messages,
+                                },
+                            )
+                        self.event_bus.emit_event(
+                            project_id=project_id,
+                            layer="l3",
+                            kind="l3_naming_repair",
+                            actor="命名修复守卫",
+                            title=f"命名类问题定向修复 · {pkg.title}",
+                            message="；".join(last_naming_repair_list) or error_summary,
+                            payload={
+                                "group_id": pkg.group_id,
+                                "attempt": attempt + 1,
+                                "error_fingerprint": fp,
+                                "repair_list": last_naming_repair_list,
+                                "auto_repaired": repair_messages,
+                                "same_error_repeat": naming_repeat_hit,
+                            },
+                        )
+                        if repair_messages and not remaining_rows and not non_naming_failed:
+                            # Everything was fixed deterministically: skip model
+                            # production and go straight to re-verification.
+                            retry_task_ids = set()
+                        elif repaired_ids:
+                            remaining_owners: set[str] = set()
+                            for row in remaining_rows:
+                                remaining_owners.update(row.get("owner_task_ids") or [])
+                            retry_task_ids = remaining_owners or set()
+
+                    if not naming_only and attempt >= MAX_REWORK_ATTEMPTS - 1:
                         break
 
                     # Remove out-of-scope files from this failed attempt before retry so a fixed attempt is not poisoned
@@ -5140,8 +5383,34 @@ class L3Engine:
                     # producing *different* errors, attempts are still finite
                     # (MAX_REWORK_ATTEMPTS) and an unmerged receipt must not send
                     # run_waves back to re-pick the same dirty node forever.
-                    retry_exhausted = not circuit_tripped
-                    if retry_exhausted:
+                    naming_exhausted = naming_only and not circuit_tripped
+                    retry_exhausted = not circuit_tripped and not naming_exhausted
+                    if naming_exhausted:
+                        naming_repair_exhausted = True
+                        for _, rec, is_targeted in active_tasks:
+                            if is_targeted or not force_rework:
+                                if rec.status in ("running", "rework", "blocked"):
+                                    rec.status = "blocked"
+                        self.event_bus.emit_event(
+                            project_id=project_id,
+                            layer="l3",
+                            kind="l3_naming_repair_exhausted",
+                            actor="命名修复守卫",
+                            title=f"命名修复清单未完成 · {pkg.title}",
+                            message=(
+                                f"本轮命名类问题经 {MAX_REWORK_ATTEMPTS + 2} 次定向修复与自动补齐后仍未通过；"
+                                "不升级人工裁决（命名类问题不属于预算/需求取舍），已保留最后完整版本并停止合流。"
+                                f"最近命名修复清单：{'；'.join(last_naming_repair_list)[:300]}"
+                            ),
+                            payload={
+                                "group_id": pkg.group_id,
+                                "attempts": MAX_REWORK_ATTEMPTS + 2,
+                                "error_fingerprint": fp,
+                                "error_summary": error_summary,
+                                "repair_list": last_naming_repair_list,
+                            },
+                        )
+                    elif retry_exhausted:
                         circuit_tripped = True
                         for _, rec, is_targeted in active_tasks:
                             if is_targeted or not force_rework:
@@ -5180,7 +5449,7 @@ class L3Engine:
                         completed_at=utc_now_iso(),
                     )
                     l3.receipts.append(receipt)
-                    if circuit_tripped:
+                    if circuit_tripped or naming_exhausted:
                         l3.status = "BLOCKED"
                     l3 = self.projects.save_l3(project_id, l3)
                     return l3, receipt, False
@@ -5845,6 +6114,26 @@ class L3Engine:
     def _planned_audio_paths(self, pkg: WaveTaskPackage, spec: Any) -> dict[str, str]:
         """Canonical audio asset_id -> WAV path mapping for one task (shared by
         the deterministic producer and the cross-discipline naming contract)."""
+        frozen = self._resolve_slice_contract(pkg)
+        if frozen is not None:
+            items = [
+                item for item in (frozen.get("audio_assets") or [])
+                if isinstance(item, dict) and item.get("asset_id") and item.get("path")
+            ]
+            wanted = list(getattr(spec, "asset_ids", None) or [])
+            if wanted:
+                picked = [item for item in items if item["asset_id"] in wanted]
+                if not picked:
+                    # 冻结契约是唯一真相源：任务声明的 asset_ids 若与契约
+                    # 无交集（历史包/别名漂移），仍按契约登记集完整产出，
+                    # 避免确定性音频流水线漏产导致下游引用未登记 ID。
+                    picked = list(items)
+            else:
+                picked = list(items)
+            return {
+                str(item["asset_id"]): _normalize_rel_posix(str(item["path"]))
+                for item in picked
+            }
         target_ids = list(spec.asset_ids or [])
         contract_ids = [item.asset_id for item in effective_audio_contract(pkg)]
         if contract_ids and (
@@ -5919,6 +6208,348 @@ class L3Engine:
             return ids[0]
         return "copy_" + re.sub(r"[^a-zA-Z0-9_]", "_", spec.task_id)
 
+    _SLICE_CONTRACT_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+    def _resolve_slice_contract(self, pkg: WaveTaskPackage) -> dict[str, Any] | None:
+        """Resolve and validate the frozen L2 slice contract.
+
+        Returns None for legacy packages without a contract (falling back to the
+        derived naming table). A present contract must be well-formed, its
+        digest must match its content, and its group/spec/revision binding must
+        match the package; otherwise production is stopped loudly (HUM-02 /
+        HUM-08).
+        """
+        raw: Any = getattr(pkg, "slice_contract", None)
+        if raw is None:
+            extra = getattr(pkg, "model_extra", None)
+            if isinstance(extra, dict):
+                raw = extra.get("slice_contract")
+        if raw is None:
+            return None
+        if hasattr(raw, "model_dump"):
+            raw = raw.model_dump()
+        if not isinstance(raw, dict):
+            raise WorkbenchError(
+                "L3_SLICE_CONTRACT_INVALID",
+                layer="l3",
+                meaning="切片冻结契约格式非法：slice_contract 必须是对象。",
+                details={"group_id": getattr(pkg, "group_id", "")},
+            )
+        contract: dict[str, Any] = {str(k): v for k, v in raw.items()}
+        group_id = str(getattr(pkg, "group_id", "") or "")
+        digest = str(contract.get("digest") or "")
+        payload = {k: v for k, v in contract.items() if k != "digest"}
+        try:
+            expected = hashlib.sha256(
+                json.dumps(
+                    payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ).hexdigest()
+        except (TypeError, ValueError) as exc:
+            raise WorkbenchError(
+                "L3_SLICE_CONTRACT_INVALID",
+                layer="l3",
+                meaning=f"切片冻结契约无法规范化计算摘要：{exc}",
+                details={"group_id": group_id},
+            ) from exc
+        if not self._SLICE_CONTRACT_DIGEST_RE.match(digest) or digest != expected:
+            raise WorkbenchError(
+                "L3_SLICE_CONTRACT_DIGEST_MISMATCH",
+                layer="l3",
+                meaning=(
+                    f"切片冻结契约摘要校验失败（group={group_id}）：契约内容与 digest 不一致，"
+                    "已停止生产，请重新冻结该切片的 slice_contract 后再运行。"
+                ),
+                details={
+                    "group_id": group_id,
+                    "actual_digest": digest,
+                    "expected_digest": expected,
+                },
+            )
+        mismatches: dict[str, dict[str, Any]] = {}
+        if str(contract.get("group_id") or "") != group_id:
+            mismatches["group_id"] = {
+                "contract": contract.get("group_id"),
+                "package": group_id,
+            }
+        spec_version = str(getattr(pkg, "spec_version", "") or "")
+        if str(contract.get("spec_version") or "") != spec_version:
+            mismatches["spec_version"] = {
+                "contract": contract.get("spec_version"),
+                "package": spec_version,
+            }
+        revision_id = str(getattr(pkg, "source_revision_id", "") or "")
+        if str(contract.get("revision_id") if contract.get("revision_id") is not None else "") != revision_id:
+            mismatches["revision_id"] = {
+                "contract": contract.get("revision_id"),
+                "package": revision_id,
+            }
+        contract_version = contract.get("contract_version")
+        if (
+            not isinstance(contract_version, int)
+            or isinstance(contract_version, bool)
+            or contract_version < 1
+        ):
+            mismatches["contract_version"] = {
+                "contract": contract_version,
+                "expected": ">= 1 的整数",
+            }
+        for key in (
+            "audio_assets",
+            "copy_keys",
+            "numeric_constants",
+            "file_assets",
+            "acceptance_clauses",
+        ):
+            if not isinstance(contract.get(key), list):
+                mismatches[key] = {
+                    "contract": type(contract.get(key)).__name__,
+                    "expected": "list",
+                }
+        if mismatches:
+            fields = ", ".join(sorted(mismatches))
+            raise WorkbenchError(
+                "L3_SLICE_CONTRACT_MISMATCH",
+                layer="l3",
+                meaning=(
+                    f"切片冻结契约与任务包绑定不一致（{fields}）：契约只对冻结时的切片、"
+                    "策划版本与修订生效，已停止生产，请重新冻结该切片契约。"
+                ),
+                details={"group_id": group_id, "mismatches": mismatches},
+            )
+        return contract
+
+    def _slice_contract_owner_task(
+        self,
+        pkg: WaveTaskPackage,
+        *,
+        asset_id: str = "",
+        source: str = "",
+        path: str = "",
+    ) -> Any:
+        tasks = list(getattr(pkg, "tasks", None) or [])
+        if asset_id:
+            for spec in tasks:
+                if asset_id in (getattr(spec, "asset_ids", None) or []):
+                    return spec
+        if source:
+            for spec in tasks:
+                req_ids = getattr(spec, "req_ids", None) or []
+                if source in req_ids:
+                    return spec
+        if path:
+            for spec in tasks:
+                if self._file_belongs_to_task(path, spec):
+                    return spec
+        for discipline in ("system", "foundation"):
+            for spec in tasks:
+                if getattr(spec, "discipline", "") == discipline:
+                    return spec
+        return tasks[0] if tasks else None
+
+    def _frozen_contract_rows(
+        self, pkg: WaveTaskPackage, contract: dict[str, Any]
+    ) -> list[dict[str, str]]:
+        """Convert a frozen contract into the naming-table row shape."""
+        rows: list[dict[str, str]] = []
+
+        def _row(
+            *,
+            asset_id: str,
+            kind: str,
+            path: str,
+            label: str,
+            spec: Any,
+            referenced_by: str,
+        ) -> dict[str, str]:
+            rows.append({
+                "asset_id": asset_id,
+                "kind": kind,
+                "path": _normalize_rel_posix(path) if path else "",
+                "label": label,
+                "discipline": getattr(spec, "discipline", "") if spec is not None else "",
+                "task_id": getattr(spec, "task_id", "") if spec is not None else "",
+                "pattern": "冻结契约逐字一致",
+                "referenced_by": referenced_by,
+                "required": "true",
+                "location": "frozen_slice_contract",
+            })
+
+        for item in contract.get("file_assets") or []:
+            if not isinstance(item, dict):
+                continue
+            asset_id = str(item.get("asset_id") or "").strip()
+            path = str(item.get("path") or "").strip()
+            if not asset_id and not path:
+                continue
+            spec = self._slice_contract_owner_task(
+                pkg, asset_id=asset_id, path=path
+            )
+            _row(
+                asset_id=asset_id,
+                kind=str(item.get("kind") or "asset"),
+                path=path,
+                label=str(item.get("label") or ""),
+                spec=spec,
+                referenced_by="冻结契约资产清单",
+            )
+        for item in contract.get("audio_assets") or []:
+            if not isinstance(item, dict):
+                continue
+            asset_id = str(item.get("asset_id") or "").strip()
+            path = str(item.get("path") or "").strip()
+            if not asset_id:
+                continue
+            spec = self._slice_contract_owner_task(pkg, asset_id=asset_id, path=path)
+            _row(
+                asset_id=asset_id,
+                kind=f"audio/{item.get('kind') or 'sfx'}",
+                path=path,
+                label=str(item.get("label") or ""),
+                spec=spec,
+                referenced_by="程序/叙事数据按此ID引用",
+            )
+        narrative_spec = next(
+            (s for s in list(pkg.tasks or []) if getattr(s, "discipline", "") == "narrative"),
+            None,
+        )
+        narrative_path = (
+            self._canonical_task_path(narrative_spec) if narrative_spec is not None else ""
+        )
+        for item in contract.get("copy_keys") or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            if not key:
+                continue
+            _row(
+                asset_id=f"copy_key:{key}",
+                kind="copy_key",
+                path=narrative_path,
+                label=f"交互文案键 {key}",
+                spec=narrative_spec,
+                referenced_by=str(item.get("referenced_by") or ""),
+            )
+        for item in contract.get("numeric_constants") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            source = str(item.get("source") or "").strip()
+            spec = self._slice_contract_owner_task(pkg, source=source)
+            _row(
+                asset_id=f"numeric:{name}",
+                kind="numeric",
+                path=self._canonical_task_path(spec) if spec is not None else "",
+                label=(
+                    f"数值常量 {name} = {item.get('value')}"
+                    + (f" {item.get('unit')}" if item.get("unit") else "")
+                ),
+                spec=spec,
+                referenced_by=source,
+            )
+        return rows
+
+    def _format_frozen_slice_contract_prompt(
+        self,
+        pkg: WaveTaskPackage,
+        contract: dict[str, Any],
+        *,
+        discipline: str,
+    ) -> str:
+        rows = self._frozen_contract_rows(pkg, contract)
+        lines = [
+            "【切片冻结契约（唯一真相源 · 全工种与验收唯一口径）】",
+            (
+                f"contract_version={contract.get('contract_version')} | "
+                f"digest={contract.get('digest')} | group_id={contract.get('group_id')} | "
+                f"spec_version={contract.get('spec_version')} | "
+                f"revision_id={contract.get('revision_id')} | "
+                f"frozen_at={contract.get('frozen_at', '')}"
+            ),
+            "本契约已通过摘要校验并冻结：以下编号验收条款、资产ID、规范路径、文案键与数值常量"
+            "在所有工种提示与独立审校中逐字一致，不得改名、换目录、改数值或另起别名。",
+            "冻结验收条款（缺陷必须引用条款编号）：",
+        ]
+        clauses = contract.get("acceptance_clauses") or []
+        if clauses:
+            for clause in clauses:
+                if isinstance(clause, dict):
+                    lines.append(
+                        f"- [{clause.get('id', '')}] ({clause.get('discipline', '')}) "
+                        f"{clause.get('text', '')}"
+                    )
+                else:
+                    lines.append(f"- {clause}")
+        else:
+            lines.append("-（本切片无编号验收条款）")
+        lines.extend([
+            "冻结资产与命名契约：",
+            "资产ID | 类型 | 规范路径 | 说明 | 责任工种 | 命名规则 | 引用方",
+        ])
+        if rows:
+            for row in rows:
+                lines.append(
+                    f"{row['asset_id']} | {row['kind']} | {row['path'] or '（未定路径）'} | "
+                    f"{row['label']} | {row['discipline']} | {row.get('pattern', '')} | "
+                    f"{row.get('referenced_by', '')}"
+                )
+        else:
+            lines.append("（冻结契约未声明资产行）")
+        keys = sorted({
+            str(item.get("key"))
+            for item in contract.get("copy_keys") or []
+            if isinstance(item, dict) and item.get("key")
+        })
+        lines.append(
+            "冻结文案键（必须逐字存在于 narrative.interaction_copy，程序只能引用以下键）："
+            + (", ".join(keys) if keys else "（无）")
+        )
+        lines.append("冻结数值常量契约（跨工种同一约束的数值必须一致，不得自行改写）：")
+        constants = contract.get("numeric_constants") or []
+        if constants:
+            for item in constants:
+                if not isinstance(item, dict):
+                    continue
+                unit = f" {item.get('unit')}" if item.get("unit") else ""
+                lines.append(
+                    f"- {item.get('name', '')} 比较值 = {item.get('value', '')}{unit} "
+                    f"（来源: {item.get('source', '')}）"
+                )
+        else:
+            lines.append("-（无）")
+        lines.append(
+            "冻结契约之外的命名/数值/文案键/音频ID 均属漂移；纯命名类问题会生成命名修复清单"
+            "定向修复，不进入人工裁决。"
+        )
+        lines.append("所有影响玩法的数值必须与冻结数值常量契约一致；美术卡面、文案提示中的数字也必须逐字引用，不得自行换算或叠加。")
+        task_targets: dict[str, list[str]] = {}
+        for spec in list(pkg.tasks or []):
+            if spec.discipline != discipline:
+                continue
+            if discipline == "art":
+                planned = self._planned_art_paths(spec)
+                for aid in list(spec.asset_ids or []):
+                    if planned.get(aid):
+                        task_targets.setdefault(planned[aid], []).append(aid)
+            elif discipline == "audio":
+                for aid, path in self._planned_audio_paths(pkg, spec).items():
+                    task_targets.setdefault(path, []).append(aid)
+            elif discipline == "narrative":
+                path = self._canonical_task_path(spec)
+                if path:
+                    task_targets.setdefault(path, []).append(self._narrative_asset_id(spec))
+            elif discipline in ("system", "foundation"):
+                path = self._canonical_task_path(spec)
+                if path:
+                    task_targets.setdefault(path, []).append(f"module:{spec.task_id}")
+        if task_targets:
+            lines.append("本次工种规范写域：")
+            for path, ids in task_targets.items():
+                lines.append(f"- {path} <= {ids}")
+        return "\n".join(lines)
+
     def _artifact_naming_contract(
         self, pkg: WaveTaskPackage, sandbox_dir: Path
     ) -> list[dict[str, str]]:
@@ -5931,6 +6562,9 @@ class L3Engine:
         plus the runtime registry ``asset_manifest.json`` -- never from
         project-, model- or machine-specific hardcoded name lists.
         """
+        frozen = self._resolve_slice_contract(pkg)
+        if frozen is not None:
+            return self._frozen_contract_rows(pkg, frozen)
         manifest = read_json_safe(sandbox_dir / "asset_manifest.json") or {}
         assets = manifest.get("assets") if isinstance(manifest, dict) else {}
         if not isinstance(assets, dict):
@@ -6091,6 +6725,16 @@ class L3Engine:
     def _format_artifact_naming_contract_prompt(
         self, pkg: WaveTaskPackage, sandbox_dir: Path, *, discipline: str
     ) -> str:
+        frozen = self._resolve_slice_contract(pkg)
+        if frozen is not None:
+            lines = [
+                self._format_frozen_slice_contract_prompt(pkg, frozen, discipline=discipline)
+            ]
+            if discipline in ("art", "narrative", "independent_qa"):
+                lines.extend(self._format_art_display_tables_prompt(pkg, sandbox_dir))
+            if discipline in ("system", "foundation", "independent_qa"):
+                lines.extend(self._format_system_coin_rules_prompt(pkg, sandbox_dir))
+            return "\n".join(lines)
         rows = self._artifact_naming_contract(pkg, sandbox_dir)
         lines = [
             "【项目资产命名契约（全工种强对齐 · 唯一真相源 asset_manifest.json）】",
@@ -7348,7 +7992,24 @@ class L3Engine:
             if pkg.is_pilot_slice:
                 rel_path = self._pick_scoped_path(spec.write_scopes, "src/modules/core_game.js", ".js")
                 image_ids = [asset_id for task in pkg.tasks if task.discipline == "art" for asset_id in task.asset_ids]
-                code = _mock_core_game_js(project_name, idea_text, image_ids)
+                audio_ids: list[str] = []
+                frozen_contract = self._resolve_slice_contract(pkg)
+                if frozen_contract is not None:
+                    # 冻结契约优先：只引用契约登记并已由确定性流水线产出的音频 ID，
+                    # 不回落到任务旧 asset_ids 推导出的别名（sfx_* 等）。
+                    audio_ids.extend(
+                        str(item["asset_id"])
+                        for item in (frozen_contract.get("audio_assets") or [])
+                        if isinstance(item, dict) and item.get("asset_id")
+                    )
+                else:
+                    for task in pkg.tasks:
+                        if task.discipline == "audio":
+                            audio_ids.extend(self._planned_audio_paths(pkg, task).keys())
+                    audio_ids.extend(
+                        item.asset_id for item in effective_audio_contract(pkg)
+                    )
+                code = _mock_core_game_js(project_name, idea_text, image_ids, audio_ids)
             else:
                 mod_name = re.sub(r"[^a-zA-Z0-9_]", "_", pkg.group_id.lower())
                 rel_path = self._pick_scoped_path(spec.write_scopes, f"src/modules/{mod_name}.js", ".js")
@@ -7416,6 +8077,886 @@ class L3Engine:
             manifest_path, self._narrative_asset_id(spec), rel_path, "narrative", f"文案 {spec.title}"
         )
         rec.files_written = [rel_path]
+
+    # ---- Frozen slice contract + structured deterministic defects ---------
+    _NAMING_MECH_CHECK_NAMES = frozenset({
+        "asset_naming_contract",
+        "interaction_copy_key_closure",
+        "interaction_copy_key_declaration",
+        "slice_contract_copy_keys",
+        "slice_contract_audio_registry",
+        "slice_contract_svg_registry",
+        "audio_asset_contract",
+    })
+
+    @staticmethod
+    def _is_naming_defect(defect: dict[str, Any]) -> bool:
+        return bool(defect.get("naming_repairable"))
+
+    @staticmethod
+    def _contract_clause_discipline(contract: dict[str, Any] | None, requirement_id: str) -> str:
+        """Map a structured requirement_id to the responsible discipline."""
+        rid = str(requirement_id or "").strip()
+        if not rid:
+            return ""
+        candidates = [rid]
+        stripped = re.sub(r"^(contract|clause|req|defect)[:_]", "", rid, flags=re.IGNORECASE)
+        if stripped != rid:
+            candidates.append(stripped)
+        if isinstance(contract, dict):
+            clauses = [c for c in (contract.get("acceptance_clauses") or []) if isinstance(c, dict)]
+            for clause in clauses:
+                cid = str(clause.get("id") or "").strip()
+                if not cid:
+                    continue
+                if cid in candidates or any(cid == c.split(":", 1)[-1] for c in candidates):
+                    discipline = str(clause.get("discipline") or "").strip().lower()
+                    if discipline:
+                        return discipline
+        prefix = rid.split(":", 1)[0].strip().lower()
+        if prefix in ("system", "foundation", "art", "audio", "narrative"):
+            return prefix
+        return ""
+
+    def _attribute_structured_defects(
+        self,
+        *,
+        defects: list[dict[str, Any]],
+        active_tasks: list[tuple[Any, TaskExecutionRecord, bool]],
+        contract: dict[str, Any] | None,
+        changed_files: list[str],
+    ) -> tuple[list[dict[str, Any]], set[str]]:
+        """Attribute each defect row to the responsible targeted task(s).
+
+        Priority: explicit deterministic owner_task_id -> file/write-scope ->
+        requirement_id clause discipline -> changed-file path in evidence.
+        Only targeted tasks can be owners (TWK-04): non-targeted disciplines
+        are never called or modified by rework retries.
+        """
+        target_ids = {rec.task_id for _, rec, is_targeted in active_tasks if is_targeted}
+        rows: list[dict[str, Any]] = []
+        addressed: set[str] = set()
+        changed_norm = [_normalize_rel_posix(str(rel)) for rel in changed_files]
+        for raw in defects:
+            row = dict(raw)
+            owner_ids: set[str] = set()
+            raw_owner = str(row.get("owner_task_id") or "")
+            if raw_owner in target_ids:
+                owner_ids.add(raw_owner)
+            file_rel = (
+                _normalize_rel_posix(str(row.get("file"))) if row.get("file") else ""
+            )
+            if not owner_ids and file_rel:
+                for spec, rec, is_targeted in active_tasks:
+                    if rec.task_id in target_ids and self._file_belongs_to_task(file_rel, spec):
+                        owner_ids.add(rec.task_id)
+            if not owner_ids:
+                discipline = self._contract_clause_discipline(
+                    contract, str(row.get("requirement_id") or "")
+                )
+                if discipline:
+                    for spec, rec, is_targeted in active_tasks:
+                        if rec.task_id not in target_ids:
+                            continue
+                        if spec.discipline == discipline or (
+                            discipline in ("system", "foundation")
+                            and spec.discipline in ("system", "foundation")
+                        ):
+                            owner_ids.add(rec.task_id)
+            if not owner_ids:
+                haystack = " ".join(
+                    str(row.get(key) or "")
+                    for key in ("file", "requirement_id", "evidence", "text")
+                )
+                for spec, rec, is_targeted in active_tasks:
+                    if rec.task_id not in target_ids:
+                        continue
+                    for rel in changed_norm:
+                        if rel and rel in haystack and self._file_belongs_to_task(rel, spec):
+                            owner_ids.add(rec.task_id)
+                            break
+            row["owner_task_ids"] = sorted(owner_ids)
+            rows.append(row)
+            addressed.update(owner_ids)
+        return rows, addressed
+
+    def _build_naming_repair_list(self, rows: list[dict[str, Any]]) -> list[str]:
+        lines: list[str] = []
+        for row in rows:
+            kind = str(row.get("kind") or "naming")
+            target = str(row.get("file") or "-")
+            requirement = str(row.get("requirement_id") or "naming")
+            evidence = str(row.get("evidence") or row.get("text") or "")
+            hint = ""
+            if kind == "missing_copy_key":
+                key = str(row.get("asset_id") or "")
+                hint = f"；定向修复：在 narrative.interaction_copy 增加键 {key}（缺口可用自动兜底写入）"
+            elif kind == "unregistered_audio_id":
+                hint = "；定向修复：把程序中未登记的音频ID替换为冻结契约/清单已登记的ID，不要新增别名"
+            elif kind == "unregistered_wav":
+                hint = "；定向修复：删除未登记 WAV，或由确定性音频流水线按契约路径生成并登记"
+            elif kind == "unregistered_svg":
+                hint = "；定向修复：按命名契约规范路径登记/改写 SVG，禁止另起别名"
+            elif kind == "invalid_copy_key_name":
+                hint = "；定向修复：文案键改为小写 snake_case"
+            elif kind == "copy_key_declaration":
+                hint = "；定向修复：在文件顶部 INTERACTION_COPY_KEYS 补齐声明"
+            elif kind in ("audio_registration", "svg_registration", "narrative_registration"):
+                hint = "；定向修复：按命名契约规范路径更新 asset_manifest.json 登记与写入路径（只动命名，不改业务内容）"
+            owner = ",".join(row.get("owner_task_ids") or []) or str(row.get("owner_task_id") or "-")
+            lines.append(
+                f"[{kind}] 责任任务={owner} 对象={target} 规则={requirement} 说明={evidence}{hint}"
+            )
+        return lines
+
+    def _apply_naming_autorepairs(
+        self,
+        *,
+        sandbox_dir: Path,
+        pkg: WaveTaskPackage,
+        rows: list[dict[str, Any]],
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        """Deterministically repair naming-only gaps that need no LLM call.
+
+        Currently repairs missing narrative copy keys (the key literally
+        required by the frozen contract / referenced by system). Returns
+        (messages, repaired_rows). Business logic is never touched.
+        """
+        messages: list[str] = []
+        repaired: list[dict[str, Any]] = []
+        tasks = list(getattr(pkg, "tasks", None) or [])
+        narrative_spec = next(
+            (s for s in tasks if getattr(s, "discipline", "") == "narrative"), None
+        )
+        if narrative_spec is None:
+            return messages, repaired
+        narrative_rel = self._canonical_task_path(narrative_spec)
+        if not narrative_rel:
+            return messages, repaired
+        narrative_path = sandbox_dir / narrative_rel
+        data: dict[str, Any] = {}
+        if narrative_path.is_file():
+            try:
+                loaded = json.loads(narrative_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                loaded = None
+            if not isinstance(loaded, dict):
+                # Do not overwrite a corrupt/unparseable narrative file here;
+                # let the responsible task regenerate it with the list.
+                return messages, repaired
+            data = loaded
+        interaction_copy = data.get("interaction_copy")
+        if interaction_copy is None:
+            interaction_copy = {}
+        if not isinstance(interaction_copy, dict):
+            return messages, repaired
+        changed = False
+        for row in rows:
+            if row.get("kind") != "missing_copy_key":
+                continue
+            key = str(row.get("asset_id") or "").strip()
+            if not key or key in interaction_copy:
+                continue
+            interaction_copy[key] = key.replace("_", " ").strip() or key
+            changed = True
+            repaired.append(row)
+            messages.append(f"已自动补齐 narrative.interaction_copy.{key}（兜底文案，待人工润色）")
+        if changed:
+            data["interaction_copy"] = interaction_copy
+            narrative_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(
+                narrative_path,
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            )
+        return messages, repaired
+
+    def _defect_owner(
+        self,
+        pkg: WaveTaskPackage,
+        *,
+        file: str = "",
+        discipline: str = "",
+        asset_id: str = "",
+        source: str = "",
+    ) -> Any:
+        tasks = list(getattr(pkg, "tasks", None) or [])
+        if file:
+            for spec in tasks:
+                if self._file_belongs_to_task(file, spec):
+                    return spec
+        if asset_id:
+            for spec in tasks:
+                if asset_id in (getattr(spec, "asset_ids", None) or []):
+                    return spec
+        if source:
+            for spec in tasks:
+                if source in (getattr(spec, "req_ids", None) or []):
+                    return spec
+        if discipline:
+            # "system" covers foundation modules that own game logic.
+            for spec in tasks:
+                if getattr(spec, "discipline", "") == discipline:
+                    return spec
+            if discipline in ("system", "foundation"):
+                for spec in tasks:
+                    if getattr(spec, "discipline", "") in ("system", "foundation"):
+                        return spec
+        return None
+
+    def _make_defect(
+        self,
+        pkg: WaveTaskPackage,
+        *,
+        requirement_id: str,
+        evidence: str,
+        file: str = "",
+        discipline: str = "",
+        asset_id: str = "",
+        source: str = "",
+        kind: str = "",
+        naming_repairable: bool = False,
+        owner_spec: Any = None,
+    ) -> dict[str, Any]:
+        owner = owner_spec or self._defect_owner(
+            pkg,
+            file=file,
+            discipline=discipline,
+            asset_id=asset_id,
+            source=source,
+        )
+        # Fallback: the first system/foundation task owns general game logic.
+        if owner is None:
+            for spec in list(getattr(pkg, "tasks", None) or []):
+                if getattr(spec, "discipline", "") in ("system", "foundation"):
+                    owner = spec
+                    break
+        owner_id = str(getattr(owner, "task_id", "") or "")
+        norm_file = _normalize_rel_posix(file) if file else ""
+        if not norm_file and owner is not None and kind in (
+            "numeric_constant",
+            "copy_key_declaration",
+        ):
+            norm_file = self._canonical_task_path(owner)
+        return {
+            "file": norm_file,
+            "requirement_id": requirement_id,
+            "severity": "error",
+            "evidence": evidence,
+            "text": evidence,
+            "owner_task_id": owner_id,
+            "kind": kind,
+            "naming_repairable": bool(naming_repairable),
+            **({"asset_id": asset_id} if asset_id else {}),
+        }
+
+    def _collect_deterministic_defects(
+        self,
+        *,
+        sandbox_dir: Path,
+        changed_files: list[str],
+        pkg: WaveTaskPackage,
+        execution_mode: str,
+    ) -> list[dict[str, Any]]:
+        """Deterministic structured defects for ownership attribution.
+
+        These mirror the mechanical gates (contract audio ids / copy keys /
+        numeric constraints / file assets / entry loadability / legacy naming)
+        as structured rows so the rework loop can attribute each defect to the
+        responsible discipline without relying on a model's self-report.
+        """
+        defects: list[dict[str, Any]] = []
+        frozen = self._resolve_slice_contract(pkg)
+        tasks = list(getattr(pkg, "tasks", None) or [])
+        changed_norm = [_normalize_rel_posix(str(rel)) for rel in changed_files]
+        manifest_path = sandbox_dir / "asset_manifest.json"
+        manifest = read_json_safe(manifest_path) if manifest_path.exists() else {}
+        assets = manifest.get("assets") if isinstance(manifest, dict) else {}
+        if not isinstance(assets, dict):
+            assets = {}
+        narrative_spec = next((s for s in tasks if getattr(s, "discipline", "") == "narrative"), None)
+        narrative_path = self._canonical_task_path(narrative_spec) if narrative_spec is not None else ""
+        narrative_keys = self._narrative_interaction_copy_keys(pkg, sandbox_dir)
+        copy_refs = self._system_copy_key_refs(pkg, sandbox_dir)
+
+        def _add(**kwargs: Any) -> None:
+            defects.append(self._make_defect(pkg, **kwargs))
+
+        # ---- copy keys: closure, snake_case and declaration ----
+        contract_keys: set[str] = set()
+        if frozen is not None:
+            contract_keys = {
+                str(item.get("key")).strip()
+                for item in frozen.get("copy_keys") or []
+                if isinstance(item, dict) and item.get("key")
+            }
+        snake_re = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+        for key in sorted(contract_keys - set(narrative_keys)):
+            _add(
+                requirement_id="contract:copy_keys",
+                evidence=f"narrative.interaction_copy 缺少冻结契约文案键: {key}",
+                file=narrative_path,
+                kind="missing_copy_key",
+                naming_repairable=True,
+                asset_id=key,
+                discipline="narrative",
+                owner_spec=narrative_spec,
+            )
+        for rel, keys in sorted(copy_refs.items()):
+            for key in keys:
+                if key in narrative_keys:
+                    if frozen is not None and key not in contract_keys:
+                        _add(
+                            requirement_id="contract:copy_keys",
+                            evidence=f"{rel} 引用文案键 {key} 不在冻结契约 copy_keys 中（命名漂移）",
+                            file=rel,
+                            kind="unregistered_copy_key",
+                            naming_repairable=True,
+                        )
+                    continue
+                if frozen is not None and key in contract_keys:
+                    # Already reported as narrative missing (owner narrative).
+                    continue
+                owner = narrative_spec or self._defect_owner(pkg, file=rel)
+                _add(
+                    requirement_id="contract:copy_keys",
+                    evidence=(
+                        f"{rel} 引用了 narrative.interaction_copy 未定义的文案键 {key}"
+                        + ("（不在冻结契约中）" if frozen is not None else "")
+                    ),
+                    file=self._canonical_task_path(owner) if owner is narrative_spec and narrative_path else rel,
+                    kind="missing_copy_key",
+                    naming_repairable=True,
+                    asset_id=key,
+                    owner_spec=owner,
+                )
+        for key in sorted(set(narrative_keys) | {k for keys in copy_refs.values() for k in keys}):
+            if snake_re.match(key):
+                continue
+            if key in narrative_keys:
+                _add(
+                    requirement_id="contract:copy_keys",
+                    evidence=f"文案键 {key} 违反命名规则：必须为小写 snake_case",
+                    file=narrative_path,
+                    kind="invalid_copy_key_name",
+                    naming_repairable=True,
+                    asset_id=key,
+                    owner_spec=narrative_spec,
+                    discipline="narrative",
+                )
+            else:
+                source_rel = next((rel for rel, keys in copy_refs.items() if key in keys), "")
+                _add(
+                    requirement_id="contract:copy_keys",
+                    evidence=f"文案键 {key} 违反命名规则：必须为小写 snake_case",
+                    file=source_rel,
+                    kind="invalid_copy_key_name",
+                    naming_repairable=True,
+                    asset_id=key,
+                )
+        for rel, module_text in self._system_module_sources(pkg, sandbox_dir):
+            declared_present, declared = self._declared_interaction_copy_keys(module_text)
+            refs = set(copy_refs.get(rel, []))
+            missing_decl = sorted(refs - declared)
+            if not missing_decl:
+                continue
+            evidence = (
+                f"{rel} 未在文件顶部以 INTERACTION_COPY_KEYS 声明交互文案键（漏声明 {len(missing_decl)} 个实际引用的键：{', '.join(missing_decl)}）"
+                if not declared_present
+                else f"{rel} 的 INTERACTION_COPY_KEYS 声明漏掉了实际引用的文案键：{', '.join(missing_decl)}"
+            )
+            _add(
+                requirement_id="contract:copy_keys",
+                evidence=evidence,
+                file=rel,
+                kind="copy_key_declaration",
+                naming_repairable=True,
+            )
+
+        # ---- audio registry: contract items, registered WAVs, referenced ids ----
+        enforce_audio = bool(frozen is not None) or (
+            execution_mode == "real" and bool(getattr(pkg, "audio_contract", None))
+        )
+        manifest_audio_ids = {
+            str(aid) for aid, entry in assets.items()
+            if isinstance(entry, dict) and str(entry.get("path") or "").lower().endswith(".wav")
+        }
+        registered_wav_paths: set[str] = set()
+        for aid, entry in assets.items():
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            rel_path = _normalize_rel_posix(str(entry["path"]))
+            if rel_path.lower().endswith(".wav"):
+                registered_wav_paths.add(rel_path)
+        audio_task = next((s for s in tasks if getattr(s, "discipline", "") == "audio"), None)
+        if frozen is not None:
+            for item in frozen.get("audio_assets") or []:
+                if not isinstance(item, dict) or not item.get("asset_id"):
+                    continue
+                aid = str(item["asset_id"])
+                rel_path = _normalize_rel_posix(str(item.get("path") or ""))
+                entry = assets.get(aid)
+                if not isinstance(entry, dict) or not entry.get("path"):
+                    _add(
+                        requirement_id="contract:audio_assets",
+                        evidence=f"音频契约资产未在 asset_manifest.json 登记: {aid}（规范路径 {rel_path}）",
+                        file=rel_path,
+                        kind="audio_registration",
+                        naming_repairable=True,
+                        asset_id=aid,
+                        owner_spec=audio_task,
+                        discipline="audio",
+                    )
+                    if rel_path and not (sandbox_dir / rel_path).is_file():
+                        _add(
+                            requirement_id="contract:audio_assets",
+                            evidence=f"音频契约资产文件不存在: {aid} -> {rel_path}",
+                            file=rel_path,
+                            kind="missing_asset_file",
+                            asset_id=aid,
+                            owner_spec=audio_task,
+                            discipline="audio",
+                        )
+                    continue
+                registered_rel = _normalize_rel_posix(str(entry["path"]))
+                if registered_rel != rel_path:
+                    _add(
+                        requirement_id="contract:audio_assets",
+                        evidence=f"音频契约资产 {aid} 登记路径 {registered_rel} 与冻结契约路径 {rel_path} 不一致",
+                        file=registered_rel,
+                        kind="audio_registration",
+                        naming_repairable=True,
+                        asset_id=aid,
+                        owner_spec=audio_task,
+                        discipline="audio",
+                    )
+                if rel_path and not (sandbox_dir / rel_path).is_file():
+                    _add(
+                        requirement_id="contract:audio_assets",
+                        evidence=f"音频契约资产文件不存在: {aid} -> {rel_path}",
+                        file=rel_path,
+                        kind="missing_asset_file",
+                        asset_id=aid,
+                        owner_spec=audio_task,
+                        discipline="audio",
+                    )
+        elif enforce_audio:
+            for item in effective_audio_contract(pkg):
+                entry = assets.get(item.asset_id)
+                if not isinstance(entry, dict) or not entry.get("path"):
+                    _add(
+                        requirement_id="contract:audio_assets",
+                        evidence=f"音频契约资产未登记: {item.asset_id}（应由确定性音频流水线生成）",
+                        kind="audio_registration",
+                        naming_repairable=True,
+                        asset_id=item.asset_id,
+                        owner_spec=audio_task,
+                        discipline="audio",
+                    )
+                    continue
+                registered_rel = _normalize_rel_posix(str(entry["path"]))
+                if not (sandbox_dir / registered_rel).is_file():
+                    _add(
+                        requirement_id="contract:audio_assets",
+                        evidence=f"音频契约资产文件不存在: {item.asset_id} -> {registered_rel}",
+                        file=registered_rel,
+                        kind="missing_asset_file",
+                        asset_id=item.asset_id,
+                        owner_spec=audio_task,
+                        discipline="audio",
+                    )
+        for rel in changed_norm:
+            if rel.lower().endswith(".wav") and rel not in registered_wav_paths:
+                _add(
+                    requirement_id="contract:audio_assets",
+                    evidence=f"{rel} 未在 asset_manifest.json 登记（未登记 WAV，禁止在新写域重复生成）",
+                    file=rel,
+                    kind="unregistered_wav",
+                    naming_repairable=True,
+                    discipline="audio",
+                )
+        if enforce_audio:
+            registered_audio = set(assets) | manifest_audio_ids
+            for rel in changed_norm:
+                if rel == "asset_manifest.json" or not rel.endswith((".js", ".gd", ".ts", ".json")):
+                    continue
+                fp = sandbox_dir / rel
+                if not fp.is_file():
+                    continue
+                text = fp.read_text(encoding="utf-8", errors="replace")
+                if rel.endswith(".json"):
+                    try:
+                        referenced = extract_audio_ids(json.loads(text))
+                    except json.JSONDecodeError:
+                        continue
+                else:
+                    referenced = extract_audio_ids(text)
+                unregistered = sorted({a for a in referenced if a not in registered_audio})
+                if unregistered:
+                    _add(
+                        requirement_id="contract:audio_assets",
+                        evidence=f"{rel} 引用了未登记的音频ID: {', '.join(unregistered)}（已登记: {', '.join(sorted(registered_audio))}）",
+                        file=rel,
+                        kind="unregistered_audio_id",
+                        naming_repairable=True,
+                    )
+
+        # ---- SVG / narrative / audio naming registration registration ----
+        registered_paths = {
+            _normalize_rel_posix(str(entry["path"]))
+            for entry in assets.values()
+            if isinstance(entry, dict) and entry.get("path")
+        }
+        for rel in changed_norm:
+            if rel.endswith(".svg") and rel not in registered_paths:
+                _add(
+                    requirement_id="contract:file_assets",
+                    evidence=f"{rel} 未在 asset_manifest.json 登记（SVG 未登记）",
+                    file=rel,
+                    kind="unregistered_svg",
+                    naming_repairable=True,
+                    discipline="art",
+                )
+        for spec in tasks:
+            discipline = getattr(spec, "discipline", "")
+            if discipline == "art":
+                planned = self._planned_art_paths(spec)
+                for aid in list(getattr(spec, "asset_ids", None) or []):
+                    planned_path = planned.get(aid)
+                    if not planned_path:
+                        continue
+                    entry = assets.get(aid)
+                    if not isinstance(entry, dict) or not entry.get("path"):
+                        _add(
+                            requirement_id="contract:file_assets",
+                            evidence=f"美术资产 {aid} 未在 asset_manifest.json 登记（应按命名契约登记为 {planned_path}）",
+                            file=planned_path,
+                            kind="svg_registration",
+                            naming_repairable=True,
+                            asset_id=aid,
+                            owner_spec=spec,
+                        )
+                        continue
+                    registered_rel = _normalize_rel_posix(str(entry["path"]))
+                    if registered_rel != planned_path:
+                        _add(
+                            requirement_id="contract:file_assets",
+                            evidence=f"美术资产 {aid} 登记路径 {registered_rel} 与规范路径 {planned_path} 不一致（禁止改名或另起别名）",
+                            file=registered_rel,
+                            kind="svg_registration",
+                            naming_repairable=True,
+                            asset_id=aid,
+                            owner_spec=spec,
+                        )
+                    if not (sandbox_dir / registered_rel).is_file():
+                        _add(
+                            requirement_id="contract:file_assets",
+                            evidence=f"美术资产 {aid} 的登记文件不存在: {registered_rel}",
+                            file=registered_rel,
+                            kind="missing_asset_file",
+                            asset_id=aid,
+                            owner_spec=spec,
+                        )
+            elif discipline == "narrative":
+                canonical = self._canonical_task_path(spec)
+                if not canonical:
+                    continue
+                aid = self._narrative_asset_id(spec)
+                entry = assets.get(aid)
+                if not isinstance(entry, dict) or not entry.get("path"):
+                    _add(
+                        requirement_id="contract:file_assets",
+                        evidence=f"文案资产 {aid} 未在 asset_manifest.json 登记（文案必须写入规范路径 {canonical} 并登记）",
+                        file=canonical,
+                        kind="narrative_registration",
+                        naming_repairable=True,
+                        asset_id=aid,
+                        owner_spec=spec,
+                    )
+                elif _normalize_rel_posix(str(entry["path"])) != canonical:
+                    _add(
+                        requirement_id="contract:file_assets",
+                        evidence=f"文案资产 {aid} 登记路径 {_normalize_rel_posix(str(entry['path']))} 与规范路径 {canonical} 不一致",
+                        file=canonical,
+                        kind="narrative_registration",
+                        naming_repairable=True,
+                        asset_id=aid,
+                        owner_spec=spec,
+                    )
+                if not (sandbox_dir / canonical).is_file():
+                    _add(
+                        requirement_id="contract:file_assets",
+                        evidence=f"文案规范路径 {canonical} 未产出（任务 {spec.task_id}）",
+                        file=canonical,
+                        kind="missing_asset_file",
+                        asset_id=aid,
+                        owner_spec=spec,
+                    )
+            elif discipline == "audio":
+                for aid, planned_path in self._planned_audio_paths(pkg, spec).items():
+                    entry = assets.get(aid)
+                    if not isinstance(entry, dict) or not entry.get("path"):
+                        _add(
+                            requirement_id="contract:audio_assets",
+                            evidence=f"音频资产 {aid} 未在 asset_manifest.json 登记（应按命名契约登记为 {planned_path}）",
+                            file=planned_path,
+                            kind="audio_registration",
+                            naming_repairable=True,
+                            asset_id=aid,
+                            owner_spec=spec,
+                        )
+                    elif not (sandbox_dir / _normalize_rel_posix(str(entry["path"]))).is_file():
+                        _add(
+                            requirement_id="contract:audio_assets",
+                            evidence=f"音频资产 {aid} 的登记文件不存在: {_normalize_rel_posix(str(entry['path']))}",
+                            file=_normalize_rel_posix(str(entry["path"])),
+                            kind="missing_asset_file",
+                            asset_id=aid,
+                            owner_spec=spec,
+                        )
+
+        # ---- frozen file_assets existence ----
+        if frozen is not None:
+            for item in frozen.get("file_assets") or []:
+                if not isinstance(item, dict):
+                    continue
+                aid = str(item.get("asset_id") or "")
+                rel_path = _normalize_rel_posix(str(item.get("path") or ""))
+                if not rel_path or rel_path.lower().endswith(".wav"):
+                    continue
+                if not (sandbox_dir / rel_path).is_file():
+                    _add(
+                        requirement_id="contract:file_assets",
+                        evidence=f"冻结契约资产 {aid or rel_path} 的路径不存在: {rel_path}",
+                        file=rel_path,
+                        kind="missing_asset_file",
+                        asset_id=aid,
+                        discipline="art" if rel_path.endswith(".svg") else "",
+                    )
+
+        # ---- frozen numeric constraints: same constant, same value ----
+        if frozen is not None:
+            numeric_items = [
+                item for item in (frozen.get("numeric_constants") or [])
+                if isinstance(item, dict) and str(item.get("name") or "").strip()
+            ]
+            for item in numeric_items:
+                name = str(item["name"]).strip()
+                value_raw = str(item.get("value") if item.get("value") is not None else "").strip()
+                if not re.fullmatch(r"-?\d+(?:\.\d+)?", value_raw):
+                    continue
+                expected_value = float(value_raw)
+                comparison_re = re.compile(
+                    rf"(?<![\w$]){re.escape(name)}\s*(>=|<=|===|==|!=|>|<)\s*(-?\d+(?:\.\d+)?)"
+                )
+                const_re = re.compile(
+                    rf"(?<![\w$]){re.escape(name)}\s*=\s*(-?\d+(?:\.\d+)?)"
+                ) if re.fullmatch(r"[A-Z][A-Z0-9_]+", name) else None
+                for rel in changed_norm:
+                    if rel == "asset_manifest.json" or not rel.endswith(
+                        (".js", ".gd", ".ts", ".json", ".svg", ".md", ".txt", ".html")
+                    ):
+                        continue
+                    fp = sandbox_dir / rel
+                    if not fp.is_file():
+                        continue
+                    text = fp.read_text(encoding="utf-8", errors="replace")
+                    for match in comparison_re.finditer(text):
+                        found = float(match.group(2))
+                        if found != expected_value:
+                            _add(
+                                requirement_id="contract:numeric_constants",
+                                evidence=(
+                                    f"{rel} 中的约束 “{name} {match.group(1)} {match.group(2)}” 与冻结契约 "
+                                    f"{name} = {value_raw} 的数值不一致"
+                                ),
+                                file=rel,
+                                kind="numeric_constant",
+                                source=str(item.get("source") or ""),
+                            )
+                            break
+                    else:
+                        if const_re is not None:
+                            for match in const_re.finditer(text):
+                                try:
+                                    found = float(match.group(1))
+                                except ValueError:
+                                    continue
+                                if found != expected_value:
+                                    _add(
+                                        requirement_id="contract:numeric_constants",
+                                        evidence=(
+                                            f"{rel} 的常量 {name} = {match.group(1)} 与冻结契约 {name} = {value_raw} 不一致"
+                                        ),
+                                        file=rel,
+                                        kind="numeric_constant",
+                                        source=str(item.get("source") or ""),
+                                    )
+                                    break
+
+        # ---- entry index loadability: local refs exist ----
+        index_path = sandbox_dir / "index.html"
+        engine_id = str(getattr(pkg, "engine_id", "") or "")
+        expects_index = (
+            index_path.is_file()
+            or "index.html" in changed_norm
+            or (
+                engine_id in ("html5_canvas", "html5_web")
+                and any(getattr(s, "discipline", "") == "foundation" for s in tasks)
+            )
+        )
+        if expects_index:
+            foundation_spec = next(
+                (s for s in tasks if getattr(s, "discipline", "") == "foundation"), None
+            )
+            if not index_path.is_file():
+                _add(
+                    requirement_id="contract:entry_loadable",
+                    evidence="缺少入口 index.html，浏览器无法加载游戏",
+                    file="index.html",
+                    kind="entry_loadable",
+                    owner_spec=foundation_spec,
+                    discipline="foundation",
+                )
+            else:
+                html_text = index_path.read_text(encoding="utf-8", errors="replace")
+                for ref in re.findall(r"""(?:src|href)\s*=\s*["']([^"']+)["']""", html_text):
+                    if (
+                        not ref
+                        or ref.startswith(("#", "data:", "http://", "https://", "//", "mailto:", "javascript:"))
+                        or "${" in ref
+                        or "{{" in ref
+                    ):
+                        continue
+                    clean = ref.split("?", 1)[0].split("#", 1)[0]
+                    if not _is_safe_rel_path(clean):
+                        continue
+                    if not (sandbox_dir / clean).exists():
+                        _add(
+                            requirement_id="contract:entry_loadable",
+                            evidence=f"index.html 引用的本地资源不存在: {clean}",
+                            file="index.html",
+                            kind="entry_loadable",
+                            owner_spec=foundation_spec,
+                            discipline="foundation",
+                        )
+
+        return defects
+
+    def _run_slice_contract_checks(
+        self,
+        *,
+        sandbox_dir: Path,
+        changed_files: list[str],
+        pkg: WaveTaskPackage,
+        execution_mode: str,
+    ) -> list[MechanicalCheckItem]:
+        """Mechanical gates derived from the frozen contract + deterministic
+        defect categories. Each category reports only its own defects."""
+        defects = self._collect_deterministic_defects(
+            sandbox_dir=sandbox_dir,
+            changed_files=changed_files,
+            pkg=pkg,
+            execution_mode=execution_mode,
+        )
+        checks: list[MechanicalCheckItem] = []
+
+        def _by_requirement(name: str, requirement_id: str, ok_detail: str) -> None:
+            group = [d for d in defects if d.get("requirement_id") == requirement_id]
+            msgs = [f"{d.get('file', '')}: {d.get('evidence', '')}" for d in group]
+            checks.append(
+                MechanicalCheckItem(
+                    name=name,
+                    passed=len(group) == 0,
+                    detail="；".join(msgs) if msgs else ok_detail,
+                )
+            )
+
+        _by_requirement(
+            "slice_contract_copy_keys",
+            "contract:copy_keys",
+            "冻结契约文案键闭合：契约要求的键与系统引用键均由 narrative.interaction_copy 逐字提供。",
+        )
+        _by_requirement(
+            "slice_contract_audio_registry",
+            "contract:audio_assets",
+            "音频ID登记闭合：变更的程序与叙事数据未引用未登记音频 ID，所有 WAV 均已登记。",
+        )
+        svg_group = [
+            d for d in defects
+            if d.get("kind") in ("svg_registration", "narrative_registration")
+        ]
+        checks.append(
+            MechanicalCheckItem(
+                name="slice_contract_svg_registry",
+                passed=len(svg_group) == 0,
+                detail=(
+                    "；".join(f"{d.get('file', '')}: {d.get('evidence', '')}" for d in svg_group)
+                    if svg_group
+                    else "美术/文案资产登记闭合：SVG 与 narrative JSON 均按规范路径登记。"
+                ),
+            )
+        )
+        frozen = self._resolve_slice_contract(pkg)
+        file_msgs: list[str] = []
+        missing_rows = [
+            d for d in defects
+            if d.get("kind") == "missing_asset_file" and d.get("requirement_id") == "contract:file_assets"
+        ]
+        if frozen is not None:
+            for item in frozen.get("file_assets") or []:
+                if not isinstance(item, dict):
+                    continue
+                rel_path = _normalize_rel_posix(str(item.get("path") or ""))
+                if rel_path and not rel_path.lower().endswith(".wav") and not (sandbox_dir / rel_path).is_file():
+                    file_msgs.append(f"冻结契约资产 {item.get('asset_id') or rel_path} 的路径不存在: {rel_path}")
+        for d in missing_rows:
+            if d.get("evidence") not in file_msgs:
+                file_msgs.append(str(d.get("evidence", "")))
+        checks.append(
+            MechanicalCheckItem(
+                name="slice_contract_file_assets",
+                passed=len(file_msgs) == 0,
+                detail=(
+                    "；".join(file_msgs)
+                    if file_msgs
+                    else "冻结契约文件资产与产物文件存在性校验通过。"
+                ),
+            )
+        )
+        numeric_group = [d for d in defects if d.get("kind") == "numeric_constant"]
+        checks.append(
+            MechanicalCheckItem(
+                name="slice_contract_numeric_consistency",
+                passed=len(numeric_group) == 0,
+                detail=(
+                    "；".join(f"{d.get('file', '')}: {d.get('evidence', '')}" for d in numeric_group)
+                    if numeric_group
+                    else (
+                        "冻结契约数值常量跨工种一致。"
+                        if frozen is not None and (frozen.get("numeric_constants") or [])
+                        else "无冻结数值常量契约，数值一致性机械门未启用。"
+                    )
+                ),
+            )
+        )
+        entry_group = [d for d in defects if d.get("kind") == "entry_loadable"]
+        index_path = sandbox_dir / "index.html"
+        checks.append(
+            MechanicalCheckItem(
+                name="slice_contract_entry_loadable",
+                passed=len(entry_group) == 0,
+                detail=(
+                    "；".join(f"{d.get('evidence', '')}" for d in entry_group)
+                    if entry_group
+                    else (
+                        "入口 index.html 本地引用均存在，可加载。"
+                        if index_path.is_file()
+                        else "未发现入口 index.html，入口加载检查不适用。"
+                    )
+                ),
+            )
+        )
+        return checks
 
     def _run_mechanical_checks(
         self,
@@ -7786,6 +9327,19 @@ class L3Engine:
             )
         )
 
+        # 5b. Frozen slice contract hard gates + structured defect categories.
+        # A contract that fails digest/version binding raises WorkbenchError
+        # here and fails the group loudly (never silently falls back).
+        self._resolve_slice_contract(pkg)
+        checks.extend(
+            self._run_slice_contract_checks(
+                sandbox_dir=sandbox_dir,
+                changed_files=changed_files,
+                pkg=pkg,
+                execution_mode=execution_mode,
+            )
+        )
+
         # 6. Audio id contract closure: every program/narrative audio reference
         # must resolve to a manifest entry, and every registered audio cue must
         # have actually been produced as a playable WAV.  This blocks the
@@ -7977,6 +9531,13 @@ class L3Engine:
                 "引用的资产 ID 必须逐字来自契约表；发现改名、换目录、未登记 SVG/文案或虚构别名一律判缺陷。"
                 "交互文案键也必须遵守命名契约：小写 snake_case、单词之间用下划线分隔（fire_rate 不得写成 firerate）；"
                 "系统模块引用的文案键必须逐字存在于 narrative.interaction_copy。"
+                "【结构化缺陷】defects 优先输出对象数组，每个对象字段："
+                '{"file":"变更文件相对路径（POSIX）","requirement_id":"冻结验收条款编号 ac_... 或契约条款名","severity":"error|warning","evidence":"可核对的具体证据（文件、行号/符号、期望与实际）"}。'
+                "只有无法定位文件时才允许用纯文本字符串。一个缺陷只针对一个文件/一个责任工种；跨工种的缺陷必须拆成多行。"
+                "requirement_id 必须来自切片冻结契约的验收条款编号，不要编造契约之外的可机械判定条款。"
+                "【机械门边界】音频ID是否登记、文案键是否存在、跨工种数值常量是否一致、文件是否存在、JS/脚本语法是否可解析、"
+                "入口索引是否可加载属于确定性机械门，由机械检查直接判定并已提供结果；不要把这些重复当成新的验收条款，"
+                "也不要因为实现用词/风格差异新增契约之外的可机械判定要求。你只对照冻结验收条款判断实质行为缺陷。"
             )
             qa_audio_contract = _format_audio_contract_prompt_clean(pkg)
             qa_naming_contract = self._format_artifact_naming_contract_prompt(
@@ -8003,13 +9564,17 @@ class L3Engine:
             )
             payload = QAReviewOutput.model_validate(data)
             cross_verified = bool(family) and family not in producer_families
+            defect_texts, defect_items = _normalize_qa_defects(
+                [item.model_dump() if isinstance(item, QADefectItem) else item for item in payload.defects]
+            )
             return IndependentQAResult(
                 passed=payload.passed,
                 reviewer_model_id=model_id,
                 reviewer_family=family or "unknown",
                 cross_family_verified=cross_verified,
                 summary=payload.summary,
-                defects=list(payload.defects),
+                defects=defect_texts,
+                defect_items=defect_items,
                 spec_defect_suspected=payload.spec_defect_suspected,
             )
 
@@ -8346,7 +9911,10 @@ class L3Engine:
             qa_payload = QAReviewOutput.model_validate(data)
             qa_passed = bool(qa_payload.passed)
             qa_summary = qa_payload.summary
-            for defect in qa_payload.defects:
+            final_defect_texts, _ = _normalize_qa_defects(
+                [item.model_dump() if isinstance(item, QADefectItem) else item for item in qa_payload.defects]
+            )
+            for defect in final_defect_texts:
                 if defect not in blocking_issues:
                     blocking_issues.append(defect)
         else:

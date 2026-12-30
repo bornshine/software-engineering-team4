@@ -72,3 +72,38 @@
 - PowerShell 输出中文易乱码：读文件用 read 工具或 python `io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')`。
 - 不提交 git；不删除用户文件；不修改 docs/PRODUCT_PLAN.md、docs/ENGINEERING_BASELINE.md。
 - 最终报告：改了哪些文件、每条分配规则对应的测试名与结果、未完成/阻塞/需要别人配合的改动清单。
+
+## 5. 交接记录（2026-12-31，冻结切片契约与确定性验收回路）
+
+> 状态：已实现并由 l2-rules / l3-rules 分别验证；用户要求停止后续测试并推送，本记录供下一位开发者续接。
+
+### 5.1 本次落地
+
+- **L2 冻结 `slice_contract`**（`backend/app/services/l2_engine.py`、`backend/app/models/l2.py`）：波次任务包携带 `slice_contract`，字段包括 `contract_version`、`digest`、`group_id`、`spec_version`、`revision_id`、`frozen_at`、`audio_assets`、`copy_keys`、`numeric_constants`、`file_assets`、`acceptance_clauses`；仅引用本切片需求/任务文本的文案键进入 `copy_keys`，全局 `ui_hints` 不泄漏。`build_wave_task_package` 同时携带 `source_revision_id`。
+- **L3 契约驱动生产与验收**（`backend/app/services/l3_engine.py`、`backend/app/models/l3.py`）：
+  - 新增冻结契约读取/校验 `_resolve_slice_contract`：校验 digest/group/spec/revision，不一致报 `SLICE_CONTRACT_MISMATCH`；缺失时回退到从 pkg + asset_manifest 推导。
+  - 所有工种生产提示与独立 QA 提示注入同一份冻结契约（含编号验收条款）。
+  - 结构化 QA 缺陷 `QADefectItem(file, requirement_id, severity, evidence)` 与按文件到责任任务的归因；未被点到文件的工种保持原版本/批准/成本不动。
+  - 确定性切片门：`copy_keys`、`audio_registry`、`svg_registry`、`file_assets`、`numeric_consistency`、`entry_loadable` + `js_syntax`；命名类问题生成修复清单并自动兜底，不直接升人工裁决。
+  - `_mock_core_game_js` 的 `playSfx` ID 改为从冻结契约 `audio_assets` 动态取；`_planned_audio_paths` 在任务 `asset_ids` 与契约无交集时回退为契约全集。
+- **测试**：`backend/tests/test_l2_contract_freeze.py`（新增 5 条）、`test_l2_pipeline.py`、`test_l2_governance.py`、`test_budget_ledger.py`、`test_l3_pipeline.py`、`test_l3_governance.py`、`test_e2e_api.py` 更新/扩充。
+
+### 5.2 已验证结果（截至停止测试前）
+
+- `test_l2_pipeline.py + test_l2_governance.py + test_budget_ledger.py + test_l2_contract_freeze.py`：44 passed。
+- `test_l3_pipeline.py + test_l3_governance.py`：62 passed。
+- `test_e2e_api.py`：20 passed。
+- 全量套件在修复前最后一次为 210 passed / 15 failed（15 个失败均为 mock 未登记音频 ID 导致，已由本次修复覆盖）；用户要求停止测试后**未再完整重跑全量**，下一位开发者应先跑 `cd backend; .\.venv\Scripts\python.exe -m pytest -q` 复核。
+
+### 5.3 服务与项目状态
+
+- 后端已重启加载本次代码，监听 `127.0.0.1:8000`，健康检查 `ok`。
+- 项目 `proj_730861034f` 当前进度 52.5%，L2 `AWAITING_ADJUDICATION`、L3 `BLOCKED`，待人工裁决案件 `adj_765d17fd`（L3 熔断）。需用户在界面硬刷新后拍板（先点选方案卡片，再点采纳；建议先选 A）。
+
+### 5.4 遗留/后续
+
+- 全量测试需在续接环境重跑一次确认。
+- `record_decision/invalidate_decisions` 与 `save_l2` 仍是分开的数据库写，跨表事务仅由 `save_l2_l3_transaction` 保证 L2/L3 原子提交。
+- `/governance/impact` 建议调用方传入 `decisions=projects.list_decisions(project_id)`，未传时从 l2 的 `slice_inspections/adjudication_cases/revisions` 推导失效决定。
+- 项目 `proj_c044c2e33b` 曾被浏览器删除，`.data/history` 与 `.data/l3_candidates` 仍有残留，是否恢复待用户确认。
+- 运行日志 `backend/studio-*.log` 与 `.data/` 为本地产物，不入库。

@@ -36,6 +36,9 @@ class IndependentQAResult(BaseModel):
     cross_family_verified: bool
     summary: str
     defects: list[str] = Field(default_factory=list)
+    # Structured defects: [{file, requirement_id, severity, evidence}].
+    # Used for precise ownership attribution of rework (TWK-04).
+    defect_items: list[dict[str, str]] = Field(default_factory=list)
     spec_defect_suspected: bool = False
 
 

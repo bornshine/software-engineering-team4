@@ -446,6 +446,7 @@ def _bind_snapshot(projects: ProjectService, project_id: str) -> dict[str, objec
 
 
 def test_handshake_rejects_tampered_sha256_and_accepts_valid(tmp_path: Path) -> None:
+    """[CON-05] 冻结快照握手必须以 SHA-256 绑定，被篡改的快照必须 fail-closed 拒绝。"""
     project_id, l2_engine, projects, _, settings = _build_env(tmp_path)
 
     # Tamper SHA-256 -> must fail closed with L2_HANDSHAKE_FAILED.
@@ -480,6 +481,7 @@ def test_handshake_rejects_tampered_sha256_and_accepts_valid(tmp_path: Path) -> 
 
 
 def test_kahn_distinguishes_duplicate_ids_from_true_cycles() -> None:
+    """[REV-04] 任务重派生所用 DAG 必须区分重复节点 id 与真实环，非法图拒绝生成。"""
     dup_nodes = [
         TaskGraphNode(node_id="grp_a", title="A1", kind="foundation", wave_index=0),
         TaskGraphNode(node_id="grp_a", title="A2", kind="pilot_slice", wave_index=1),
@@ -514,6 +516,7 @@ def test_kahn_distinguishes_duplicate_ids_from_true_cycles() -> None:
 
 @pytest.mark.asyncio
 async def test_cpm_calibration_and_auto_overrun_adjudication(tmp_path: Path) -> None:
+    """[BUD-01][BUD-02][BUD-05] CPM 标定后预计耗时超原预算，开裁决案并给出 A–E 五个真实选项。"""
     # Pure CPM unit verification first.
     n0 = TaskGraphNode(
         node_id="n0",
@@ -623,6 +626,7 @@ async def test_cpm_calibration_and_auto_overrun_adjudication(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_pilot_dispatch_expands_a_legacy_audio_scope_per_asset(tmp_path: Path) -> None:
+    """[REV-05][TWK-03] 分发的波次任务包按最终任务写域展开旧版 audio 通配范围，并携带来源版本。"""
     project_id, engine, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
     engine.handshake_from_l1(project_id)
     engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
@@ -646,6 +650,7 @@ async def test_pilot_dispatch_expands_a_legacy_audio_scope_per_asset(tmp_path: P
 
 @pytest.mark.asyncio
 async def test_pilot_slice_hard_gate_blocks_wave2_until_inspected(tmp_path: Path) -> None:
+    """[ST-02][HUM-02][HUM-03] 试点切片未人工检验前锁定下游波次；审批必须绑定当前合流快照。"""
     project_id, l2_engine, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
     l2_engine.handshake_from_l1(project_id)
     l2_engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
@@ -715,6 +720,7 @@ async def test_pilot_slice_hard_gate_blocks_wave2_until_inspected(tmp_path: Path
 
 @pytest.mark.asyncio
 async def test_scope_guard_in_scope_visual_vs_out_of_scope_rewrite(tmp_path: Path) -> None:
+    """[TWK-01][TWK-02][TWK-06] 切片内微调建单并保留原始要求；越界微调转裁决且不标脏节点。"""
     project_id, l2_engine, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
     l2_engine.handshake_from_l1(project_id)
     l2_engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
@@ -770,6 +776,7 @@ async def test_scope_guard_in_scope_visual_vs_out_of_scope_rewrite(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_adjudication_option_b_transitive_reuse_and_option_c_cut(tmp_path: Path) -> None:
+    """[REV-04][REV-07][ST-05][BUD-05] 方案 B 只重派生受影响节点并复用其余交付；方案 C 裁剪受影响范围。"""
     project_id, l2_engine, _, l1_engine, _ = _build_env(tmp_path, time_budget_minutes=60.0)
     l2_engine.handshake_from_l1(project_id)
     l2_engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
@@ -867,6 +874,7 @@ async def test_adjudication_option_b_transitive_reuse_and_option_c_cut(tmp_path:
 
 
 def test_acceptance_scenario_self_check_operators_negations_and_empty_steps() -> None:
+    """[REV-06] 验收场景自检识别否定/操作符语义并拒绝空步骤场景。"""
     scenarios = [
         AcceptanceScenario(
             scenario_id="scn_good",

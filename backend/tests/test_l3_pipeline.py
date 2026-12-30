@@ -291,6 +291,8 @@ class FakeL2Engine:
                 if any(t.discipline == "audio" for t in node.tasks)
                 else []
             ),
+            slice_contract=getattr(node, "slice_contract", None),
+            source_revision_id=getattr(l2, "revision_id", "") or "",
         )
 
     async def ingest_l3_receipt(

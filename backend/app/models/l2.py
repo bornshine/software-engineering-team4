@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -130,6 +130,10 @@ class TaskGraphNode(BaseModel):
     # HUM-07: per-task execution mode (full pipeline vs micro-tweak local rework)
     execution_mode: Literal["standard", "micro_tweak"] = "standard"
     open_tweak_order_id: str = ""
+    # Frozen slice contract (contract_version/digest/frozen_at/...). Persisted
+    # at plan freeze, micro-tweak and controlled revision so L3 can consume
+    # one deterministic source of truth across prompts and QA.
+    slice_contract: dict[str, Any] | None = None
 
 
 class TaskGraphEdge(BaseModel):
@@ -159,6 +163,7 @@ class WaveTaskPackage(BaseModel):
     write_scopes: list[str] = Field(default_factory=list)
     acceptance_clauses: list[str] = Field(default_factory=list)
     audio_contract: list[AudioAssetContractItem] = Field(default_factory=list)
+    slice_contract: dict[str, Any] | None = None
 
 
 class AcceptanceScenario(BaseModel):
