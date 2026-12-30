@@ -1452,14 +1452,116 @@ function loadStudio() {
   assert.equal(syncSkipRes.skipped, true);
   assert.equal(standaloneCalled, false);
 
-  // 核实 frontend/index.html execution.js?v= >= 7.6.17
+  // 核实 frontend/index.html execution.js?v= >= 7.6.18
   const execIndexHtml = fs.readFileSync(path.join(REPO_ROOT, "frontend", "index.html"), "utf8");
   const execVerMatch = execIndexHtml.match(/execution\.js\?v=(\d+)\.(\d+)\.(\d+)/);
   assert.ok(execVerMatch, "frontend/index.html must load versioned execution.js");
   const execVer = [Number(execVerMatch[1]), Number(execVerMatch[2]), Number(execVerMatch[3])];
   assert.ok(
-    execVer[0] > 7 || (execVer[0] === 7 && (execVer[1] > 6 || (execVer[1] === 6 && execVer[2] >= 17))),
-    `execution.js cache version must be >= 7.6.17, got ${execVer.join(".")}`
+    execVer[0] > 7 || (execVer[0] === 7 && (execVer[1] > 6 || (execVer[1] === 6 && execVer[2] >= 18))),
+    `execution.js cache version must be >= 7.6.18, got ${execVer.join(".")}`
+  );
+
+  // 6n. Item 29 轨道 F 回归：syncOrchestratorExecutionForRework 严禁把未派发的 rework_groups 当假成功；
+  //     真实派发 + 上游等待混合场景只报真正派发组并附等待原因；COLLECTING + stale 终检报告不渲染 reject_total 表单
+  const syncBlockedRes = await exec.syncOrchestratorExecutionForRework("proj-rework-blocked", {
+    inStudio: true,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        rework_groups: ["TG-INTEG-RUNTIME"],
+        rework_redispatched: {
+          "TG-INTEG-RUNTIME": {
+            dispatched_groups: [],
+            dispatch_blockers: {
+              "TG-INTEG-RUNTIME": {
+                stage: "readiness",
+                reason: "dependencies_not_active",
+                missing_active_groups: ["TG-M03"],
+              },
+            },
+            dispatch_errors: [],
+          },
+        },
+        errors: [],
+      }),
+    }),
+  });
+  assert.equal(syncBlockedRes.ok, true);
+  assert.deepEqual(Array.from(syncBlockedRes.dispatched_groups), [], "未实际派发的 rework_groups 绝不可计入 dispatched_groups");
+  assert.equal(syncBlockedRes.blocked_entries.length, 1);
+  assert.equal(syncBlockedRes.feedback_level, "warn", "全部阻断等待时必须为 warn 提示");
+  assert.ok(
+    !syncBlockedRes.feedback_text.includes("现在可直接开始制作"),
+    `阻断等待时严禁报假喜报：${syncBlockedRes.feedback_text}`
+  );
+  assert.ok(
+    syncBlockedRes.feedback_text.includes("TG-INTEG-RUNTIME") && syncBlockedRes.feedback_text.includes("TG-M03"),
+    `应清晰告知等待上游组完成：${syncBlockedRes.feedback_text}`
+  );
+
+  const syncPartialRes = await exec.syncOrchestratorExecutionForRework("proj-rework-partial", {
+    inStudio: true,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        rework_groups: ["TG-M03", "TG-INTEG-RUNTIME"],
+        rework_redispatched: {
+          "TG-M03": {
+            dispatched_groups: ["TG-M03"],
+            dispatch_blockers: {},
+            dispatch_errors: [],
+          },
+          "TG-INTEG-RUNTIME": {
+            dispatched_groups: [],
+            dispatch_blockers: {
+              "TG-INTEG-RUNTIME": {
+                stage: "readiness",
+                reason: "dependencies_not_active",
+                missing_active_groups: ["TG-M03"],
+              },
+            },
+            dispatch_errors: [],
+          },
+        },
+        errors: [],
+      }),
+    }),
+  });
+  assert.deepEqual(Array.from(syncPartialRes.dispatched_groups), ["TG-M03"], "只应报告真正派发的 TG-M03");
+  assert.equal(syncPartialRes.feedback_level, "ok");
+  assert.ok(syncPartialRes.feedback_text.includes("成功重派授权（TG-M03）"), syncPartialRes.feedback_text);
+  assert.ok(syncPartialRes.feedback_text.includes("TG-INTEG-RUNTIME 将在当前上游组合流后自动解锁"), syncPartialRes.feedback_text);
+
+  // COLLECTING + qa.passed === false + qa.stale === true -> 不渲染过期报告的 reject_total 表单
+  const htmlCollectingStaleQa = exec.renderTotalIntegration({
+    remote_role: "execution",
+    busy: false,
+    active_autoruns: [],
+    groups: { "TG-M01": { items: {} }, "TG-INTEG-RUNTIME": { items: {} } },
+    integration: {
+      state: "COLLECTING",
+      rework_generation: 2,
+      expected_total: 8,
+      expected_merged: 7,
+      counts: { merged: 7, dirty: 1 },
+      packages: [],
+      qa_final: { ...qaFailedWithFindings, stale: true, rework_generation: 1, current_rework_generation: 2 },
+    },
+  });
+  assert.ok(
+    !htmlCollectingStaleQa.includes('data-total-reject-panel="1"'),
+    `COLLECTING 下已过期（stale=true）的终检报告绝不可再次渲染 reject_total 表单：${htmlCollectingStaleQa}`
+  );
+  assert.ok(
+    !htmlCollectingStaleQa.includes('data-exec-action="reject_total"'),
+    "过期报告不得诱导二次点击 reject_total"
+  );
+  assert.ok(
+    htmlCollectingStaleQa.includes("上一返工代次的过期终检记录") && htmlCollectingStaleQa.includes('data-qa-stale-rework-note="1"'),
+    htmlCollectingStaleQa
   );
 }
 

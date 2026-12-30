@@ -294,43 +294,181 @@ const executionBoard = (() => {
     return { needsSync, blockedGroupIds, reason };
   }
 
-  function _extractSyncedGroupsFromL2(data) {
-    if (!data || typeof data !== "object") return [];
-    const candidates = [
-      data.dispatched_groups,
-      data.dispatched?.dispatched_groups,
-      data.reauthorized_groups,
-      data.rework_dispatched,
-      data.rework_groups,
-      data.groups_dispatched,
-      data.synced_groups,
-    ];
-    const out = [];
-    for (const list of candidates) {
-      if (!Array.isArray(list)) continue;
+  function _formatDispatchBlockerZh(gid, blocker) {
+    if (!blocker || typeof blocker !== "object") {
+      return `${gid} 暂未满足派发条件`;
+    }
+    const missing = Array.isArray(blocker.missing_active_groups)
+      ? blocker.missing_active_groups.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    const reason = String(blocker.reason || blocker.message || blocker.detail || "").trim();
+    const stage = String(blocker.stage || "").trim();
+    if (missing.length > 0) {
+      return `${gid} 等待上游组完成（${missing.join("、")}）`;
+    }
+    const reasonZhMap = {
+      dependencies_not_active: "等待上游依赖组合流完成",
+      waiting_upstream: "等待上游组完成",
+      scenario_approval_required: "等待验收场景获 G2 审批",
+      project_not_running: "项目当前未处于制作中（RUNNING）状态",
+      budget_exhausted: "项目预算已达上限",
+      rework_authorization_required: "等待编排层签发新一轮返工授权",
+    };
+    if (reason) {
+      const mapped = reasonZhMap[reason] || reason;
+      return `${gid}：${mapped}`;
+    }
+    if (stage) {
+      return `${gid}（${stage} 阶段暂缓派发）`;
+    }
+    return `${gid} 暂未满足派发条件`;
+  }
+
+  function _extractReworkSyncOutcome(data) {
+    const dispatched = [];
+    const pushDispatched = (list) => {
+      if (!Array.isArray(list)) return;
       for (const item of list) {
-        const gid = typeof item === "string" ? item : String(item?.group_id || "");
-        if (gid && !out.includes(gid)) out.push(gid);
+        const gid = typeof item === "string" ? item.trim() : String(item?.group_id || "").trim();
+        if (gid && !dispatched.includes(gid)) dispatched.push(gid);
+      }
+    };
+    const blockedEntries = [];
+    const blockedGroupSet = new Set();
+    const errors = [];
+    const pushError = (e) => {
+      const txt = typeof e === "string"
+        ? e.trim()
+        : String(e?.message || e?.error || e?.reason || (e ? JSON.stringify(e) : "")).trim();
+      if (txt && !errors.includes(txt)) errors.push(txt);
+    };
+
+    if (!data || typeof data !== "object") {
+      return { dispatched_groups: [], blocked_entries: [], errors: [] };
+    }
+
+    const rr = data.rework_redispatched && typeof data.rework_redispatched === "object" && !Array.isArray(data.rework_redispatched)
+      ? data.rework_redispatched
+      : null;
+
+    if (rr) {
+      for (const [gid, entry] of Object.entries(rr)) {
+        if (!entry || typeof entry !== "object") continue;
+        const entryDispatched = Array.isArray(entry.dispatched_groups)
+          ? entry.dispatched_groups.map((x) => String(x || "").trim()).filter(Boolean)
+          : [];
+        pushDispatched(entryDispatched);
+        if (Array.isArray(entry.dispatch_errors)) {
+          for (const de of entry.dispatch_errors) pushError(de);
+        }
+        if (entry.error || entry.message) {
+          pushError(`${gid}: ${entry.message || entry.error}`);
+        }
+        if (entryDispatched.length === 0) {
+          const blockersObj = entry.dispatch_blockers && typeof entry.dispatch_blockers === "object"
+            ? entry.dispatch_blockers
+            : null;
+          if (blockersObj && Object.keys(blockersObj).length > 0) {
+            const direct = blockersObj[gid] && typeof blockersObj[gid] === "object"
+              ? blockersObj[gid]
+              : (blockersObj.stage || blockersObj.reason || blockersObj.missing_active_groups ? blockersObj : null);
+            const targetEntries = direct
+              ? [[gid, direct]]
+              : Object.entries(blockersObj).filter(([, v]) => v && typeof v === "object");
+            for (const [bgid, bval] of targetEntries) {
+              const bList = Array.isArray(bval) ? bval : [bval];
+              for (const b of bList) {
+                if (!b || typeof b !== "object") continue;
+                const key = String(bgid || gid).trim();
+                if (!key || blockedGroupSet.has(key)) continue;
+                blockedGroupSet.add(key);
+                blockedEntries.push({
+                  group_id: key,
+                  stage: String(b.stage || "").trim(),
+                  reason: String(b.reason || b.message || "").trim(),
+                  missing_active_groups: Array.isArray(b.missing_active_groups)
+                    ? b.missing_active_groups.map((x) => String(x || "").trim()).filter(Boolean)
+                    : [],
+                  summary_zh: _formatDispatchBlockerZh(key, b),
+                });
+              }
+            }
+          }
+        }
       }
     }
-    return out;
+
+    // 兼容其他实际派发字段（严禁把未派发的 rework_groups 当成已派发组！）
+    pushDispatched(data.dispatched_groups);
+    pushDispatched(data.dispatched?.dispatched_groups);
+    pushDispatched(data.reauthorized_groups);
+    pushDispatched(data.groups_dispatched);
+    pushDispatched(data.rework_dispatched);
+    if (!rr && Array.isArray(data.recovery_redispatch_groups)) {
+      for (const item of data.recovery_redispatch_groups) {
+        if (item && typeof item === "object" && Array.isArray(item.dispatched_groups)) {
+          pushDispatched(item.dispatched_groups);
+        }
+      }
+    }
+
+    const rawErrors = Array.isArray(data.errors)
+      ? data.errors
+      : (Array.isArray(data.settled?.errors) ? data.settled.errors : []);
+    for (const e of rawErrors) pushError(e);
+
+    return {
+      dispatched_groups: dispatched,
+      blocked_entries: blockedEntries,
+      errors,
+    };
+  }
+
+  function formatReworkSyncFeedback(syncRes, { afterRejectTotal = false } = {}) {
+    const dispatched = Array.isArray(syncRes?.dispatched_groups) ? syncRes.dispatched_groups : [];
+    const blocked = Array.isArray(syncRes?.blocked_entries) ? syncRes.blocked_entries : [];
+    const errors = Array.isArray(syncRes?.errors) ? syncRes.errors : [];
+    const waitingNames = blocked.map((b) => b.group_id).filter(Boolean);
+    if (dispatched.length > 0) {
+      const waitSuffix = waitingNames.length > 0
+        ? `；${waitingNames.join("、")} 将在当前上游组合流后自动解锁`
+        : "";
+      const text = afterRejectTotal
+        ? `已打回返工并成功重派授权（${dispatched.join("、")}），现在可直接开始制作！${waitSuffix}`
+        : `已同步编排层并成功重派授权（${dispatched.join("、")}），现在可直接开始制作！${waitSuffix}`;
+      return { level: errors.length ? "warn" : "ok", text };
+    }
+    if (blocked.length > 0) {
+      const detail = blocked.map((b) => b.summary_zh || `${b.group_id} 暂未解锁`).join("；");
+      const text = afterRejectTotal
+        ? `已打回返工并同步编排层，但当前返工组暂未解锁：${detail}`
+        : `编排层已同步，但当前返工组暂未解锁：${detail}`;
+      return { level: "warn", text };
+    }
+    if (errors.length > 0) {
+      const text = afterRejectTotal
+        ? `已打回返工并同步编排层，但存在待处理提示：${errors[0]}`
+        : `编排层同步返回阻断：${errors.join("；")}`;
+      return { level: "err", text };
+    }
+    return { level: "info", text: "" };
   }
 
   async function syncOrchestratorExecutionForRework(projectId, opts = {}) {
     const pid = String(projectId || "").trim();
     if (!pid) {
-      return { ok: false, skipped: true, reason: "missing_project_id", dispatched_groups: [], errors: [], message: "" };
+      return { ok: false, skipped: true, reason: "missing_project_id", dispatched_groups: [], blocked_entries: [], errors: [], message: "", feedback_level: "info", feedback_text: "" };
     }
     const fetcher = typeof opts.fetchImpl === "function"
       ? opts.fetchImpl
       : (typeof fetch === "function" ? fetch : null);
     if (!fetcher) {
-      return { ok: false, skipped: true, reason: "fetch_unavailable", dispatched_groups: [], errors: [], message: "" };
+      return { ok: false, skipped: true, reason: "fetch_unavailable", dispatched_groups: [], blocked_entries: [], errors: [], message: "", feedback_level: "info", feedback_text: "" };
     }
     const hasStudioProxy = typeof opts.inStudio === "boolean"
       ? opts.inStudio
       : Boolean((typeof API_BASE !== "undefined" && API_BASE === "/execution") || (typeof IN_STUDIO !== "undefined" && IN_STUDIO));
-    if (!hasStudioProxy) return { ok: false, skipped: true, reason: "standalone_no_orchestrator_proxy", dispatched_groups: [], errors: [], message: "" };
+    if (!hasStudioProxy) return { ok: false, skipped: true, reason: "standalone_no_orchestrator_proxy", dispatched_groups: [], blocked_entries: [], errors: [], message: "", feedback_level: "info", feedback_text: "" };
     const url = `/orchestrator/api/projects/${encodeURIComponent(pid)}/execution/sync`;
     try {
       const resp = await fetcher(url, {
@@ -346,28 +484,30 @@ const executionBoard = (() => {
           skipped: false,
           status: resp?.status || 0,
           dispatched_groups: [],
+          blocked_entries: [],
           errors: [errMsg],
           message: errMsg,
+          feedback_level: "err",
+          feedback_text: `同步编排层失败：${errMsg}`,
           raw: data,
         };
       }
-      const dispatched = _extractSyncedGroupsFromL2(data);
-      const rawErrors = Array.isArray(data?.errors)
-        ? data.errors
-        : (Array.isArray(data?.settled?.errors) ? data.settled.errors : []);
-      const errors = rawErrors.map((e) =>
-        typeof e === "string" ? e : String(e?.message || e?.error || e?.reason || JSON.stringify(e))
-      ).filter(Boolean);
+      const parsed = _extractReworkSyncOutcome(data);
       const msg = String(data?.message || data?.reason || data?.dispatched?.reason || "").trim();
-      return {
+      const out = {
         ok: true,
         skipped: false,
         status: resp.status || 200,
-        dispatched_groups: dispatched,
-        errors,
+        dispatched_groups: parsed.dispatched_groups,
+        blocked_entries: parsed.blocked_entries,
+        errors: parsed.errors,
         message: msg,
         raw: data,
       };
+      const fb = formatReworkSyncFeedback(out, { afterRejectTotal: Boolean(opts.afterRejectTotal) });
+      out.feedback_level = fb.level;
+      out.feedback_text = fb.text;
+      return out;
     } catch (err) {
       const errMsg = String(err?.message || err || "网络异常").trim();
       return {
@@ -375,8 +515,11 @@ const executionBoard = (() => {
         skipped: false,
         status: 0,
         dispatched_groups: [],
+        blocked_entries: [],
         errors: [errMsg],
         message: errMsg,
+        feedback_level: "err",
+        feedback_text: `同步编排层失败：${errMsg}`,
         raw: null,
       };
     }
@@ -3366,7 +3509,7 @@ const executionBoard = (() => {
     ).trim();
     const isQaFinalIdle = Boolean(
       integ.state === "QA_FINAL_RUNNING" &&
-      !qa &&
+      (!qa || qa.stale) &&
       !isQaFinalRunningNow
     );
     const isQaFinalFailedIdle = Boolean(
@@ -3452,7 +3595,7 @@ const executionBoard = (() => {
     const qaHtml = qa
       ? `<div class="exec-total-summary-item ${qa.passed && !qa.stale ? "is-ok" : "is-fail"}">
           终检（QA-FINAL）：${esc(qaVerdictLabel)} · ${esc(qaModeLabel)}${qa.reviewer_model ? ` · 评审模型 <code>${esc(qa.reviewer_model)}</code>` : ""}${qa.l2_decision ? ` · 裁决 <code>${esc(qa.l2_decision)}</code>` : ""}${qa.head_commit_short ? ` · 绑定总工程 <code>${esc(qa.head_commit_short)}</code>` : ""}
-          ${qa.stale ? `<br><strong>⚠ 终检报告已过期（stale）</strong>：报告返工代次 #${esc(qa.rework_generation ?? 0)} ≠ 当前 #${esc(qa.current_rework_generation ?? integ.rework_generation ?? 0)}` : ""}
+          ${qa.stale ? `<br><strong>⚠ 此为上一返工代次的过期终检记录（stale）</strong>：报告返工代次 #${esc(qa.rework_generation ?? 0)} ≠ 当前 #${esc(qa.current_rework_generation ?? integ.rework_generation ?? 0)}（已进入返工，完成后请重跑终检）` : ""}
           ${qa.l2_summary ? `<br>总 QA 评审摘要：${esc(qa.l2_summary)}` : ""}
           ${qa.verdict_reason ? `<br>判定说明：${esc(qa.verdict_reason)}` : ""}
           ${qaL2ErrText ? `<br>QA 评审报错：${esc(plainError(qaL2ErrText))}` : ""}
@@ -3643,13 +3786,16 @@ const executionBoard = (() => {
       const qaBtnHtml = qaFinalBlockers.length
         ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="run_qa_final" disabled title="${esc(`终检前置未满足：${qaFinalBlockers.join("；")}`)}">${esc(actionLabels.run_qa_final)}</button>`
         : btn("run_qa_final", "", true);
-      const collectingAfterQaFail = Boolean(integ.state === "COLLECTING" && qa && qa.passed === false);
+      const collectingAfterQaFail = Boolean(integ.state === "COLLECTING" && qa && qa.passed === false && !qa.stale);
+      const staleQaReworkNoteHtml = Boolean(qa && qa.passed === false && qa.stale)
+        ? `<div class="exec-note" data-qa-stale-rework-note="1" style="margin-bottom:8px;color:var(--text-muted);">此为上一返工代次的过期终检记录（已进入返工，完成后请重跑终检），无需重复打回。</div>`
+        : "";
       const rejectFromCollectingHtml = collectingAfterQaFail
         ? renderRejectTotalPanel({
             primary: true,
             heading: `终检未通过：按终检意见将问题组打回返工${qaSuggestedGroups.length ? `（已预填 ${qaSuggestedGroups.join("、")}）` : ""}`,
           })
-        : "";
+        : staleQaReworkNoteHtml;
       ops = `<div class="exec-total-ops">
         ${rejectFromCollectingHtml}
         <div class="exec-total-form-row">
@@ -4252,22 +4398,22 @@ const executionBoard = (() => {
         if (action === "reject_total" && !data.replayed) {
           notice = "已打回返工，正在自动同步编排层重派返工授权…";
           render();
-          const syncRes = await syncOrchestratorExecutionForRework(current.project);
+          const syncRes = await syncOrchestratorExecutionForRework(current.project, { afterRejectTotal: true });
           if (current !== selection) return;
           if (syncRes.ok) {
             await refresh(true);
             if (current !== selection) return;
             const stillBlocked = collectReworkAuthBlockedGroups(snapshot);
-            if (syncRes.dispatched_groups.length > 0) {
-              notice = `已打回返工并同步编排层授权重派（${syncRes.dispatched_groups.join("、")}），可直接开始制作。`;
-            } else if (syncRes.errors.length > 0) {
-              notice = `已打回返工并同步编排层，但存在待处理提示：${syncRes.errors[0]}`;
+            if (syncRes.feedback_text) {
+              notice = syncRes.feedback_text;
+              if (typeof showToast === "function") showToast(notice, syncRes.feedback_level === "err" ? "warn" : syncRes.feedback_level);
             } else if (stillBlocked.needsSync) {
               notice = "已打回返工并完成一次同步，仍有待授权返工组，请点击上方「↻ 同步编排层并重派返工授权」重试。";
+              if (typeof showToast === "function") showToast(notice, "warn");
             } else {
               notice = "已打回返工并已同步编排层授权，可直接继续制作。";
+              if (typeof showToast === "function") showToast(notice, "ok");
             }
-            if (typeof showToast === "function") showToast(notice, syncRes.errors.length ? "warn" : "ok");
           } else if (syncRes.skipped) {
             notice = "已打回返工（独立执行层模式，请前往编排层同步以重派返工授权）。";
             if (typeof showToast === "function") showToast(notice, "info");
@@ -4564,10 +4710,13 @@ const executionBoard = (() => {
             if (selection !== currentSel) return;
             const stillBlocked = collectReworkAuthBlockedGroups(snapshot);
             if (syncRes.dispatched_groups.length > 0) {
-              notice = `已同步编排层并重派返工授权（${syncRes.dispatched_groups.join("、")}），现在可直接开始制作！`;
-              if (typeof showToast === "function") showToast(notice, "ok");
+              notice = syncRes.feedback_text;
+              if (typeof showToast === "function") showToast(notice, syncRes.feedback_level === "ok" ? "ok" : "warn");
+            } else if (syncRes.blocked_entries && syncRes.blocked_entries.length > 0) {
+              notice = syncRes.feedback_text;
+              if (typeof showToast === "function") showToast(notice, "warn");
             } else if (syncRes.errors.length > 0) {
-              error = `编排层同步返回阻断：${syncRes.errors.join("；")}`;
+              error = syncRes.feedback_text || `编排层同步返回阻断：${syncRes.errors.join("；")}`;
               notice = "";
             } else if (stillBlocked.needsSync) {
               notice = syncRes.message
@@ -5165,6 +5314,7 @@ const executionBoard = (() => {
       resolveAsyncQaFinalOutcome,
       collectReworkAuthBlockedGroups,
       syncOrchestratorExecutionForRework,
+      formatReworkSyncFeedback,
       detectBackendWorkForSnapshot: (snap) => {
         const prev = snapshot;
         snapshot = snap;

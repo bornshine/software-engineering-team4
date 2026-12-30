@@ -851,6 +851,17 @@ console.log(JSON.stringify({
         orch_srv = (ROOT / "orchestrator" / "server.py").read_text(encoding="utf-8")
         self.assertIn("/api/projects/([^/]+)/execution/sync", orch_srv)
 
+    def test_item29_rework_redispatched_and_stale_qa_guards(self) -> None:
+        exec_js = (ROOT / "frontend" / "execution.js").read_text(encoding="utf-8")
+        self.assertIn("rework_redispatched", exec_js)
+        self.assertIn("dispatch_blockers", exec_js)
+        self.assertIn("missing_active_groups", exec_js)
+        self.assertIn("integ.state === \"COLLECTING\" && qa && qa.passed === false && !qa.stale", exec_js)
+
+        studio_js = (ROOT / "studio_frontend" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("stale_qa_in_rework", studio_js)
+        self.assertIn("旧终检报告已过期", studio_js)
+
 
 if __name__ == "__main__":
     unittest.main()

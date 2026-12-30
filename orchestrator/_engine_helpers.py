@@ -236,13 +236,14 @@ def heal_pending_rework_tasks(
     dispatched: Dict[str, Any],
     group_ids: Optional[Iterable[str]] = None,
 ) -> Dict[str, List[str]]:
-    """Normalize stale FAILED rework tasks back to READY for pending rework groups.
+    """Normalize named rework tasks back to READY for pending rework groups.
 
-    Older code marked ``reject_total`` rework tasks as ``TaskStatus.FAILED``,
-    which wrongly tripped ``pilot_task_failed`` and kept readiness blocked.  Only
-    tasks that are still ``FAILED`` and explicitly named by the group's
-    ``rework_task_ids`` (or its ``rework.task_ids``) are normalized; approved
-    siblings and unrelated tasks are untouched.
+    ``reject_total`` rework tasks may be left in stale states (``FAILED`` from
+    older code, ``RUNNING``/``WAITING_VERIFY``/``SUCCEEDED`` from a previously
+    dispatched group whose receipt was revoked) and block readiness.  Only tasks
+    explicitly named by the group's ``rework_task_ids`` (or its
+    ``rework.task_ids``) are normalized; approved siblings and unrelated tasks
+    are untouched.
     """
     changed: Dict[str, List[str]] = {}
     if not isinstance(dispatched, dict):
@@ -250,6 +251,15 @@ def heal_pending_rework_tasks(
     tasks = getattr(session, "tasks", None) or {}
     if not isinstance(tasks, dict):
         return changed
+    stale_states = {
+        TaskStatus.FAILED,
+        TaskStatus.RUNNING,
+        TaskStatus.WAITING_VERIFY,
+        TaskStatus.PENDING,
+        TaskStatus.SUCCEEDED,
+        TaskStatus.BLOCKED,
+        TaskStatus.WAITING_DECISION,
+    }
     wanted = {str(g) for g in group_ids} if group_ids is not None else None
     for gid, rec in dispatched.items():
         if not isinstance(rec, dict):
@@ -265,7 +275,7 @@ def heal_pending_rework_tasks(
         healed: List[str] = []
         for tid in rework_ids:
             task = tasks.get(tid)
-            if task is not None and getattr(task, "state", None) == TaskStatus.FAILED:
+            if task is not None and getattr(task, "state", None) in stale_states:
                 task.state = TaskStatus.READY
                 healed.append(tid)
         if healed:

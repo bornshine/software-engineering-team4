@@ -554,13 +554,19 @@ class _EngineProjectionMixin:
             if not isinstance(grant, dict):
                 continue
             if reason == "rework_authorization_required":
+                grant_status = str(grant.get("status") or "")
+                raw_receipt = (
+                    snap_group.get("release_rework_receipt")
+                    if isinstance(snap_group, dict)
+                    else None
+                )
+                receipt = raw_receipt if isinstance(raw_receipt, dict) else {}
                 rework_pending = (
-                    str(grant.get("status") or "") == "REWORK_REQUESTED"
+                    grant_status == "REWORK_REQUESTED"
                     or is_l3_reject_total_rework(grant)
                 )
                 snapshot_rework = isinstance(snap_group, dict) and bool(
-                    snap_group.get("release_rework_receipt")
-                    or snap_group.get("rework_scope")
+                    receipt or snap_group.get("rework_scope")
                 )
                 if rework_pending or snapshot_rework:
                     # Legal pending rework re-authorization state: never fall
@@ -578,12 +584,151 @@ class _EngineProjectionMixin:
                             _stale["resolved_by"] = "rework_authorization_redispatch"
                             _stale["action"] = "resolved"
                             result["changed"] = True
-                    if rework_pending:
+                    # Item 29: a group already DISPATCHED / DELIVERED /
+                    # MILESTONE_ACTIVE in L2 can stay skipped forever when L3
+                    # still holds a release_rework_receipt locking that old
+                    # authorization_id (integration.state may already have
+                    # moved to COLLECTING after a sibling rework merged).
+                    # Detect the stale lock from L3's snapshot and re-open the
+                    # group as REWORK_REQUESTED so dispatch issues a brand new
+                    # authorization_id.  Never gated on integration.state.
+                    receipt_gen = receipt.get("rework_generation")
+                    receipt_auth = str(receipt.get("authorization_id") or "")
+                    grant_auth = str(grant.get("authorization_id") or "")
+                    synced_gen = grant.get("rework_synced_generation")
+                    stale_lock = bool(receipt) and (
+                        (bool(receipt_auth) and receipt_auth == grant_auth)
+                        or (
+                            type(receipt_gen) is int
+                            and (not isinstance(synced_gen, int)
+                                 or synced_gen < receipt_gen)
+                        )
+                    )
+                    group_tids = [
+                        str(t) for t in (grant.get("task_ids") or []) if str(t)
+                    ]
+                    receipt_tids = sorted({
+                        str(t) for t in (receipt.get("task_ids") or []) if str(t)
+                    })
+                    if receipt_tids:
+                        rework_tids = list(receipt_tids)
+                    else:
+                        group_tid_set = set(group_tids)
+                        blockers = (
+                            [str(b) for b in (snap_group.get("blockers") or []) if str(b)]
+                            if isinstance(snap_group, dict) else []
+                        )
+                        scope_ids: List[str] = []
+                        if (isinstance(snap_group, dict)
+                                and isinstance(snap_group.get("rework_scope"), dict)):
+                            scope_ids = [
+                                str(t)
+                                for t in (snap_group["rework_scope"].get("task_ids") or [])
+                                if str(t)
+                            ]
+                        rework_tids = [
+                            t for t in blockers
+                            if t in group_tid_set
+                            and (not scope_ids or t in set(scope_ids))
+                        ]
+                        if not rework_tids:
+                            rework_tids = [
+                                str(t) for t in (grant.get("rework_task_ids") or [])
+                                if str(t)
+                            ]
+                        if not rework_tids:
+                            rework_tids = [
+                                str(t)
+                                for t in ((grant.get("rework") or {}).get("task_ids") or [])
+                                if str(t)
+                            ]
+                        if not rework_tids:
+                            rework_tids = list(group_tids)
+                    integration_state = str(
+                        ((snap or {}).get("integration") or {}).get("state") or ""
+                    )
+                    convert = stale_lock and grant_status in (
+                        "DISPATCHED", "DELIVERED", "MILESTONE_ACTIVE", "TECH_ACCEPTED",
+                    )
+                    refresh = rework_pending and stale_lock and bool(receipt)
+                    session_dirty = False
+                    if convert:
+                        # Release any unsettled old reservation before the
+                        # re-dispatch reserves a fresh slice (no double-charge).
+                        self._release_group_budget_reservation(session, state, gid)
+                        grant["status"] = "REWORK_REQUESTED"
+                        grant["rework_task_ids"] = list(rework_tids)
+                        grant["rework"] = {
+                            "source": "l3_reject_total",
+                            "integration_state": integration_state,
+                            "rework_generation": (
+                                receipt_gen if type(receipt_gen) is int else None
+                            ),
+                            "release_rework_id": receipt.get("rework_id"),
+                            "task_ids": list(rework_tids),
+                            "previous_status": grant_status,
+                            "synced_at": now_iso,
+                        }
+                        if type(receipt_gen) is int:
+                            grant["rework_synced_generation"] = receipt_gen
+                        grant.pop("pending_event", None)
+                        state.setdefault("pending_deliveries", {}).pop(gid, None)
+                        result["changed"] = True
+                        session_dirty = True
+                        try:
+                            self._emit(session, "GROUP_REWORK_SYNCED", payload={
+                                "group_id": gid,
+                                "task_ids": list(rework_tids),
+                                "previous_status": grant_status,
+                                "integration_state": integration_state,
+                                "rework_generation": (
+                                    receipt_gen if type(receipt_gen) is int else None
+                                ),
+                                "source": "l3_reject_total",
+                            })
+                        except Exception as exc:
+                            _eng().logger.warning(
+                                "Failed to emit GROUP_REWORK_SYNCED [group=%s]: %s",
+                                gid, exc)
+                    elif refresh:
+                        # Already REWORK_REQUESTED but the grant metadata does
+                        # not yet mirror L3's release_rework_receipt: refresh it
+                        # so the new E1 rework_directive validates on L3.
+                        rework = (
+                            grant.get("rework")
+                            if isinstance(grant.get("rework"), dict) else {}
+                        )
+                        self._release_group_budget_reservation(session, state, gid)
+                        grant["rework"] = {
+                            **rework,
+                            "source": "l3_reject_total",
+                            "integration_state": (
+                                rework.get("integration_state") or integration_state
+                            ),
+                            "rework_generation": (
+                                receipt_gen if type(receipt_gen) is int
+                                else rework.get("rework_generation")
+                            ),
+                            "release_rework_id": (
+                                receipt.get("rework_id")
+                                or rework.get("release_rework_id")
+                            ),
+                            "task_ids": list(rework_tids),
+                        }
+                        grant["rework_task_ids"] = list(rework_tids)
+                        if type(receipt_gen) is int:
+                            grant["rework_synced_generation"] = receipt_gen
+                        grant.pop("pending_event", None)
+                        result["changed"] = True
+                        session_dirty = True
+                    if rework_pending or convert:
                         healed = heal_pending_rework_tasks(
                             session, state.get("dispatched") or {}, [gid])
                         if healed:
-                            self.store.save_session(session)
+                            session_dirty = True
                             result["changed"] = True
+                        if session_dirty:
+                            self.store.save_session(session)
                         if gid not in result["redispatch_groups"]:
                             result["redispatch_groups"].append(gid)
                         recovery_map = grant.get("projection_recovery")
@@ -602,6 +747,9 @@ class _EngineProjectionMixin:
                                 "before": deepcopy(issue),
                                 "after": {
                                     "status": grant.get("status"),
+                                    "rework_generation": (
+                                        receipt_gen if type(receipt_gen) is int else None
+                                    ),
                                     "rework_task_ids": list(
                                         grant.get("rework_task_ids") or []),
                                 },
@@ -874,6 +1022,19 @@ class _EngineProjectionMixin:
                                               "package_sha256": package_sha}
             elif group.get("authorization_blocker"):
                 projection_issues[gid] = {"reason": group["authorization_blocker"]}
+            elif (
+                isinstance(group.get("release_rework_receipt"), dict)
+                and group.get("release_rework_receipt")
+                and str(grant.get("status") or "") in (
+                    "REWORK_REQUESTED", "DISPATCHED", "DELIVERED",
+                    "MILESTONE_ACTIVE", "TECH_ACCEPTED",
+                )
+            ):
+                # Some execution snapshots carry the release rework receipt
+                # without filling authorization_blocker.  Treat it the same
+                # as an explicit rework_authorization_required report so the
+                # old authorization lock is never silently skipped.
+                projection_issues[gid] = {"reason": "rework_authorization_required"}
         pending_settlement = state.get("projection_pending_settlement")
         if isinstance(pending_settlement, dict):
             active_pending_keys = {

@@ -619,6 +619,8 @@
       firstPresent(r.release_gate_error, l3Qa ? l3Qa.release_gate_error : undefined, extra.release_gate_error)
     );
     const l3_state = String(firstPresent(l3Integration ? l3Integration.state : undefined, l.l3_state) || "").toUpperCase();
+    const qaStaleRaw = firstPresent(r.stale, l3Qa ? l3Qa.stale : undefined, extra.stale);
+    const qa_stale = qaStaleRaw === true;
     const passedRaw = firstPresent(r.passed, l3Qa ? l3Qa.passed : undefined, extra.passed);
     const qa_passed = typeof passedRaw === "boolean" ? passedRaw : null;
     const eligibleRaw = firstPresent(r.release_eligible, l3Qa ? l3Qa.release_eligible : undefined, extra.release_eligible);
@@ -678,17 +680,50 @@
     const stateKey = stateName || sessRaw.project_state || l.l2_state || "";
     const resolvedPid = pid || sessRaw.project_id || l.project_id || "";
     const resolvedName = resolveProjectDisplayName(resolvedPid, l, sessRaw, execRaw, ev);
-    const has_blocker = Boolean(
-      stateKey === "QA_FAILED" ||
-        qa_passed === false ||
-        blocking_reasons.length > 0 ||
-        release_blockers.length > 0 ||
-        completion_blockers.length > 0 ||
-        Boolean(qa_l2_error) ||
-        Boolean(qa_release_gate_error) ||
-        (seam_summary && seam_summary.failed > 0) ||
-        (real_entry && real_entry.passed === false)
+    const countsObj = l3Integration?.counts && typeof l3Integration.counts === "object" ? l3Integration.counts : {};
+    const hasActiveReworkWork = Boolean(
+      l3_state === "REWORK" ||
+      (l3_state === "COLLECTING" && (
+        Number(countsObj.dirty || 0) > 0 ||
+        Number(countsObj.queued || 0) > 0 ||
+        Number(countsObj.verifying || 0) > 0 ||
+        execRaw.busy === true ||
+        l.l3_busy === true ||
+        Number(l.l3_executing || 0) > 0 ||
+        (Array.isArray(execRaw.executing) && execRaw.executing.length > 0) ||
+        (Array.isArray(execRaw.active_autoruns) && execRaw.active_autoruns.length > 0) ||
+        (Number(l3Integration?.expected_total || 0) > 0 && Number(l3Integration?.expected_merged ?? countsObj.merged ?? 0) < Number(l3Integration?.expected_total || 0)) ||
+        (Number(l.l3_total_groups || 0) > 0 && Number(l.l3_merged_groups || 0) < Number(l.l3_total_groups || 0)) ||
+        (Array.isArray(l3Integration?.packages) && l3Integration.packages.some((p) => p && ["DIRTY", "QUEUED", "VERIFYING"].includes(String(p.status || "").toUpperCase()))) ||
+        Object.values(execRaw.groups || {}).some((g) =>
+          g && Object.values(g.items || {}).some((it) => it && ["QUEUED", "EXECUTING", "SCREEN_REJECTED", "REJECTED_BY_GOD"].includes(String(it.state || "").toUpperCase()))
+        ) ||
+        qa_stale
+      ))
     );
+    const stale_qa_in_rework = Boolean(
+      qa_stale &&
+      stateKey !== "RELEASED" &&
+      stateKey !== "AWAITING_RELEASE" &&
+      hasActiveReworkWork
+    );
+    const has_non_qa_blocker = Boolean(
+      completion_blockers.length > 0 ||
+      (seam_summary && seam_summary.failed > 0)
+    );
+    const has_blocker = stale_qa_in_rework
+      ? has_non_qa_blocker
+      : Boolean(
+          stateKey === "QA_FAILED" ||
+            qa_passed === false ||
+            blocking_reasons.length > 0 ||
+            release_blockers.length > 0 ||
+            completion_blockers.length > 0 ||
+            Boolean(qa_l2_error) ||
+            Boolean(qa_release_gate_error) ||
+            (seam_summary && seam_summary.failed > 0) ||
+            (real_entry && real_entry.passed === false)
+        );
     const blocker_details = [];
     const seenBlockerKeys = new Set();
     const pushBlockerDetail = (entry) => {
@@ -800,6 +835,8 @@
       qa_release_gate_error,
       blocker_details,
       qa_passed,
+      qa_stale,
+      stale_qa_in_rework,
       release_eligible,
       real_entry,
       seam_summary,
@@ -889,6 +926,15 @@
         <span class="studio-truth-title" title="项目标识：${esc(v.project_id)}" style="font-weight:600; color:var(--text);">${esc(displayName)}</span>
         <span class="studio-truth-warning" style="font-weight:600; color:var(--gold-bright, #e0b35c);">${headWarn}</span>
         <span class="studio-truth-unknown" style="color:var(--text-muted, #8a8f98);">${esc(note)}</span>
+      </div>`;
+    }
+
+    // 状态 2b：已过期（stale）旧终检报告且当前正在返工推进（温和中性提示，不报吓人的红色“终检未通过”）
+    if (v.stale_qa_in_rework && !v.has_blocker) {
+      return `<div class="studio-truth-inner" data-truth="rework" data-qa-stale="true" style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; max-width:100%;">
+        <span class="studio-truth-title" title="项目标识：${esc(v.project_id)}" style="font-weight:600; color:var(--text);">${esc(displayName)}</span>
+        <span class="studio-truth-rework" style="font-weight:600; color:var(--gold-bright, #e0b35c);">↻ 返工推进中</span>
+        <span class="studio-truth-unknown" style="color:var(--text-muted, #8a8f98);">旧终检报告已过期，待返工合流后重跑终检</span>
       </div>`;
     }
 
@@ -3554,9 +3600,17 @@
       : Array.from(new Set(qaFindings.map((f) => String(f.group_id || "").trim()).filter(Boolean)));
     const qaSummary = String(qaFinalObj?.l2_summary || "").trim();
     const qaReviewer = String(qaFinalObj?.reviewer_model || "").trim();
+    const integStateUpper = String(integObj?.state || link?.l3_state || "").toUpperCase();
+    const qaIsStale = qaFinalObj?.stale === true;
+    const qaStaleInRework = Boolean(
+      qaIsStale &&
+      (integStateUpper === "REWORK" || integStateUpper === "COLLECTING")
+    );
     if (
-      link?.l2_state === "QA_FAILED" ||
-      (qaFinalObj && qaFinalObj.passed === false && (qaBlockers.length || qaReleaseBlockers.length || qaL2Err || qaGateErr || qaFindings.length))
+      !qaStaleInRework && (
+        link?.l2_state === "QA_FAILED" ||
+        (qaFinalObj && qaFinalObj.passed === false && (qaBlockers.length || qaReleaseBlockers.length || qaL2Err || qaGateErr || qaFindings.length))
+      )
     ) {
       items.push({
         kind: "qa_failed",

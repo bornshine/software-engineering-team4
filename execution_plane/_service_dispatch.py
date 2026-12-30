@@ -427,7 +427,7 @@ class _ServiceDispatchMixin:
         active_states = {"EXECUTING", "SUBMITTED", "SCREENING", "PENDING_GOD", "WAITING_DISPOSITION"}
         if any(item.get("state") in active_states for item in items.values()):
             return False
-        if group.get("revoked_deliveries") or group.get("cancelled_inflight"):
+        if group.get("revoked_deliveries") or group.get("cancelled_inflight") or group.get("release_rework_receipt"):
             return True
         return any(item.get("state") in {"REJECTED_BY_GOD", "SCREEN_REJECTED"} for item in items.values())
 

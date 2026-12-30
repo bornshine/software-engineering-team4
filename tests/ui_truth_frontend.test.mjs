@@ -959,6 +959,114 @@ const MOCK_QA_REPORT = {
   assert.ok(findingsModal.innerHTML.includes("构建脚本覆写了候选产物文件"), findingsModal.innerHTML);
   assert.ok(findingsModal.innerHTML.includes('data-blocker-act="goto-exec-total"'), findingsModal.innerHTML);
   ui.closeBlockerDetailsModal();
+
+  // 12d. Item 29 轨道 F 回归：qa_final.stale === true 且返工推进中（COLLECTING / REWORK）不误报红色「终检未通过」与首屏阻塞；
+  //      未过期（stale === false）时仍严格告警
+  for (const reworkL3State of ["REWORK", "COLLECTING"]) {
+    const staleReworkView = ui.buildProjectTruthView(
+      "proj-stale-rework",
+      "RUNNING",
+      { qa_final_report: null },
+      { project_id: "proj-stale-rework", project_name: "返工推进项目", project_state: "RUNNING" },
+      {
+        project_id: "proj-stale-rework",
+        project_name: "返工推进项目",
+        l2_state: "RUNNING",
+        l3_state: reworkL3State,
+        l3_total_groups: 8,
+        l3_merged_groups: 7,
+      },
+      {
+        busy: false,
+        integration: {
+          state: reworkL3State,
+          expected_total: 8,
+          expected_merged: 7,
+          counts: { merged: 7, dirty: 1 },
+          qa_final: {
+            passed: false,
+            stale: true,
+            rework_generation: 1,
+            current_rework_generation: 2,
+            verification_mode: "real",
+            release_eligible: false,
+            blocking_reasons: ["l2_qa_not_passed"],
+          },
+        },
+      }
+    );
+    assert.equal(staleReworkView.qa_stale, true);
+    assert.equal(staleReworkView.stale_qa_in_rework, true);
+    assert.equal(staleReworkView.has_blocker, false, `${reworkL3State} 返工中过期报告不应算活跃阻塞`);
+    const staleBanner = ui.renderProjectTruthBanner(staleReworkView);
+    assert.ok(staleBanner.includes("返工推进中"), staleBanner);
+    assert.ok(staleBanner.includes("旧终检报告已过期"), staleBanner);
+    assert.ok(!staleBanner.includes("⚠ 终检未通过"), `返工推进中不得误报红色终检未通过：${staleBanner}`);
+    assert.ok(!staleBanner.includes("存在发布阻塞项"), staleBanner);
+
+    // 同步核验 buildAttentionBundle 在返工推进中不会弹出过期终检告警
+    ui.setStudioStatusForTest({
+      links: [
+        {
+          project_id: "proj-stale-rework",
+          project_name: "返工推进项目",
+          l2_state: "RUNNING",
+          l3_state: reworkL3State,
+        },
+      ],
+    });
+    ui.setActiveProject("proj-stale-rework", { broadcast: false, persist: false });
+    ui.setLiveStatusForTest({
+      project_id: "proj-stale-rework",
+      busy: false,
+      total_groups: 8,
+      merged_groups: 7,
+      executing: [],
+      pending_reviews: [],
+      waiting_dispositions: [],
+      rejected_packages: [],
+      ai_errors: [],
+      integration: {
+        state: reworkL3State,
+        qa_final: {
+          passed: false,
+          stale: true,
+          blocking_reasons: ["l2_qa_not_passed"],
+        },
+      },
+    });
+    const staleBundle = ui.buildAttentionBundle();
+    assert.equal(
+      staleBundle.items.some((it) => it.kind === "qa_failed"),
+      false,
+      `${reworkL3State} 下已过期终检报告不得触发首屏 qa_failed 告警`
+    );
+  }
+
+  // 未过期（stale === false）的失败终检报告必须仍严格告警
+  const freshFailView = ui.buildProjectTruthView(
+    "proj-fresh-fail",
+    "RUNNING",
+    { qa_final_report: null },
+    { project_id: "proj-fresh-fail", project_name: "未过期失败项目", project_state: "RUNNING" },
+    { project_id: "proj-fresh-fail", project_name: "未过期失败项目", l2_state: "RUNNING", l3_state: "COLLECTING" },
+    {
+      integration: {
+        state: "COLLECTING",
+        qa_final: {
+          passed: false,
+          stale: false,
+          verification_mode: "real",
+          release_eligible: false,
+          blocking_reasons: ["l2_qa_not_passed"],
+        },
+      },
+    }
+  );
+  assert.equal(freshFailView.stale_qa_in_rework, false);
+  assert.equal(freshFailView.has_blocker, true);
+  const freshFailBanner = ui.renderProjectTruthBanner(freshFailView);
+  assert.ok(freshFailBanner.includes("⚠ 终检未通过"), `未过期失败终检必须严格告警：${freshFailBanner}`);
 }
 
 console.log("ui_truth_frontend_ok");
