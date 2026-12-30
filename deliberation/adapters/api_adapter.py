@@ -19,6 +19,7 @@ from se_llm.http_client import (
     compute_retry_delay,
     default_api_base_for_provider,
     default_api_key_env_for_provider,
+    default_reasoning_guard_chars,
     default_reasoning_effort_for_model,
     extract_llm_finish_reason,
     get_endpoint_param_caps,
@@ -134,7 +135,7 @@ def _read_response_json(resp: Any, *, protocol: str, stream: bool, timeout: floa
             resp,
             idle_timeout_sec=timeout,
             reasoning_guard_seconds=min(float(timeout or 180.0), 180.0),
-            reasoning_guard_chars=36000,
+            reasoning_guard_chars=default_reasoning_guard_chars(),
             reasoning_stall_seconds=45.0,
         )
         if outcome.timed_out:

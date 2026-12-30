@@ -25,6 +25,8 @@ from .discovery import (
 )
 from .http_client import (
     DEFAULT_MAGPIE_API_BASE,
+    DEFAULT_REASONING_GUARD_CHARS,
+    DEFAULT_STREAM_REASONING_GUARD_CHARS,
     MODEL_PRICING_PER_1M,
     REASONING_EFFORTS,
     HttpLlmClient,
@@ -32,6 +34,7 @@ from .http_client import (
     build_llm_http_request,
     clamp_http_timeout,
     compute_retry_delay,
+    default_reasoning_guard_chars,
     default_reasoning_effort_for_model,
     extract_llm_content,
     extract_usage_and_cost,
@@ -53,6 +56,8 @@ __all__ = [
     "DEFAULT_LMSTUDIO_BASE",
     "DEFAULT_MAGPIE_API_BASE",
     "DEFAULT_OLLAMA_HOST",
+    "DEFAULT_REASONING_GUARD_CHARS",
+    "DEFAULT_STREAM_REASONING_GUARD_CHARS",
     "GENERIC_MODEL_PLACEHOLDERS",
     "MODEL_PRICING_PER_1M",
     "REASONING_EFFORTS",
@@ -66,6 +71,7 @@ __all__ = [
     "build_llm_http_request",
     "clamp_http_timeout",
     "compute_retry_delay",
+    "default_reasoning_guard_chars",
     "default_reasoning_effort_for_model",
     "detect_local_magpie",
     "detect_local_runtimes",

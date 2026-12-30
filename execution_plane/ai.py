@@ -59,9 +59,12 @@ from se_llm.cli_client import (
 )
 from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
+    DEFAULT_REASONING_GUARD_CHARS,
     HttpLlmClient,
+    _reasoning_guard_chars_env_override,
     default_api_base_for_provider,
     default_api_key_env_for_provider,
+    default_reasoning_guard_chars,
     extract_llm_content,
     extract_llm_finish_reason,
     extract_llm_reasoning_length,
@@ -203,7 +206,25 @@ DEFAULT_REASONING_STALL_SECONDS = 45
 #: 忽略 reasoning_effort=none 的模型（如 kimi-k3/minimax-m4）会在 240s 内狂吐 56k~103k 字符
 #: reasoning 且 content=0；设 36000 字符上限可在 ~50s 提前中止并切健康模型，避免 3×240s 白烧 12 分钟。
 #: 环境变量 SE_EXEC_AI_REASONING_GUARD_CHARS=0 可显式关闭。
-DEFAULT_REASONING_GUARD_CHARS = 36000
+#: 说明：``DEFAULT_REASONING_GUARD_CHARS`` 已统一收口至 ``se_llm.http_client``（旧 36k 基准口径，
+#: 兼容既有调用方/测试）；``Calls._call_api`` 默认使用下方 ``effective_reasoning_guard_chars``
+#: （按输出预算缩放、默认不低于 120000），避免高速思考模型（如 deepseek-flash）在 30~90 秒
+#: 正常深度推理时被 36k 一刀切误杀。
+#: 实际生效的默认推理字符上限下限（覆盖高速思考模型正常 45k~100k 字符深度推理）。
+DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS = 120000
+#: 生效字符上限随 ``max_tokens`` 输出预算缩放（每 token 约 4 字符）并封顶，
+#: 防止真正失控的推理无限消耗连接；显式环境变量覆盖始终优先。
+REASONING_GUARD_CHARS_PER_TOKEN = 4
+MAX_EFFECTIVE_REASONING_GUARD_CHARS = 240000
+#: 复杂多文件 JSON 产出（如 INTEG-RUNTIME 联调包）的默认输出 token 安全预算。
+DEFAULT_COMPLEX_OUTPUT_MAX_TOKENS = 32768
+#: 推理触发的重试不再原样重发：在用户载荷追加通用精简推理约束（仅注入一次）。
+REASONING_RETRY_HINT_MARKER = "【推理精简重试指令】"
+REASONING_RETRY_HINT = (
+    "\n\n【推理精简重试指令】你上一轮只产出内部推理、未返回正文，或推理过长被提前中止。"
+    "本轮必须严格压缩内部思考：只保留关键判断与结论，不要展开长篇推演、逐条复述需求或反复自检；"
+    "尽快结束思考并直接输出完整、合法的 JSON 对象（所有引号与括号成对闭合，不要输出任何额外解释）。"
+)
 #: 非法模型 JSON 诊断时保留的 content 头部字符数。
 CONTENT_HEAD_CHARS = 500
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -298,15 +319,26 @@ def default_reasoning_stall_seconds() -> int:
     return min(value, default_reasoning_guard_seconds())
 
 
-def default_reasoning_guard_chars() -> int:
-    raw = os.environ.get("SE_EXEC_AI_REASONING_GUARD_CHARS", "").strip()
-    if raw == "":
-        return DEFAULT_REASONING_GUARD_CHARS
+def effective_reasoning_guard_chars(max_tokens: int = 0) -> int:
+    """Effective per-call reasoning char guard.
+
+    An explicit ``SE_EXEC_AI_REASONING_GUARD_CHARS`` value (including ``0`` to
+    disable) always wins.  Otherwise the default scales with the output token
+    budget so fast thinking models are not falsely killed at the legacy 36k
+    wall, while still capping true reasoning runaway loops.
+    """
+    override = _reasoning_guard_chars_env_override()
+    if override is not None:
+        return override
     try:
-        value = int(raw)
+        budget = max(0, int(max_tokens or 0))
     except (TypeError, ValueError):
-        return DEFAULT_REASONING_GUARD_CHARS
-    return max(0, value)
+        budget = 0
+    scaled = budget * REASONING_GUARD_CHARS_PER_TOKEN if budget > 0 else 0
+    return max(
+        DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS,
+        min(MAX_EFFECTIVE_REASONING_GUARD_CHARS, scaled),
+    )
 
 
 def _default_reasoning_effort_for_spec(spec: "Model") -> str:
@@ -340,6 +372,121 @@ def _default_max_tokens_for_spec(spec: "Model") -> int:
     if provider in ("openai", "google", "compatible", "ollama", "lmstudio"):
         return 16384
     return 0
+
+
+def _is_thinking_model_name(model: str) -> bool:
+    """Whether a model name belongs to a reasoning/thinking family (generic)."""
+    bare = normalize_model_bare_name(model)
+    if not bare:
+        return False
+    if any(
+        tok in bare
+        for tok in (
+            "deepseek-flash",
+            "deepseek-v4",
+            "deepseek-reasoner",
+            "reasoner",
+            "reasoning",
+            "thinking",
+            "qwq",
+        )
+    ):
+        return True
+    if re.search(r"(?:^|[-_])r1(?:$|[-_.])", bare):
+        return True
+    return bool(re.match(r"^(?:o[134](?:[-_]|$)|gpt-5)", bare))
+
+
+def _safe_complex_output_max_tokens(spec: "Model") -> int:
+    """Provider-safe output budget for complex/multi-file JSON production."""
+    provider = normalize_http_provider(spec.provider)
+    if provider == "magpie":
+        return default_max_tokens()
+    if provider == "deepseek":
+        bare = normalize_model_bare_name(spec.model)
+        if any(tok in bare for tok in ("v4", "flash", "reasoner", "r1")):
+            return DEFAULT_COMPLEX_OUTPUT_MAX_TOKENS
+        if _is_thinking_model_name(spec.model):
+            return DEFAULT_COMPLEX_OUTPUT_MAX_TOKENS
+        # DeepSeek non-thinking chat models cap max_tokens at 8192; never exceed it.
+        return 8192
+    return DEFAULT_COMPLEX_OUTPUT_MAX_TOKENS
+
+
+def _is_complex_output_context(context, instructions: str = "", prompt_user: str = "") -> bool:
+    """Whether this call produces multi-file/large JSON that needs extra output budget."""
+    if _is_integ_runtime_cli_context(context):
+        return True
+    if isinstance(context, dict):
+        if isinstance(context.get("integ_params"), dict):
+            return True
+        out_contract = context.get("output_contract")
+        if isinstance(out_contract, dict):
+            required = out_contract.get("required_files")
+            if isinstance(required, list) and len(required) >= 2:
+                return True
+            try:
+                if int(out_contract.get("max_files") or 0) >= 4:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return (len(instructions or "") + len(prompt_user or "")) >= 16000
+
+
+def _effective_max_tokens_for_spec(
+    spec: "Model",
+    context=None,
+    *,
+    instructions: str = "",
+    prompt_user: str = "",
+) -> int:
+    base = _default_max_tokens_for_spec(spec)
+    if base <= 0 or not _is_complex_output_context(context, instructions, prompt_user):
+        return base
+    safe_cap = _safe_complex_output_max_tokens(spec)
+    if safe_cap <= 0:
+        return base
+    return max(base, safe_cap)
+
+
+def _is_openai_reasoning_model(bare_model: str) -> bool:
+    return bool(re.match(r"^(?:o[134](?:[-_]|$)|gpt-5)", bare_model or ""))
+
+
+def _lowered_reasoning_effort(
+    provider: str,
+    model: str,
+    current_effort: str,
+    include_effort: bool,
+    caps: dict,
+) -> str:
+    """Pick a safe lower reasoning_effort for retries, or "" when unsupported.
+
+    Never adds ``reasoning_effort`` to providers that do not natively support
+    it: only providers already sending the field, Magpie (accepts none/low),
+    and known OpenAI reasoning families are downgraded.
+    """
+    if caps.get("no_reasoning_effort"):
+        return ""
+    prov = normalize_http_provider(provider)
+    bare = normalize_model_bare_name(model)
+    is_glm = bare.startswith("glm") or bool(re.search(r"(?:^|[-_/:])glm", bare))
+    current = (current_effort or "").strip().lower()
+    if not include_effort:
+        if prov == "magpie":
+            return "low" if is_glm else "none"
+        if prov == "openai" and _is_openai_reasoning_model(bare):
+            return "low"
+        return ""
+    if prov == "magpie":
+        if is_glm:
+            return "low" if current in ("medium", "high", "xhigh", "max", "minimal") else ""
+        return "none" if current != "none" else ""
+    if prov == "openai":
+        return "low" if current in ("medium", "high", "xhigh", "max") else ""
+    if current in ("medium", "high", "xhigh", "max"):
+        return "low"
+    return ""
 
 
 def _start_nonstream_heartbeat(callback, interval: float = 15.0):
@@ -1780,9 +1927,15 @@ class Calls:
         effort = explicit_effort
         if not effort and not native_provider:
             effort = _default_reasoning_effort_for_spec(spec)
+        prompt_user = json.dumps(context, ensure_ascii=False)
         max_tokens = int(spec.max_tokens or 0)
         if max_tokens <= 0:
-            max_tokens = _default_max_tokens_for_spec(spec)
+            max_tokens = _effective_max_tokens_for_spec(
+                spec,
+                context,
+                instructions=instructions,
+                prompt_user=prompt_user,
+            )
         include_effort = bool(effort) and (bool(explicit_effort) or not bool(caps.get("no_reasoning_effort")))
         include_max_tokens = max_tokens > 0 and not bool(caps.get("no_max_tokens"))
         if include_max_tokens and caps.get("max_tokens_cap") is not None:
@@ -1803,9 +1956,8 @@ class Calls:
             use_stream = bool(spec.stream)
         idle_timeout = float(spec.stream_idle_timeout or 0) or float(default_stream_idle_timeout())
         guard_seconds = float(spec.reasoning_guard_sec or 0) or float(default_reasoning_guard_seconds())
-        guard_chars = default_reasoning_guard_chars()
+        guard_chars = effective_reasoning_guard_chars(max_tokens)
         stall_seconds = float(spec.reasoning_stall_sec or 0) or float(default_reasoning_stall_seconds())
-        prompt_user = json.dumps(context, ensure_ascii=False)
         raw_bytes = b""
         raw = None
         protocol = "openai_compat"
@@ -1824,6 +1976,34 @@ class Calls:
         truncated_retried = False
         used_stream = False
         cached_max_tokens_cap: int | None = None
+
+        def _apply_reasoning_retry_mitigation(reason: str) -> None:
+            """Break identical reasoning-only/runaway retries (prompt + safe effort/budget)."""
+            nonlocal prompt_user, effort, include_effort, max_tokens, guard_chars
+            if REASONING_RETRY_HINT_MARKER not in prompt_user:
+                prompt_user = prompt_user + REASONING_RETRY_HINT
+            lowered = _lowered_reasoning_effort(
+                provider, spec.model, effort, include_effort, caps
+            )
+            if lowered:
+                effort = lowered
+                include_effort = True
+            if include_max_tokens:
+                target = _safe_complex_output_max_tokens(spec)
+                if cached_max_tokens_cap is not None:
+                    target = min(target, cached_max_tokens_cap)
+                if target > max_tokens:
+                    max_tokens = target
+            guard_chars = effective_reasoning_guard_chars(max_tokens)
+            logger.warning(
+                "执行 AI 推理重试采取精简约束 [model=%s reason=%s effort=%s max_tokens=%s chars_guard=%s]。",
+                spec.model,
+                reason,
+                effort or "-",
+                max_tokens,
+                guard_chars,
+            )
+
         if caps.get("max_tokens_cap") is not None:
             try:
                 _parsed_cap = int(caps["max_tokens_cap"])
@@ -1917,6 +2097,7 @@ class Calls:
                                     "reasoning_chars": outcome.reasoning_chars,
                                     "reasoning_only_seconds": outcome.reasoning_only_seconds,
                                     "reasoning_guard_seconds": guard_seconds,
+                                    "reasoning_guard_chars": guard_chars,
                                     "reasoning_stall_seconds": stall_seconds,
                                     "reasoning_stalled": outcome.reasoning_stalled,
                                     "finish_reason": outcome.finish_reason,
@@ -1925,6 +2106,7 @@ class Calls:
                                 }
                                 if attempt < total_attempts and not reasoning_runaway_retried:
                                     reasoning_runaway_retried = True
+                                    _apply_reasoning_retry_mitigation("reasoning_runaway")
                                     if outcome.reasoning_stalled:
                                         logger.warning(
                                             "执行 AI 推理停滞中止 [model=%s attempt=%s/%s]: %ss 内没有任何 chunk"
@@ -2017,6 +2199,7 @@ class Calls:
                                     "content_chars": 0,
                                     "reasoning_chars": outcome.reasoning_chars,
                                     "reasoning_guard_seconds": guard_seconds,
+                                    "reasoning_guard_chars": guard_chars,
                                     "reasoning_stall_seconds": stall_seconds,
                                     "reasoning_only_seconds": outcome.reasoning_only_seconds,
                                     "finish_reason": finish or None,
@@ -2044,6 +2227,7 @@ class Calls:
                                 if attempt < total_attempts and not reasoning_only_retried:
                                     # reasoning_only 只额外重试一次，避免无意义地烧满 attempts。
                                     reasoning_only_retried = True
+                                    _apply_reasoning_retry_mitigation("reasoning_only")
                                     logger.warning(
                                         "执行 AI 只有推理无内容 [model=%s attempt=%s/%s]: 流已结束仍只有 "
                                         "reasoning（%s 字符）、finish_reason=%s，重试一次。",
@@ -2092,6 +2276,7 @@ class Calls:
                                         and str(probe_diag.get("finish_reason") or "").lower() != "length"
                                     ):
                                         reasoning_only_retried = True
+                                        _apply_reasoning_retry_mitigation("reasoning_only")
                                         logger.warning(
                                             "执行 AI 只有推理无内容 [model=%s attempt=%s/%s]: 整包响应 content 为空、"
                                             "reasoning=%s 字符、finish_reason=%s，重试一次。",

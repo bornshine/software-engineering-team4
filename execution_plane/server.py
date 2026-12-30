@@ -4236,6 +4236,19 @@ class StandaloneExecutionRuntime:
             )
 
         snap = self.get_snapshot(project_id)
+        if snap.get("paused"):
+            # 暂停闸门与 wave/chain 对齐：项目被编排器暂停时不得派发/接单/推进任何步骤，
+            # 立即早退返回 paused，避免空转 0 步后落入泛化 noop 误报。
+            return {
+                "snapshot": snap,
+                "steps": [],
+                "group_id": group_id,
+                "delivered": False,
+                "errors": [],
+                "paused_for_human": False,
+                "stop_category": "noop",
+                "stopped_reason": "paused",
+            }
         spec_version = snap["spec_version"]
         target_gid = group_id
         if not target_gid:
@@ -6621,6 +6634,12 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             "project_name": snap.get("project_name") or project_id,
             "spec_version": snap.get("spec_version"),
             "paused": bool(snap.get("paused")),
+            "pause_reason": (
+                str(snap.get("pause_reason"))
+                if snap.get("pause_reason") not in (None, "")
+                else None
+            ),
+            "paused_by_cancel_inflight": bool(snap.get("paused_by_cancel_inflight")),
             "authorization_revoked": bool(snap.get("authorization_revoked")),
             "autorun_max_item_retries": live_max_retries,
             "busy": bool(active_autoruns or executing),

@@ -458,19 +458,134 @@
 
     const model = JSON.parse(JSON.stringify(raw));
 
-    // Build L3 live item lookup
-    const l3ItemsByTask = new Map();
-    if (l3Snapshot && l3Snapshot.groups && typeof l3Snapshot.groups === "object") {
-      for (const grp of Object.values(l3Snapshot.groups)) {
-        if (!grp || grp.abandoned || !grp.items) continue;
+    // ===== Uniform L3 live-state lookup =====
+    // Accepts both adapted `groups[gid].items[tid]` snapshots and raw `/live-status`
+    // payloads (`item_states` / `executing` / `pending_reviews` / `pending_group_reviews`
+    // / `waiting_dispositions` / `ai_errors`). Everything is keyed by real task_id or
+    // group_id so ANY DAG node (including 总合流 · RUNTIME / TG-INTEG-RUNTIME) can overlay it.
+    const l3TaskLive = new Map();
+    const l3GroupLive = new Map();
+    const livePriority = (bucket) =>
+      bucket === "running" ? 40 : bucket === "blocked" ? 30 : bucket === "resolved" ? 20 : 10;
+    const setLiveEntry = (map, key, entry, bucket) => {
+      const k = str(key, "").trim();
+      if (!k || !entry || !bucket) return;
+      const prio = livePriority(bucket);
+      const prev = map.get(k);
+      if (!prev || prio >= (prev._prio || 0)) {
+        map.set(k, { ...entry, _prio: prio });
+      }
+    };
+    const stageToLive = (rawState, extra) => {
+      const u = str(rawState, "").toUpperCase();
+      if (!u) return null;
+      const mapped = L3_ITEM_STAGE[u];
+      if (mapped) {
+        return { state: u, bucket: mapped.bucket, label: mapped.label, ...(extra || {}) };
+      }
+      const bk = statusBucket(u);
+      return { state: u, bucket: bk, label: bucketLabel(bk), ...(extra || {}) };
+    };
+    const registerGroupLive = (groupId, bucket, label, extra) => {
+      const gid = str(groupId, "").trim();
+      if (!gid || !bucket) return;
+      setLiveEntry(
+        l3GroupLive,
+        gid,
+        { state: str(extra && extra.state, bucket), bucket, label: label || bucketLabel(bucket), ...(extra || {}) },
+        bucket
+      );
+    };
+    const markBlockedList = (list, { label, withGroup = false } = {}) => {
+      for (const entry of arr(list)) {
+        if (!entry || typeof entry !== "object") continue;
+        const tid = str(entry.task_id, "");
+        const gid = str(entry.group_id, "");
+        const info = {
+          state: "BLOCKED",
+          bucket: "blocked",
+          label: label || "异常/待审",
+          groupId: gid,
+          title: str(entry.title, ""),
+        };
+        if (tid) setLiveEntry(l3TaskLive, tid, info, "blocked");
+        if (withGroup && gid) setLiveEntry(l3GroupLive, gid, info, "blocked");
+      }
+    };
+
+    const snapGroups = l3Snapshot && l3Snapshot.groups && typeof l3Snapshot.groups === "object"
+      ? l3Snapshot.groups
+      : null;
+    if (snapGroups) {
+      for (const [gid, grp] of Object.entries(snapGroups)) {
+        if (!grp || grp.abandoned || !grp.items || typeof grp.items !== "object") continue;
+        const groupId = str(grp.group_id, gid);
+        let groupBest = null;
+        let allResolved = true;
+        let itemCount = 0;
         for (const [itemId, item] of Object.entries(grp.items)) {
           if (!item || typeof item !== "object") continue;
-          const srcTid = str(item.source_task_id || itemId);
-          const prev = l3ItemsByTask.get(srcTid);
-          if (!prev || itemId === srcTid) {
-            l3ItemsByTask.set(srcTid, { itemId, groupId: grp.group_id, ...item });
+          itemCount += 1;
+          const state = str(item.state, "").toUpperCase();
+          if (!state || (state !== "APPROVED" && state !== "SUCCEEDED")) allResolved = false;
+          const info = stageToLive(state, { groupId, title: str(item.title, "") });
+          if (!info) continue;
+          const keys = [str(item.source_task_id, ""), str(item.task_id, ""), str(itemId, "")].filter(Boolean);
+          for (const k of keys) setLiveEntry(l3TaskLive, k, info, info.bucket);
+          if (!groupBest || livePriority(info.bucket) > livePriority(groupBest.bucket)) groupBest = info;
+        }
+        if (itemCount > 0) {
+          if (groupBest && groupBest.bucket === "blocked") {
+            registerGroupLive(groupId, "blocked", groupBest.label, { state: groupBest.state });
+          } else if (groupBest && groupBest.bucket === "running") {
+            registerGroupLive(groupId, "running", groupBest.label, { state: groupBest.state });
+          } else if (allResolved) {
+            registerGroupLive(groupId, "resolved", "已完成", { state: "APPROVED" });
+          } else {
+            registerGroupLive(groupId, "queued", "待办", { state: "QUEUED" });
           }
         }
+      }
+    }
+    if (l3Snapshot && l3Snapshot.item_states && typeof l3Snapshot.item_states === "object") {
+      for (const [gid, taskMap] of Object.entries(l3Snapshot.item_states)) {
+        if (!taskMap || typeof taskMap !== "object") continue;
+        for (const [tid, st] of Object.entries(taskMap)) {
+          const stateStr = typeof st === "string" ? st : (st && typeof st === "object" ? st.state : "");
+          const info = stageToLive(stateStr, { groupId: gid });
+          if (info && tid) setLiveEntry(l3TaskLive, tid, info, info.bucket);
+        }
+      }
+    }
+    if (l3Snapshot) {
+      // Live execution always wins over stale L2 READY / resolved.
+      for (const ex of arr(l3Snapshot.executing)) {
+        if (!ex || typeof ex !== "object") continue;
+        const gid = str(ex.group_id, "");
+        const tid = str(ex.task_id, "");
+        const info = {
+          state: "EXECUTING",
+          bucket: "running",
+          label: L3_ITEM_STAGE.EXECUTING.label,
+          groupId: gid,
+          title: str(ex.title, ""),
+        };
+        if (tid) setLiveEntry(l3TaskLive, tid, info, "running");
+        if (gid) setLiveEntry(l3GroupLive, gid, info, "running");
+      }
+      markBlockedList(l3Snapshot.pending_reviews, { label: L3_ITEM_STAGE.PENDING_GOD.label, withGroup: true });
+      markBlockedList(l3Snapshot.waiting_dispositions, { label: L3_ITEM_STAGE.WAITING_DISPOSITION.label, withGroup: true });
+      markBlockedList(l3Snapshot.ai_errors, { label: "AI 模型异常", withGroup: true });
+      for (const pg of arr(l3Snapshot.pending_group_reviews)) {
+        if (!pg || typeof pg !== "object") continue;
+        const gid = str(pg.group_id, "");
+        if (!gid) continue;
+        setLiveEntry(
+          l3GroupLive,
+          gid,
+          { state: "PENDING_REVIEW", bucket: "blocked", label: "待人工处理", groupId: gid, title: str(pg.title, "") },
+          "blocked"
+        );
       }
     }
 
@@ -491,35 +606,19 @@
         for (const t of node.tasks) {
           taskToNodeId.set(t.task_id, node.id);
           const baseBk = t.status_bucket || statusBucket(t.state, t.done);
-          const liveItem = l3ItemsByTask.get(t.task_id);
-          if (liveItem && liveItem.state) {
-            const mapped = L3_ITEM_STAGE[String(liveItem.state).toUpperCase()];
-            if (mapped) {
-              // 以 L3 实时状态为准；仅当 L2 已明确 resolved 且 L3 未驳回/阻塞时保留 resolved
-              const keepL2Resolved = baseBk === "resolved" && mapped.bucket !== "blocked";
-              if (!keepL2Resolved) {
-                t.l3_state = liveItem.state;
-                t.status_bucket = mapped.bucket;
-                t.status_bucket_label = bucketLabel(mapped.bucket);
-                t.state_label = mapped.label;
-                t.done = mapped.bucket === "resolved";
-              }
-              if (liveItem.groupId && !t.group_id) t.group_id = liveItem.groupId;
+          t.status_bucket = baseBk;
+          const liveItem = l3TaskLive.get(t.task_id);
+          if (liveItem) {
+            if (liveItem.state) t.l3_state = liveItem.state;
+            // 以 L3 实时状态为准：正在执行/异常待审优先于 L2 状态；仅 L2 已 resolved 且 L3 只是排队/已通过时保留 resolved。
+            const keepL2Resolved = baseBk === "resolved" && liveItem.bucket !== "blocked" && liveItem.bucket !== "running";
+            if (!keepL2Resolved) {
+              t.status_bucket = liveItem.bucket;
+              t.state_label = liveItem.label || bucketLabel(liveItem.bucket);
+              t.done = liveItem.bucket === "resolved";
             }
+            if (liveItem.groupId && !t.group_id) t.group_id = liveItem.groupId;
           }
-          const bk = t.status_bucket || baseBk;
-          t.status_bucket = bk;
-          t.status_bucket_label = bucketLabel(bk);
-          if (bk === "queued") {
-            t.queued_kind = queuedVisualKindForTask(t);
-            t.state_label = t.queued_kind === "is-untouched" ? "未开始" : "待办";
-            t.status_bucket_label = t.state_label;
-            if (t.queued_kind === "is-untouched") bucketCounts.queued_untouched += 1;
-            else bucketCounts.queued_ready += 1;
-          } else {
-            t.queued_kind = "";
-          }
-          bucketCounts[bk] = (bucketCounts[bk] || 0) + 1;
         }
         node.done = node.tasks.filter((t) => t.status_bucket === "resolved").length;
         node.total = node.tasks.length;
@@ -528,16 +627,8 @@
         node.queued = Math.max(0, node.total - node.done - node.running - node.blocked);
         node.progress_pct = node.total ? Math.round((node.done / node.total) * 100) : 0;
         node.status_bucket = recomputeModuleBucket(node.tasks, node.status_bucket);
-        node.queued_kind = queuedVisualKindForNode(node);
-        node.status_bucket_label = node.status_bucket === "queued"
-          ? (node.queued_kind === "is-untouched" ? "未开始" : "待办")
-          : bucketLabel(node.status_bucket);
       } else {
         node.status_bucket = node.status_bucket || statusBucket(node.state);
-        node.queued_kind = queuedVisualKindForNode(node);
-        node.status_bucket_label = node.status_bucket === "queued"
-          ? (node.queued_kind === "is-untouched" ? "未开始" : "待办")
-          : bucketLabel(node.status_bucket);
       }
     }
 
@@ -624,6 +715,87 @@
       }
     }
 
+    // ===== Overlay L3 real-time state on EVERY DAG node =====
+    // Resolves task_id / node.id / group_ids / TG-<id> aliases against the live maps
+    // above, so aggregate nodes without task rows (总合流 · RUNTIME, 模块合并, 终验)
+    // receive the exact same live running / blocked semantics as module task rows.
+    const findNodeLive = (node) => {
+      const taskKeys = [];
+      const groupKeys = [];
+      const addKey = (list, val) => {
+        const s = str(val, "").trim();
+        if (s && !list.includes(s)) list.push(s);
+      };
+      addKey(taskKeys, node.task_id);
+      addKey(taskKeys, node.id);
+      if (Array.isArray(node.tasks)) {
+        for (const t of node.tasks) {
+          addKey(taskKeys, t.task_id);
+          addKey(groupKeys, t.group_id);
+        }
+      }
+      addKey(groupKeys, node.group_id);
+      for (const g of arr(node.group_ids)) addKey(groupKeys, g);
+      for (const tk of [...taskKeys]) addKey(groupKeys, `TG-${tk}`);
+
+      let taskHit = null;
+      for (const tk of taskKeys) {
+        const hit = l3TaskLive.get(tk);
+        if (hit && (!taskHit || livePriority(hit.bucket) > livePriority(taskHit.bucket))) taskHit = hit;
+      }
+      let groupHit = null;
+      const takeGroup = (hit) => {
+        if (hit && (!groupHit || livePriority(hit.bucket) > livePriority(groupHit.bucket))) groupHit = hit;
+      };
+      for (const gk of groupKeys) takeGroup(l3GroupLive.get(gk));
+      if (!groupHit) {
+        for (const [gid, hit] of l3GroupLive) {
+          if (taskKeys.some((tk) => gid === tk || gid.endsWith(`-${tk}`))) takeGroup(hit);
+        }
+      }
+      return { taskHit, groupHit };
+    };
+
+    for (const node of arr(model.nodes)) {
+      const { taskHit, groupHit } = findNodeLive(node);
+      const hasTasks = Array.isArray(node.tasks) && node.tasks.length;
+      let live = null;
+      if (hasTasks) {
+        // Task-level states already overlaid; group-level can still surface fallback active autoruns / group review blocks.
+        if (groupHit && (groupHit.bucket === "running" || groupHit.bucket === "blocked")) live = groupHit;
+      } else {
+        for (const cand of [taskHit, groupHit]) {
+          if (cand && (!live || livePriority(cand.bucket) > livePriority(live.bucket))) live = cand;
+        }
+      }
+      if (!live) continue;
+      const lbk = live.bucket;
+      if (hasTasks) {
+        if (lbk === "blocked") {
+          node.status_bucket = "blocked";
+          node.state_label = live.label || bucketLabel("blocked");
+          node.queued_kind = "";
+          node._live_overlay = true;
+        } else if (lbk === "running" && node.status_bucket !== "blocked") {
+          node.status_bucket = "running";
+          node.state_label = live.label || bucketLabel("running");
+          node.queued_kind = "";
+          node._live_overlay = true;
+        }
+      } else if (lbk === "running" || lbk === "blocked") {
+        node.status_bucket = lbk;
+        node.state_label = live.label || bucketLabel(lbk);
+        node.status_bucket_label = bucketLabel(lbk);
+        node.queued_kind = "";
+        node._live_overlay = true;
+      } else if (node.status_bucket === "queued" && (lbk === "resolved" || lbk === "queued")) {
+        node.status_bucket = lbk;
+        node.state_label = live.label || bucketLabel(lbk);
+        node.queued_kind = "";
+        node._live_overlay = true;
+      }
+    }
+
     // Refresh constituents & combines_from live status buckets
     for (const node of arr(model.nodes)) {
       if (Array.isArray(node.constituents) && node.constituents.length) {
@@ -641,6 +813,58 @@
       for (const cf of arr(node.combines_from)) {
         const ref = nodeById.get(cf.id);
         if (ref) cf.status_bucket = ref.status_bucket;
+      }
+    }
+
+    // ===== Final pass: labels + unified DAG counts =====
+    // One count = one status-bearing canvas unit: every task row inside module/bootstrap
+    // nodes, plus every task-less node (module_merge / xintegr / runtime_merge / deliverable)
+    // counted once by its own live bucket. This keeps 全部/已完成/正在制作/待办/异常待审
+    // consistent with what the canvas actually shows and makes status filters include 总合流.
+    for (const node of arr(model.nodes)) {
+      const hasTasks = Array.isArray(node.tasks) && node.tasks.length;
+      if (hasTasks) {
+        for (const t of node.tasks) {
+          const bk = t.status_bucket || statusBucket(t.state, t.done);
+          t.status_bucket = bk;
+          t.status_bucket_label = bucketLabel(bk);
+          if (bk === "queued") {
+            t.queued_kind = queuedVisualKindForTask(t);
+            t.state_label = t.queued_kind === "is-untouched" ? "未开始" : "待办";
+            t.status_bucket_label = t.state_label;
+            if (t.queued_kind === "is-untouched") bucketCounts.queued_untouched += 1;
+            else bucketCounts.queued_ready += 1;
+          } else {
+            t.queued_kind = "";
+            if (!t.state_label) t.state_label = t.status_bucket_label;
+          }
+          bucketCounts[bk] = (bucketCounts[bk] || 0) + 1;
+        }
+        node.done = node.tasks.filter((t) => t.status_bucket === "resolved").length;
+        node.total = node.tasks.length;
+        node.running = node.tasks.filter((t) => t.status_bucket === "running").length;
+        node.blocked = node.tasks.filter((t) => t.status_bucket === "blocked").length;
+        node.queued = Math.max(0, node.total - node.done - node.running - node.blocked);
+        node.progress_pct = node.total ? Math.round((node.done / node.total) * 100) : 0;
+        if (!node._live_overlay) {
+          node.status_bucket = recomputeModuleBucket(node.tasks, node.status_bucket);
+        }
+        node.queued_kind = queuedVisualKindForNode(node);
+        node.status_bucket_label = node.status_bucket === "queued"
+          ? (node.queued_kind === "is-untouched" ? "未开始" : "待办")
+          : bucketLabel(node.status_bucket);
+      } else {
+        node.status_bucket = node.status_bucket || statusBucket(node.state);
+        node.queued_kind = queuedVisualKindForNode(node);
+        node.status_bucket_label = node.status_bucket === "queued"
+          ? (node.queued_kind === "is-untouched" ? "未开始" : "待办")
+          : bucketLabel(node.status_bucket);
+        const nbk = node.status_bucket;
+        if (nbk === "queued") {
+          if (node.queued_kind === "is-untouched") bucketCounts.queued_untouched += 1;
+          else bucketCounts.queued_ready += 1;
+        }
+        bucketCounts[nbk] = (bucketCounts[nbk] || 0) + 1;
       }
     }
 

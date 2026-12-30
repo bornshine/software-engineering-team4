@@ -41,6 +41,19 @@ from ._service_prompts import INTERFACE_VERSION, _svc
 logger = logging.getLogger("execution_plane.service")
 
 
+def _pause_projection(plan: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalized pause/authorization meta shared by light and full snapshots."""
+    source = plan if isinstance(plan, dict) else {}
+    raw_reason = source.get("pause_reason")
+    pause_reason = str(raw_reason) if raw_reason not in (None, "") else None
+    return {
+        "paused": bool(source.get("paused_by_orchestrator")),
+        "pause_reason": pause_reason,
+        "paused_by_cancel_inflight": bool(source.get("paused_by_cancel_inflight")),
+        "authorization_revoked": bool(source.get("revoked")),
+    }
+
+
 def _compact_plan_usage_stub(plan: Dict[str, Any]) -> Dict[str, Any]:
     """Keep only capacity/station-board relevant fields from another project's plan."""
     dispatched_stub: Dict[str, Any] = {}
@@ -747,6 +760,9 @@ class _ServiceStateMixin:
     def _snapshot(self, db, key, session, bundle, *, include_heavy: bool = True):
         role = self.remote_role(session)
         plan = self._load(db, key)
+        pause_meta = _pause_projection(plan)
+        plan_paused = pause_meta["paused"]
+        plan_revoked = pause_meta["authorization_revoked"]
         with self._budget_lock:
             other_stubs = self._other_plan_usage_stubs(db, key)
         capacity = self._capacity(db, session, plan, other_plans=other_stubs)
@@ -906,8 +922,8 @@ class _ServiceStateMixin:
                         "can_claim": (
                             role != "orchestrator" and can_claim_raw
                             and not cap_wait
-                            and not (plan or {}).get("paused_by_orchestrator")
-                            and not (plan or {}).get("revoked")
+                            and not plan_paused
+                            and not plan_revoked
                         ),
                         "artifact": art_out,
                         "last_ai_error": ae_out,
@@ -954,8 +970,10 @@ class _ServiceStateMixin:
                 "spec_version": key[1],
                 "worker_mode": "api" if not self.force_mock and _roster_is_live(self._roster(db, key[0])[1]) else "deterministic_mock",
                 "autorun_max_item_retries": int(getattr(self, "autorun_max_item_retries", 3)),
-                "paused": bool((plan or {}).get("paused_by_orchestrator")),
-                "authorization_revoked": bool((plan or {}).get("revoked")),
+                "paused": plan_paused,
+                "pause_reason": pause_meta["pause_reason"],
+                "paused_by_cancel_inflight": pause_meta["paused_by_cancel_inflight"],
+                "authorization_revoked": plan_revoked,
                 "last_event_seq": cursor,
                 # Keep /live-status budget projection identical between full and
                 # light snapshots without shipping the heavy station board.
@@ -1006,8 +1024,8 @@ class _ServiceStateMixin:
                 item["capacity_wait"] = _svc().capacity_reasons(capacity, (item["discipline"],)) if self._can_claim(group, item) else []
                 item["can_claim"] = (role != "orchestrator" and self._can_claim(group, item)
                                      and not item["capacity_wait"]
-                                     and not (plan or {}).get("paused_by_orchestrator")
-                                     and not (plan or {}).get("revoked"))
+                                     and not plan_paused
+                                     and not plan_revoked)
                 item_state = str(item.get("state") or "")
                 blocking_raw = item.get("blocking")
                 has_blocking = (
@@ -1103,9 +1121,10 @@ class _ServiceStateMixin:
             "dispatch_blocker": _svc().dispatch_blocker(session),
             "mutable": bool(mutable),
             # R-01 链式自动推进的组间安全闸门（只读投影；暂停/撤销仍由既有命令写入）。
-            "paused": bool((plan or {}).get("paused_by_orchestrator")),
-            "pause_reason": (plan or {}).get("pause_reason"),
-            "authorization_revoked": bool((plan or {}).get("revoked")),
+            "paused": plan_paused,
+            "pause_reason": pause_meta["pause_reason"],
+            "paused_by_cancel_inflight": pause_meta["paused_by_cancel_inflight"],
+            "authorization_revoked": plan_revoked,
             "last_event_seq": cursor,
             "group": to_show[0] if to_show else None,
             "groups": {group["group_id"]: group for group in to_show},

@@ -26,6 +26,7 @@ const executionBoard = (() => {
     restore_version: "回退历史版本", criteria_change_request: "提交验收标准变更 (CCR)",
     dead_letters: "检查死信箱", replay_dead_letter: "重放死信",
     replan: "保存依赖调整", sync: "同步通道",
+    resume_execution: "▶ 恢复执行",
   };
   /* 总合流器（snapshot.integration，契约 se_contracts/integration.py） */
   const TOTAL_STATE_LABELS = {
@@ -137,6 +138,34 @@ const executionBoard = (() => {
   function _isActiveItemState(st) {
     const u = String(st || "").toUpperCase();
     return u === "EXECUTING" || u === "CLAIMED" || u === "RUNNING";
+  }
+
+  /* 暂停态一等状态：区分「取消在途任务暂停」与「编排层暂停」，并提供单点恢复入口。 */
+  function resolveExecutionPauseState(snap) {
+    const src = snap && typeof snap === "object" ? snap : {};
+    if (!src.paused) return { paused: false, byCancelInflight: false, reason: "" };
+    const reason = String(src.pause_reason || "").trim();
+    const byCancelInflight = Boolean(
+      src.paused_by_cancel_inflight === true || /取消所有在途执行任务|取消当前在途/.test(reason)
+    );
+    return { paused: true, byCancelInflight, reason };
+  }
+
+  function renderPausedActionHint() {
+    return `<span class="exec-note" data-paused-hint="1" style="font-size:11.5px;opacity:0.85;">⏸ 执行已暂停，请先点击上方「▶ 恢复执行」</span>`;
+  }
+
+  function renderExecutionPauseBanner(snap) {
+    const pause = resolveExecutionPauseState(snap);
+    if (!pause.paused) return "";
+    const message = pause.byCancelInflight
+      ? "已手动停止当前在途任务，执行层已暂停；恢复后可继续任务生产与交付。"
+      : `编排层已暂停当前项目执行，恢复前新任务生产与交付受限。${pause.reason ? `（原因：${esc(pause.reason)}）` : ""}`;
+    const isResumeBusy = _isBtnBusy("resume_execution", "");
+    return `<div class="exec-banner-warn" role="status" data-exec-paused-banner="1" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+      <span>⏸ ${message}</span>
+      <button type="button" class="primary-btn btn-xs${isResumeBusy ? " exec-btn-loading" : ""}" data-exec-action="resume_execution" ${busy ? "disabled" : ""}>${isResumeBusy ? `<span class="exec-btn-spinner" aria-hidden="true"></span>正在恢复…` : "▶ 恢复执行"}</button>
+    </div>`;
   }
 
   function _getGroupDisplayName(gid) {
@@ -557,6 +586,57 @@ const executionBoard = (() => {
         feedback_level: "err",
         feedback_text: `同步编排层失败：${errMsg}`,
         raw: null,
+      };
+    }
+  }
+
+  async function resumeExecutionFromOrchestrator(projectId, opts = {}) {
+    const pid = String(projectId || "").trim();
+    if (!pid) {
+      return { ok: false, skipped: true, reason: "missing_project_id", status: 0, error: "缺少项目标识，无法恢复执行。" };
+    }
+    const fetcher = typeof opts.fetchImpl === "function"
+      ? opts.fetchImpl
+      : (typeof fetch === "function" ? fetch : null);
+    if (!fetcher) {
+      return { ok: false, skipped: true, reason: "fetch_unavailable", status: 0, error: "当前环境无法发起网络请求，请刷新页面后重试。" };
+    }
+    const url = `/orchestrator/api/projects/${encodeURIComponent(pid)}/control/resume`;
+    try {
+      const resp = await fetcher(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = resp && typeof resp.json === "function" ? await resp.json().catch(() => ({})) : {};
+      if (!resp || !resp.ok) {
+        const status = Number(resp?.status || 0);
+        if (status === 404) {
+          return {
+            ok: false,
+            skipped: false,
+            status,
+            standalone_proxy_missing: true,
+            error: "当前为独立执行层模式（无 Studio 编排代理），无法在此恢复执行；请前往 Studio 统一工作台（:8080）或 02 制作排程点击「▶ 恢复制作」。",
+          };
+        }
+        const msg = String(data?.message || data?.error || (resp ? `HTTP ${resp.status}` : "请求失败")).trim();
+        return { ok: false, skipped: false, status, error: `恢复执行失败：${msg}`, raw: data };
+      }
+      return { ok: true, skipped: false, status: resp.status || 200, raw: data };
+    } catch (err) {
+      const msg = String(err?.message || err || "网络异常").trim();
+      const unreachable = /404|Failed to fetch|NetworkError|不可达|timed out|timeout/i.test(msg);
+      const loc = typeof window !== "undefined" && window.location ? window.location : {};
+      const isStandalone8081 = String(loc.port || "") === "8081" || /:8081\b/.test(String(loc.origin || ""));
+      return {
+        ok: false,
+        skipped: false,
+        status: 0,
+        unreachable,
+        error: unreachable && isStandalone8081
+          ? "恢复执行失败：当前为独立执行层模式（:8081，无 Studio 编排代理），请前往 Studio 统一工作台（:8080）或 02 制作排程点击「▶ 恢复制作」。"
+          : `恢复执行失败：无法连接编排层恢复接口（${msg}）。若为独立执行层模式，请前往 Studio 统一工作台或 02 制作排程执行恢复。`,
       };
     }
   }
@@ -1392,7 +1472,7 @@ const executionBoard = (() => {
             <strong class="num">${totals.authorized} / ${(snapshot.plan.groups || []).length} 组</strong>
           </div>
           <div class="kpi-gate-actions">
-            ${hasRunnable ? `${btn("autorunreview", "")}${btn("autorun", "", true)}${btn("autorun_chain", "", true)}` : ""}
+            ${hasRunnable ? (snapshot.paused ? renderPausedActionHint() : `${btn("autorunreview", "")}${btn("autorun", "", true)}${btn("autorun_chain", "", true)}`) : ""}
             ${waitingAuth ? `<button type="button" class="primary-btn btn-xs" data-exec-action="g1">← 去第二层确认并派单</button>` : ""}
             ${snapshot.remote_role === "execution" ? btn("sync", "", true) : ""}
             ${EXECUTION_ENTRY && !IN_STUDIO ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="loadhandoff">+ 加载交接包</button>` : ""}
@@ -1401,12 +1481,12 @@ const executionBoard = (() => {
           </div>
         </div>
       </section>
-      ${snapshot.paused ? `<div class="exec-banner-warn" role="status">⏸ 编排层已暂停当前项目执行（paused=true），恢复前新任务生产与交付受限。</div>` : ""}
+      ${renderExecutionPauseBanner(snapshot)}
       ${snapshot.authorization_revoked ? `<div class="exec-banner-alert" role="alert">⛔ 编排层已撤回执行授权（authorization_revoked=true），请前往第二层确认状态后再重新派发。</div>` : ""}
       ${Array.isArray(cap.freeze_reasons) && cap.freeze_reasons.length ? `<div class="exec-banner-warn">冻结原因：${esc(cap.freeze_reasons.join("；"))}</div>` : ""}
       ${Array.isArray(cap.capacity_wait) && cap.capacity_wait.length ? `<div class="exec-banner-warn">容量背压等待：${esc(cap.capacity_wait.join("；"))}</div>` : ""}
       ${budget.blocked ? `<div class="exec-error" role="alert">${esc(budget.reason)}</div>` : ""}
-      ${hasRunnable ? `<details class="exec-sub-panel" data-details="autorun-opts" style="margin-bottom:12px;">
+      ${hasRunnable && !snapshot.paused ? `<details class="exec-sub-panel" data-details="autorun-opts" style="margin-bottom:12px;">
         <summary>自动推进参数与 R-01 跨组链式推进配置（并发 ${autorunMaxWorkers} · ${autorunResetRetries ? "重置重试" : "保留重试计数"}）</summary>
         <div class="exec-inline-ctrl">
           <label>并发工位 max_workers <input type="number" min="1" max="8" value="${autorunMaxWorkers}" data-exec-opt="max_workers" style="width:64px" /></label>
@@ -1463,7 +1543,7 @@ const executionBoard = (() => {
                   const approved = (liveGroup?.progress || []).reduce((s, r) => s + r.approved, 0);
                   const total = entry.expected_items || entry.task_ids.length || 1;
                   const pct = Math.round((approved / total) * 100);
-                  const canAuto = Boolean(liveGroup && liveGroup.mutable && !liveGroup.delivery);
+                  const canAuto = Boolean(liveGroup && liveGroup.mutable && !liveGroup.delivery && !snapshot.paused);
                   return `
                     <article class="exec-pipe-node ${isSelected ? "is-selected" : ""}" data-group-id="${esc(entry.group_id)}" data-group-state="${esc(entry.status)}">
                       <div class="exec-between">
@@ -1481,6 +1561,7 @@ const executionBoard = (() => {
                       ${entry.depends_on?.length ? `<div class="exec-pipe-dep">前置：${esc(entry.depends_on.join("、"))}</div>` : ""}
                       <div class="exec-actions">
                         ${canAuto ? `${btn("autorunreview", entry.group_id)}${btn("autorun", entry.group_id, true)}` : ""}
+                        ${snapshot.paused && liveGroup && liveGroup.mutable && !liveGroup.delivery ? renderPausedActionHint() : ""}
                         ${entry.can_dispatch ? btn("dispatch", entry.group_id) : ""}
                         ${liveGroup ? `<button class="quiet-btn btn-xs" type="button" data-exec-action="select" data-task="${esc(entry.group_id)}">${isSelected ? "当前选中" : "查看与检验"}</button>` : `<button class="quiet-btn btn-xs" type="button" data-exec-action="g1">等待第二层派发 →</button>`}
                       </div>
@@ -2507,7 +2588,7 @@ const executionBoard = (() => {
               }).join("")}
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              ${codeRejectedPkgsTop.slice(0, 2).map((p) => {
+              ${snapshot.paused ? renderPausedActionHint() : codeRejectedPkgsTop.slice(0, 2).map((p) => {
                 const isRwBusy = _isBtnBusy("autorun_rework", p.group_id);
                 return `<button type="button" class="primary-btn btn-xs${isRwBusy ? " exec-btn-loading" : ""}" data-exec-action="autorun_rework" data-task="${esc(p.group_id)}" ${busy ? "disabled" : ""}>${isRwBusy ? `<span class="exec-btn-spinner" aria-hidden="true"></span>正在返工执行中…` : `↻ 自动返工重修`}</button>`;
               }).join("")}
@@ -2543,7 +2624,7 @@ const executionBoard = (() => {
         </div>`
       : "";
     const statusBannersHtml = [
-      snapshot.paused ? `<div class="exec-banner-warn" role="status">⏸ 编排层已暂停当前项目执行，恢复前新任务生产与交付受限。</div>` : "",
+      renderExecutionPauseBanner(snapshot),
       snapshot.authorization_revoked ? `<div class="exec-banner-alert" role="alert">⛔ 编排层已撤回执行授权，请前往第二层确认后再重新派发。</div>` : "",
       budget.blocked ? `<div class="exec-error" role="alert">${esc(budget.reason)}</div>` : "",
       urgentAlertTopHtml,
@@ -2592,7 +2673,9 @@ const executionBoard = (() => {
         ? `🟢 并行推进 ${activeGroupIds.size} 组（${activeItems.length} 项）：${esc(activeItems.slice(0, 2).join("、"))}`
         : `🟢 正在做：${esc(activeItems.slice(0, 2).join("、"))}`
       : "⚪ 当前空闲";
-    const runWaveOrNextBtn = runnableGroups.length >= 2
+    const runWaveOrNextBtn = snapshot.paused
+      ? renderPausedActionHint()
+      : runnableGroups.length >= 2
       ? (() => {
           const isWaveBusy = _isBtnBusy("autorun_wave", "");
           return `<button type="button" class="primary-btn btn-xs${isWaveBusy ? " exec-btn-loading" : ""}" data-exec-action="autorun_wave" ${busy ? "disabled" : ""}>${isWaveBusy ? `<span class="exec-btn-spinner" aria-hidden="true"></span>正在并行推进…` : `⚡ 并行推进 ${Math.min(4, runnableGroups.length)} 组（需人审项自动停）`}</button>`;
@@ -2898,7 +2981,7 @@ const executionBoard = (() => {
               <p class="exec-note">${group.mutable ? "点击「运行生产（停在人工检验）」让 AI 跑出代码/图片/音频并停在待审核状态，逐项查看实物效果后再点「批准通过」或「退回修改」。" : (group.abandoned ? "本组已放弃。" : "本组已交付，下方可继续查看全部历史产出与检验记录。")}</p>
             </div>
             <div class="exec-actions" style="margin:0;">
-              ${group.mutable && !group.delivery ? `${btn("autorunreview", group.group_id)}${btn("autorun", group.group_id, true)}` : ""}
+              ${group.mutable && !group.delivery ? (snapshot.paused ? renderPausedActionHint() : `${btn("autorunreview", group.group_id)}${btn("autorun", group.group_id, true)}`) : ""}
             </div>
           </div>
           ${groupBanners.join("")}
@@ -3761,7 +3844,7 @@ const executionBoard = (() => {
               </div>`).join("")}
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              ${codeRejectedPkgs.slice(0, 2).map((p) => {
+              ${snap?.paused ? renderPausedActionHint() : codeRejectedPkgs.slice(0, 2).map((p) => {
                 const isRwBusy = _isBtnBusy("autorun_rework", p.group_id);
                 return `<button type="button" class="primary-btn btn-xs${isRwBusy ? " exec-btn-loading" : ""}" data-exec-action="autorun_rework" data-task="${esc(p.group_id)}" ${busy ? "disabled" : ""}>${isRwBusy ? `<span class="exec-btn-spinner" aria-hidden="true"></span>正在返工执行中…` : `↻ 让 AI 自动返工重修`}</button>`
                   + `<button type="button" class="quiet-btn btn-xs" data-exec-action="select" data-task="${esc(p.group_id)}">查看明细</button>`;
@@ -4965,6 +5048,49 @@ const executionBoard = (() => {
           render();
         }
       });
+    } else if (action === "resume_execution") {
+      if (busy || !selection) return;
+      const currentSel = selection;
+      const pid = String(snapshot?.project_id || currentSel.project || "").trim();
+      busy = true;
+      error = "";
+      errorCode = "";
+      notice = "正在请求恢复执行…";
+      _setBusyAction("resume_execution", "", "正在恢复执行…");
+      render();
+      void (async () => {
+        try {
+          const res = await resumeExecutionFromOrchestrator(pid);
+          if (selection !== currentSel) return;
+          if (!res.ok) {
+            error = res.error || "恢复执行失败";
+            notice = "";
+            if (typeof showToast === "function") showToast(error, "err");
+            return;
+          }
+          notice = "已恢复执行，正在刷新执行状态…";
+          if (typeof showToast === "function") showToast("已恢复执行，可继续任务生产与交付。", "ok");
+          await refresh(true);
+          if (selection !== currentSel) return;
+          await refreshAux(currentSel).catch(() => {});
+          if (selection !== currentSel) return;
+          emitL3Summary();
+          error = "";
+          notice = "已恢复执行，可继续任务生产与交付。";
+        } catch (err) {
+          if (selection === currentSel) {
+            error = `恢复执行失败：${err?.message || err || "未知错误"}`;
+            notice = "";
+            if (typeof showToast === "function") showToast(error, "err");
+          }
+        } finally {
+          if (selection === currentSel) {
+            busy = false;
+            _clearBusyAction();
+            render();
+          }
+        }
+      })();
     } else if (action === "preview") {
       void openPreviewModal(
         button.dataset.group,
@@ -4995,6 +5121,13 @@ const executionBoard = (() => {
       })();
     } else if (action === "autorun" || action === "autorunreview" || action === "autorun_rework" || action === "autorun_chain" || action === "autorun_wave") {
       if (busy || !selection) return;
+      if (snapshot?.paused) {
+        error = "";
+        notice = "执行层已暂停，请先点击上方暂停横幅中的「▶ 恢复执行」后再推进制作。";
+        if (typeof showToast === "function") showToast(notice, "warn");
+        render();
+        return;
+      }
       const currentSel = selection;
       const isChain = action === "autorun_chain";
       const isWave = action === "autorun_wave";
@@ -5378,7 +5511,21 @@ const executionBoard = (() => {
       resolveExecutionStatusText,
       collectReworkAuthBlockedGroups,
       syncOrchestratorExecutionForRework,
+      resumeExecutionFromOrchestrator,
+      resolveExecutionPauseState,
+      renderExecutionPauseBanner,
+      renderPausedActionHint,
       formatReworkSyncFeedback,
+      renderSnapshotHtmlForTest: (snap) => {
+        const prev = snapshot;
+        snapshot = snap;
+        try {
+          render();
+          return board ? String(board.innerHTML || "") : "";
+        } finally {
+          snapshot = prev;
+        }
+      },
       detectBackendWorkForSnapshot: (snap) => {
         const prev = snapshot;
         snapshot = snap;

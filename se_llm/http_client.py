@@ -251,6 +251,36 @@ def reset_stream_options_caps() -> None:
 
 
 REASONING_EFFORTS: Tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+#: 默认推理字符护栏（共享传输层）：高速思考模型正常 30~90s 深度推理可达 4 万~10 万字符，
+#: 36k 会误杀正常推理；默认提高到 120000，仍保留 stall/总时长/真正的失控兜底。
+DEFAULT_STREAM_REASONING_GUARD_CHARS = 120000
+#: 旧版 36k 基准口径（保留以兼容跨层调用方与既有单测），由
+#: ``SE_EXEC_AI_REASONING_GUARD_CHARS`` 统一覆盖（0 表示关闭）。
+DEFAULT_REASONING_GUARD_CHARS = 36000
+
+
+def _reasoning_guard_chars_env_override() -> Optional[int]:
+    """Read the cross-layer reasoning char guard override (empty/invalid -> None)."""
+    raw = os.environ.get("SE_EXEC_AI_REASONING_GUARD_CHARS", "").strip()
+    if raw == "":
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return max(0, value)
+
+
+def default_reasoning_guard_chars() -> int:
+    """Shared default reasoning char guard with unified env override semantics.
+
+    Layers (L1 api_adapter / L2 level2_qa / L3 execution AI) should call this
+    helper instead of hardcoding ``reasoning_guard_chars=36000``.
+    """
+    override = _reasoning_guard_chars_env_override()
+    return DEFAULT_REASONING_GUARD_CHARS if override is None else override
+
+
 _CLOUD_THINKING_PREFIXES: Tuple[str, ...] = (
     "deepseek-flash",
     "deepseek-v4",
@@ -873,7 +903,7 @@ def _read_sse_or_json_dict(
     *,
     idle_timeout_sec: Optional[float] = None,
     reasoning_guard_seconds: float = 0.0,
-    reasoning_guard_chars: int = 36000,
+    reasoning_guard_chars: int = DEFAULT_STREAM_REASONING_GUARD_CHARS,
     reasoning_stall_seconds: float = 45.0,
 ) -> Dict[str, Any]:
     """Read an OpenAI-compat response body as either SSE stream or plain JSON."""

@@ -2304,6 +2304,10 @@ function renderL2ActionBar() {
       : engId;
     const prestart = getPrestartReadiness();
     const modelBlocked = !prestart.mock_mode && !prestart.model_configured;
+    const isL3Paused = Boolean(l3LiveSnapshot && l3LiveSnapshot.paused === true);
+    const isPausedByControl = Boolean(
+      s.project_state === "PAUSED" || runtimeStatusData?.paused_by_control || isL3Paused
+    );
     const devHoursPill = formatTargetDevHoursBadge(getProjectTargetDevHours());
     const dispatchedEntries = Object.entries(executionOverview?.dispatched || {});
     const dispatchedKeys = dispatchedEntries.map(([k]) => k);
@@ -2430,11 +2434,11 @@ function renderL2ActionBar() {
             <button type="button" class="primary-btn" onclick="openG4GatePanel()">前往封版确认 →</button>
           </div>
         </div>`;
-    } else if (s.project_state === "PAUSED") {
+    } else if (isPausedByControl) {
       html += `
         <div class="l2-ab-card is-warn">
           <div class="l2-ab-main">
-            <div class="l2-ab-title"><span class="l2-ab-badge warn">已暂停</span><span>当前制作已暂停，恢复后可继续派发与执行</span>${devHoursPill}</div>
+            <div class="l2-ab-title"><span class="l2-ab-badge warn">已暂停</span><span>${isL3Paused || runtimeStatusData?.paused_by_control ? "执行层已暂停，恢复后可继续派发与执行" : "当前制作已暂停，恢复后可继续派发与执行"}</span>${devHoursPill}</div>
             <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong></div>
           </div>
           <div class="l2-ab-actions">
@@ -2488,7 +2492,9 @@ function renderL2ActionBar() {
       const realCompletedGrp = Math.max(completedGrpCount, l3Merged);
       const l2StateUpper = String(s.project_state || "").toUpperCase();
       const isNonTerminalL2 = !["RELEASED", "PAUSED"].includes(l2StateUpper);
-      const brakeBtnsHtml = isNonTerminalL2
+      const brakeBtnsHtml = isPausedByControl
+        ? `<button type="button" class="primary-btn" onclick="resumeL2FromBar()">▶ 恢复制作</button>`
+        : isNonTerminalL2
         ? `${activeJobForProj ? `<button type="button" class="quiet-btn danger-outline" onclick="cancelRunningL2FromBar()">■ 停止当前</button>` : ""}<button type="button" class="quiet-btn warn-outline" onclick="pauseL2FromBar()">⏸ 暂停制作</button>`
         : "";
       if (pendingDispatchCount > 0) {
@@ -6348,7 +6354,12 @@ function bindStaticEvents() {
       }
       autoRunBusy = true;
       syncControlActionButtons();
-      if (sessionData?.project_state === "PAUSED") {
+      const l2PausedByControl = Boolean(
+        sessionData?.project_state === "PAUSED" ||
+        runtimeStatusData?.paused_by_control ||
+        l3LiveSnapshot?.paused
+      );
+      if (l2PausedByControl) {
         await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/resume`, {});
       }
       const res = await runAsyncStep();
@@ -6645,6 +6656,16 @@ if (typeof window !== "undefined") {
           }
         }
         emitL2State();
+      } else if (msg.type === "studio:live-status-changed") {
+        if (EXECUTION_ENTRY) return;
+        if (!currentProjectId || (msg.project_id && msg.project_id !== currentProjectId)) return;
+        if (!msg.live_status || typeof msg.live_status !== "object") return;
+        studioLayerActive = true;
+        l3LiveSnapshot = _adaptL3LiveStatus(msg.live_status);
+        try { renderKpis(); } catch {}
+        try { renderL2ActionBar(); } catch {}
+        try { renderDagView(); } catch {}
+        try { renderSideGates(); } catch {}
       } else if (msg.type === "studio:open-cr-modal") {
         if (!EXECUTION_ENTRY) {
           studioLayerActive = true;
@@ -9658,6 +9679,13 @@ if (typeof module !== "undefined" && module.exports) {
     buildL3TaskLiveSummaryHtml,
     buildWorkflowNodeSummaryHtml,
     renderWorkflowNodeSummary,
+    renderL2ActionBar,
+    renderUnifiedWorkflowDag,
+    setL2ActionBarTestState: ({ session, runtimeStatus, l3Live } = {}) => {
+      if (session !== undefined) sessionData = session;
+      if (runtimeStatus !== undefined) runtimeStatusData = runtimeStatus;
+      if (l3Live !== undefined) l3LiveSnapshot = l3Live;
+    },
     defaultBaseForProvider,
     defaultEnvForProvider,
     resolveProviderSwitch,

@@ -3880,6 +3880,12 @@
     const execList = Array.isArray(ls?.executing) ? ls.executing : [];
     const execGroupCnt = new Set(execList.map((e) => e?.group_id).filter(Boolean)).size;
     const backendBusy = Boolean(ls?.busy) || _hasActiveAutoruns(ls?.active_autoruns) || execList.length > 0;
+    const isL3Paused = Boolean(ls && ls.paused);
+    const pauseReason = String(ls?.pause_reason || "").trim();
+    const pausedByCancelInflight = Boolean(
+      isL3Paused &&
+      (ls?.paused_by_cancel_inflight === true || /取消所有在途执行任务|取消当前在途/.test(pauseReason))
+    );
     const optBusy = state.optimisticBusy && (!state.optimisticBusy.projectId || !pid || state.optimisticBusy.projectId === pid)
       ? state.optimisticBusy
       : null;
@@ -3924,7 +3930,19 @@
       !ls && link?.l2_state && ["LOADED", "AWAITING_TECH_CONFIRM"].includes(link.l2_state)
         ? "◎ 制作排程准备中（尚未派发到执行层）"
         : "⚪ 当前空闲（无正在执行的任务）";
-    if (optBusy) {
+    if (isL3Paused) {
+      // 暂停是编排/执行层的一等状态：绝不能在暂停时继续显示「当前空闲（无正在执行的任务）」。
+      stripCls = "is-attention";
+      pillCls = "attention";
+      if (pausedByCancelInflight) {
+        pillText = "⏸ 已停止在途任务 · 执行已暂停";
+      } else {
+        const briefReason = pauseReason.length > 36 ? `${pauseReason.slice(0, 36)}…` : pauseReason;
+        pillText = briefReason
+          ? `⏸ 编排层已暂停 · ${esc(briefReason)}`
+          : "⏸ 编排层已暂停";
+      }
+    } else if (optBusy) {
       stripCls = "is-working";
       pillCls = "working";
       pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>${esc(optBusy.label || "AI 正在执行任务…")}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
@@ -4014,6 +4032,7 @@
     const runnableGroups = Array.isArray(ls?.runnable_groups) ? ls.runnable_groups : [];
     const needsL2WaveUnlock = Boolean(
       !isWorking &&
+      !isL3Paused &&
       totalGroups > 0 &&
       mergedGroups > 0 &&
       mergedGroups < totalGroups &&
@@ -4034,11 +4053,12 @@
     const isWaveBusy = state.attentionBusy && state.attentionBusyAction === "run-wave";
     const isNextBusy = state.attentionBusy && state.attentionBusyAction === "run-next";
     const isUnlockBusy = state.attentionBusy && state.attentionBusyAction === "sync-next-wave";
+    const isResumeBusy = state.attentionBusy && state.attentionBusyAction === "resume-execution";
     const remainingGroups = Math.max(0, totalGroups - mergedGroups);
     const isContinuousActive = Boolean(state.continuousRunPid && state.continuousRunPid === pid);
     const isL2RunningUnpaused = Boolean(
       link?.l2_state === "RUNNING" &&
-      !ls?.paused &&
+      !isL3Paused &&
       ls?.integration?.state !== "RELEASED"
     );
     const brakeControlsHtml = [
@@ -4049,7 +4069,12 @@
         ? `<button type="button" class="studio-btn" data-studio-live-act="l2-pause" ${state.attentionBusy && state.attentionBusyAction === "l2-pause" ? "disabled" : ""} title="暂停第二层编排与执行层生产">⏸ 暂停制作</button>`
         : "",
     ].filter(Boolean).join("");
-    const runActionHtml = !isWorking
+    const resumeActionHtml = isL3Paused
+      ? `<button type="button" class="sls-cta-attn ${isResumeBusy ? "is-busy-btn" : ""}" data-studio-live-act="resume-execution" data-live-action="resume-execution" ${state.attentionBusy ? "disabled" : ""} title="恢复编排层与执行层继续制作">${isResumeBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在恢复执行…` : `▶ 恢复执行`}</button>`
+      : "";
+    const runActionHtml = isL3Paused
+      ? resumeActionHtml
+      : !isWorking
       ? budgetItem
         ? ""
         : readyForQaFinal
@@ -4616,6 +4641,19 @@
     if (pid !== resolveLiveProjectId()) return;
     // 202 异步提交后的乐观忙碌态：看到后端真实 busy===true 才释放（或 20s 兜底自动过期）
     syncOptimisticBusyWithLive(pid, livePayload);
+    if (livePayload) {
+      const liveSig = _liveStatusDagSignature(livePayload);
+      const changed = state._liveDagSigPid !== pid || state._liveDagSig !== liveSig;
+      state._liveDagSigPid = pid;
+      state._liveDagSig = liveSig;
+      if (changed && state.activeLayer === "orchestrator") {
+        postToFrame("frame-orchestrator", {
+          type: "studio:live-status-changed",
+          project_id: pid,
+          live_status: livePayload,
+        });
+      }
+    }
     renderStudioLiveStrip();
     const bundle = buildAttentionBundle();
     const dismissed = readDismissedAttnKey();
@@ -4631,6 +4669,42 @@
     if (!typingInModal) {
       renderAttentionModal();
     }
+  }
+
+  function _liveStatusDagSignature(payload) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const listSig = (list, mapFn) =>
+      Array.isArray(list) ? list.map(mapFn).filter(Boolean).sort().join(",") : "";
+    const itemStateSig = p.item_states && typeof p.item_states === "object"
+      ? Object.keys(p.item_states).sort().map((gid) => {
+          const taskMap = p.item_states[gid] && typeof p.item_states[gid] === "object" ? p.item_states[gid] : {};
+          return `${gid}:${Object.keys(taskMap).sort().map((tid) => {
+            const raw = taskMap[tid];
+            const state = typeof raw === "string" ? raw : (raw && typeof raw === "object" ? raw.state : "");
+            return `${tid}=${String(state || "")}`;
+          }).join(",")}`;
+        }).join("|")
+      : "";
+    return [
+      String(p.project_id || ""),
+      p.paused ? "paused" : "running",
+      p.paused_by_cancel_inflight ? "cancel" : "normal",
+      String(p.pause_reason || ""),
+      String(p.busy ? 1 : 0),
+      String(p.merged_groups ?? ""),
+      String(p.total_groups ?? ""),
+      String(p.total_tasks ?? ""),
+      String(p.approved_tasks ?? ""),
+      String(p.integration?.state || ""),
+      String(p.integration?.counts?.merged ?? ""),
+      listSig(p.executing, (e) => `${e?.group_id || ""}:${e?.task_id || ""}:${e?.title || ""}`),
+      itemStateSig,
+      listSig(p.pending_reviews, (e) => `${e?.group_id || ""}:${e?.task_id || ""}`),
+      listSig(p.waiting_dispositions, (e) => `${e?.group_id || ""}:${e?.task_id || ""}:${e?.kind || ""}`),
+      listSig(p.pending_group_reviews, (e) => `${e?.group_id || ""}`),
+      listSig(p.ai_errors, (e) => `${e?.group_id || ""}:${e?.task_id || ""}`),
+      listSig(p.rejected_packages, (e) => `${e?.group_id || ""}:${e?.status || ""}`),
+    ].join("~");
   }
 
   async function handleStudioLiveAction(action, groupId, taskId, extra = {}) {
@@ -4770,6 +4844,32 @@
         postToFrame("frame-orchestrator", { type: "studio:shown" });
         await refreshStudioStatus();
         await pollActiveProjectLive();
+      }
+      return;
+    }
+    if (action === "resume-execution") {
+      if (state.attentionBusy) return;
+      state.attentionBusy = true;
+      state.attentionBusyAction = "resume-execution";
+      renderStudioLiveStrip();
+      let resumed = false;
+      try {
+        await apiPost(`/orchestrator/api/projects/${encodeURIComponent(pid)}/control/resume`, {});
+        resumed = true;
+        toast("已恢复执行，编排层与执行层将继续推进后续制作任务。", "ok");
+      } catch (err) {
+        toast(`恢复执行失败：${err?.message || "请求未成功，请稍后重试"}`, "err");
+      } finally {
+        state.attentionBusy = false;
+        state.attentionBusyAction = "";
+        if (resumed) {
+          // 立即刷新 live-status 与当前层 iframe，避免界面停留在旧的暂停态。
+          postToFrame("frame-execution", { type: "studio:refresh-execution" });
+          postToFrame("frame-orchestrator", { type: "studio:shown" });
+          await refreshStudioStatus();
+          await pollActiveProjectLive();
+        }
+        renderStudioLiveStrip();
       }
       return;
     }
@@ -5164,6 +5264,7 @@
     openBlockerDetailsModal,
     closeBlockerDetailsModal,
     renderStudioLiveStrip,
+    liveStatusDagSignature: _liveStatusDagSignature,
     collectVerificationExtra,
     setActiveProject,
     switchLayer,
