@@ -64,6 +64,9 @@ from ._service_prompts import (
 logger = logging.getLogger("execution_plane.service")
 
 _TOTAL_REJECTION_FEEDBACK_MAX_CHARS = 3500
+QA_FINAL_REWORK_CHECKLIST_TITLE = (
+    "【终检 QA-FINAL 必须同时满足的整改清单（严禁在单组返修中漏改）】"
+)
 
 
 class _FeedbackTextList(list):
@@ -369,6 +372,99 @@ def _extract_total_rejection_feedback(
     if len(text) > _TOTAL_REJECTION_FEEDBACK_MAX_CHARS:
         text = text[: _TOTAL_REJECTION_FEEDBACK_MAX_CHARS - 1] + "…"
     return _FeedbackTextList([text])
+
+
+def _render_qa_final_checklist_from_fields(checklist: dict) -> str:
+    lines = [
+        f"QA-FINAL 终检打回代次：rework_generation={checklist.get('rework_generation')}",
+        f"打回原因：{checklist.get('reason') or '（未填写）'}",
+    ]
+    findings = checklist.get("l2_findings") or []
+    if findings:
+        lines.append("本组终检整改项（必须逐条同时满足，严禁在单组返修中漏改）：")
+        for index, finding in enumerate(findings, 1):
+            if isinstance(finding, dict):
+                parts = [f"{index}."]
+                if finding.get("ac_id"):
+                    parts.append(f"[{finding['ac_id']}]")
+                if finding.get("category"):
+                    parts.append(f"[{finding['category']}]")
+                if finding.get("path"):
+                    parts.append(f"({finding['path']})")
+                if finding.get("detail"):
+                    parts.append(str(finding["detail"]))
+                if finding.get("suggested_fix"):
+                    parts.append(f"建议：{finding['suggested_fix']}")
+                lines.append(" ".join(parts))
+            elif str(finding or "").strip():
+                lines.append(f"{index}. {str(finding).strip()}")
+    return "\n".join(lines)
+
+
+def _qa_final_checklist_text(item) -> str:
+    if not isinstance(item, dict):
+        return ""
+    raw = item.get("qa_final_rework_checklist")
+    if not raw:
+        return ""
+    if isinstance(raw, dict):
+        text = raw.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        return _render_qa_final_checklist_from_fields(raw).strip()
+    return str(raw).strip()
+
+
+def _qa_final_checklist_feedback_entry(item) -> str:
+    text = _qa_final_checklist_text(item)
+    if not text:
+        return ""
+    if text.startswith(QA_FINAL_REWORK_CHECKLIST_TITLE):
+        return text
+    return f"{QA_FINAL_REWORK_CHECKLIST_TITLE}\n{text}"
+
+
+def _prepend_qa_final_checklist(prev_fb: list, item) -> list:
+    """Pin the persisted QA-FINAL checklist into ``previous_feedback``.
+
+    Deduplicates by content so a checklist already echoed in ``item["feedback"]``
+    is not appended twice (which would bloat the prompt).
+    """
+    entry = _qa_final_checklist_feedback_entry(item)
+    if not entry:
+        return prev_fb
+    checklist_text = _qa_final_checklist_text(item)
+    existing = "\n".join(str(existing_item) for existing_item in prev_fb)
+    if checklist_text and checklist_text in existing:
+        return prev_fb
+    if entry in existing:
+        return prev_fb
+    prev_fb.insert(0, entry)
+    return prev_fb
+
+
+def _compose_previous_feedback(item, group, *, is_integ_runtime: bool = False):
+    """Assemble the ordered live ``previous_feedback`` list and group rejection."""
+    prev_fb = _feedback_list(item.get("feedback"))
+    _prepend_qa_final_checklist(prev_fb, item)
+    if item.get("versions"):
+        last_checks = item["versions"][-1].get("checks") or []
+        for chk in last_checks:
+            if chk.get("result") == "FAIL":
+                detail_msg = _check_failure_reason(chk)
+                prev_fb.append({"source": chk.get("check_id", "CHECK"), "reason": detail_msg})
+    rejection = group.get("last_total_rejection") or {}
+    if isinstance(rejection, dict) and rejection:
+        for msg in _extract_total_rejection_feedback(
+            rejection, is_integ_runtime=is_integ_runtime
+        ):
+            if msg and not any(
+                isinstance(existing, str)
+                and (msg in existing or existing in msg)
+                for existing in prev_fb
+            ):
+                prev_fb.append(msg)
+    return prev_fb, rejection
 
 
 def _supports_incremental_rework(task_kind, is_integ_runtime: bool, item: dict) -> bool:
@@ -842,8 +938,10 @@ class _ServiceProduceMixin:
                 references = [{"path": f["path"], "sha256": f["sha256"]} for f in source["files"]]
                 payload = {"source_task_id": item["source_task_id"], "source_version": source["version"],
                            "source_sha256": source["sha256"], "references": references}
+                derived_feedback = _feedback_list(item.get("feedback"))
+                _prepend_qa_final_checklist(derived_feedback, item)
                 ctx = {"task_id": item["task_id"], "acceptance_criteria": item["acceptance_criteria"],
-                       "source": payload, "previous_feedback": _feedback_list(item.get("feedback"))}
+                       "source": payload, "previous_feedback": derived_feedback}
                 landing = ({"implementation_notes": calls.note(calls.call(
                     agent, '编写运行时索引接入说明。返回 {"summary":"..."}，仅使用给定文件与摘要。', ctx
                 ).get("summary"))} if live_producer else {})
@@ -926,24 +1024,8 @@ class _ServiceProduceMixin:
                             ctx["integ_reference"]["previous_version_overlaid"] = True
                 is_godot_sys = (task.kind == TaskKind.SYS and not is_integ_runtime
                                 and getattr(session.tech_profile, "engine_plugin_id", None) == "godot4-2d")
-                prev_fb = _feedback_list(item.get("feedback"))
-                if item.get("versions"):
-                    last_checks = item["versions"][-1].get("checks") or []
-                    for chk in last_checks:
-                        if chk.get("result") == "FAIL":
-                            detail_msg = _check_failure_reason(chk)
-                            prev_fb.append({"source": chk.get("check_id", "CHECK"), "reason": detail_msg})
-                rejection = group.get("last_total_rejection") or {}
-                if isinstance(rejection, dict) and rejection:
-                    for msg in _extract_total_rejection_feedback(
-                        rejection, is_integ_runtime=is_integ_runtime
-                    ):
-                        if msg and not any(
-                            isinstance(existing, str)
-                            and (msg in existing or existing in msg)
-                            for existing in prev_fb
-                        ):
-                            prev_fb.append(msg)
+                prev_fb, rejection = _compose_previous_feedback(
+                    item, group, is_integ_runtime=is_integ_runtime)
                 if task.kind == TaskKind.SYS and not is_integ_runtime:
                     sys_inputs = _svc()._sys_input_ids(ctx)
                     sys_prompt = _svc()._sys_input_prompt(ctx)
@@ -1642,7 +1724,7 @@ class _ServiceProduceMixin:
                         for entry in current_files if entry["path"] not in authorized_set
                     ],
                 }
-                if sys_prompt and prev_fb:
+                if prev_fb and (sys_prompt or item.get("qa_final_rework_checklist")):
                     repair_input["task"]["previous_feedback"] = prev_fb
                 repair_result = calls.call(agent, REPAIR_INSTRUCTIONS + sys_prompt, repair_input)
                 repair_calls += 1

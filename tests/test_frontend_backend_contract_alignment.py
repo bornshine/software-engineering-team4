@@ -862,6 +862,12 @@ console.log(JSON.stringify({
         self.assertIn("stale_qa_in_rework", studio_js)
         self.assertIn("旧终检报告已过期", studio_js)
 
+    def test_item30_async_qa_final_clears_progress_notice_on_terminal(self) -> None:
+        exec_js = (ROOT / "frontend" / "execution.js").read_text(encoding="utf-8")
+        self.assertIn("_clearQaFinalProgressState", exec_js)
+        self.assertIn("resolveExecutionStatusText", exec_js)
+        self.assertIn("isQaFinalActivelyRunning", exec_js)
+
 
 if __name__ == "__main__":
     unittest.main()

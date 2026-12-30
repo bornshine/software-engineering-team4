@@ -294,6 +294,42 @@ const executionBoard = (() => {
     return { needsSync, blockedGroupIds, reason };
   }
 
+  function _isQaFinalProgressNotice(text) {
+    return /^终检(?:运行中|已转入后台异步运行)/.test(String(text || "").trim());
+  }
+
+  function isQaFinalActivelyRunning(snap, localInFlight = false) {
+    if (localInFlight) return true;
+    if (!snap || typeof snap !== "object") return false;
+    if (extractActiveQaFinalRun(snap.active_autoruns)) return true;
+    const integ = snap.integration && typeof snap.integration === "object" ? snap.integration : null;
+    const integState = String(integ?.state || "").toUpperCase();
+    return Boolean(snap.busy && integState === "QA_FINAL_RUNNING");
+  }
+
+  function resolveExecutionStatusText({
+    isBusy = false,
+    activeBusyAction = null,
+    noticeText = "",
+    snap = null,
+    localQaFinalInFlight = false,
+  } = {}) {
+    if (activeBusyAction && activeBusyAction.label) return String(activeBusyAction.label);
+    if (isBusy) return "正在执行操作…";
+    const cleanNotice = String(noticeText || "");
+    if (_isQaFinalProgressNotice(cleanNotice) && !isQaFinalActivelyRunning(snap, localQaFinalInFlight)) {
+      return "";
+    }
+    return cleanNotice;
+  }
+
+  function _clearQaFinalProgressState({ clearNotice = false } = {}) {
+    qaFinalStageLabel = "";
+    if (clearNotice || _isQaFinalProgressNotice(notice)) {
+      notice = "";
+    }
+  }
+
   function _formatDispatchBlockerZh(gid, blocker) {
     if (!blocker || typeof blocker !== "object") {
       return `${gid} 暂未满足派发条件`;
@@ -1067,6 +1103,7 @@ const executionBoard = (() => {
     live = busy = false;
     loadingInitial = Boolean(selection);
     busyAction = null;
+    qaFinalStageLabel = "";
     backendBusySince = 0;
     _syncElapsedTimer(false, 0);
     error = notice = "";
@@ -1090,7 +1127,17 @@ const executionBoard = (() => {
     connection.onopen = () => {
       if (stream !== connection) return;
       live = true;
-      status.textContent = notice || "";
+      const localQaInFlight = Boolean(busyAction && busyAction.action === "run_qa_final");
+      if (_isQaFinalProgressNotice(notice) && !isQaFinalActivelyRunning(snapshot, localQaInFlight)) {
+        notice = "";
+      }
+      status.textContent = resolveExecutionStatusText({
+        isBusy: busy,
+        activeBusyAction: busyAction,
+        noticeText: notice,
+        snap: snapshot,
+        localQaFinalInFlight: localQaInFlight,
+      });
     };
     connection.onerror = () => {
       if (stream !== connection) return;
@@ -2288,9 +2335,19 @@ const executionBoard = (() => {
 
   function render() {
     clearTimeout(leaseTimer);
+    const localQaInFlight = Boolean(busyAction && busyAction.action === "run_qa_final");
+    if (!localQaInFlight && _isQaFinalProgressNotice(notice) && !isQaFinalActivelyRunning(snapshot, false)) {
+      _clearQaFinalProgressState({ clearNotice: true });
+    }
     const workInfo = _syncWorkingIndicators();
     const workingBannerHtml = _renderWorkingBanner(workInfo);
-    status.textContent = busyAction ? busyAction.label : (busy ? "正在执行操作…" : notice || "");
+    status.textContent = resolveExecutionStatusText({
+      isBusy: busy,
+      activeBusyAction: busyAction,
+      noticeText: notice,
+      snap: snapshot,
+      localQaFinalInFlight: localQaInFlight,
+    });
     const openDetails = new Set([
       ...board.querySelectorAll("details[open]"),
       ...(liveTopSlot ? liveTopSlot.querySelectorAll("details[open]") : []),
@@ -3504,7 +3561,6 @@ const executionBoard = (() => {
     const liveQaStageLabel = String(
       (localQaFinalInFlight ? qaFinalStageLabel : "") ||
       qaFinalRun?.stageLabel ||
-      qaFinalStageLabel ||
       ""
     ).trim();
     const isQaFinalIdle = Boolean(
@@ -4361,6 +4417,7 @@ const executionBoard = (() => {
         }
         qaFinalStageLabel = "";
         if (!finalJob) {
+          _clearQaFinalProgressState({ clearNotice: true });
           error = "等待终检后台作业超时，请刷新页面查看终检结果。";
           await refresh(true);
         } else {
@@ -4372,8 +4429,10 @@ const executionBoard = (() => {
           }
           const outcome = resolveAsyncQaFinalOutcome(finalJob, snapshot);
           if (!outcome.ok) {
+            _clearQaFinalProgressState({ clearNotice: true });
             error = outcome.error;
           } else {
+            qaFinalStageLabel = "";
             notice = outcome.notice;
           }
         }
@@ -4433,6 +4492,9 @@ const executionBoard = (() => {
       }
     } catch (err) {
       if (current !== selection) return;
+      if (action === "run_qa_final" || _isQaFinalProgressNotice(notice)) {
+        _clearQaFinalProgressState({ clearNotice: true });
+      }
       if (err && err.status === 422 && err.data && typeof err.data === "object") {
         // run_qa_final / degraded 返回 422 且携带完整快照与失败明细
         const d = err.data;
@@ -4456,7 +4518,7 @@ const executionBoard = (() => {
     } finally {
       if (current === selection) {
         busy = false;
-        qaFinalStageLabel = "";
+        _clearQaFinalProgressState({ clearNotice: Boolean(error || action === "run_qa_final" && _isQaFinalProgressNotice(notice)) });
         _clearBusyAction();
         render();
       }
@@ -5312,6 +5374,8 @@ const executionBoard = (() => {
       normalizeQaFinalJobUrl,
       formatAsyncQaFinalError,
       resolveAsyncQaFinalOutcome,
+      isQaFinalActivelyRunning,
+      resolveExecutionStatusText,
       collectReworkAuthBlockedGroups,
       syncOrchestratorExecutionForRework,
       formatReworkSyncFeedback,

@@ -47,6 +47,144 @@ from ._service_prompts import _svc
 
 logger = logging.getLogger("execution_plane.service")
 
+QA_FINAL_REWORK_CHECKLIST_TITLE = (
+    "【终检 QA-FINAL 必须同时满足的整改清单（严禁在单组返修中漏改）】"
+)
+QA_FINAL_REWORK_CHECKLIST_LIMIT = 2400
+
+
+def _clip_checklist_text(value, limit):
+    text = str(value if value is not None else "").strip()
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)] + "…"
+
+
+def _compact_checklist_finding(finding):
+    return {
+        "ac_id": _clip_checklist_text(finding.get("ac_id"), 80),
+        "category": _clip_checklist_text(
+            finding.get("category")
+            or finding.get("failure_category")
+            or finding.get("defect_type"),
+            80,
+        ),
+        "path": _clip_checklist_text(
+            finding.get("path")
+            or finding.get("failing_symbol_or_path")
+            or finding.get("file"),
+            160,
+        ),
+        "detail": _clip_checklist_text(
+            finding.get("detail")
+            or finding.get("evidence")
+            or finding.get("reason")
+            or finding.get("message"),
+            260,
+        ),
+        "suggested_fix": _clip_checklist_text(
+            finding.get("suggested_fix")
+            or finding.get("fix_hint")
+            or finding.get("suggestion"),
+            180,
+        ),
+    }
+
+
+def _render_qa_final_rework_checklist(checklist):
+    lines = [
+        f"QA-FINAL 终检打回代次：rework_generation={checklist.get('rework_generation')}",
+        f"打回原因：{checklist.get('reason') or '（未填写）'}",
+    ]
+    findings = checklist.get("l2_findings") or []
+    if findings:
+        lines.append("本组终检整改项（必须逐条同时满足，严禁在单组返修中漏改）：")
+        for index, finding in enumerate(findings, 1):
+            if not isinstance(finding, dict):
+                continue
+            parts = [f"{index}."]
+            if finding.get("ac_id"):
+                parts.append(f"[{finding['ac_id']}]")
+            if finding.get("category"):
+                parts.append(f"[{finding['category']}]")
+            if finding.get("path"):
+                parts.append(f"({finding['path']})")
+            if finding.get("detail"):
+                parts.append(str(finding["detail"]))
+            if finding.get("suggested_fix"):
+                parts.append(f"建议：{finding['suggested_fix']}")
+            lines.append(" ".join(parts))
+    return "\n".join(lines)
+
+
+def build_qa_final_rework_checklist(
+    group_id,
+    generation,
+    reason,
+    findings,
+    *,
+    limit=QA_FINAL_REWORK_CHECKLIST_LIMIT,
+):
+    """Build one bounded (<= ``limit`` chars JSON) QA-FINAL rework checklist.
+
+    Keeps the current group's ``l2_findings`` summary plus generation/reason so
+    the requirement survives later single-group rejection feedback overwrites
+    and L2 re-dispatch. All text is derived from the current QA report only
+    (no project-specific hardcoding).
+    """
+    checklist = {
+        "rework_generation": generation if type(generation) is int else None,
+        "reason": _clip_checklist_text(reason, 500),
+        "group_id": str(group_id or ""),
+        "l2_findings": [
+            _compact_checklist_finding(finding)
+            for finding in (findings or [])
+            if isinstance(finding, dict)
+        ][:8],
+    }
+    checklist["text"] = _render_qa_final_rework_checklist(checklist)
+    while len(json.dumps(checklist, ensure_ascii=False)) > limit:
+        findings_list = checklist["l2_findings"]
+        if len(findings_list) > 1:
+            findings_list.pop()
+            checklist["text"] = _render_qa_final_rework_checklist(checklist)
+            continue
+        if findings_list:
+            target = findings_list[0]
+            shrunk = False
+            for key in ("detail", "suggested_fix", "path", "category", "ac_id"):
+                value = str(target.get(key) or "")
+                if len(value) > 24:
+                    target[key] = value[: max(16, len(value) // 2)] + "…"
+                    shrunk = True
+                    break
+            if shrunk:
+                checklist["text"] = _render_qa_final_rework_checklist(checklist)
+                continue
+            findings_list.clear()
+            checklist["text"] = _render_qa_final_rework_checklist(checklist)
+            continue
+        if len(str(checklist.get("reason") or "")) > 32:
+            checklist["reason"] = _clip_checklist_text(
+                checklist["reason"], len(checklist["reason"]) // 2
+            )
+            checklist["text"] = _render_qa_final_rework_checklist(checklist)
+            continue
+        text = str(checklist.get("text") or "")
+        overflow = len(json.dumps(checklist, ensure_ascii=False)) - limit
+        cut = max(0, len(text) - overflow - 4)
+        if cut < len(text):
+            checklist["text"] = text[:cut] + "…"
+            if len(json.dumps(checklist, ensure_ascii=False)) <= limit:
+                break
+        checklist.pop("text", None)
+        break
+    if len(json.dumps(checklist, ensure_ascii=False)) > limit:
+        checklist.pop("text", None)
+    return checklist
+
 
 class _ServiceTotalMixin:
     """Total-merger integration, lock-free two-phase commands, and v6 delegated delivery."""
@@ -1448,6 +1586,100 @@ class _ServiceTotalMixin:
             "actor": "deterministic_mock",
         }
 
+    def _record_qa_final_rework_checklists(self, plan, captured, result):
+        """Persist the QA-FINAL rework checklist on every reopened item.
+
+        Called for ``reject_total`` in phase C after ``reject_release`` has
+        reopened the affected groups. The checklist lives in its own field
+        (``qa_final_rework_checklist``) so later single-group rejection
+        feedback overwrites and L2 re-authorizations cannot erase it.
+        """
+        dispatched = (plan or {}).get("dispatched")
+        if not isinstance(dispatched, dict) or not dispatched:
+            return
+        integration = result.get("integration") if isinstance(result, dict) else None
+        integration = integration if isinstance(integration, dict) else {}
+        qa = integration.get("qa_final") if isinstance(integration.get("qa_final"), dict) else {}
+        if not qa and isinstance(result, dict) and isinstance(result.get("qa_final"), dict):
+            qa = result["qa_final"]
+        raw_findings = qa.get("l2_findings") if isinstance(qa.get("l2_findings"), list) else []
+        rework = result.get("rework") if isinstance(result, dict) else None
+        rework = rework if isinstance(rework, dict) else {}
+        generation = integration.get("rework_generation")
+        if type(generation) is not int:
+            generation = rework.get("rework_generation")
+        if type(generation) is not int:
+            generation = (plan or {}).get("rework_generation")
+        reason = str(captured.get("reason") or "").strip()
+        if not reason:
+            reason = str(rework.get("note") or "").strip()
+        affected_groups = {
+            str(gid) for gid in (rework.get("affected_groups") or []) if str(gid)
+        }
+        affected_ids = {
+            str(tid) for tid in (rework.get("task_ids") or []) if str(tid)
+        } | {
+            str(tid) for tid in (captured.get("rejected_tasks") or []) if str(tid)
+        }
+        for gid, group in dispatched.items():
+            if not isinstance(group, dict):
+                continue
+            if affected_groups and str(gid) not in affected_groups:
+                continue
+            items = group.get("items") if isinstance(group.get("items"), dict) else {}
+            source_ids = {
+                str(item.get("source_task_id") or item.get("task_id") or tid)
+                for tid, item in items.items()
+                if isinstance(item, dict)
+            }
+            group_findings = []
+            for finding in raw_findings:
+                if not isinstance(finding, dict):
+                    continue
+                if str(finding.get("group_id") or "") == str(gid):
+                    group_findings.append(finding)
+                elif (
+                    not finding.get("group_id")
+                    and str(finding.get("suspect_upstream_task_id") or "") in source_ids
+                ):
+                    group_findings.append(finding)
+            targets = []
+            for tid, item in items.items():
+                if not isinstance(item, dict):
+                    continue
+                if item.get("state") in {"WAITING_DISPOSITION", "ABANDONED"}:
+                    continue
+                source_id = str(item.get("source_task_id") or item.get("task_id") or tid)
+                if (
+                    not affected_ids
+                    or str(tid) in affected_ids
+                    or source_id in affected_ids
+                ):
+                    targets.append(item)
+            if not targets:
+                continue
+            checklist = build_qa_final_rework_checklist(
+                gid, generation, reason, group_findings
+            )
+            for item in targets:
+                item["qa_final_rework_checklist"] = copy.deepcopy(checklist)
+
+    @staticmethod
+    def _clear_qa_final_rework_checklists(plan):
+        """Drop persisted QA-FINAL checklists once a fresh QA-FINAL passes."""
+        dispatched = (plan or {}).get("dispatched")
+        if not isinstance(dispatched, dict):
+            return
+        for group in dispatched.values():
+            if not isinstance(group, dict):
+                continue
+            items = group.get("items")
+            if not isinstance(items, dict):
+                continue
+            for item in items.values():
+                if isinstance(item, dict):
+                    item.pop("qa_final_rework_checklist", None)
+
     def _apply_total_project_result(self, db, key, plan, action, captured, result, written):
         event_by_action = {
             "declare_complete": EVENT_TOTAL_COMPLETION_DECLARED,
@@ -1471,6 +1703,15 @@ class _ServiceTotalMixin:
                 payload.update(audit_id=captured.get("audit_id"))
             self._emit(db, key, None, event_type, payload,
                        source=TOTAL_EVENT_SOURCE, actor=actor)
+        if action == "reject_total":
+            self._record_qa_final_rework_checklists(plan, captured, result)
+        elif action == "run_qa_final":
+            qa_result = result.get("qa_final") if isinstance(result, dict) else None
+            if (
+                (isinstance(qa_result, dict) and qa_result.get("passed") is True)
+                or (isinstance(result, dict) and result.get("status") == "PASSED")
+            ):
+                self._clear_qa_final_rework_checklists(plan)
         if (event_type and self.remote and self.remote.role == "execution"
                 and self._remote_owns_key(key)
                 and not getattr(self.remote, "http_bridge", False)):

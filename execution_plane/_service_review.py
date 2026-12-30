@@ -66,6 +66,21 @@ def _is_default_retryround_audit_reason(reason) -> bool:
     return bool(text) and text in _DEFAULT_RETRYROUND_AUDIT_REASONS
 
 
+def _overwrite_item_feedback(item, feedback) -> None:
+    """Overwrite item feedback while preserving the QA-FINAL rework checklist.
+
+    Single-group rejection paths replace ``item["feedback"]`` with the latest
+    rejection reason; ``qa_final_rework_checklist`` must survive that overwrite
+    until a fresh QA-FINAL passes or a newer ``reject_total`` replaces it.
+    """
+    if not isinstance(item, dict):
+        return
+    checklist = item.get("qa_final_rework_checklist")
+    item["feedback"] = _feedback_list(feedback)
+    if checklist is not None and "qa_final_rework_checklist" not in item:
+        item["qa_final_rework_checklist"] = checklist
+
+
 def _validate_disposition_guidance(body) -> str:
     """Optional ``guidance`` for retryround/reset: str, stripped, <= 2000 chars."""
     if not isinstance(body, dict) or "guidance" not in body:
@@ -1217,7 +1232,7 @@ class _ServiceReviewMixin:
                         )
                         if reason
                     )
-                    item["feedback"] = _feedback_list(failure_text or "共享编排 L1 确定性检查")
+                    _overwrite_item_feedback(item, failure_text or "共享编排 L1 确定性检查")
             else:
                 item["autorun_retry_count"] = 0
                 item["machine_failure_streak"] = 0
@@ -1263,7 +1278,7 @@ class _ServiceReviewMixin:
             require(action != "reject" or feedback, "请填写打回原因。")
             require(len(feedback) <= 2000, "审批说明最多 2000 字。")
             approval_mode, approval_source, approval_actor = self._approval_audit(body, action)
-            item["feedback"] = _feedback_list(feedback)
+            _overwrite_item_feedback(item, feedback)
             item["autorun_retry_count"] = 0
             if action == "reject":
                 item.pop("last_ai_error", None)
@@ -1527,7 +1542,7 @@ class _ServiceReviewMixin:
             marker = f"[人工补充指导] {guidance}"
             if marker not in feedback:
                 feedback.append(marker)
-            item["feedback"] = feedback
+            _overwrite_item_feedback(item, feedback)
         if override_model_id:
             item["next_round_model_override"] = override_model_id
         item.setdefault("autorun_retry_resets", []).append(record)
@@ -2014,8 +2029,9 @@ class _ServiceReviewMixin:
                 else:
                     feedback = _feedback_list(reason)
                 item.update(reject_round=block["round"] + 1, round_rejects=0,
-                            feedback=feedback, claim=None, autorun_retry_count=0,
+                            claim=None, autorun_retry_count=0,
                             machine_failure_streak=0, failure_fingerprints=[])
+                _overwrite_item_feedback(item, feedback)
                 if override_model_id:
                     item["next_round_model_override"] = override_model_id
                 item.pop("last_ai_error", None)
@@ -2108,7 +2124,7 @@ class _ServiceReviewMixin:
             self._invalidate_candidate(db, key, group)
         else:
             item = group["items"][task_id]
-            item["feedback"] = _feedback_list(order["reason"])
+            _overwrite_item_feedback(item, order["reason"])
             item["autorun_retry_count"] = 0
             item.pop("last_ai_error", None)
             item["claim"] = None

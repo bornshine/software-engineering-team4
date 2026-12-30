@@ -185,7 +185,10 @@ ACCEPTANCE_CRITERIA: List[Dict[str, str]] = [
         "全系统与索引数据驱动接入：全部已合入 SYS 系统声明（SYS-001 与 "
         "SYS-002 都在内）注册进统一 systems 数组并在同一共享状态上推进；"
         "叙事/美术/音频反馈按 generated 索引的 binds/when 通用解析，"
-        "不硬编码任何具体 line_id/asset_id/台词文本。")},
+        "不硬编码任何具体 line_id/asset_id/台词文本。 "
+        "通用 2D 质量硬要求（HTML5 / Godot 均适用）：独立视觉图层分离与退出态清层（含退出瞬态）；"
+        "待机提示与输入设备模式一致；音频模块真实接入与多声道门控（重开/静音 stop() 截断尾音）；"
+        "主循环帧步进与原始按键边沿解耦（含倒计时与空闲帧）；生成索引同时兼容字典型与数组型 binds 及 variant。")},
     {"ac_id": f"{TASK_ID}-AC6", "text": (
         "输入适配与路径正确：input_handler.poll() 的 [{id, seq}] 经适配层"
         "转换为 {input: id, seq} 再喂 contract_registry.processInput，seq "
@@ -193,18 +196,66 @@ ACCEPTANCE_CRITERIA: List[Dict[str, str]] = [
         "index.html 解析。")},
 ]
 
+#: 通用 2D 联调生产质量硬要求（HTML5 / Godot 均适用，零项目特判）。
+GENERIC_2D_QUALITY_RULES = (
+    "【通用 2D 联调质量硬要求（HTML5 / Godot 均适用，必须全部满足）】"
+    "1) 独立视觉图层防遮挡与退出态清层：背景、主视觉/指示器、动效/残影、状态特效覆盖层、结算徽标必须使用独立节点或独立图层，"
+    "严禁将全部非背景资产混写进同一覆盖层精灵或按宽泛路径子串匹配误覆写主视觉节点；"
+    "退出瞬态、危险态、结算态时必须显式隐藏或清空对应覆盖层，确保特效与结果文案不遮挡核心判定/读数区。"
+    "2) 待机提示与输入设备模式一致：待机提示文案仅在待机阶段显示，进入玩法阶段立即清空且不与叙事标签重复；"
+    "键盘与触屏/鼠标输入必须在事件入口实时维护设备模式状态，按当前设备差异渲染按钮与提示文案。"
+    "3) 音频模块真实接入与多声道门控：若项目已交付独立音频反馈系统模块（如 src/systems/ 下的音频模块），主入口必须真实加载接入而不得漏接；"
+    "循环音须拆分背景/持续操作/警报独立声道，并受音频解锁门控、静音开关与玩法阶段约束；"
+    "重开或静音时必须立即调用一次性音效播放器的 stop() 截断残余尾音。"
+    "4) 主循环帧步进与原始按键边沿解耦：持续时间推进、固定视觉抽帧节拍与原始按下/松手/短按边沿事件必须解耦，"
+    "严禁在每次原始按下或松手时重复整秒扣减倒计时，严禁在空闲帧伪造松手事件；视觉抽帧须随节拍真实推进，快速连点不得异常加速倒计时。"
+    "5) 生成索引 binds 兼容：消费 game/src/generated/*_index.json 时必须同时兼容字典型与数组型 binds 以及 variant 条件表达。"
+)
+
+#: 通用 2D 联调单组审校清单（AI.REVIEW.v1，HTML5 / Godot 均适用）。
+GENERIC_2D_QUALITY_REVIEW = (
+    "【通用 2D 联调质量审校清单（HTML5 / Godot 均适用，逐项核对，任一缺失判 FAIL）】"
+    "1) 独立视觉图层与退出态清层：背景、主视觉/指示器、动效/残影、状态特效覆盖层、结算徽标是否各用独立节点/图层，"
+    "有无把全部非背景资产混写进同一覆盖层精灵或按宽泛路径子串匹配误覆写主视觉节点；"
+    "退出瞬态、危险态、结算态时是否显式隐藏或清空对应覆盖层，特效与结果词是否遮挡核心判定/读数区。"
+    "2) 待机提示与输入设备模式：待机提示文案是否仅在待机阶段显示、进入玩法阶段立即清空且不与叙事标签重复；"
+    "键盘与触屏/鼠标输入是否在事件入口实时维护设备模式状态并按当前设备差异渲染按钮与提示文案。"
+    "3) 音频模块真实接入与多声道门控：若已交付独立音频反馈系统模块（如 src/systems/ 下的音频模块），主入口是否真实加载接入；"
+    "循环音是否拆分背景/持续操作/警报独立声道并受音频解锁门控、静音开关与玩法阶段约束；"
+    "重开或静音时是否立即调用一次性音效播放器 stop() 截断残余尾音。"
+    "4) 主循环帧步进与按键边沿解耦：持续时间推进、固定视觉抽帧节拍与原始按下/松手/短按边沿是否解耦，"
+    "有无在每次原始按下或松手时重复整秒扣减倒计时或在空闲帧伪造松手事件；视觉抽帧是否随节拍真实推进、快速连点是否异常加速倒计时。"
+    "5) 生成索引 binds 兼容：消费 game/src/generated/*_index.json 时是否同时兼容字典型与数组型 binds 以及 variant 条件表达。"
+)
+
+#: 通用 2D 质量要求在 guidance 中的精简摘要。
+GENERIC_2D_QUALITY_GUIDANCE = (
+    "并逐条满足通用 2D 联调质量硬要求：独立视觉图层分离与退出态清层（含退出瞬态）；待机提示与输入设备模式一致；"
+    "音频模块真实接入与多声道门控（重开/静音 stop() 截断尾音）；主循环帧步进与原始按键边沿解耦（含倒计时与空闲帧）；"
+    "生成索引同时兼容字典型与数组型 binds 及 variant 条件表达。"
+)
+
+#: 通用 2D 质量要求在验收条款中的精简摘要。
+GENERIC_2D_QUALITY_AC_SUMMARY = (
+    "通用 2D 质量硬要求（HTML5 / Godot 均适用）：独立视觉图层分离与退出态清层（含退出瞬态）；"
+    "待机提示与输入设备模式一致；音频模块真实接入与多声道门控（重开/静音 stop() 截断尾音）；"
+    "主循环帧步进与原始按键边沿解耦（含倒计时与空闲帧）；生成索引同时兼容字典型与数组型 binds 及 variant。"
+)
+
 GUIDANCE_NOTE = (
     "INTEG-RUNTIME 正式联调包：把全部已合入 SYS 系统声明与叙事/美术/音频 "
     "generated 索引真正接入运行时入口（main.js 不再是 TECH 骨架占位）。"
     "只消费 *_system.json / generated 索引 / module_binding，禁止改写它们；"
     "反馈选择按索引 binds/when 通用解析，禁止硬编码 line/asset id。"
+    + GENERIC_2D_QUALITY_GUIDANCE
 )
 
 #: 生产提示（精简版：AC/写域要点保留，重复上下文注入已剥——参考摘录改
 #: 结构摘要+降上限、审校侧不再重复注入摘录，见 collect_reference 与
 #: service 审校组装；精简前 PRODUCE_RULES 2455 字符）。
 PRODUCE_RULES = (
-    "硬性要求（INTEG-RUNTIME 联调，全部满足）：把已合入的全部系统声明与 "
+    GENERIC_2D_QUALITY_RULES
+    + "硬性要求（INTEG-RUNTIME 联调，全部满足）：把已合入的全部系统声明与 "
     "generated 索引接进运行时入口，不再写 SYS 系统。integ_reference 是总工程 "
     "head 只读摘录（JS/HTML 原文、JSON 结构摘要），以它核对接口形状，不臆造"
     "文件/导出名；未覆盖接口按契约与索引形状通用处理。"
@@ -293,7 +344,8 @@ PRODUCE_RULES = (
 )
 
 REVIEW_NOTE = (
-    "本任务是 INTEG-RUNTIME 运行时联调包（静态审阅口径）：逐项核对——"
+    GENERIC_2D_QUALITY_REVIEW
+    + "本任务是 INTEG-RUNTIME 运行时联调包（静态审阅口径）：逐项核对——"
     "全部 SYS 系统声明是否都注册进 systems 数组并在同一共享状态推进；"
     "叙事/美术/音频反馈是否按 generated 索引 binds/when 通用解析且无硬编码 "
     "line_id/asset_id/台词；开局饮水事件是否经事件通道注入；"
@@ -430,6 +482,7 @@ def guidance_note_for(params: Dict[str, Any]) -> str:
         "INTEG-RUNTIME 正式联调包：" + systems
         + "只消费 *_system.json / generated 索引 / module_binding，禁止改写它们；"
         "反馈选择按索引 binds/when 通用解析，禁止硬编码 line/asset id。"
+        + GENERIC_2D_QUALITY_GUIDANCE
     )
 
 
@@ -516,6 +569,7 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
             f"状态机/业务规则；{media}反馈按 generated 索引的 binds/when "
             "通用解析，不硬编码任何具体 line_id/asset_id/台词文本；无索引"
             "条目时反馈为空但不抛错。")
+    ac5 = ac5 + " " + GENERIC_2D_QUALITY_AC_SUMMARY
     texts = [
         ac1,
         ac2,
@@ -637,7 +691,8 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
         + "），经普通事件通道注入（不直接改 ST_ 字段），重复初始化/读档"
         "不重复注入。")
     return (
-        "硬性要求（INTEG-RUNTIME 联调，全部满足）：把已合入内容与 generated "
+        GENERIC_2D_QUALITY_RULES
+        + "硬性要求（INTEG-RUNTIME 联调，全部满足）：把已合入内容与 generated "
         "索引接进运行时入口，不再写 SYS 系统。integ_reference 是总工程 head "
         "只读摘录，以它核对接口形状，不臆造文件/导出名；未覆盖接口按契约与"
         "索引形状通用处理。"
@@ -706,7 +761,8 @@ def review_note_for(params: Dict[str, Any]) -> str:
         "finish 无分支必判 FAIL；"
         if params.get("engine_family") == "godot" else "")
     return (
-        "本任务是 INTEG-RUNTIME 运行时联调包（静态审阅口径）：逐项核对——"
+        GENERIC_2D_QUALITY_REVIEW
+        + "本任务是 INTEG-RUNTIME 运行时联调包（静态审阅口径）：逐项核对——"
         + finish
         + systems
         + "叙事/美术/音频反馈是否按 generated 索引 binds/when 通用解析且无"

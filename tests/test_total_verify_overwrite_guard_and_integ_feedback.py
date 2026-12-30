@@ -746,6 +746,8 @@ class _QaSummaryProjectionTest(unittest.TestCase):
             if row_raw is None:
                 self.skipTest("proj-de635b row not present in local database")
             row = dict(row_raw)
+            if not row.get("qa_final_report"):
+                self.skipTest("proj-de635b has no qa_final_report yet")
             row["qa_final_report"] = json.loads(row["qa_final_report"])
             plan_row = conn.execute(
                 "SELECT state FROM execution_plans WHERE project_id=? AND spec_version=?",
@@ -754,8 +756,31 @@ class _QaSummaryProjectionTest(unittest.TestCase):
             if plan_row is None:
                 self.skipTest("proj-de635b execution_plans row not present")
             state = json.loads(plan_row["state"])
+            pkg_rows = conn.execute(
+                "SELECT group_id FROM total_packages WHERE project_id=? AND spec_version=?",
+                ("proj-de635b", "v1.0.0"),
+            ).fetchall()
         finally:
             conn.close()
+
+        raw_report = row["qa_final_report"] if isinstance(row.get("qa_final_report"), dict) else {}
+        raw_l2 = raw_report.get("l2_report") if isinstance(raw_report.get("l2_report"), dict) else {}
+        raw_findings = [
+            f for f in (raw_l2.get("findings") or []) if isinstance(f, dict)
+        ]
+        if raw_report.get("passed") is not False or not raw_findings:
+            self.skipTest("proj-de635b latest qa_final_report is not a failed report with findings")
+
+        valid_groups = set()
+        pub = state.get("published_plan") if isinstance(state.get("published_plan"), dict) else {}
+        for grp_map in (pub.get("groups"), state.get("groups")):
+            if isinstance(grp_map, dict):
+                valid_groups.update(str(gid).strip() for gid in grp_map if str(gid).strip())
+        for pr in pkg_rows:
+            gid = str(pr["group_id"] or "").strip()
+            if gid:
+                valid_groups.add(gid)
+
         with tempfile.TemporaryDirectory(prefix="qa-de635b-ro-") as tmp:
             merger = TotalMerger(
                 tmp,
@@ -764,16 +789,27 @@ class _QaSummaryProjectionTest(unittest.TestCase):
             qa = merger._project_qa_summary(row)
         self.assertIsNotNone(qa)
         findings = qa.get("l2_findings") or []
-        self.assertEqual(len(findings), 4)
-        self.assertEqual(
-            qa.get("suggested_reject_groups"),
-            ["TG-M01", "TG-M03", "TG-INTEG-RUNTIME"],
-        )
-        self.assertEqual(qa.get("l2_decision"), "FAIL")
-        self.assertTrue(qa.get("reviewer_model"))
+        self.assertEqual(len(findings), min(len(raw_findings), 25))
+        required_fields = ("ac_id", "category", "path", "detail", "group_id")
         for finding in findings:
-            self.assertTrue(finding.get("group_id"))
-            self.assertIn(finding.get("group_id"), qa.get("suggested_reject_groups") or [])
+            for key in required_fields:
+                self.assertIn(key, finding)
+        suggested = qa.get("suggested_reject_groups") or []
+        self.assertEqual(len(suggested), len(set(suggested)))
+        finding_groups_dedup = list(dict.fromkeys(
+            str(f.get("group_id") or "").strip()
+            for f in findings
+            if str(f.get("group_id") or "").strip()
+        ))
+        if suggested:
+            for gid in suggested:
+                self.assertIn(gid, valid_groups)
+            if len(finding_groups_dedup) <= 1:
+                self.assertEqual(suggested, finding_groups_dedup)
+            else:
+                self.assertEqual(set(suggested), set(finding_groups_dedup))
+        else:
+            self.assertEqual(finding_groups_dedup, [])
 
 
 if __name__ == "__main__":

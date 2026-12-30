@@ -29,6 +29,29 @@ logger = logging.getLogger("execution_plane.service")
 class _ServiceRemoteMixin:
     """Remote protocol bridge, E1/E8 delivery & receipt ingestion, and plan migration adoption."""
 
+    @staticmethod
+    def _preserve_qa_final_rework_checklists(new_group, old_group):
+        """Carry persisted QA-FINAL rework checklists across L2 re-authorization.
+
+        ``_apply_rework_carryover`` rebuilds items from the fresh dispatch, so
+        fields it does not know about (including the persisted QA-FINAL
+        checklist) would otherwise be dropped before the next production round.
+        """
+        if not isinstance(new_group, dict) or not isinstance(old_group, dict):
+            return new_group
+        old_items = old_group.get("items") if isinstance(old_group.get("items"), dict) else {}
+        new_items = new_group.get("items") if isinstance(new_group.get("items"), dict) else {}
+        for tid, new_item in new_items.items():
+            if not isinstance(new_item, dict):
+                continue
+            old_item = old_items.get(tid)
+            if not isinstance(old_item, dict):
+                continue
+            checklist = old_item.get("qa_final_rework_checklist")
+            if checklist:
+                new_item["qa_final_rework_checklist"] = copy.deepcopy(checklist)
+        return new_group
+
     def remote_role(self, session):
         key = (session.project_id, session.spec_version)
         if self.remote and self._remote_owns_key(key):
@@ -769,6 +792,7 @@ class _ServiceRemoteMixin:
                 self._apply_rework_carryover(
                     group, replaced_group, payload.get("rework_directive")
                 )
+                self._preserve_qa_final_rework_checklists(group, replaced_group)
                 if change:
                     group["criteria_change_requests"] = copy.deepcopy(replaced_group["criteria_change_requests"])
             self._merge_guidance_notes(group, attachment)
@@ -1332,4 +1356,3 @@ class _ServiceRemoteMixin:
                     )
                     return {"rejected": True, "acknowledged": True, "sequence": seq, "reason": reason_text}
         return {"rejected": False, "acknowledged": False}
-

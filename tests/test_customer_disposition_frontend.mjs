@@ -1452,15 +1452,116 @@ function loadStudio() {
   assert.equal(syncSkipRes.skipped, true);
   assert.equal(standaloneCalled, false);
 
-  // 核实 frontend/index.html execution.js?v= >= 7.6.18
+  // 核实 frontend/index.html execution.js?v= >= 7.6.19
   const execIndexHtml = fs.readFileSync(path.join(REPO_ROOT, "frontend", "index.html"), "utf8");
   const execVerMatch = execIndexHtml.match(/execution\.js\?v=(\d+)\.(\d+)\.(\d+)/);
   assert.ok(execVerMatch, "frontend/index.html must load versioned execution.js");
   const execVer = [Number(execVerMatch[1]), Number(execVerMatch[2]), Number(execVerMatch[3])];
   assert.ok(
-    execVer[0] > 7 || (execVer[0] === 7 && (execVer[1] > 6 || (execVer[1] === 6 && execVer[2] >= 18))),
-    `execution.js cache version must be >= 7.6.18, got ${execVer.join(".")}`
+    execVer[0] > 7 || (execVer[0] === 7 && (execVer[1] > 6 || (execVer[1] === 6 && execVer[2] >= 19))),
+    `execution.js cache version must be >= 7.6.19, got ${execVer.join(".")}`
   );
+
+  // 6o. Item 30 轨道 F 回归：异步 run_qa_final 从运行中进入终态（succeeded + qa_final.passed=false + 4 条 findings）后，
+  //     残留「终检运行中 (445s) · 正在汇总终检报告与发布门结论」必须彻底清除，同时正常展示报错、4 条明细与预填 reject_total 面板
+  const runningQaSnap = {
+    remote_role: "execution",
+    busy: true,
+    active_autoruns: [
+      {
+        action: "run_qa_final",
+        group_id: "__total__",
+        label: "正在运行终检（QA-FINAL）",
+        stage: "finalize",
+        stage_label: "正在汇总终检报告与发布门结论",
+      },
+    ],
+    groups: { "TG-M01": { items: {} }, "TG-M03": { items: {} }, "TG-INTEG-RUNTIME": { items: {} } },
+    integration: {
+      state: "QA_FINAL_RUNNING",
+      expected_total: 8,
+      expected_merged: 8,
+      counts: { merged: 8 },
+      packages: [],
+      qa_final: null,
+    },
+  };
+  const runningStatusText = exec.resolveExecutionStatusText({
+    isBusy: true,
+    activeBusyAction: { action: "run_qa_final", label: "正在运行终检（QA-FINAL）：正在汇总终检报告与发布门结论" },
+    noticeText: "终检运行中（445s） · 正在汇总终检报告与发布门结论",
+    snap: runningQaSnap,
+    localQaFinalInFlight: true,
+  });
+  assert.ok(runningStatusText.includes("正在汇总终检报告与发布门结论"), runningStatusText);
+  const runningCardHtml = exec.renderTotalIntegration(runningQaSnap);
+  assert.ok(runningCardHtml.includes("终检正在运行中：正在汇总终检报告与发布门结论"), runningCardHtml);
+
+  const fourFindings = [
+    { ac_id: "SYS-001-AC1", category: "gameplay", severity: "CRITICAL", path: "game/src/main.js", detail: "问题 1：泄压按钮无响应", suggested_fix: "绑定点击事件", group_id: "TG-INTEG-RUNTIME" },
+    { ac_id: "SYS-002-AC1", category: "gameplay", severity: "MAJOR", path: "game/src/systems/valve.js", detail: "问题 2：爆表阈值未触发失败", suggested_fix: "补齐 lost 转移", group_id: "TG-M01" },
+    { ac_id: "ART-001-AC2", category: "visual", severity: "MAJOR", path: "game/assets/gauge.svg", detail: "问题 3：表盘刻度缺失", suggested_fix: "补全刻度路径", group_id: "TG-M03" },
+    { ac_id: "AUD-001-AC1", category: "audio", severity: "MINOR", path: "game/assets/alarm.wav", detail: "问题 4：警报音效静音", suggested_fix: "接入音频播放", group_id: "TG-M03" },
+  ];
+  const terminalFailedSnap = {
+    remote_role: "execution",
+    busy: false,
+    active_autoruns: [],
+    last_event_seq: 99,
+    groups: { "TG-M01": { items: {} }, "TG-M03": { items: {} }, "TG-INTEG-RUNTIME": { items: {} } },
+    integration: {
+      state: "COLLECTING",
+      expected_total: 8,
+      expected_merged: 8,
+      counts: { merged: 8 },
+      packages: [],
+      qa_final: {
+        passed: false,
+        stale: false,
+        verdict: "REJECT",
+        verification_mode: "real",
+        release_eligible: false,
+        reviewer_model: "glm-5.4",
+        l2_decision: "FAIL",
+        blocking_reasons: ["l2_qa_not_passed"],
+        suggested_reject_groups: ["TG-M01", "TG-M03", "TG-INTEG-RUNTIME"],
+        l2_findings: fourFindings,
+      },
+    },
+  };
+  const terminalOutcome = exec.resolveAsyncQaFinalOutcome(
+    {
+      status: "succeeded",
+      result: {
+        ...terminalFailedSnap,
+        integration_action: { status: "FAILED", qa_final: terminalFailedSnap.integration.qa_final },
+      },
+    },
+    terminalFailedSnap
+  );
+  assert.equal(terminalOutcome.ok, false);
+  assert.ok(terminalOutcome.error.includes("运行终检未通过（审出 4 条问题）：l2_qa_not_passed"), terminalOutcome.error);
+  assert.equal(terminalOutcome.notice, "");
+
+  // 纵深兜底：即使旧 notice 残留「终检运行中（445s） · 正在汇总终检报告与发布门结论」，终态下状态栏也必须彻底清空
+  assert.equal(exec.isQaFinalActivelyRunning(terminalFailedSnap, false), false);
+  const terminalStatusText = exec.resolveExecutionStatusText({
+    isBusy: false,
+    activeBusyAction: null,
+    noticeText: "终检运行中（445s） · 正在汇总终检报告与发布门结论",
+    snap: terminalFailedSnap,
+    localQaFinalInFlight: false,
+  });
+  assert.equal(terminalStatusText, "", `终态下绝不可残留终检运行中灰字，实际：${terminalStatusText}`);
+  assert.ok(!terminalStatusText.includes("终检运行中"), terminalStatusText);
+
+  const terminalCardHtml = exec.renderTotalIntegration(terminalFailedSnap);
+  assert.ok(!terminalCardHtml.includes("终检运行中"), terminalCardHtml);
+  assert.ok(!terminalCardHtml.includes("终检正在运行中"), terminalCardHtml);
+  assert.ok(terminalCardHtml.includes("独立总 QA 审出问题明细（4 条）"), terminalCardHtml);
+  assert.ok(terminalCardHtml.includes("问题 1：泄压按钮无响应") && terminalCardHtml.includes("问题 4：警报音效静音"), terminalCardHtml);
+  assert.ok(terminalCardHtml.includes('data-total-reject-panel="1"'), terminalCardHtml);
+  assert.ok(terminalCardHtml.includes('value="TG-M01, TG-M03, TG-INTEG-RUNTIME"'), terminalCardHtml);
 
   // 6n. Item 29 轨道 F 回归：syncOrchestratorExecutionForRework 严禁把未派发的 rework_groups 当假成功；
   //     真实派发 + 上游等待混合场景只报真正派发组并附等待原因；COLLECTING + stale 终检报告不渲染 reject_total 表单
