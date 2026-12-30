@@ -79,6 +79,12 @@ const executionBoard = (() => {
   let leaseTimer;
   let capacityTimer;
   const drafts = new Map();
+  let lastQaFinalSig = "";
+  const TOTAL_QA_DRAFT_KEYS = [
+    "total:rejected_group_ids",
+    "total:rejected_task_ids",
+    "total:reject_reason",
+  ];
   const modelOptionsCache = new Map(); // key: `${project}:${taskId}` -> { status, data, fetchedAt }
   const selectedOverrideModels = new Map(); // key: taskId -> model_id
   let discipline = "";
@@ -714,21 +720,46 @@ const executionBoard = (() => {
     return Array.from(new Set(findings.map((f) => String(f?.group_id || "").trim()).filter(Boolean)));
   }
 
+  function computeQaFinalSig(qa) {
+    if (!qa || typeof qa !== "object") return "";
+    const parts = [
+      String(qa.head_commit || "").trim(),
+      String(qa.verified_at || "").trim(),
+      qa.rework_generation === undefined || qa.rework_generation === null
+        ? ""
+        : String(qa.rework_generation).trim(),
+      String(qa.verdict || (qa.passed === true ? "PASS" : qa.passed === false ? "REJECT" : "")).trim(),
+    ];
+    return parts.some(Boolean) ? parts.join("|") : "";
+  }
+
+  function syncQaFinalDrafts(qa) {
+    const nextSig = computeQaFinalSig(qa);
+    if (nextSig !== lastQaFinalSig) {
+      if (nextSig || lastQaFinalSig) {
+        for (const k of TOTAL_QA_DRAFT_KEYS) drafts.delete(k);
+      }
+      lastQaFinalSig = nextSig;
+      return true;
+    }
+    return false;
+  }
+
   function buildSuggestedRejectReason(qa) {
     if (!qa || typeof qa !== "object") return "";
     const findings = Array.isArray(qa.l2_findings) ? qa.l2_findings.filter((f) => f && typeof f === "object") : [];
     if (findings.length) {
-      const parts = findings.slice(0, 3).map((f, i) => {
+      const parts = findings.slice(0, 8).map((f, i) => {
         const tag = [f.group_id || f.suspect_upstream_task_id, f.path || f.ac_id].filter(Boolean).join("/");
-        const d = String(f.detail || f.evidence || "").trim().slice(0, 120);
+        const d = String(f.detail || f.evidence || "").trim().slice(0, 220);
         return `${i + 1}) ${tag ? `[${tag}] ` : ""}${d}`;
       });
-      return `终检未通过（共 ${findings.length} 项问题）：${parts.join("；")}`.slice(0, 480);
+      return `终检未通过（共 ${findings.length} 项问题）：${parts.join("；")}`.slice(0, 1950);
     }
-    if (qa.l2_summary) return `终检未通过：${String(qa.l2_summary).trim()}`.slice(0, 480);
-    if (qa.verdict_reason) return `终检未通过：${String(qa.verdict_reason).trim()}`.slice(0, 480);
+    if (qa.l2_summary) return `终检未通过：${String(qa.l2_summary).trim()}`.slice(0, 1950);
+    if (qa.verdict_reason) return `终检未通过：${String(qa.verdict_reason).trim()}`.slice(0, 1950);
     if (Array.isArray(qa.blocking_reasons) && qa.blocking_reasons.length) {
-      return `终检未通过（阻断：${qa.blocking_reasons.join("、")}），打回相关组修复。`.slice(0, 480);
+      return `终检未通过（阻断：${qa.blocking_reasons.join("、")}），打回相关组修复。`.slice(0, 1950);
     }
     return "";
   }
@@ -1189,6 +1220,7 @@ const executionBoard = (() => {
     error = notice = "";
     lastCommand = null;
     drafts.clear();
+    lastQaFinalSig = "";
     modelOptionsCache.clear();
     selectedOverrideModels.clear();
     discipline = query = "";
@@ -1322,6 +1354,7 @@ const executionBoard = (() => {
       if (isInitial) loadingInitial = false;
       if (changed) {
         snapshot = data;
+        syncQaFinalDrafts(snapshot?.integration?.qa_final);
         if (pendingFocusGroupId) {
           if (data.groups && data.groups[pendingFocusGroupId]) selectedGroupId = pendingFocusGroupId;
           pendingFocusGroupId = "";
@@ -3631,6 +3664,7 @@ const executionBoard = (() => {
       ? Math.min(100, Math.round((expectedMerged / expectedTotal) * 100))
       : inFlight ? Math.round((merged / inFlight) * 100) : 0;
     const qa = integ.qa_final;
+    syncQaFinalDrafts(qa);
     const qaFinalRun = extractActiveQaFinalRun(snap?.active_autoruns);
     const localQaFinalInFlight = Boolean(
       _isBtnBusy("run_qa_final", "") ||
@@ -3893,6 +3927,11 @@ const executionBoard = (() => {
       const val = drafts.has(field(name)) ? drafts.get(field(name)) : defaultVal;
       return `<label class="exec-feedback">${label}<input type="text" data-review-field="${field(name)}" value="${esc(val || "")}" placeholder="${esc(placeholder)}" maxlength="500"></label>`;
     };
+    const textarea = (name, label, placeholder, defaultVal = "", { maxlength = 2000, rows = 3, fullWidth = false } = {}) => {
+      const val = drafts.has(field(name)) ? drafts.get(field(name)) : defaultVal;
+      const labelStyle = fullWidth ? ' style="flex:1 1 100%;"' : "";
+      return `<label class="exec-feedback"${labelStyle}>${label}<textarea data-review-field="${field(name)}" placeholder="${esc(placeholder)}" maxlength="${maxlength}" rows="${rows}">${esc(val || "")}</textarea></label>`;
+    };
     const dispatchedGroupIds = Object.keys(snap.groups || {});
     const dispatchedTaskIds = Object.values(snap.groups || {}).flatMap((g) => Object.keys(g.items || {}));
     const rejectScope = drafts.get(field("reject_scope")) || "group";
@@ -3911,7 +3950,7 @@ const executionBoard = (() => {
           ${rejectScope === "task"
             ? input("rejected_task_ids", "打回任务 ID（逗号/空格分隔）", dispatchedTaskIds.slice(0, 4).join(", "))
             : input("rejected_group_ids", "打回执行组 ID（逗号/空格分隔）", (qaSuggestedGroups.length ? qaSuggestedGroups : dispatchedGroupIds.slice(0, 3)).join(", "), defaultRejectGroupsVal)}
-          ${input("reject_reason", "打回原因（必填）", "概括终检审出问题及修改要求", defaultRejectReasonVal)}
+          ${textarea("reject_reason", "打回原因（必填）", "概括终检审出问题及修改要求", defaultRejectReasonVal, { maxlength: 2000, rows: 3, fullWidth: true })}
           ${input("reject_evidence", "判责证据引用（可选）", "如接缝回执或检查 ID")}
           ${input("reject_audit_id", "审计编号（可空，自动生成）", "")}
           <div class="exec-total-btns">${btn("reject_total", "", !primary)}</div>
@@ -4272,6 +4311,7 @@ const executionBoard = (() => {
         body.audit_id = auditId("accept_audit_id", "total-accept");
       } else if (action === "reject_total") {
         const qaObj = snapshot?.integration?.qa_final || null;
+        syncQaFinalDrafts(qaObj);
         body.rejected_by = draft("rejected_by") || "human_director";
         body.reason = draft("reject_reason") || buildSuggestedRejectReason(qaObj);
         body.audit_id = auditId("reject_audit_id", "total-reject");
@@ -4507,6 +4547,7 @@ const executionBoard = (() => {
           const resPayload = finalJob.result && typeof finalJob.result === "object" ? finalJob.result : null;
           if (resPayload && typeof resPayload.last_event_seq === "number" && resPayload.last_event_seq >= (snapshot?.last_event_seq || 0)) {
             snapshot = resPayload;
+            syncQaFinalDrafts(snapshot?.integration?.qa_final);
           } else {
             await refresh(true);
           }
@@ -4526,7 +4567,10 @@ const executionBoard = (() => {
         notice = `死信重放完成：收到 ${data.received || 0} 条，错误 ${(data.errors || []).length} 条`;
         await refresh(true);
       } else {
-        if (data.last_event_seq >= snapshot.last_event_seq) snapshot = data;
+        if (data.last_event_seq >= snapshot.last_event_seq) {
+          snapshot = data;
+          syncQaFinalDrafts(snapshot?.integration?.qa_final);
+        }
         if (action === "dispatch" && snapshot.groups[taskId]) selectedGroupId = taskId;
         drafts.delete(taskId);
         drafts.delete(`disposition:${taskId}`);
@@ -4583,6 +4627,7 @@ const executionBoard = (() => {
         const d = err.data;
         if (typeof d.last_event_seq === "number" && d.last_event_seq >= (snapshot?.last_event_seq || 0)) {
           snapshot = d;
+          syncQaFinalDrafts(snapshot?.integration?.qa_final);
         }
         const qaAct = d.integration_action || {};
         const qaRep = qaAct.qa_final || d.integration?.qa_final || {};
@@ -5248,7 +5293,10 @@ const executionBoard = (() => {
       void apiPost(reqUrl, reqBody)
         .then(pollAutorunJob)
         .then(async (res) => {
-          if (res.snapshot) snapshot = res.snapshot;
+          if (res.snapshot) {
+            snapshot = res.snapshot;
+            syncQaFinalDrafts(snapshot?.integration?.qa_final);
+          }
           else await refresh(true);
           if (res.group_id && snapshot?.groups?.[res.group_id]) selectedGroupId = res.group_id;
           await refreshAux(currentSel);
@@ -5503,6 +5551,20 @@ const executionBoard = (() => {
       renderLastTotalRejectionHtml,
       deriveSuggestedRejectGroups,
       buildSuggestedRejectReason,
+      computeQaFinalSig,
+      syncQaFinalDrafts,
+      getTotalDraftStateForTest: () => ({
+        lastQaFinalSig,
+        rejected_group_ids: drafts.get("total:rejected_group_ids"),
+        rejected_task_ids: drafts.get("total:rejected_task_ids"),
+        reject_reason: drafts.get("total:reject_reason"),
+        rejected_by: drafts.get("total:rejected_by"),
+      }),
+      setDraftForTest: (k, v) => drafts.set(k, v),
+      clearDraftsForTest: () => {
+        drafts.clear();
+        lastQaFinalSig = "";
+      },
       extractActiveQaFinalRun,
       normalizeQaFinalJobUrl,
       formatAsyncQaFinalError,

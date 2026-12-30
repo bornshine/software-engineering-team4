@@ -1026,16 +1026,16 @@ _REFERENCE_FIXED = [*WRITE_SCOPE[:6]]
 #: 生产超时（reasoning 近 10 万字符）主因；精简版单文件 8000/总量 48000
 #: 又把 runtime_core（20350 字符）与两集成测试（17203/8745）截断/漏掉，
 #: 改版只能凭记忆整包重写、反复退化。现口径：
-#: - 写域原文独立预算 ``_WRITE_DOMAIN_CAP``（60000），单文件 24000 覆盖最大
-#:   写域文件、优先保留入口文件；
+#: - 写域原文独立预算 ``_WRITE_DOMAIN_CAP``（76000），单文件 64000 覆盖最大
+#:   写域文件（对齐 L2 QA 64K 摘录上限）、优先保留入口文件；
 #: - 只读 JSON 消费面（*_system.json / generated/*.json /
 #:   module_binding.json）独立保底 16000 字符，对每个文件强制
 #:   ``_summarize_json`` 结构摘要，绝不再被写域旧代码吃光预算饿死为 0；
 #: - 只读平台源码（rule_runtime）保留至少 4000 字符余量；
-#: - 总输出仍严格不超过 ``_TOTAL_CAP=80000``，防 reasoning 失控。
-_PER_FILE_CAP = 24000
+#: - 总输出仍严格不超过 ``_TOTAL_CAP=96000``，防 reasoning 失控。
+_PER_FILE_CAP = 64000
 _JSON_SUMMARY_CAP = 6000
-_TOTAL_CAP = 80000
+_TOTAL_CAP = 96000
 _READONLY_JSON_CAP = 16000
 _READONLY_SOURCE_FLOOR_CHARS = 4000
 _WRITE_DOMAIN_CAP = (

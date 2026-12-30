@@ -565,7 +565,7 @@ class TestReferenceSlimming(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="se-integ-ref-") as tmp:
             repo = Path(tmp)
             (repo / "game/src/generated").mkdir(parents=True)
-            (repo / "game/src/main.js").write_text("x" * 30000, encoding="utf-8")
+            (repo / "game/src/main.js").write_text("x" * 70000, encoding="utf-8")
             entries = [{
                 "line_id": f"L{i}", "text": "t" * 300,
                 "binds": {"state_id": "ST_X", "value": i},
@@ -579,11 +579,11 @@ class TestReferenceSlimming(unittest.TestCase):
             files = {f["path"]: f for f in ref["files"]}
             total = sum(len(f.get("text_excerpt") or "") for f in ref["files"])
             self.assertLessEqual(total, _TOTAL_CAP)
-            # 总量封顶防超时（旧整份 JSON 注入 110000 曾致 reasoning 失控）。
-            self.assertLessEqual(_TOTAL_CAP, 80000)
-            # JS 原文单文件封顶 24000（覆盖最大写域文件 runtime_core）。
-            self.assertEqual(_PER_FILE_CAP, 24000)
-            self.assertEqual(len(files["game/src/main.js"]["text_excerpt"]), 24000)
+            # 总量封顶防超时（新通用预算 96000；旧整份 JSON 注入 110000 曾致 reasoning 失控）。
+            self.assertEqual(_TOTAL_CAP, 96000)
+            # JS 原文单文件封顶 64000（对齐 L2 QA 64K，覆盖最大写域文件 runtime_core）。
+            self.assertEqual(_PER_FILE_CAP, 64000)
+            self.assertEqual(len(files["game/src/main.js"]["text_excerpt"]), 64000)
             self.assertTrue(files["game/src/main.js"]["truncated"])
             # JSON 改结构摘要：远小于原文，binds/when/file 形状与计数保留。
             excerpt = files["game/src/generated/narrative_index.json"]["text_excerpt"]

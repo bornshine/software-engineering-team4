@@ -1628,7 +1628,7 @@ def _verify_in_worktree(
     )
     if l1_failures:
         raise IntegrationError(
-            "E8_L1_FAILED", "; ".join(l1_failures[:5]),
+            "E8_L1_FAILED", "; ".join(l1_failures[:10]),
             {"failures": l1_failures, "l1": outcome.l1_reports, "check_id": "L1"},
         )
     outcome.verification.append(
@@ -1662,7 +1662,7 @@ def _verify_in_worktree(
         )
         if violations:
             raise IntegrationError(
-                "E8_INTEG_RUNTIME_STATIC", "; ".join(violations[:5]),
+                "E8_INTEG_RUNTIME_STATIC", "; ".join(violations[:10]),
                 {"violations": violations, "warnings": static_warnings,
                  "check_id": "INTEG.RUNTIME.STATIC"},
             )
@@ -1758,7 +1758,7 @@ def _verify_in_worktree(
             outcome.l1_reports[integ_task.task_id] = integ_l1.model_dump(mode="json")
             if not integ_l1.passed:
                 raise IntegrationError(
-                    "INTEG_L1_FAILED", "; ".join(integ_l1.failed_checks[:5]),
+                    "INTEG_L1_FAILED", "; ".join(integ_l1.failed_checks[:10]),
                     {"integ_l1": integ_l1.model_dump(mode="json"), "check_id": "INTEG.L1"},
                 )
             outcome.verification.append(
@@ -1903,7 +1903,7 @@ def _verify_in_worktree(
             if cross_scope_findings:
                 fail_evidence["cross_scope_upstream_findings"] = cross_scope_findings
             raise IntegrationError(
-                "E8_L2_QA_FAILED", "; ".join(failures[:5]),
+                "E8_L2_QA_FAILED", "; ".join(failures[:10]),
                 fail_evidence,
             )
         pass_evidence: Dict[str, Any] = {"task_ids": sorted(outcome.l2_reports)}
@@ -2054,7 +2054,7 @@ def _verify_in_worktree(
             raise IntegrationError(
                 "V6_SELF_CHECK_FAILED",
                 "v6 自检未通过（REWORK_NEEDED，不交付、不生成回执）："
-                + "；".join(str(f.get("detail")) for f in v6_failures[:5]),
+                + "；".join(str(f.get("detail")) for f in v6_failures[:10]),
                 v6_evidence,
             )
 

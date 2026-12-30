@@ -27,7 +27,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from execution_plane._service_produce import _extract_total_rejection_feedback
+from execution_plane._service_produce import (
+    _TOTAL_REJECTION_FEEDBACK_MAX_CHARS,
+    _extract_total_rejection_feedback,
+)
 from execution_plane._service_review import build_item_diagnostic_summary
 from execution_plane._service_total import _ServiceTotalMixin
 from execution_plane.total_merger import TotalMerger
@@ -416,7 +419,7 @@ class _IntegTotalFeedbackTest(unittest.TestCase):
         self.assertIn("a" * 64, overwrite_text)
         self.assertIn("b" * 64, overwrite_text)
         self.assertIn("构建脚本", overwrite_text)
-        self.assertLessEqual(len(overwrite_text), 3500)
+        self.assertLessEqual(len(overwrite_text), _TOTAL_REJECTION_FEEDBACK_MAX_CHARS)
 
     def test_extract_feedback_real_entry_and_length_bound(self):
         rejection = {
@@ -456,7 +459,7 @@ class _IntegTotalFeedbackTest(unittest.TestCase):
             }
         }
         bounded = "\n".join(_extract_total_rejection_feedback(huge, is_integ_runtime=True))
-        self.assertLessEqual(len(bounded), 3500)
+        self.assertLessEqual(len(bounded), _TOTAL_REJECTION_FEEDBACK_MAX_CHARS)
 
 
 class _SingleTaskAttributionTest(unittest.TestCase):

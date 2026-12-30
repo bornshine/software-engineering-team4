@@ -40,7 +40,12 @@ from .integ_runtime import (
     system_declarations_for as _integ_system_declarations,
     write_scope_for as _integ_write_scope,
 )
-from .repair import REPAIR_INSTRUCTIONS, STOP_REASON_TEXT, calls_count
+from .repair import (
+    REPAIR_INSTRUCTIONS,
+    STOP_REASON_TEXT,
+    calls_count,
+    repair_failed_checks_audit_view,
+)
 from .rework import VERDICT_NO_VERDICT, VERDICT_REJECT
 from ._service_helpers import (
     _check_audit_summary,
@@ -64,7 +69,7 @@ from ._service_prompts import (
 
 logger = logging.getLogger("execution_plane.service")
 
-_TOTAL_REJECTION_FEEDBACK_MAX_CHARS = 3500
+_TOTAL_REJECTION_FEEDBACK_MAX_CHARS = 8000
 QA_FINAL_REWORK_CHECKLIST_TITLE = (
     "【终检 QA-FINAL 必须同时满足的整改清单（严禁在单组返修中漏改）】"
 )
@@ -73,9 +78,10 @@ QA_FINAL_REWORK_CHECKLIST_TITLE = (
 #: 2) 只读 JSON 契约摘要（*_system.json / generated/*.json /
 #:    module_binding.json）独立保底 12000 字符，绝不被无关辅助文件挤掉；
 #: 3) 其余未点名写域辅助文件按剩余预算裁剪并附显式截断标记。
-#: 总字符仍严格封顶 46000（不退回 155KB 膨胀）。
-INTEG_REF_TOTAL_CHAR_BUDGET = 46000
-INTEG_REF_NAMED_FILE_CHAR_CAP = 24000
+#: 总字符仍严格封顶 88000（不退回 155KB 膨胀），点名/主入口单文件上限对齐
+#: L2 QA 的 64000 字符，消除“QA 看 64K、生产者只能看 24K 盲修”。
+INTEG_REF_TOTAL_CHAR_BUDGET = 88000
+INTEG_REF_NAMED_FILE_CHAR_CAP = 64000
 INTEG_REF_AUX_FILE_CHAR_CAP = 3200
 INTEG_REF_PRIORITY_FLOOR_CHARS = 2400
 INTEG_REF_READONLY_JSON_RESERVE_CHARS = 12000
@@ -146,12 +152,29 @@ def _clip_feedback_text(value: Any, *, limit: int = 600, max_lines: int = 8) -> 
     text = text.strip()
     if not text:
         return ""
+    if limit <= 0:
+        return ""
     if len(text) > limit * 2:
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        if lines:
-            text = "\n".join(lines[-max_lines:])
+        if len(lines) > max_lines > 0:
+            head_lines = max(1, max_lines // 2)
+            tail_lines = max_lines - head_lines
+            kept = lines[:head_lines]
+            if tail_lines > 0:
+                kept += lines[-tail_lines:]
+            text = "\n".join(kept)
     if len(text) > limit:
-        text = "…" + text[-(limit - 1):]
+        # Preserve both the leading precise location (path/symbol/AC) and the
+        # trailing core fix advice instead of tail-only truncation.
+        marker = "…"
+        if limit <= len(marker):
+            return text[:limit]
+        budget = limit - len(marker)
+        head_len = budget // 2
+        tail_len = budget - head_len
+        head_part = text[:head_len]
+        tail_part = text[-tail_len:] if tail_len > 0 else ""
+        text = head_part + marker + tail_part
     return text
 
 
@@ -162,7 +185,7 @@ def _extract_total_rejection_feedback(
 ) -> list:
     """Extract structured rework feedback from a group's ``last_total_rejection``.
 
-    Returns a list of prompt-safe strings (combined length <= 3500 chars) so
+    Returns a list of prompt-safe strings (combined length <= 8000 chars) so
     INTEG-RUNTIME producers see the actual total-merger rejection instead of a
     terse summary, while retry prompts stay bounded.
     """
@@ -410,7 +433,11 @@ def _extract_total_rejection_feedback(
         return []
     text = "\n".join(str(x) for x in lines if str(x).strip()).strip()
     if len(text) > _TOTAL_REJECTION_FEEDBACK_MAX_CHARS:
-        text = text[: _TOTAL_REJECTION_FEEDBACK_MAX_CHARS - 1] + "…"
+        marker = "…"
+        budget = _TOTAL_REJECTION_FEEDBACK_MAX_CHARS - len(marker)
+        head_len = budget // 2
+        tail_len = budget - head_len
+        text = text[:head_len] + marker + (text[-tail_len:] if tail_len > 0 else "")
     return _FeedbackTextList([text])
 
 
@@ -2005,8 +2032,8 @@ class _ServiceProduceMixin:
                         for entry in current_files if entry["path"] in authorized_files
                     ],
                     "authorized_files": authorized_files,
-                    "failed_checks": localized["failed_checks"],
-                    "unmatched_checks": localized["unmatched_checks"],
+                    "failed_checks": repair_failed_checks_audit_view(localized["failed_checks"]),
+                    "unmatched_checks": repair_failed_checks_audit_view(localized["unmatched_checks"]),
                     "acceptance_criteria": localized["acceptance_criteria"],
                     "acceptance_criteria_source": localized["acceptance_criteria_source"],
                     "model": None,

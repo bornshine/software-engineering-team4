@@ -39,6 +39,12 @@ MIN_PATCH_CHARS = 256
 #: ``REPAIR.PATCH.v1`` 检查 ID：PASS 表示受限修复通过；FAIL 表示已确定停因并升级。
 REPAIR_CHECK_ID = "REPAIR.PATCH.v1"
 
+#: 审计摘要保留的失败原因上限（与提供给修复模型的详情上限分离）。
+REPAIR_AUDIT_REASON_LIMIT = 600
+#: 传给修复模型 ``repair_input["failed_checks"][].reason`` 的详情上限：
+#: 放宽到 4000 字符，避免多轮审校意见在第 2~4 条处被 600 字符腰斩。
+REPAIR_INPUT_REASON_LIMIT = 4000
+
 #: 确定停因及其可读释义（同时用于审计与 REPAIR.PATCH.v1 失败 detail）。
 STOP_REASON_TEXT = {
     "not_localized": "失败检查未能定位到已存在且位于写域内的具体文件（或包含无法定位的检查项），不能安全授权局部修复",
@@ -321,6 +327,33 @@ def _match_acceptance_criteria(blobs: list[str], acceptance_criteria) -> tuple[l
     return views, "all"
 
 
+_TARGET_PATH_LINE_RE = re.compile(r"(?::\d+){1,2}$")
+
+
+def _normalize_repair_target_path(value) -> str:
+    """Normalize a structured target path to repo-relative form.
+
+    Handles Godot ``res://`` prefixes (mapped into ``game/``), backslashes,
+    leading ``./``/``/``, and strips ``::symbol`` / ``:line[:col]`` suffixes.
+    """
+    text = str(value if value is not None else "").strip().strip("`'\"")
+    if not text:
+        return ""
+    had_res = text.lower().startswith("res://")
+    if had_res:
+        text = text[6:]
+    text = text.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    if "::" in text:
+        text = text.split("::", 1)[0]
+    text = _TARGET_PATH_LINE_RE.sub("", text).strip()
+    if had_res and text and not text.startswith("game/"):
+        text = "game/" + text
+    return text
+
+
 def _structured_target_files(check: dict) -> list[str]:
     """提取 T4 结构化失败定位（target_files），供局部修复优先消费。
 
@@ -332,7 +365,7 @@ def _structured_target_files(check: dict) -> list[str]:
 
     def add(value) -> None:
         if isinstance(value, str):
-            norm = value.strip().replace("\\", "/").lstrip("./")
+            norm = _normalize_repair_target_path(value)
             if norm and norm not in found:
                 found.append(norm)
         elif isinstance(value, (list, tuple)):
@@ -434,7 +467,7 @@ def localize_repair_scope(
             # target_files 又含测试文件失败时漏授权测试文件，同时不把写域越界路径纳入授权。
             combined_set = set(structured_known) | set(text_hits)
             hits = [path for path in known_paths if path in combined_set]
-        reason = _check_reason_for_audit(check)
+        reason = _failure_reason_for_repair(check)
         failed_checks.append({"check_id": check_id, "reason": reason, "files": hits})
         if hits:
             authorized.update(hits)
@@ -474,8 +507,33 @@ def localize_repair_scope(
 def _check_reason_for_audit(check: dict) -> str:
     detail = check.get("detail")
     if isinstance(detail, str) and detail.strip():
-        return detail.strip()[:600]
+        return detail.strip()[:REPAIR_AUDIT_REASON_LIMIT]
     return str(check.get("check_id") or "CHECK") + " FAIL"
+
+
+def _failure_reason_for_repair(check: dict) -> str:
+    """Reason passed to the repair model: up to 4000 chars, preserving all findings."""
+    detail = check.get("detail")
+    if isinstance(detail, str) and detail.strip():
+        text = detail.strip()
+        if len(text) <= REPAIR_INPUT_REASON_LIMIT:
+            return text
+        return text[: max(0, REPAIR_INPUT_REASON_LIMIT - 1)] + "…"
+    return str(check.get("check_id") or "CHECK") + " FAIL"
+
+
+def repair_failed_checks_audit_view(failed_checks) -> list[dict]:
+    """Clip localized failure reasons for persisted repair audit summaries (600 chars)."""
+    view: list[dict] = []
+    for entry in failed_checks or []:
+        if not isinstance(entry, dict):
+            continue
+        item = dict(entry)
+        reason = str(item.get("reason") or "")
+        if len(reason) > REPAIR_AUDIT_REASON_LIMIT:
+            item["reason"] = reason[: max(0, REPAIR_AUDIT_REASON_LIMIT - 1)] + "…"
+        view.append(item)
+    return view
 
 
 def repair_escalation(stop_reason: str) -> dict:
