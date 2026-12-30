@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import AppContainer
+from app.api import governance as governance_router
 from app.api import l1 as l1_router
 from app.api import l2 as l2_router
 from app.api import l3 as l3_router
@@ -47,6 +48,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="三层多智能体游戏生成工作台统一网关（L1 策划构思 / L2 制作排程 / L3 隔离执行与试玩）",
     )
     app.state.container = container
+
+    @app.on_event("shutdown")
+    async def _release_runtime_locks() -> None:
+        container.shutdown()
 
     app.add_middleware(
         CORSMiddleware,
@@ -119,6 +124,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(l1_router.router)
     app.include_router(l2_router.router)
     app.include_router(l3_router.router)
+    app.include_router(governance_router.router)
 
     # SPA hosting when frontend_v2/dist exists (never returning 404 for SPA client routes)
     dist_dir = effective_settings.frontend_dist_dir

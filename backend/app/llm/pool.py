@@ -577,6 +577,14 @@ class ModelPoolManager:
             if not updated.custom_api_key_env and not updated.api_key_env:
                 updated.api_key_env = default_env
 
+        if (
+            updated.provider == "custom_openai"
+            and is_loopback_url(updated.base_url)
+            and not updated.custom_api_key_env
+            and updated.api_key_env == default_env
+        ):
+            updated.api_key_env = ""
+
         if updated.provider in LOCAL_KEYLESS_PROVIDERS:
             updated.timeout_sec = max(180.0, float(updated.timeout_sec))
 
@@ -1194,7 +1202,7 @@ class ModelPoolManager:
                 is_local = is_loopback_url(gw_base)
                 source_label = "本地网关" if is_local else gw_label
                 api_key_env = "" if is_local else "CUSTOM_OPENAI_API_KEY"
-                auto_enable_budget = 8 if gw_tag == "magpie" else 0
+                auto_enable_budget = 8 if is_local else 0
                 auto_enabled = 0
                 for mname in ids[:_MAX_DISCOVERED_PER_SOURCE]:
                     mid = _slugify_model_id(gw_tag, mname)

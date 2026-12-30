@@ -50,6 +50,10 @@ class ModelEntry(BaseModel):
     supports_json_mode: bool = True
     max_output_tokens: int = Field(default=8192, ge=512, le=131072)
     timeout_sec: float = Field(default=120.0, ge=5.0, le=600.0)
+    streaming: bool = True
+    first_output_timeout_sec: float | None = Field(default=None, ge=1.0, le=600.0)
+    stream_idle_timeout_sec: float | None = Field(default=None, ge=1.0, le=600.0)
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     quality_tier: int = Field(default=3, ge=1, le=5)
     speed_tier: int = Field(default=3, ge=1, le=5)
     capabilities: list[CapabilitySlot] = Field(default_factory=list)

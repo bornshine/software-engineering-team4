@@ -24,6 +24,13 @@
     "fast_budget",
     "single_model"
   ],
+  "model_entry_transport": {
+    "streaming": "HTTP 模型是否请求流式输出，默认开启",
+    "timeout_sec": "单个模型在本次调用中的时间预算，单位为秒",
+    "first_output_timeout_sec": "首个流式输出等待上限，未设置时采用运输层默认值",
+    "stream_idle_timeout_sec": "流式输出间隔上限，未设置时采用运输层默认值",
+    "reasoning_effort": "OpenAI 兼容接口的可选思考档位，未设置时沿用岗位或端点默认值"
+  },
   "routes": [
     { "group": "system", "method": "GET", "path": "/api/v1/health", "summary": "系统健康检查" },
     { "group": "system", "method": "GET", "path": "/api/v1/error-catalog", "summary": "统一中文错误目录" },
@@ -89,6 +96,13 @@
     { "group": "l3", "method": "GET", "path": "/api/v1/projects/{project_id}/l3/artifacts/content", "summary": "读取工作区指定文本/SVG 实物内容" },
     { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/final-verify", "summary": "执行总终验与真实引擎无头运行硬门" },
     { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/gate/release", "summary": "门禁 4 人类试玩封版或打回指定模块返工" },
-    { "group": "l3", "method": "GET", "path": "/api/v1/projects/{project_id}/l3/preview/{file_path:path}", "summary": "同源托管项目试玩入口与 Range-206 媒体文件" }
+    { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/recovery", "summary": "处理中断作业恢复（重新校验或重新执行）" },
+    { "group": "l3", "method": "GET", "path": "/api/v1/projects/{project_id}/l3/tasks/{task_id}/candidate", "summary": "读取任务候选快照与自动校验结果" },
+    { "group": "l3", "method": "POST", "path": "/api/v1/projects/{project_id}/l3/tasks/{task_id}/candidate/check", "summary": "对任务候选快照执行确定性预览检查" },
+    { "group": "l3", "method": "GET", "path": "/api/v1/projects/{project_id}/l3/preview/{file_path:path}", "summary": "同源托管项目试玩入口与 Range-206 媒体文件" },
+
+    { "group": "governance", "method": "GET", "path": "/api/v1/projects/{project_id}/governance/decisions", "summary": "查看项目人工决定账本（含失效标记与幂等编号）" },
+    { "group": "governance", "method": "GET", "path": "/api/v1/projects/{project_id}/governance/jobs", "summary": "查看项目作业记录（含活跃作业与中断作业）" },
+    { "group": "governance", "method": "POST", "path": "/api/v1/projects/{project_id}/governance/impact", "summary": "预览人工操作将失效的切片、任务、决定与报告（只读，不写状态）" }
   ]
 }

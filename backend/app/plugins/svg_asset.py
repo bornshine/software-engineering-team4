@@ -173,10 +173,12 @@ class WavSynthAssetProvider(AssetProviderPlugin):
         preset: str = "click",
         duration_sec: float = 0.25,
         freq_hz: float = 440.0,
+        gain: float = 1.0,
     ) -> bytes:
         kind = (preset or "click").strip().lower()
         dur = max(0.04, min(5.0, float(duration_sec)))
         base_freq = max(55.0, min(6000.0, float(freq_hz)))
+        volume = max(0.0, min(1.0, float(gain)))
         total_frames = max(1, int(round(_SAMPLE_RATE * dur)))
 
         samples: list[int] = []
@@ -264,7 +266,7 @@ class WavSynthAssetProvider(AssetProviderPlugin):
                 env = min(1.0, u / 0.05) * math.exp(-3.0 * u)
                 sig = math.sin(two_pi * phase) * env * 0.8
 
-            samples.append(_clamp_sample(sig))
+            samples.append(_clamp_sample(sig * volume))
 
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:

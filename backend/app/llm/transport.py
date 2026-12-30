@@ -3,10 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -36,12 +40,27 @@ def summarize_error_body(body: str, head_chars: int = 240, tail_chars: int = 240
     return f"{clean[:head_chars]} ... {clean[-tail_chars:]}"
 
 
+def _retry_after(headers: httpx.Headers) -> float | None:
+    delay_ms = headers.get("retry-after-ms")
+    delay = delay_ms or headers.get("retry-after")
+    if not delay:
+        return None
+    try:
+        return max(0.0, float(delay) / (1000.0 if delay_ms else 1.0))
+    except ValueError:
+        try:
+            return max(0.0, parsedate_to_datetime(delay).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+
 @dataclass
 class DowngradeFlags:
     use_max_completion_tokens: bool = False
     disable_response_format: bool = False
     disable_reasoning_effort: bool = False
     disable_stream_options: bool = False
+    disable_streaming: bool = False
     disable_temperature: bool = False
 
 
@@ -54,6 +73,13 @@ class LLMResponse:
     raw_meta: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class StreamProgress:
+    elapsed_sec: float
+    chunks: int
+    output_chars: int
+
+
 class TransportError(Exception):
     def __init__(
         self,
@@ -63,6 +89,8 @@ class TransportError(Exception):
         status_code: int | None = None,
         retryable: bool = True,
         cooldown_sec: float = 60.0,
+        retry_after_sec: float | None = None,
+        partial_response: bool = False,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -70,18 +98,23 @@ class TransportError(Exception):
         self.status_code = status_code
         self.retryable = retryable
         self.cooldown_sec = cooldown_sec
+        self.retry_after_sec = retry_after_sec
+        self.partial_response = partial_response
 
 
 class EmptyBodyRetryableError(TransportError):
     """HTTP 200 empty body or mid-stream JSON error frame; retry transport only."""
 
-    def __init__(self, message: str, *, status_code: int | None = 200) -> None:
+    def __init__(
+        self, message: str, *, status_code: int | None = 200, partial_response: bool = False
+    ) -> None:
         super().__init__(
             message,
             kind="empty_body",
             status_code=status_code,
             retryable=True,
             cooldown_sec=45.0,
+            partial_response=partial_response,
         )
 
 
@@ -154,11 +187,12 @@ def _ollama_model_matches(target: str, available: list[str]) -> bool:
     return False
 
 
-def _normalize_gemini_endpoint(base_url: str, model_name: str) -> str:
+def _normalize_gemini_endpoint(base_url: str, model_name: str, *, stream: bool) -> str:
     trimmed = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
     if not trimmed.endswith("/v1beta") and "/v1beta/" not in trimmed and not trimmed.endswith("/v1"):
         trimmed = f"{trimmed}/v1beta"
-    return f"{trimmed}/models/{model_name}:generateContent"
+    operation = "streamGenerateContent?alt=sse" if stream else "generateContent"
+    return f"{trimmed}/models/{model_name}:{operation}"
 
 
 def _normalize_anthropic_endpoint(base_url: str) -> str:
@@ -219,12 +253,12 @@ class LLMTransport:
         # Force trust_env=False on loopback URLs to bypass system HTTP proxies.
         trust_env = not is_loopback_url(url)
         return httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_sec),
+            timeout=httpx.Timeout(timeout_sec, connect=min(10.0, timeout_sec)),
             trust_env=trust_env,
             transport=self._http_transport,
         )
 
-    def _effective_timeout(self, entry: ModelEntry) -> float:
+    def model_timeout(self, entry: ModelEntry) -> float:
         if entry.provider in LOCAL_KEYLESS_PROVIDERS:
             return max(180.0, float(entry.timeout_sec))
         return float(entry.timeout_sec)
@@ -292,6 +326,15 @@ class LLMTransport:
             flags.disable_stream_options = True
             changed = True
 
+        if (
+            not flags.disable_streaming
+            and "stream_options" not in low
+            and re.search(r"\bstream(?:ing)?\b", low)
+            and any(term in low for term in ("unsupported", "not supported", "unknown", "not allowed"))
+        ):
+            flags.disable_streaming = True
+            changed = True
+
         if "temperature" in low and (
             "unsupported" in low or "not supported" in low or "does not support" in low
         ) and not flags.disable_temperature:
@@ -311,9 +354,12 @@ class LLMTransport:
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
         stream_options: dict[str, Any] | None = None,
+        timeout_sec: float | None = None,
+        on_progress: Callable[[StreamProgress], None] | None = None,
     ) -> LLMResponse:
+        timeout = self.model_timeout(entry) if timeout_sec is None else min(self.model_timeout(entry), timeout_sec)
         if entry.transport == "cli" or entry.provider == "cli":
-            return await self._complete_cli(entry, system_prompt, user_prompt)
+            return await self._complete_cli(entry, system_prompt, user_prompt, timeout_sec=timeout)
         return await self._complete_http(
             entry,
             system_prompt,
@@ -321,8 +367,10 @@ class LLMTransport:
             json_mode=json_mode,
             temperature=temperature,
             max_tokens=max_tokens or entry.max_output_tokens,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=entry.reasoning_effort or reasoning_effort,
             stream_options=stream_options,
+            timeout_sec=timeout,
+            on_progress=on_progress,
         )
 
     async def _complete_cli(
@@ -330,6 +378,8 @@ class LLMTransport:
         entry: ModelEntry,
         system_prompt: str,
         user_prompt: str,
+        *,
+        timeout_sec: float | None = None,
     ) -> LLMResponse:
         executable = (entry.cli_command or entry.model_name).strip()
         resolved = shutil.which(executable)
@@ -364,6 +414,8 @@ class LLMTransport:
             stdin_payload = combined
         t0 = time.monotonic()
         cli_cwd = self._make_cli_cwd()
+        timeout = float(entry.timeout_sec) if timeout_sec is None else timeout_sec
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
@@ -374,15 +426,11 @@ class LLMTransport:
             )
             stdout_b, stderr_b = await asyncio.wait_for(
                 proc.communicate(input=stdin_payload),
-                timeout=float(entry.timeout_sec),
+                timeout=timeout,
             )
         except asyncio.TimeoutError as exc:
-            try:
-                proc.kill()  # type: ignore[possibly-undefined]
-            except Exception:
-                pass
             raise TransportError(
-                f"CLI 模型 {entry.display_name} 调用超时（>{entry.timeout_sec:.0f}s）",
+                f"CLI 模型 {entry.display_name} 调用超时（{timeout:.1f}s）",
                 kind="timeout",
                 retryable=True,
                 cooldown_sec=60.0,
@@ -395,6 +443,12 @@ class LLMTransport:
                 cooldown_sec=90.0,
             ) from exc
         finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
             shutil.rmtree(cli_cwd, ignore_errors=True)
 
         latency = time.monotonic() - t0
@@ -433,76 +487,90 @@ class LLMTransport:
         max_tokens: int,
         reasoning_effort: str | None,
         stream_options: dict[str, Any] | None,
+        timeout_sec: float,
+        on_progress: Callable[[StreamProgress], None] | None,
     ) -> LLMResponse:
         api_key = self._resolve_api_key(entry)
-        timeout_sec = self._effective_timeout(entry)
+        first_wait = min(timeout_sec, entry.first_output_timeout_sec or 120.0)
+        idle_wait = min(timeout_sec, entry.stream_idle_timeout_sec or 45.0)
+        partial = False
 
-        max_downgrade_attempts = 6
-        for attempt in range(max_downgrade_attempts):
-            flags = self.get_downgrade_flags(entry)
-            url, headers, payload = self._build_http_request(
-                entry,
-                api_key=api_key,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                json_mode=json_mode,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                reasoning_effort=reasoning_effort,
-                stream_options=stream_options,
-                flags=flags,
-            )
+        def report(progress: StreamProgress) -> None:
+            nonlocal partial
+            partial = True
+            if on_progress is not None:
+                on_progress(progress)
 
-            t0 = time.monotonic()
-            try:
-                async with self._make_client(url, timeout_sec) as client:
-                    resp = await client.post(url, headers=headers, json=payload)
-            except httpx.TimeoutException as exc:
-                raise TransportError(
-                    f"模型 {entry.display_name} 请求超时（>{timeout_sec:.0f}s）",
-                    kind="timeout",
-                    retryable=True,
-                    cooldown_sec=60.0,
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise TransportError(
-                    f"模型 {entry.display_name} 网络请求异常：{exc}",
-                    kind="network_error",
-                    retryable=True,
-                    cooldown_sec=45.0,
-                ) from exc
-            latency = time.monotonic() - t0
+        try:
+            async with asyncio.timeout(timeout_sec):
+                for attempt in range(8):
+                    flags = self.get_downgrade_flags(entry)
+                    stream = entry.streaming and not flags.disable_streaming
+                    url, headers, payload = self._build_http_request(
+                        entry,
+                        api_key=api_key,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        json_mode=json_mode,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        reasoning_effort=reasoning_effort,
+                        stream_options=stream_options,
+                        stream=stream,
+                        flags=flags,
+                    )
+                    started = time.monotonic()
+                    async with self._make_client(url, timeout_sec) as client, AsyncExitStack() as stack:
+                        try:
+                            async with asyncio.timeout(first_wait):
+                                response = await stack.enter_async_context(
+                                    client.stream("POST", url, headers=headers, json=payload)
+                                )
+                        except TimeoutError as exc:
+                            raise TransportError(
+                                f"模型 {entry.display_name} 首次响应超时（{first_wait:.1f}s）",
+                                kind="first_output_timeout",
+                            ) from exc
+                        status = response.status_code
+                        if status == 200 and "text/event-stream" in response.headers.get("content-type", "").lower():
+                            return await self._read_sse(entry, response, started, first_wait, idle_wait, report)
 
-            if resp.status_code == 400 and attempt < max_downgrade_attempts - 1:
-                if self._apply_400_downgrade(entry, resp.text):
-                    continue
-
-            if resp.status_code != 200:
-                summary = summarize_error_body(resp.text)
-                cooldown = 60.0
-                retryable = resp.status_code in {408, 429, 500, 502, 503, 504}
-                if resp.status_code in {401, 403}:
-                    cooldown = 180.0
-                    retryable = False
-                elif resp.status_code == 429:
-                    cooldown = 90.0
-                raise TransportError(
-                    f"HTTP {resp.status_code}: {summary}",
-                    kind=f"http_{resp.status_code}",
-                    status_code=resp.status_code,
-                    retryable=retryable,
-                    cooldown_sec=cooldown,
-                )
-
-            return self._parse_http_response(entry, resp, latency)
-
-        raise TransportError(
-            f"模型 {entry.display_name} 多次参数降级后仍返回 HTTP 400",
-            kind="http_400",
-            status_code=400,
-            retryable=False,
-            cooldown_sec=90.0,
-        )
+                        await response.aread()
+                        if status == 200:
+                            if response.text.lstrip().startswith("data:"):
+                                return await self._read_sse(entry, response, started, first_wait, idle_wait, report)
+                            return self._parse_http_response(entry, response, time.monotonic() - started)
+                        if status == 400 and attempt < 7 and self._apply_400_downgrade(entry, response.text):
+                            continue
+                        retry_after = _retry_after(response.headers)
+                        raise TransportError(
+                            f"HTTP {status}: {summarize_error_body(response.text)}",
+                            kind=f"http_{status}",
+                            status_code=status,
+                            retryable=status in {408, 429, 500, 502, 503, 504, 529},
+                            cooldown_sec=max(retry_after or 0.0, 180.0 if status in {401, 403} else 60.0),
+                            retry_after_sec=retry_after,
+                        )
+        except TimeoutError as exc:
+            raise TransportError(
+                f"模型 {entry.display_name} 单次调用超时（{timeout_sec:.1f}s）",
+                kind="timeout",
+                partial_response=partial,
+            ) from exc
+        except httpx.ConnectTimeout as exc:
+            raise TransportError(f"模型 {entry.display_name} 连接超时", kind="connect_timeout") from exc
+        except httpx.TimeoutException as exc:
+            raise TransportError(
+                f"模型 {entry.display_name} 读写超时", kind="timeout", partial_response=partial
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise TransportError(
+                f"模型 {entry.display_name} 网络请求异常：{exc}",
+                kind="network_error",
+                cooldown_sec=45.0,
+                partial_response=partial,
+            ) from exc
+        raise AssertionError("HTTP compatibility attempts did not return or raise")
 
     def _build_http_request(
         self,
@@ -516,10 +584,11 @@ class LLMTransport:
         max_tokens: int,
         reasoning_effort: str | None,
         stream_options: dict[str, Any] | None,
+        stream: bool,
         flags: DowngradeFlags,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         if entry.provider == "gemini":
-            url = _normalize_gemini_endpoint(entry.base_url, entry.model_name)
+            url = _normalize_gemini_endpoint(entry.base_url, entry.model_name, stream=stream)
             headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
             gen_cfg: dict[str, Any] = {"maxOutputTokens": max_tokens}
             if not flags.disable_temperature:
@@ -545,6 +614,7 @@ class LLMTransport:
                 "model": entry.model_name,
                 "max_tokens": max_tokens,
                 "messages": [{"role": "user", "content": user_prompt}],
+                "stream": stream,
             }
             if system_prompt.strip():
                 payload["system"] = system_prompt
@@ -564,6 +634,7 @@ class LLMTransport:
         payload = {
             "model": entry.model_name,
             "messages": messages,
+            "stream": stream,
         }
         if flags.use_max_completion_tokens:
             payload["max_completion_tokens"] = max_tokens
@@ -575,7 +646,7 @@ class LLMTransport:
             payload["response_format"] = {"type": "json_object"}
         if reasoning_effort and not flags.disable_reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort
-        if stream_options and not flags.disable_stream_options:
+        if stream and stream_options and not flags.disable_stream_options:
             payload["stream_options"] = stream_options
         return url, headers, payload
 
@@ -591,10 +662,6 @@ class LLMTransport:
                 f"模型 {entry.display_name} 返回 HTTP 200 空响应体",
                 status_code=200,
             )
-
-        content_type = resp.headers.get("content-type", "").lower()
-        if "text/event-stream" in content_type or raw_text.lstrip().startswith("data:"):
-            return self._parse_sse_body(entry, raw_text, latency)
 
         try:
             data = resp.json()
@@ -623,62 +690,162 @@ class LLMTransport:
             return self._parse_anthropic_json(entry, data, latency)
         return self._parse_openai_json(entry, data, latency)
 
-    def _parse_sse_body(self, entry: ModelEntry, raw_text: str, latency: float) -> LLMResponse:
-        text_parts: list[str] = []
-        reasoning_parts: list[str] = []
+    @staticmethod
+    async def _sse_data(response: httpx.Response) -> AsyncIterator[str]:
+        fields: list[str] = []
+        async for line in response.aiter_lines():
+            if not line:
+                if fields:
+                    yield "\n".join(fields)
+                    fields.clear()
+            elif line.startswith("data:"):
+                fields.append(line[5:].removeprefix(" "))
+        if fields:
+            yield "\n".join(fields)
+
+    @staticmethod
+    def _stream_delta(
+        provider: str, data: dict[str, Any]
+    ) -> tuple[str, str, str, dict[str, Any], bool]:
+        if provider == "gemini":
+            candidates = data.get("candidates") or []
+            candidate = candidates[0] if candidates else {}
+            parts = (candidate.get("content") or {}).get("parts") or []
+            text = "".join(part.get("text") or "" for part in parts if not part.get("thought"))
+            reasoning = "".join(part.get("text") or "" for part in parts if part.get("thought"))
+            return text, reasoning, candidate.get("finishReason") or "", data.get("usageMetadata") or {}, bool(parts)
+        if provider == "anthropic" and "choices" not in data:
+            delta = data.get("delta") or data.get("content_block") or {}
+            event = data.get("type")
+            usage = data.get("usage") or (data.get("message") or {}).get("usage") or {}
+            return (
+                delta.get("text") or "",
+                delta.get("thinking") or "",
+                delta.get("stop_reason") or "",
+                usage,
+                event == "content_block_delta",
+            )
+        choices = data.get("choices") or []
+        choice = choices[0] if choices else {}
+        delta = choice.get("delta") or {}
+        text = delta.get("content") or ""
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+        return text, reasoning, choice.get("finish_reason") or "", data.get("usage") or {}, bool(text or reasoning)
+
+    async def _read_sse(
+        self,
+        entry: ModelEntry,
+        response: httpx.Response,
+        started: float,
+        first_wait: float,
+        idle_wait: float,
+        report: Callable[[StreamProgress], None],
+    ) -> LLMResponse:
+        iterator = self._sse_data(response)
+        output: list[str] = []
+        reasoning: list[str] = []
+        output_chars = reasoning_chars = chunks = 0
+        first_output: float | None = None
+        first_content: float | None = None
+        usage: dict[str, Any] = {}
         finish_reason = ""
-        for line in raw_text.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("data:"):
-                continue
-            chunk_str = stripped[5:].strip()
-            if not chunk_str or chunk_str == "[DONE]":
-                continue
-            try:
-                chunk = json.loads(chunk_str)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(chunk, dict) and chunk.get("error"):
-                raise EmptyBodyRetryableError(
-                    f"流式响应中途出现错误帧：{summarize_error_body(json.dumps(chunk['error'], ensure_ascii=False))}",
-                    status_code=200,
-                )
-            choices = chunk.get("choices") or []
-            if choices and isinstance(choices[0], dict):
-                choice = choices[0]
-                if choice.get("finish_reason"):
-                    finish_reason = str(choice["finish_reason"])
-                delta = choice.get("delta") or {}
-                if isinstance(delta, dict):
-                    if delta.get("content"):
-                        text_parts.append(str(delta["content"]))
-                    if delta.get("reasoning_content"):
-                        reasoning_parts.append(str(delta["reasoning_content"]))
-                    elif delta.get("reasoning"):
-                        reasoning_parts.append(str(delta["reasoning"]))
-        reasoning = "".join(reasoning_parts)
-        text = "".join(text_parts)
-        if len(reasoning) > self._settings.reasoning_char_cap:
+        ended = False
+        deadline = started + first_wait
+
+        try:
+            while True:
+                try:
+                    async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                        frame = await anext(iterator)
+                except StopAsyncIteration:
+                    break
+                except TimeoutError as exc:
+                    stage = "流式输出停顿" if chunks else "首个输出"
+                    timeout = idle_wait if chunks else first_wait
+                    raise TransportError(
+                        f"模型 {entry.display_name} {stage}超时（{timeout:.1f}s）",
+                        kind="stream_idle_timeout" if chunks else "first_output_timeout",
+                        partial_response=bool(chunks),
+                    ) from exc
+
+                if frame.strip() == "[DONE]":
+                    ended = True
+                    break
+                try:
+                    data = json.loads(frame)
+                    if not isinstance(data, dict):
+                        raise ValueError("JSON frame is not an object")
+                except ValueError as exc:
+                    raise EmptyBodyRetryableError(
+                        "流式响应包含无法解析的事件", partial_response=bool(chunks)
+                    ) from exc
+                if data.get("error") or data.get("type") == "error":
+                    message = summarize_error_body(json.dumps(data.get("error") or data, ensure_ascii=False))
+                    raise EmptyBodyRetryableError(
+                        f"流式响应中途出现错误帧：{message}", partial_response=bool(chunks)
+                    )
+                if data.get("type") == "message_stop":
+                    ended = True
+                    break
+
+                try:
+                    text_delta, reasoning_delta, finish, frame_usage, active = self._stream_delta(entry.provider, data)
+                except (AttributeError, IndexError, TypeError) as exc:
+                    raise EmptyBodyRetryableError(
+                        "流式响应事件结构不兼容", partial_response=bool(chunks)
+                    ) from exc
+                finish_reason = finish or finish_reason
+                if isinstance(frame_usage, dict):
+                    usage.update(frame_usage)
+                if not active:
+                    continue
+                now = time.monotonic()
+                deadline = now + idle_wait
+                if first_output is None:
+                    first_output = now - started
+                if text_delta and first_content is None:
+                    first_content = now - started
+                output.append(text_delta)
+                reasoning.append(reasoning_delta)
+                output_chars += len(text_delta)
+                reasoning_chars += len(reasoning_delta)
+                chunks += 1
+                if reasoning_chars > self._settings.reasoning_char_cap:
+                    raise TruncationError(
+                        f"模型 {entry.display_name} 流式思考字数超过上限 {self._settings.reasoning_char_cap}",
+                        kind="reasoning_overflow",
+                    )
+                report(StreamProgress(now - started, chunks, output_chars))
+        finally:
+            await iterator.aclose()
+
+        if finish_reason.lower() in {"length", "max_tokens"}:
             raise TruncationError(
-                f"模型 {entry.display_name} 思考字数（{len(reasoning)}）超过上限 {self._settings.reasoning_char_cap}",
-                kind="reasoning_overflow",
+                f"模型 {entry.display_name} 流式输出被长度截断（{finish_reason}）"
             )
-        if finish_reason == "length":
-            raise TruncationError(
-                f"模型 {entry.display_name} 流式输出达到长度上限（finish_reason=length）",
-                kind="truncated",
+        if not ended and not finish_reason:
+            raise EmptyBodyRetryableError(
+                f"模型 {entry.display_name} 的流式响应在结束前断开", partial_response=bool(chunks)
             )
+        text = "".join(output)
         if not text.strip():
             raise EmptyBodyRetryableError(
-                f"模型 {entry.display_name} 流式响应正文为空",
-                status_code=200,
+                f"模型 {entry.display_name} 流式响应正文为空", partial_response=bool(chunks)
             )
         return LLMResponse(
             text=text,
-            reasoning_text=reasoning,
+            reasoning_text="".join(reasoning),
             finish_reason=finish_reason,
-            latency_sec=latency,
-            raw_meta={"provider": entry.provider, "streamed": True},
+            latency_sec=time.monotonic() - started,
+            raw_meta={
+                "provider": entry.provider,
+                "streamed": True,
+                "chunks": chunks,
+                "first_output_sec": first_output,
+                "first_content_sec": first_content,
+                "usage": usage,
+                "request_id": response.headers.get("x-request-id") or response.headers.get("request-id"),
+            },
         )
 
     def _parse_openai_json(self, entry: ModelEntry, data: dict[str, Any], latency: float) -> LLMResponse:
@@ -919,7 +1086,7 @@ class LLMTransport:
                 if deep_probe and installed:
                     try:
                         chat_resp = await asyncio.wait_for(
-                            self._complete_http(
+                            self.complete(
                                 entry,
                                 system_prompt="Reply OK.",
                                 user_prompt="ping",
@@ -979,7 +1146,7 @@ class LLMTransport:
                 if deep_probe and model_ids:
                     try:
                         chat_resp = await asyncio.wait_for(
-                            self._complete_http(
+                            self.complete(
                                 entry,
                                 system_prompt="Reply OK.",
                                 user_prompt="ping",
@@ -1045,7 +1212,7 @@ class LLMTransport:
 
             try:
                 chat_resp = await asyncio.wait_for(
-                    self._complete_http(
+                    self.complete(
                         entry,
                         system_prompt="Reply OK.",
                         user_prompt="ping",
@@ -1076,13 +1243,14 @@ class LLMTransport:
             return False, 0.0, f"缺少环境变量密钥 {entry.api_key_env or '(未设置)'}"
 
         try:
-            resp = await self._complete_http(
+            resp = await self.complete(
                 entry,
                 system_prompt="Reply OK.",
                 user_prompt="ping",
                 json_mode=False,
                 temperature=0.0,
-                max_tokens=16,
+                max_tokens=64,
+                timeout_sec=20.0,
                 reasoning_effort=None,
                 stream_options=None,
             )

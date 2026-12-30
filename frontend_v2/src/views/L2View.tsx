@@ -6,6 +6,7 @@ import type {
   EngineCatalogItem,
   L2OpenAdjudicationRequest,
   SliceInspectMode,
+  TaskGraphNode,
 } from "../api/types";
 import { AdjudicationForm } from "../components/l2/AdjudicationForm";
 import { DeltaView } from "../components/l2/DeltaView";
@@ -14,6 +15,7 @@ import { GovernanceView } from "../components/l2/GovernanceView";
 import { SideGates } from "../components/l2/SideGates";
 import { TaskDetailPanel } from "../components/l2/TaskDetailPanel";
 import { WorkflowDag } from "../components/l2/WorkflowDag";
+import { useImpactConfirm } from "../components/ImpactConfirm";
 import {
   engineLabel,
   formatDeltaMinutes,
@@ -45,6 +47,7 @@ export function L2View() {
     overview,
     l1State,
     l2State,
+    l3State,
     setL2State,
     setActiveLayer,
     refreshOverview,
@@ -66,6 +69,7 @@ export function L2View() {
   const [gate2PreviewOpen, setGate2PreviewOpen] = useState(false);
   const [smokeResult, setSmokeResult] = useState<BuildVerifyResult | null>(null);
   const [adjModalOpen, setAdjModalOpen] = useState(false);
+  const { confirmImpact, dialog: impactDialog } = useImpactConfirm(selectedProjectId);
 
   const kpiStripRef = useRef<HTMLElement | null>(null);
   const busy = isBusy;
@@ -128,7 +132,23 @@ export function L2View() {
   }, [l2State, selectedNodeId]);
 
   const status = l2State?.status ?? "IDLE";
-  const nodes = useMemo(() => l2State?.nodes ?? [], [l2State]);
+  const executionRunning = overview?.active_job?.layer === "l3";
+  const executionBlocked = !executionRunning && (overview?.l3_status ?? l3State?.status) === "BLOCKED";
+  const taskStatus = executionRunning ? "running" : executionBlocked ? "blocked" : null;
+  const nodes = useMemo<TaskGraphNode[]>(() => {
+    const planned = l2State?.nodes ?? [];
+    if (!taskStatus) return planned;
+    const affected = new Set(
+      Object.values(l3State?.tasks ?? {})
+        .filter((task) => task.status === taskStatus)
+        .map((task) => task.group_id)
+    );
+    return planned.map((node) =>
+      (node.status === "ready" || node.status === "dirty") && affected.has(node.node_id)
+        ? { ...node, status: taskStatus }
+        : node
+    );
+  }, [l2State?.nodes, l3State?.tasks, taskStatus]);
   const edges = useMemo(() => l2State?.edges ?? [], [l2State]);
   const schedule = l2State?.schedule ?? null;
   const openCases = useMemo(
@@ -143,10 +163,8 @@ export function L2View() {
   const scenariosLength = scenarios.length;
 
   const activeNodes = nodes.filter((n) => n.status !== "cut");
-  const mergedCount = nodes.filter(
-    (n) => n.status === "merged" || n.status === "cut"
-  ).length;
-  const totalNodes = nodes.length;
+  const mergedCount = activeNodes.filter((n) => n.status === "merged").length;
+  const totalNodes = activeNodes.length;
   const overallPct =
     status === "RELEASED"
       ? 100
@@ -190,7 +208,10 @@ export function L2View() {
     (l2State?.slice_inspect_mode ?? "dock_on_highlight") === "dock_on_highlight"
       ? "亮点切片停靠"
       : "免检直通";
-  const statePillLabel = l2State ? l2StatusLabelOf(l2State.status) : "待启动";
+  const executionLabel = executionRunning ? "执行中" : executionBlocked ? "执行已中断" : "待执行";
+  const statePillLabel = status === "RUNNING"
+    ? executionLabel
+    : l2State ? l2StatusLabelOf(status) : "待启动";
 
   const warnings = useMemo(() => {
     const list: string[] = [];
@@ -396,18 +417,33 @@ export function L2View() {
 
   const handleInspect = async (
     nodeId: string,
-    action: "approve" | "skip" | "switch_direct" | "micro_tweak",
+    action: "approve" | "skip" | "switch_direct" | "micro_tweak" | "reject",
     tweak?: string
   ): Promise<boolean> => {
     if (!selectedProjectId) return false;
+    if (action === "micro_tweak" || action === "reject") {
+      const ok = await confirmImpact(
+        { action: action === "reject" ? "manual_reject" : "micro_tweak", group_id: nodeId },
+        action === "reject" ? `切片退回重做 · ${nodeId}` : `提交限域微调 · ${nodeId}`
+      );
+      if (!ok) return false;
+    }
+    const snapshotFields = {
+      ...(typeof l3State?.artifact_version === "number"
+        ? { snapshot_version: l3State.artifact_version }
+        : {}),
+      ...(l3State?.workspace_fingerprint
+        ? { snapshot_fingerprint: l3State.workspace_fingerprint }
+        : {}),
+    };
     const next = await runAction(
       () =>
         apiClient.inspectL2Slice(
           selectedProjectId,
           nodeId,
           action === "micro_tweak"
-            ? { action, tweak_request: tweak ?? "" }
-            : { action }
+            ? { action, tweak_request: tweak ?? "", ...snapshotFields }
+            : { action, ...snapshotFields }
         ),
       "切片人工检验失败"
     );
@@ -421,6 +457,7 @@ export function L2View() {
         skip: "已跳过该切片检验",
         switch_direct: "已切换为免检直通并放行停靠切片",
         micro_tweak: "微调请求已通过 Scope Guard，转入局部返工",
+        reject: "已退回该切片重做",
       };
       pushToast(labels[action], action === "switch_direct" ? "ok" : "info");
     }
@@ -432,15 +469,24 @@ export function L2View() {
     caseId: string,
     optionId: AdjudicationOption["option_id"],
     decisionNote: string,
-    directorName: string
+    directorName: string,
+    extra?: { authorized_extra_minutes?: number | null; unlimited?: boolean }
   ): Promise<void> => {
     if (!selectedProjectId) return;
+    if (optionId === "B_revise_spec") {
+      const ok = await confirmImpact(
+        { action: "revision" },
+        `受控改案（方案 B） · ${caseId}`
+      );
+      if (!ok) return;
+    }
     const next = await runAction(
       () =>
         apiClient.decideL2Adjudication(selectedProjectId, caseId, {
           option_id: optionId,
           decision_note: decisionNote,
           director_name: directorName || "人类导演",
+          ...(extra ?? {}),
         }),
       "执行紧急裁决失败"
     );
@@ -789,14 +835,14 @@ export function L2View() {
       );
     } else if (status === "RUNNING") {
       actionCards.push(
-        <div key="running" className="l2-ab-card is-live">
+        <div key="running" className={`l2-ab-card ${executionRunning ? "is-live" : executionBlocked ? "is-warn" : "is-gold"}`}>
           <div className="l2-ab-main">
             <div className="l2-ab-title">
-              <span className="l2-ab-badge live">
-                <span className="l2-pulse-dot"></span>执行中
+              <span className={`l2-ab-badge ${executionRunning ? "live" : executionBlocked ? "warn" : "idle"}`}>
+                {executionRunning && <span className="l2-pulse-dot"></span>}{executionLabel}
               </span>
               <span>
-                波次调度运行中 · 已完成 {mergedCount} / {totalNodes} 个切片
+                已合流 {mergedCount} / {totalNodes} 个切片
               </span>
               {schedule && (
                 <span className="l2-ab-badge idle">
@@ -911,7 +957,7 @@ export function L2View() {
               className="primary-btn"
               onClick={() => setSideTab("gates")}
             >
-              查看 3 套方案并拍板 →
+              查看 {firstCase.options.length} 套方案并拍板 →
             </button>
             <button
               type="button"
@@ -1222,6 +1268,7 @@ export function L2View() {
 
   return (
     <div className="app-shell">
+      {impactDialog}
       <div className="table-corners" aria-hidden="true">
         <span className="tc tl"></span>
         <span className="tc tr"></span>
@@ -1453,6 +1500,7 @@ export function L2View() {
                   key={selectedProjectId}
                   nodes={nodes}
                   edges={edges}
+                  taskRecords={l3State?.tasks}
                   selectedNodeId={selectedNodeId}
                   onSelectNode={handleSelectNode}
                 />

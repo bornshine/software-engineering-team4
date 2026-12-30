@@ -100,7 +100,7 @@ export function AdjudicationForm({
 
       <div className="btn-row">
         <button type="submit" className="primary-btn" disabled={!canSubmit}>
-          {busy ? "正在生成 3 套时间账单方案…" : "静默止损并生成 3 套方案"}
+          {busy ? "正在生成裁决方案…" : "暂停派单并生成裁决方案"}
         </button>
         {onCancel && (
           <button type="button" className="quiet-btn" disabled={busy} onClick={onCancel}>

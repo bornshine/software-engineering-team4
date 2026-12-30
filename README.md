@@ -6,9 +6,11 @@
 
 ## 目录结构
 
-- `docs/PRODUCT_PLAN.md` — 唯一权威产品与三层系统架构规划书（冻结基线）
-- `contracts/api_contract.json` — 前后端唯一接口契约清单（59 条 `/api/v1/*` 路由 + 4 类 SSE 帧 + 6 大能力槽位）
-- `backend/` — 单后端服务（FastAPI + Pydantic v2 + SQLite WAL + 多厂商动态模型池 + 可插拔引擎/资产插件 + L1/L2/L3 引擎 + 53 项自动化测试）
+- `docs/PRODUCT_PLAN.md` — 产品方向与已确认产品规则的权威来源
+- `docs/ENGINEERING_BASELINE.md` — 当前阶段的精简工程基线（三层职责、最小不变量、现阶段非目标）
+- `docs/archive/` — 已归档的历史评议稿，仅作追溯，不是当前验收依据
+- `contracts/api_contract.json` — 前后端唯一接口契约清单（65 条 `/api/v1/*` 路由 + 4 类 SSE 帧 + 6 大能力槽位）
+- `backend/` — 单后端服务（FastAPI + Pydantic v2 + SQLite WAL + 多厂商动态模型池 + 可插拔引擎/资产插件 + L1/L2/L3 引擎 + 全套自动化验收测试）
 - `frontend_v2/` — 统一「沉静卡牌桌」Vite + TypeScript + React SPA（1:1 复刻旧版工作台、L1 牌桌、L2 排程、L3 产出，承载 `/`、`/architecture` 全屏画布、`/screen` 实时大屏）
 - `plugins/engines/` — 外部本地游戏引擎插件热发现目录
 - `studio_frontend/`、`deliberation_frontend/`、`frontend/` — 旧版前端 1:1 视觉与交互基线（待人工验收后可清理）
@@ -55,6 +57,10 @@ uv run pytest -v
 ## 真实 API 密钥配置
 
 系统遵循零密钥落盘原则：模型池仅持久化环境变量名（不保存明文 Key）。在运行后端前配置对应厂商环境变量即可，例如：`OPENAI_API_KEY`、`GEMINI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`；本机 Ollama / LM Studio 支持免 Key 直连。
+
+在模型中心选择厂商即可配置直连 API。OpenAI 兼容服务使用自定义接口类型，填写服务提供的基础 URL、模型 ID 和密钥环境变量名。本机网关可以通过刷新扫描发现，也可以按同样方式手动添加回环地址。
+
+HTTP 模型默认启用流式，可按端点设置流式开关、单模型预算、首个输出上限和流空闲上限。后端使用 `WORKBENCH_LLM_REQUEST_TIMEOUT_SEC` 限制一次逻辑请求的总耗时，默认 600 秒，涵盖排队、重试和备用模型。自动备用切换只影响当次请求，模型中心手动切换才修改岗位绑定。
 
 ## 模型中心与真实测通
 

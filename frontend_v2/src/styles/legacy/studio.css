@@ -1355,6 +1355,9 @@
   justify-content: center;
   padding: 20px;
 }
+.studio-attn-backdrop.is-impact-confirm {
+  z-index: 950;
+}
 .studio-attn-card {
   width: min(860px, 95vw);
   max-height: 88vh;
@@ -1404,6 +1407,32 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.studio-attn-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 10px;
+  align-items: start;
+}
+.studio-attn-option {
+  cursor: pointer;
+}
+.studio-attn-option.is-selected {
+  border-color: var(--gold-border);
+  box-shadow: 0 0 0 1px var(--gold-border);
+}
+.studio-attn-option-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.studio-attn-option-label input {
+  flex: none;
+  accent-color: var(--gold);
+}
+.studio-attn-option .studio-attn-input {
+  min-width: 0;
 }
 .studio-attn-checklist {
   padding: 10px 12px;

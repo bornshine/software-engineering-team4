@@ -414,6 +414,32 @@ def _make_receipt(
     )
 
 
+def _bind_snapshot(projects: ProjectService, project_id: str) -> dict[str, object]:
+    """Return current slice-inspection snapshot fields (HUM-02).
+
+    Fake-receipt tests never run the real L3 workspace producer, so the L3
+    workspace fingerprint may still be empty. Bind a deterministic non-empty
+    fingerprint to the current artifact version so inspection calls carry a
+    real (version, fingerprint) pair.
+    """
+    _, _, _, l3 = projects.load_all(project_id)
+    if int(l3.artifact_version) < 1:
+        # Fake receipts do not run the real L3 producer; bind the first merged
+        # candidate artifact version before inspecting a docked slice.
+        l3.artifact_version = 1
+        l3.workspace_fingerprint = "sha256:test-snapshot-v1"
+        projects.save_l3(project_id, l3)
+        _, _, _, l3 = projects.load_all(project_id)
+    if not l3.workspace_fingerprint:
+        l3.workspace_fingerprint = f"sha256:test-snapshot-v{l3.artifact_version}"
+        projects.save_l3(project_id, l3)
+        _, _, _, l3 = projects.load_all(project_id)
+    return {
+        "snapshot_version": int(l3.artifact_version),
+        "snapshot_fingerprint": l3.workspace_fingerprint,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 1. Handshake security check
 # ---------------------------------------------------------------------------
@@ -572,7 +598,21 @@ async def test_cpm_calibration_and_auto_overrun_adjudication(tmp_path: Path) -> 
     assert state.status == "AWAITING_ADJUDICATION"
     assert len(state.adjudication_cases) == 1
     assert state.adjudication_cases[0].trigger == "time_budget_overrun"
-    assert len(state.adjudication_cases[0].options) == 3
+    # BUD-07: a budget question must offer real alternatives: workaround, revise
+    # spec, cut scope, explicitly add budget, or pause/stop.
+    option_ids = [o.option_id for o in state.adjudication_cases[0].options]
+    assert option_ids == [
+        "A_workaround",
+        "B_revise_spec",
+        "C_scope_tradeoff",
+        "D_add_budget",
+        "E_pause_or_stop",
+    ]
+    for option in state.adjudication_cases[0].options:
+        assert option.description
+        assert option.keeps
+        assert option.loses
+        assert option.projected_total_minutes is not None
     assert state.schedule.calibration_notes
 
 
@@ -582,8 +622,31 @@ async def test_cpm_calibration_and_auto_overrun_adjudication(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_pilot_dispatch_expands_a_legacy_audio_scope_per_asset(tmp_path: Path) -> None:
+    project_id, engine, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
+    engine.handshake_from_l1(project_id)
+    engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
+    plan = await engine.generate_plan(project_id)
+    pilot = next(node for node in plan.nodes if node.kind == "pilot_slice")
+    audio = next(task for task in pilot.tasks if task.discipline == "audio")
+    audio.asset_ids = ["sfx_1", "sfx_2", "sfx_3"]
+    audio.write_scopes = ["assets/audio/pilot.wav"]
+    projects.save_l2(project_id, plan)
+
+    package = engine.build_wave_task_package(project_id, pilot.node_id)
+    packaged_audio = next(task for task in package.tasks if task.discipline == "audio")
+    packed_paths = packaged_audio.write_scopes
+    assert packed_paths == [
+        "assets/audio/pilot.wav",
+        "assets/audio/pilot/02-sfx_2.wav",
+        "assets/audio/pilot/03-sfx_3.wav",
+    ]
+    assert set(packed_paths) <= set(package.write_scopes)
+
+
+@pytest.mark.asyncio
 async def test_pilot_slice_hard_gate_blocks_wave2_until_inspected(tmp_path: Path) -> None:
-    project_id, l2_engine, _, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
+    project_id, l2_engine, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
     l2_engine.handshake_from_l1(project_id)
     l2_engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
     plan_state = await l2_engine.generate_plan(project_id)
@@ -615,10 +678,15 @@ async def test_pilot_slice_hard_gate_blocks_wave2_until_inspected(tmp_path: Path
     assert l2_engine.next_ready_wave_packages(project_id) == []
 
     # Approve pilot slice -> pilot gate passes and Wave 2 feature slices unlock!
+    snap = _bind_snapshot(projects, project_id)
     state = await l2_engine.inspect_slice(
         project_id,
         "grp_pilot_slice",
-        L2SliceInspectRequest(action="approve"),
+        L2SliceInspectRequest(
+            action="approve",
+            snapshot_version=int(snap["snapshot_version"]),
+            snapshot_fingerprint=str(snap["snapshot_fingerprint"]),
+        ),
     )
     assert state.status == "RUNNING"
     assert state.pilot_gate_passed is True
@@ -647,7 +715,7 @@ async def test_pilot_slice_hard_gate_blocks_wave2_until_inspected(tmp_path: Path
 
 @pytest.mark.asyncio
 async def test_scope_guard_in_scope_visual_vs_out_of_scope_rewrite(tmp_path: Path) -> None:
-    project_id, l2_engine, _, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
+    project_id, l2_engine, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
     l2_engine.handshake_from_l1(project_id)
     l2_engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
     await l2_engine.generate_plan(project_id)
@@ -656,9 +724,16 @@ async def test_scope_guard_in_scope_visual_vs_out_of_scope_rewrite(tmp_path: Pat
     await l2_engine.ingest_l3_receipt(project_id, _make_receipt("grp_pilot_slice", 1))
 
     # Reject slice inspection on non-slice foundation node.
+    snap = _bind_snapshot(projects, project_id)
     with pytest.raises(WorkbenchError) as exc_info:
         await l2_engine.inspect_slice(
-            project_id, "grp_foundation", L2SliceInspectRequest(action="approve")
+            project_id,
+            "grp_foundation",
+            L2SliceInspectRequest(
+                action="approve",
+                snapshot_version=int(snap["snapshot_version"]),
+                snapshot_fingerprint=str(snap["snapshot_fingerprint"]),
+            ),
         )
     assert exc_info.value.envelope.code == "INVALID_STATE"
 

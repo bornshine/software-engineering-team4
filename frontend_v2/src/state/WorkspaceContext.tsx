@@ -26,6 +26,7 @@ import type {
 } from "../api/types";
 
 const STORAGE_SELECTED_PROJECT = "gamecraft_v2_selected_project_id";
+const PROJECT_SYNC_INTERVAL_MS = 5000;
 
 export interface BannerMessage {
   id: string;
@@ -211,6 +212,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const l1RevRef = useRef<number>(-1);
   const l2RevRef = useRef<number>(-1);
   const l3RevRef = useRef<number>(-1);
+  const l3StatusRef = useRef<L3State["status"] | null>(null);
   const selectedIdRef = useRef<string>("");
   const activeLayerRef = useRef<LayerName>("l1");
 
@@ -232,6 +234,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     l3RevRef.current = l3State ? l3State.revision : -1;
+    l3StatusRef.current = l3State?.status ?? null;
   }, [l3State]);
 
   const dismissToast = useCallback((id: string) => {
@@ -315,6 +318,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     l1RevRef.current = -1;
     l2RevRef.current = -1;
     l3RevRef.current = -1;
+    l3StatusRef.current = null;
   }, []);
 
   const refreshProjects = useCallback(async (): Promise<ProjectSummary[]> => {
@@ -483,6 +487,59 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
     let cancelled = false;
 
+    let overviewFrames = 0;
+    let syncInFlight = false;
+
+    const acceptOverview = (nextOverview: ProjectOverview) => {
+      setOverview(nextOverview);
+      setProjects((prev) =>
+        sortProjectsByUpdatedDesc(
+          prev.map((item) =>
+            item.project_id === nextOverview.project_id
+              ? {
+                  ...item,
+                  project_name: nextOverview.project_name,
+                  current_layer: nextOverview.current_layer,
+                  status: nextOverview.status,
+                  progress_percent: nextOverview.progress_percent,
+                  l1_stage: nextOverview.l1_stage,
+                  l2_status: nextOverview.l2_status,
+                  l3_status: nextOverview.l3_status,
+                  selected_engine: nextOverview.selected_engine,
+                  pending_attention_count: nextOverview.attention_items.length,
+                  updated_at: nextOverview.updated_at,
+                }
+              : item
+          )
+        )
+      );
+    };
+
+    const syncProject = async () => {
+      if (cancelled || syncInFlight || selectedIdRef.current !== pid) return;
+      syncInFlight = true;
+      const framesAtRequest = overviewFrames;
+      try {
+        const snapshot = await apiClient.getProjectOverview(pid);
+        if (cancelled || selectedIdRef.current !== pid || framesAtRequest !== overviewFrames) return;
+        acceptOverview(snapshot);
+        const layers: Promise<void>[] = [];
+        if (snapshot.l1_revision > l1RevRef.current) layers.push(refreshL1(pid));
+        if (snapshot.l2_revision > l2RevRef.current) layers.push(refreshL2(pid));
+        if (snapshot.l3_revision > l3RevRef.current || snapshot.l3_status !== l3StatusRef.current) {
+          layers.push(refreshL3(pid));
+        }
+        await Promise.all(layers);
+      } catch {
+        // Keep the last snapshot during a temporary disconnect. The next tick retries.
+      } finally {
+        syncInFlight = false;
+      }
+    };
+    const syncVisibleProject = () => {
+      if (document.visibilityState === "visible") void syncProject();
+    };
+
     // Fetch initial snapshots in parallel
     Promise.allSettled([
       apiClient.getProjectOverview(pid),
@@ -493,7 +550,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     ]).then(([ovRes, l1Res, l2Res, l3Res, evRes]) => {
       if (cancelled || selectedIdRef.current !== pid) return;
       if (ovRes.status === "fulfilled") {
-        setOverview(ovRes.value);
+        if (overviewFrames === 0) acceptOverview(ovRes.value);
         setActiveLayer(ovRes.value.current_layer);
       } else {
         reportError(ovRes.reason, "加载项目总览失败");
@@ -524,28 +581,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     const client = new ProjectSseClient(pid, {
       onOverview: (nextOverview) => {
         if (selectedIdRef.current !== pid) return;
-        setOverview(nextOverview);
-        setProjects((prev) =>
-          sortProjectsByUpdatedDesc(
-            prev.map((item) =>
-              item.project_id === nextOverview.project_id
-                ? {
-                    ...item,
-                    project_name: nextOverview.project_name,
-                    current_layer: nextOverview.current_layer,
-                    status: nextOverview.status,
-                    progress_percent: nextOverview.progress_percent,
-                    l1_stage: nextOverview.l1_stage,
-                    l2_status: nextOverview.l2_status,
-                    l3_status: nextOverview.l3_status,
-                    selected_engine: nextOverview.selected_engine,
-                    pending_attention_count: nextOverview.attention_items.length,
-                    updated_at: nextOverview.updated_at,
-                  }
-                : item
-            )
-          )
-        );
+        overviewFrames += 1;
+        acceptOverview(nextOverview);
       },
       onLayerSync: ({ layer, revision }) => {
         if (selectedIdRef.current !== pid) return;
@@ -581,9 +618,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     });
 
     client.start();
+    const syncTimer = window.setInterval(syncVisibleProject, PROJECT_SYNC_INTERVAL_MS);
+    document.addEventListener("visibilitychange", syncVisibleProject);
 
     return () => {
       cancelled = true;
+      window.clearInterval(syncTimer);
+      document.removeEventListener("visibilitychange", syncVisibleProject);
       client.close();
     };
   }, [selectedProjectId, refreshL1, refreshL2, refreshL3, reportError]);

@@ -348,7 +348,7 @@ function EntryEditor({
             />
           </label>
           <label className="edit-mini-field">
-            <span>超时（秒）</span>
+            <span>单模型预算（秒）</span>
             <input
               className="sp-input"
               type="number"
@@ -360,6 +360,69 @@ function EntryEditor({
               }
             />
           </label>
+          {!cli && (
+            <>
+              <label className="edit-check-item">
+                <input
+                  type="checkbox"
+                  checked={draft.streaming ?? true}
+                  onChange={(e) => patch({ streaming: e.target.checked })}
+                />
+                启用流式输出
+              </label>
+              {draft.streaming !== false && (
+                <>
+                  <label className="edit-mini-field">
+                    <span>首个输出上限（秒）</span>
+                    <input
+                      className="sp-input"
+                      type="number"
+                      min={1}
+                      max={600}
+                      placeholder="默认"
+                      value={draft.first_output_timeout_sec ?? ""}
+                      onChange={(e) => patch({
+                        first_output_timeout_sec: e.target.value === "" ? null : clampNumber(e.target.value, 1, 600, 120),
+                      })}
+                    />
+                  </label>
+                  <label className="edit-mini-field">
+                    <span>流空闲上限（秒）</span>
+                    <input
+                      className="sp-input"
+                      type="number"
+                      min={1}
+                      max={600}
+                      placeholder="默认"
+                      value={draft.stream_idle_timeout_sec ?? ""}
+                      onChange={(e) => patch({
+                        stream_idle_timeout_sec: e.target.value === "" ? null : clampNumber(e.target.value, 1, 600, 45),
+                      })}
+                    />
+                  </label>
+                </>
+              )}
+              {draft.provider !== "gemini" && draft.provider !== "anthropic" && (
+                <label className="edit-mini-field">
+                  <span>思考档位</span>
+                  <select
+                    className="sp-select"
+                    value={draft.reasoning_effort ?? ""}
+                    onChange={(e) => patch({ reasoning_effort: (e.target.value || null) as ModelEntry["reasoning_effort"] })}
+                  >
+                    <option value="">默认</option>
+                    <option value="none">关闭</option>
+                    <option value="minimal">最少</option>
+                    <option value="low">低</option>
+                    <option value="medium">中</option>
+                    <option value="high">高</option>
+                    <option value="xhigh">很高</option>
+                    <option value="max">最高</option>
+                  </select>
+                </label>
+              )}
+            </>
+          )}
           <label className="edit-mini-field">
             <span>质量档位（1–5）</span>
             <input

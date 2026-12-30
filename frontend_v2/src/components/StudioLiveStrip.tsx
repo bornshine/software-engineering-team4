@@ -5,6 +5,7 @@ export function StudioLiveStrip() {
   const {
     selectedProjectId,
     overview,
+    l2State,
     activeLayer,
     setActiveLayer,
     reopenAllAttentionItems,
@@ -18,17 +19,19 @@ export function StudioLiveStrip() {
 
   const attentionCount = overview.attention_items.length;
   const isRunning = overview.is_running === true;
+  const interrupted = !isRunning && overview.l3_status === "BLOCKED";
+  const groups = (l2State?.nodes ?? []).filter((node) => node.status !== "cut");
   // 老版 Studio：跨层实时条只在 02 制作排程 / 03 执行产出 或存在待处理阻断时显示
-  if (activeLayer === "l1" && attentionCount === 0 && !isRunning) return null;
+  if (activeLayer === "l1" && attentionCount === 0 && !isRunning && !interrupted) return null;
 
-  const stateCls = attentionCount > 0 ? "attention" : isRunning ? "working" : "idle";
-  const stateLabel = attentionCount > 0 ? "待处理" : isRunning ? "运行中" : "空闲待命";
+  const stateCls = attentionCount > 0 || interrupted ? "attention" : isRunning ? "working" : "idle";
+  const stateLabel = interrupted ? "执行已中断" : attentionCount > 0 ? "待处理" : isRunning ? "运行中" : "空闲待命";
   const pct = Math.min(100, Math.max(0, overview.progress_percent));
 
   return (
     <section
       id="studio-live-strip"
-      className={`studio-live-strip${attentionCount > 0 ? " is-attention" : isRunning ? " is-working" : ""}`}
+      className={`studio-live-strip${stateCls === "attention" ? " is-attention" : isRunning ? " is-working" : ""}`}
       aria-live="polite"
     >
       <div className="sls-left">
@@ -51,12 +54,13 @@ export function StudioLiveStrip() {
       </div>
 
       <div className="sls-progress-wrap">
-        <span className="sls-progress-text">{Math.round(pct)}%</span>
+        <span className="sls-progress-text">项目 {Math.round(pct)}%</span>
         <div className="sls-track">
           <div className="sls-fill" style={{ width: `${pct}%` }} />
         </div>
         <span className="panel-sub" style={{ margin: 0 }}>
-          已耗时 {formatMinutes(overview.elapsed_minutes)} / 剩余 {formatMinutes(overview.estimated_remaining_minutes)}
+          {groups.length > 0 && `已合流 ${groups.filter((node) => node.status === "merged").length}/${groups.length} · `}
+          实测 {formatMinutes(overview.elapsed_minutes)} / 预计剩余 {formatMinutes(overview.estimated_remaining_minutes)}
         </span>
       </div>
 

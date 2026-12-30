@@ -385,8 +385,9 @@ def test_http_400_downgrade_cache_and_multi_vendor_paths(
                 200,
                 json={"choices": [{"finish_reason": "stop", "message": {"content": '{"title":"ok","score":8}'}}]},
             )
-        if ":generateContent" in url:
+        if ":streamGenerateContent" in url:
             assert request.headers.get("x-goog-api-key") == "gm-key"
+            assert request.url.params["alt"] == "sse"
             return httpx.Response(
                 200,
                 json={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "gemini-ok"}]}}]},
@@ -463,6 +464,146 @@ def test_http_400_downgrade_cache_and_multi_vendor_paths(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "base_url", "first", "last"),
+    [
+        ("openai", "https://api.example.test/v1",
+         {"choices": [{"delta": {"content": "he"}}]},
+         {"choices": [{"delta": {"content": "llo"}, "finish_reason": "stop"}]}),
+        ("custom_openai", "http://127.0.0.1:8123/v1",
+         {"choices": [{"delta": {"content": "he"}}]},
+         {"choices": [{"delta": {"content": "llo"}, "finish_reason": "stop"}]}),
+        ("gemini", "https://api.example.test/v1beta",
+         {"candidates": [{"content": {"parts": [{"text": "he"}]}}]},
+         {"candidates": [{"content": {"parts": [{"text": "llo"}]}, "finishReason": "STOP"}]}),
+        ("anthropic", "https://api.example.test/v1",
+         {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "he"}},
+         {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "llo"}}),
+    ],
+)
+async def test_http_transport_consumes_frames_before_provider_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: Any,
+    base_url: str, first: dict[str, Any], last: dict[str, Any],
+) -> None:
+    settings, _, _ = _make_env(tmp_path)
+    monkeypatch.setenv("TEST_STREAM_KEY", "test-only")
+    first_observed = asyncio.Event()
+    release_last = asyncio.Event()
+    closed = asyncio.Event()
+
+    class ProviderStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield f"data: {json.dumps(first)}\n\n".encode()
+            await release_last.wait()
+            yield f"data: {json.dumps(last)}\n\n".encode()
+            if provider == "anthropic":
+                yield b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
+                yield b'data: {"type":"message_stop"}\n\n'
+
+        async def aclose(self):
+            closed.set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if provider == "gemini":
+            assert request.url.params["alt"] == "sse"
+            assert request.headers["x-goog-api-key"] == "test-only"
+        else:
+            assert body["stream"] is True
+            if provider == "openai":
+                assert request.headers["Authorization"] == "Bearer test-only"
+            if provider == "custom_openai":
+                assert "Authorization" not in request.headers
+            if provider == "anthropic":
+                assert request.headers["x-api-key"] == "test-only"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ProviderStream())
+
+    transport = LLMTransport(settings, http_transport=httpx.MockTransport(handler))
+    entry = ModelEntry(
+        model_id="stream-fixture", display_name="Fixture", provider=provider, family=provider,
+        model_name="fixture", base_url=base_url,
+        api_key_env="" if provider == "custom_openai" else "TEST_STREAM_KEY",
+    )
+    task = asyncio.create_task(
+        transport.complete(entry, "sys", "prompt", on_progress=lambda _: first_observed.set())
+    )
+    try:
+        await asyncio.wait_for(first_observed.wait(), timeout=2)
+        assert not task.done()
+        assert not closed.is_set()
+        release_last.set()
+        result = await asyncio.wait_for(task, timeout=2)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert result.text == "hello"
+    assert result.raw_meta["streamed"] is True
+    assert result.raw_meta["chunks"] == 2
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_output", [False, True])
+async def test_stream_watchdog_distinguishes_first_output_from_idle(
+    tmp_path: Path, has_output: bool,
+) -> None:
+    settings, _, _ = _make_env(tmp_path)
+    closed = asyncio.Event()
+
+    class StalledStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if has_output:
+                yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            while True:
+                yield b": heartbeat\n\n"
+                await asyncio.sleep(0.1)
+
+        async def aclose(self):
+            closed.set()
+
+    transport = LLMTransport(settings, http_transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=StalledStream())
+    ))
+    entry = ModelEntry(
+        model_id="stall-fixture", display_name="Fixture", provider="custom_openai",
+        family="fixture", model_name="fixture", base_url="http://127.0.0.1:8123/v1",
+        timeout_sec=5, first_output_timeout_sec=1, stream_idle_timeout_sec=1,
+    )
+    with pytest.raises(TransportError) as exc_info:
+        await transport.complete(entry, "sys", "prompt")
+    assert exc_info.value.kind == ("stream_idle_timeout" if has_output else "first_output_timeout")
+    assert exc_info.value.partial_response is has_output
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_streaming_capability_downgrade_is_scoped_to_an_endpoint(tmp_path: Path) -> None:
+    settings, _, _ = _make_env(tmp_path)
+    requests: list[tuple[int | None, bool]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        stream = json.loads(request.content)["stream"]
+        requests.append((request.url.port, stream))
+        if request.url.port == 8101 and stream:
+            return httpx.Response(400, json={"error": {"message": "streaming not supported"}})
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]},
+        )
+
+    transport = LLMTransport(settings, http_transport=httpx.MockTransport(handler))
+    entry = ModelEntry(
+        model_id="fixture", display_name="Fixture", provider="custom_openai", family="fixture",
+        model_name="fixture", base_url="http://127.0.0.1:8101/v1",
+    )
+    assert (await transport.complete(entry, "sys", "prompt")).text == "ok"
+    assert (await transport.complete(entry, "sys", "prompt")).text == "ok"
+    other = entry.model_copy(update={"base_url": "http://127.0.0.1:8102/v1"})
+    assert (await transport.complete(other, "sys", "prompt")).text == "ok"
+    assert requests == [(8101, True), (8101, False), (8101, False), (8102, True)]
+
+
 def test_empty_200_and_midstream_error_do_not_waste_format_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -481,8 +622,9 @@ def test_empty_200_and_midstream_error_do_not_waste_format_repair(
     sse_transport = LLMTransport(settings, http_transport=httpx.MockTransport(sse_handler))
     dummy_entry = pool.resolve_slot_model("architect")
     assert dummy_entry is not None
-    with pytest.raises(EmptyBodyRetryableError):
+    with pytest.raises(EmptyBodyRetryableError) as interrupted:
         asyncio.run(sse_transport.complete(dummy_entry, "sys", "hi"))
+    assert interrupted.value.partial_response is True
 
     # LLMClient retries transport twice on EmptyBodyRetryableError and spends ZERO format repairs
     calls = 0
@@ -549,7 +691,7 @@ def test_extract_json_and_format_repair(tmp_path: Path, monkeypatch: pytest.Monk
 # ---------------------------------------------------------------------------
 
 
-def test_cooldown_probe_hotswitch_http_to_cli_and_exhausted_errors(
+def test_auto_fallback_is_request_local_and_manual_switch_persists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _clear_provider_keys(monkeypatch)
@@ -627,10 +769,10 @@ def test_cooldown_probe_hotswitch_http_to_cli_and_exhausted_errors(
     assert meta["transport"] == "cli"
     assert meta["switched_from"] == "deepseek_chat"
     assert meta["switch_count"] == 1
-    # Verify probe ran BEFORE hot-switch & CLI call
-    assert events_order == ["call:deepseek_chat", "probe:cli_local_agent", "call:cli_local_agent"]
-    # Slot is now hot-switched to CLI
-    assert pool.get_config().slots.system_code == "cli_local_agent"
+    # A real request tests the fallback and leaves the operator's preferred binding intact.
+    assert events_order == ["call:deepseek_chat", "call:cli_local_agent"]
+    assert pool.get_config().slots.system_code == "deepseek_chat"
+    assert ModelPoolManager(settings, db).get_config().slots.system_code == "deepseek_chat"
     # SSE event persisted & emitted
     evts = db.list_events("proj_switch")
     switch_evts = [e for e in evts if e["kind"] == "model_switch"]
@@ -650,7 +792,7 @@ def test_cooldown_probe_hotswitch_http_to_cli_and_exhausted_errors(
         async def complete(self, entry: ModelEntry, system_prompt: str, user_prompt: str, **kwargs: Any) -> LLMResponse:
             raise TruncationError("思考超过上限")
 
-    # Reset cooldown for cli_local_agent so it gets called directly and triggers truncation
+    # Reload the configured primary after its process-local cooldown.
     pool2 = ModelPoolManager(settings, db)
     exhausted_client = LLMClient(settings, pool2, db, bus, transport=AllTruncateTransport(settings))
     with pytest.raises(WorkbenchError) as exc_info:

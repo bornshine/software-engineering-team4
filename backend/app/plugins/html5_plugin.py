@@ -556,6 +556,7 @@ async def _run_cdp_gate(
     console_errors: list[str] = []
     uncaught_exceptions: list[str] = []
     network_404s: list[str] = []
+    wave_replay_results: list[dict[str, Any]] = []
     msg_id = 0
     pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
 
@@ -673,6 +674,12 @@ async def _run_cdp_gate(
                 })()"""
             )
             await asyncio.sleep(0.35)
+            replay_plans = [scenario for scenario in scenarios
+                            if isinstance(scenario, dict) and scenario.get("kind") == "wave_replay"]
+            clock_expression = (
+                "Promise.resolve(window.__GAMECRAFT_WAVE_REPLAY__?.snapshot?.()).then(s => s?.clock ?? null)"
+            )
+            initial_game_clock = await _eval_js(clock_expression) if replay_plans else None
 
             before = await _eval_js(
                 """(() => {
@@ -803,6 +810,29 @@ async def _run_cdp_gate(
                     };
                 })()"""
             )
+            if replay_plans:
+                final_game_clock = await _eval_js(clock_expression)
+                clock_advanced = (
+                    type(initial_game_clock) in (int, float) and type(final_game_clock) in (int, float)
+                    and final_game_clock > initial_game_clock
+                )
+                wave_replay_results.append({
+                    "name": "runtime_gameplay_entry",
+                    "passed": clock_advanced,
+                    "detail": (
+                        f"页面实测游戏时间推进：{initial_game_clock} → {final_game_clock} 秒。"
+                        if clock_advanced else "页面加载后游戏未持续推进。请接通实际更新和渲染循环，验收 reset 时再停止自主时钟。"
+                    ),
+                })
+            for scenario in replay_plans:
+                replay_source = Path(__file__).with_name("wave_replay.js").read_text(encoding="utf-8")
+                results = await _eval_js(
+                    f"(async () => {{ {replay_source}\n"
+                    f"return await runWaveReplay({json.dumps(scenario)}, window.__GAMECRAFT_WAVE_REPLAY__); }})()"
+                )
+                if not isinstance(results, list) or not results:
+                    raise RuntimeError("浏览器没有返回玩法运行验收结果")
+                wave_replay_results.extend(results)
         finally:
             reader_task.cancel()
             try:
@@ -817,6 +847,7 @@ async def _run_cdp_gate(
         "static_404s": all_404s,
         "before": before or {},
         "after": after or {},
+        "wave_replay_results": wave_replay_results,
     }
 
 
@@ -1126,7 +1157,11 @@ class Html5CanvasPlugin(GameEnginePlugin):
         # Real Headless Browser 7-Point Hard Gate
         server, server_404s, _thread = _make_static_server(workspace)
         port = server.server_address[1]
+        replay_mode = any(isinstance(scenario, dict) and scenario.get("kind") == "wave_replay"
+                          for scenario in scenarios)
         page_url = f"http://127.0.0.1:{port}/index.html"
+        if replay_mode:
+            page_url += "?gamecraft_replay=1"
         debug_port = _free_port()
         user_data_dir = Path(tempfile.mkdtemp(prefix="gamecraft_edge_"))
         proc: subprocess.Popen[Any] | None = None
@@ -1313,6 +1348,12 @@ class Html5CanvasPlugin(GameEnginePlugin):
         checks.append(BuildVerifyCheck(name="numeric_integrity", passed=c7, detail=c7_detail))
         if not c7:
             errors.append(c7_detail)
+
+        for result in gate_data.get("wave_replay_results", []):
+            check = BuildVerifyCheck.model_validate(result)
+            checks.append(check)
+            if not check.passed:
+                errors.append(check.detail)
 
         all_passed = all(ch.passed for ch in checks)
         return BuildVerifyResult(

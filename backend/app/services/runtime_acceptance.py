@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from app.models.l2 import WaveTaskPackage
+
+
+@dataclass(frozen=True)
+class WaveReplayPlan:
+    check_progression: bool
+    upgrade_effects: tuple[str, ...]
+
+    @property
+    def required(self) -> bool:
+        return self.check_progression or bool(self.upgrade_effects)
+
+    def to_scenario(self) -> dict[str, object]:
+        return {
+            "kind": "wave_replay",
+            "check_progression": self.check_progression,
+            "upgrade_effects": list(self.upgrade_effects),
+        }
+
+    def for_prompt(self) -> str:
+        if not self.required:
+            return ""
+        return (
+            f"\n\n【HTML5 运行验收】推进={self.check_progression}，实测升级={list(self.upgrade_effects)}。"
+            "模块必须在真实 index.html 加载后注册 window.__GAMECRAFT_WAVE_REPLAY__，"
+            "提供同步或异步 reset()、tick(seconds)、act(type, payload={})、snapshot()。"
+            "现有 HTML 以普通 script 加载切片：用 IIFE 和 window 公开接口，禁止使用 ES module 的 import/export。"
+            "适配器调用正式游戏的同一套初始化、时间推进、购买、伤害、开火、波次结束和跳过函数，"
+            "不另造用于通过验收的状态机。普通模式接入真实 Canvas 和输入，"
+            "真实页面用 DOMContentLoaded 初始化并用 EngineLoop.start(update, render) 接管画布，绑定玩家实际输入。"
+            "验收页面加载后也先正常启动，直到调用 reset() 才停止自主循环，由 tick 使用小步推进同一个 update。"
+            "若已有模块只提供局部能力，复用它已有的运行接口，并在本切片允许写域内接通实际的战斗、整备、"
+            "进入下一波和可试玩入口。单独声明状态、回调或遥测不足以完成游戏行为。"
+            "\nsnapshot() 返回当前实际状态 {wave,phase,clock,coins,prices,health,shotsFired,lastHitDamage}，"
+            "wave 是连续整数，phase 对应 briefing/battle/intermission/finished；"
+            "clock 为正式 update 累计的游戏秒数，用于验证页面里的游戏确实启动。"
+            "prices 以 fire_rate/damage/repair 为键，shotsFired 是真实开火累计计数，"
+            "lastHitDamage 是实际命中造成的伤害，health 是实际核心或玩家血量。"
+            "\nact 支持 skip_briefing、complete_wave、skip_intermission、buy_upgrade、take_damage、fire。"
+            "complete_wave 用正常敌方击败和结算路径完成本波并发放应有的击杀奖励，禁止直接跳到下一波、补金币。"
+            "buy_upgrade 接收 {kind} 并通过正式购买路径，take_damage 接收 {amount}。"
+            "fire 使用正式武器计时、开火和伤害路径，不重置开火冷却；"
+            "验收时可使用可反复承伤的目标保证能观察到实际命中。"
+            "推进会分别测试跳过和超时，必须观察到下一波的战斗状态；"
+            "升级会与同一波的未购买对照比较实际开火间隔、命中伤害或血量，并查验实际扣款。"
+            "将阶段切换与升级值集中于程序实际状态；美术仅承载表现，动态文字从运行时传入。"
+        )
+
+
+def plan_wave_replay(package: WaveTaskPackage) -> WaveReplayPlan:
+    """Recognize supported behavior contracts from the frozen task clauses."""
+    system_tasks = [task for task in package.tasks if task.discipline == "system"]
+    clauses = "\n".join(clause for task in system_tasks for clause in task.acceptance_clauses)
+    feature_text = "\n".join([clauses, *(task.requirement_summary for task in system_tasks)])
+    intermission = bool(re.search(r"整备|波次间隙|intermission|between waves", clauses, re.I))
+    next_wave = bool(re.search(r"下一波|下[一个]波次|\bnext wave\b", clauses, re.I))
+    upgrade = re.search(r"购买|升级|purchase|upgrade", clauses, re.I)
+    effect = re.search(r"生效|体现|反映|effect|affect|appl(?:y|ies)", clauses, re.I)
+    effects = {
+        "fire_rate": r"射速|攻速|firing rate|fire rate|attack speed",
+        "damage": r"伤害|damage",
+        "repair": r"修复|修理|repair",
+    }
+    return WaveReplayPlan(
+        check_progression=intermission and next_wave,
+        upgrade_effects=tuple(kind for kind, pattern in effects.items()
+                              if intermission and upgrade and effect and re.search(pattern, feature_text, re.I)),
+    )

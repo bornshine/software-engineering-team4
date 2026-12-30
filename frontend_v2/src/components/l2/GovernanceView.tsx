@@ -7,6 +7,7 @@ import type {
 } from "../../api/types";
 import { ADJUDICATION_TRIGGER_LABELS, HIGHLIGHT_KIND_LABELS } from "../../utils/labels";
 import { AdjudicationDecision } from "./AdjudicationDecision";
+import { GovernanceRecords } from "./GovernanceRecords";
 import { formatMin, isoShort, l2StatusLabelOf } from "./l2Helpers";
 
 interface GovernanceViewProps {
@@ -27,7 +28,8 @@ interface GovernanceViewProps {
     caseId: string,
     optionId: AdjudicationOption["option_id"],
     decisionNote: string,
-    directorName: string
+    directorName: string,
+    extra?: { authorized_extra_minutes?: number | null; unlimited?: boolean }
   ) => Promise<void>;
 }
 
@@ -36,6 +38,7 @@ const INSPECT_ACTION_LABELS: Record<string, string> = {
   skip: "跳过",
   switch_direct: "切免检直通",
   micro_tweak: "限域微调",
+  reject: "退回重做",
 };
 
 export function GovernanceView({
@@ -75,6 +78,11 @@ export function GovernanceView({
   const records = [...l2State.slice_inspections].reverse();
   const scenarioPass = scenarios.filter((s) => s.self_check_passed).length;
   const scenarioWarn = scenarios.length - scenarioPass;
+  const budget = l2State.budget;
+  const budgetUnlimited = Boolean(budget?.unlimited_authorized);
+  const authorizedTotal =
+    budget?.authorized_minutes ?? budget?.original_budget_minutes ?? 0;
+  const authorizedLabel = budgetUnlimited ? "不限时" : formatMin(authorizedTotal);
 
   return (
     <div id="governance-container" className="gov-wrap">
@@ -175,6 +183,105 @@ export function GovernanceView({
       <section className="gov-card">
         <div className="gov-card-head">
           <div>
+            <h4>预算台账（未经批准不改账）</h4>
+            <div className="gov-note">
+              原预算 / 当前授权总额 / 实际已耗 / 剩余预计 / 预计总耗 / 未批准超期；系统不会因超支自动改写授权金额，只有人工授权或受控改案才会变更。
+            </div>
+          </div>
+          <div className="gov-head-actions">
+            <span
+              className={`gov-pill ${
+                (budget?.unapproved_overrun_minutes ?? 0) > 0 || budget?.overrun_visible
+                  ? "is-warn"
+                  : "is-ok"
+              }`}
+            >
+              {(budget?.unapproved_overrun_minutes ?? 0) > 0
+                ? `未批准超期 ${formatMin(budget?.unapproved_overrun_minutes)}`
+                : "无未批准超期"}
+            </span>
+            {budget?.deadline_at && (
+              <span className={`gov-chip ${budget?.deadline_overdue ? "is-warn" : ""}`}>
+                截止 {isoShort(budget?.deadline_at)}
+                {budget?.deadline_overdue ? "（已逾期）" : ""}
+              </span>
+            )}
+          </div>
+        </div>
+        {budget ? (
+          <>
+            <div className="gov-chip-row">
+              <span className="gov-chip">
+                原预算 {formatMin(budget.original_budget_minutes)}
+              </span>
+              <span className="gov-chip">当前授权总额 {authorizedLabel}</span>
+              <span className="gov-chip">实际已耗 {formatMin(budget.actual_minutes)}</span>
+              <span className="gov-chip">
+                剩余预计 {formatMin(budget.remaining_estimated_minutes)}
+              </span>
+              <span className="gov-chip">
+                预计总耗 {formatMin(budget.estimated_total_minutes)}
+              </span>
+              <span className="gov-chip">
+                未批准超期 {formatMin(budget.unapproved_overrun_minutes)}
+              </span>
+              {budget.last_evaluated_at && (
+                <span className="gov-mono">最近核算 {isoShort(budget.last_evaluated_at)}</span>
+              )}
+            </div>
+            {(budget.authorizations?.length ?? 0) > 0 && (
+              <div className="gov-subblock">
+                <div className="gov-subtitle">人工授权记录 ({budget.authorizations?.length})</div>
+                {budget.authorizations?.map((auth) => (
+                  <div key={auth.authorization_id} className="gov-item">
+                    <div className="gov-item-head">
+                      <strong>
+                        {auth.unlimited ? "不限时授权" : formatMin(auth.minutes)}
+                      </strong>
+                      <span className="gov-chip">范围 {auth.scope || "project"}</span>
+                      {auth.option_id && (
+                        <span className="gov-chip">裁决方案 {auth.option_id}</span>
+                      )}
+                      {auth.authorized_total_minutes !== null &&
+                        auth.authorized_total_minutes !== undefined && (
+                          <span className="gov-chip">
+                            授权后总额 {formatMin(auth.authorized_total_minutes)}
+                          </span>
+                        )}
+                      <span className="gov-mono">{isoShort(auth.created_at)}</span>
+                    </div>
+                    {auth.note && <div className="gov-note">备注：{auth.note}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {(budget.events?.length ?? 0) > 0 && (
+              <div className="gov-subblock">
+                <div className="gov-subtitle">预算流水（最近 8 条）</div>
+                <ul className="gov-list">
+                  {[...(budget.events ?? [])].slice(-8).reverse().map((ev) => (
+                    <li key={ev.event_id}>
+                      <strong>{ev.kind}</strong> · 实际 {formatMin(ev.actual_minutes)} / 预计总耗{" "}
+                      {formatMin(ev.estimated_total_minutes)} · 剩余预计{" "}
+                      {formatMin(ev.remaining_estimated_minutes)} · 超期{" "}
+                      {formatMin(ev.overrun_minutes)}
+                      {ev.source ? ` · 来源 ${ev.source}` : ""}
+                      {ev.note ? ` · ${ev.note}` : ""}
+                      {ev.created_at ? ` · ${isoShort(ev.created_at)}` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="gov-note">后端暂未返回预算台账（旧项目数据无此字段）。</div>
+        )}
+      </section>
+
+      <section className="gov-card">
+        <div className="gov-card-head">
+          <div>
             <h4>验收场景考卷 ({scenarios.length})</h4>
             <div className="gov-note">
               确保赢输规则、核心玩法闭环与终局判定不被改动；正式派发前由门禁 2 批准冻结。
@@ -267,8 +374,7 @@ export function GovernanceView({
               紧急裁决室（{openCases.length} 待拍板 / 共 {cases.length} 案件）
             </h4>
             <div className="gov-note">
-              四合一紧急裁决：玩家改案 / 切片微调越界 / 时间超支 / L3 熔断，全部生成 3
-              套带真实时间账单方案。
+              四合一紧急裁决：玩家改案 / 切片微调越界 / 时间超支 / L3 熔断，逐案给出带真实时间与预算账单的处置方案（绕行 / 受控改案 / 范围取舍 / 追加授权 / 暂停或停止）。
             </div>
           </div>
           <div className="gov-head-actions">
@@ -461,14 +567,31 @@ export function GovernanceView({
                       ? "is-ok"
                       : rec.action === "micro_tweak"
                       ? "is-warn"
+                      : rec.action === "reject"
+                      ? "is-fail"
                       : ""
                   }`}
                 >
                   {INSPECT_ACTION_LABELS[rec.action] ?? rec.action}
                 </span>
+                {rec.stale && (
+                  <span className="gov-pill is-fail">已失效</span>
+                )}
                 <span className="gov-mono">{isoShort(rec.created_at)}</span>
                 {rec.anchor_id && <span className="gov-chip">锚点 {rec.anchor_id}</span>}
+                {rec.actor && <span className="gov-chip">签收 {rec.actor}</span>}
+                {(rec.snapshot_version ?? 0) > 0 && (
+                  <span className="gov-chip">快照版本 {rec.snapshot_version}</span>
+                )}
               </div>
+              {rec.snapshot_fingerprint && (
+                <div className="gov-note">
+                  快照指纹：<code title={rec.snapshot_fingerprint}>{rec.snapshot_fingerprint.slice(0, 24)}…</code>
+                </div>
+              )}
+              {rec.stale && rec.invalidated_reason && (
+                <div className="gov-note">失效原因：{rec.invalidated_reason}</div>
+              )}
               {rec.note && <div className="gov-note">说明：{rec.note}</div>}
               {rec.scope_guard && (
                 <div className="gov-subblock">
@@ -519,6 +642,8 @@ export function GovernanceView({
           ))
         )}
       </section>
+
+      <GovernanceRecords />
     </div>
   );
 }

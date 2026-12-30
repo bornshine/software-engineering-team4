@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { TaskGraphEdge, TaskGraphNode } from "../../api/types";
-import { DISCIPLINE_LABELS } from "../../utils/labels";
+import type { TaskExecutionRecord, TaskGraphEdge, TaskGraphNode } from "../../api/types";
+import { DISCIPLINE_LABELS, TASK_STATUS_LABELS } from "../../utils/labels";
 import {
   WF_RELATION_COLOR,
   legacyStateLabelOf,
@@ -16,6 +16,7 @@ import {
 interface WorkflowDagProps {
   nodes: TaskGraphNode[];
   edges: TaskGraphEdge[];
+  taskRecords?: Record<string, TaskExecutionRecord>;
   selectedNodeId: string;
   onSelectNode: (nodeId: string) => void;
 }
@@ -104,25 +105,6 @@ function r1(v: number): number {
   return Math.round(v * 10) / 10;
 }
 
-function progressOf(status: WfNodeView["status"]): number {
-  switch (status) {
-    case "merged":
-    case "awaiting_inspect":
-    case "cut":
-      return 100;
-    case "running":
-      return 55;
-    case "dirty":
-      return 35;
-    case "blocked":
-      return 20;
-    case "ready":
-      return 10;
-    default:
-      return 0;
-  }
-}
-
 function roundedOrthoPath(raw: { x: number; y: number }[], radius = 12): string {
   const pts: { x: number; y: number }[] = [];
   for (const p of raw) {
@@ -179,6 +161,7 @@ function roundedOrthoPath(raw: { x: number; y: number }[], radius = 12): string 
 export function WorkflowDag({
   nodes,
   edges,
+  taskRecords,
   selectedNodeId,
   onSelectNode,
 }: WorkflowDagProps) {
@@ -221,21 +204,23 @@ export function WorkflowDag({
     const viewNodes: WfNodeView[] = nodes.map((n) => {
       const bucket = wfBucketOf(n.status);
       const queuedKind = wfQueuedKindOf(n.status);
-      const pct = progressOf(n.status);
-      const tasks: WfTaskView[] = n.tasks.map((t) => ({
-        taskId: t.task_id,
-        title: t.title,
-        discipline: t.discipline,
-        disciplineLabel: DISCIPLINE_LABELS[t.discipline] ?? t.discipline,
-        statusLabel: legacyStateLabelOf(n.status),
-      }));
+      const tasks: WfTaskView[] = n.tasks.map((t) => {
+        const status = taskRecords?.[t.task_id]?.status;
+        return {
+          taskId: t.task_id,
+          title: t.title,
+          discipline: t.discipline,
+          disciplineLabel: DISCIPLINE_LABELS[t.discipline] ?? t.discipline,
+          statusLabel: status ? TASK_STATUS_LABELS[status] : legacyStateLabelOf(n.status),
+        };
+      });
       const totalTasks = Math.max(1, tasks.length);
-      const doneTasks =
-        tasks.length > 0
-          ? Math.round((pct / 100) * tasks.length)
-          : pct >= 100
-          ? 1
-          : 0;
+      const doneTasks = n.status === "merged" || n.status === "awaiting_inspect"
+        ? totalTasks
+        : n.tasks.filter((task) => {
+            const status = taskRecords?.[task.task_id]?.status;
+            return status === "passed" || status === "merged";
+          }).length;
       const combinesFrom: WfCombineView[] = (incoming.get(n.node_id) ?? []).map((e) => {
         const src = nodes.find((x) => x.node_id === e.from);
         return {
@@ -263,14 +248,14 @@ export function WorkflowDag({
         actualMinutes: n.actual_minutes,
         tasks,
         combinesFrom,
-        progressPct: pct,
+        progressPct: (doneTasks / totalTasks) * 100,
         doneTasks,
         totalTasks,
       };
     });
 
     return { viewNodes, edgeViews };
-  }, [nodes, edges]);
+  }, [nodes, edges, taskRecords]);
 
   const { viewNodes, edgeViews } = model;
 

@@ -11,6 +11,7 @@ import type {
   NodeStatus,
   PillarName,
   RoutingStrategy,
+  TaskExecutionRecord,
   VerdictTruth,
 } from "../api/types";
 
@@ -43,7 +44,7 @@ export const L2_STATUS_LABELS: Record<L2Status, string> = {
   AWAITING_ENGINE: "待选定引擎载体（门禁 1）",
   PLANNING: "正在拆解排期",
   AWAITING_PLAN_APPROVAL: "待批排期与验收考卷（门禁 2）",
-  RUNNING: "波次调度运行中",
+  RUNNING: "波次调度已放行",
   PAUSED: "已暂停",
   AWAITING_SLICE_INSPECT: "亮点切片待检验",
   AWAITING_ADJUDICATION: "紧急裁决室待拍板",
@@ -59,6 +60,16 @@ export const L3_STATUS_LABELS: Record<L3Status, string> = {
   AWAITING_RELEASE_GATE: "待试玩封版（门禁 4）",
   RELEASED: "已封版发布",
   BLOCKED: "阻断待处理",
+};
+
+export const TASK_STATUS_LABELS: Record<TaskExecutionRecord["status"], string> = {
+  pending: "待开始",
+  running: "制作中",
+  passed: "已通过",
+  rework: "返工中",
+  awaiting_manual_review: "待人工审阅",
+  merged: "已合入",
+  blocked: "阻断",
 };
 
 export const NODE_KIND_LABELS: Record<NodeKind, string> = {

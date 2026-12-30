@@ -207,6 +207,32 @@ class AuditReport(BaseModel):
     experience_summary: str = ""
 
 
+class ControlledRevisionRecord(BaseModel):
+    """Traceable record of one human-authorized controlled revision (REV-01/02/03).
+
+    ``raw_requirement`` keeps the human's original decision text verbatim: it
+    must never be replaced, shortened or weakened by a model summary.  The
+    alias fields (``revision_requirement`` / ``revision_summary`` / ``summary``)
+    mirror the raw text for callers that adopted the L2 order naming.
+    """
+
+    revision_id: str = ""
+    adjudication_case_id: str = ""
+    base_spec_version: str = ""
+    spec_version: str = ""
+    raw_requirement: str = ""
+    revision_requirement: str = ""
+    revision_summary: str = ""
+    summary: str = ""
+    affected_req_ids: list[str] = Field(default_factory=list)
+    changed_req_ids: list[str] = Field(default_factory=list)
+    changed_fields: list[str] = Field(default_factory=list)
+    changes: list[dict[str, str]] = Field(default_factory=list)
+    model_note: str = ""
+    authorized_by: str = ""
+    applied_at: str = ""
+
+
 class FrozenPlanBundle(BaseModel):
     project_id: str
     spec_version: str
@@ -228,6 +254,8 @@ class FrozenPlanBundle(BaseModel):
     restatements: list[DisciplineRestatement]
     design_decisions: list[str]
     enabled_golden_sparks: list[str] = Field(default_factory=list)
+    revision_record: ControlledRevisionRecord | None = None
+    revision_history: list[dict[str, str]] = Field(default_factory=list)
 
 
 class L1State(BaseModel):
@@ -244,6 +272,7 @@ class L1State(BaseModel):
     audit_report: AuditReport = Field(default_factory=AuditReport)
     frozen_bundle: FrozenPlanBundle | None = None
     revision_history: list[dict[str, str]] = Field(default_factory=list)
+    revisions: list[ControlledRevisionRecord] = Field(default_factory=list)
     revision: int = 1
 
 
@@ -315,6 +344,12 @@ class L1FreezeRequest(BaseModel):
 class L1ApplyRevisionRequest(BaseModel):
     adjudication_case_id: str
     base_spec_version: str
-    revision_summary: str
+    # Legacy alias for the human requirement; may be omitted when
+    # ``raw_requirement`` / ``revision_requirement`` is supplied directly.
+    revision_summary: str = ""
     affected_req_ids: list[str] = Field(default_factory=list)
     director_name: str = "人类导演"
+    # REV-01: raw human requirement as ruled in adjudication.  When supplied it
+    # is authoritative and ``revision_summary`` is only a legacy alias.
+    raw_requirement: str = ""
+    revision_requirement: str = ""

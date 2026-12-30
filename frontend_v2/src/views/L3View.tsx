@@ -8,12 +8,19 @@ import type {
 import { PreviewDock } from "../components/PreviewDock";
 import { L3ReviewControls } from "../components/l3/L3ReviewControls";
 import { L3RollbackControls } from "../components/l3/L3RollbackControls";
+import { useImpactConfirm } from "../components/ImpactConfirm";
+import {
+  autoQaLabel,
+  candidateReviewLabel,
+  verifyTaskCandidate,
+} from "../components/l3/candidateGate";
 import { useWorkspace } from "../state/WorkspaceContext";
 import {
   DISCIPLINE_LABELS,
   L3_STATUS_LABELS,
   NODE_KIND_LABELS,
   NODE_STATUS_LABELS,
+  TASK_STATUS_LABELS,
   VERDICT_TRUTH_LABELS,
   formatTimeShort,
 } from "../utils/labels";
@@ -34,16 +41,6 @@ const RERUN_DISCIPLINE_OPTIONS = [
   "audio",
   "narrative",
 ] as const;
-
-const TASK_STATUS_LABELS: Record<TaskExecutionRecord["status"], string> = {
-  pending: "待开始",
-  running: "制作中",
-  passed: "已通过",
-  rework: "返工中",
-  awaiting_manual_review: "待人工审阅",
-  merged: "已合入",
-  blocked: "阻断",
-};
 
 function taskChipClass(status: TaskExecutionRecord["status"]): string {
   if (status === "running") return "exec";
@@ -75,6 +72,52 @@ function taskPassed(status: TaskExecutionRecord["status"]): boolean {
   return status === "passed" || status === "merged";
 }
 
+function CandidateSnapshotInfo({ task }: { task: TaskExecutionRecord }) {
+  const review = task.review_status ?? "none";
+  const hasCandidate = Boolean(
+    task.candidate_id || task.candidate_version || task.candidate_fingerprint
+  );
+  const reviewTone =
+    review === "approved"
+      ? "done"
+      : review === "awaiting" || review === "rejected" || review === "stale"
+      ? "pend"
+      : "";
+  return (
+    <div className="chips" style={{ marginTop: 0 }}>
+      <span className={`chip ${reviewTone}`.trim()}>{candidateReviewLabel(review)}</span>
+      <span
+        className={`chip ${
+          task.auto_qa_passed === true ? "done" : task.auto_qa_passed === false ? "pend" : ""
+        }`.trim()}
+      >
+        {autoQaLabel(task.auto_qa_passed)}
+      </span>
+      {hasCandidate ? (
+        <>
+          <span className="chip" title={task.candidate_id || ""}>
+            候选 {task.candidate_id || "缺失"}
+          </span>
+          <span className="chip">候选版本 v{task.candidate_version ?? "—"}</span>
+          <span className="chip" title={task.candidate_fingerprint || ""}>
+            指纹{" "}
+            {task.candidate_fingerprint
+              ? `${task.candidate_fingerprint.slice(0, 12)}…`
+              : "缺失"}
+          </span>
+        </>
+      ) : (
+        <span className="chip pend">候选快照未记录（提交复核前将从后端核对）</span>
+      )}
+      {task.stale && (
+        <span className="chip pend">
+          候选已失效{task.stale_reason ? `：${task.stale_reason}` : ""}
+        </span>
+      )}
+    </div>
+  );
+}
+
 export function L3View() {
   const {
     selectedProjectId,
@@ -99,6 +142,8 @@ export function L3View() {
   const [rerunNotes, setRerunNotes] = useState<Record<string, string>>({});
   const [rerunDisciplines, setRerunDisciplines] = useState<Record<string, string[]>>({});
   const [rollbackPick, setRollbackPick] = useState<Record<string, number>>({});
+  const [recoveryNote, setRecoveryNote] = useState("");
+  const { confirmImpact, dialog: impactDialog } = useImpactConfirm(selectedProjectId);
 
   if (!l3State || l3State.status === "IDLE") {
     return (
@@ -171,6 +216,12 @@ export function L3View() {
   const latestReceipts = [...l3State.receipts].reverse().slice(0, 4);
   const recentEvents = [...events].reverse().slice(0, 24);
   const projectName = overview?.project_name || selectedProjectId;
+  const executionStatus = overview?.l3_status ?? l3State.status;
+  const canRetry = executionStatus === "BLOCKED" && l2State?.status === "RUNNING";
+  const interruption = canRetry ? recentEvents.find(
+    (event) => event.layer === "l3" &&
+      ["l3_group_interrupted", "model_failure", "l3_circuit_breaker"].includes(event.kind)
+  ) : null;
 
   const gateStateText =
     l3State.status === "RELEASED"
@@ -252,11 +303,28 @@ export function L3View() {
 
   const handleReviewTask = async (task: TaskExecutionRecord, approved: boolean) => {
     const note = (reviewNotes[task.task_id] ?? "").trim();
+    const gate = await verifyTaskCandidate(selectedProjectId, task.task_id, {
+      version: task.candidate_version,
+      fingerprint: task.candidate_fingerprint,
+    });
+    if (!gate.ok || !gate.candidate) {
+      pushToast(gate.message ?? "任务候选校验失败，禁止提交人工复核", "warn");
+      return;
+    }
+    if (!approved) {
+      const ok = await confirmImpact(
+        { action: "manual_reject", task_id: task.task_id },
+        `退回任务重做 · ${task.title}`
+      );
+      if (!ok) return;
+    }
     const next = await runAction(
       () =>
         apiClient.reviewL3Task(selectedProjectId, task.task_id, {
           approved,
           note: note || (approved ? "人工复核通过" : "人工退回重做"),
+          candidate_version: gate.candidate!.candidate_version,
+          candidate_fingerprint: gate.candidate!.candidate_fingerprint,
         }),
       approved ? "人工复核批准失败" : "人工退回失败"
     );
@@ -271,6 +339,11 @@ export function L3View() {
   };
 
   const handleRollbackTask = async (task: TaskExecutionRecord, version: number) => {
+    const ok = await confirmImpact(
+      { action: "rollback_task", task_id: task.task_id },
+      `回滚任务「${task.title}」至 v${version}`
+    );
+    if (!ok) return;
     const next = await runAction(
       () =>
         apiClient.rollbackL3Task(selectedProjectId, task.task_id, { version }),
@@ -285,6 +358,11 @@ export function L3View() {
   const handleRerunGroup = async (groupId: string) => {
     const feedback = (rerunNotes[groupId] ?? "").trim();
     const targetDisciplines = rerunDisciplines[groupId] ?? [];
+    const ok = await confirmImpact(
+      { action: "rerun_group", group_id: groupId },
+      `重跑任务组 · ${groupId}`
+    );
+    if (!ok) return;
     const next = await runAction(
       () =>
         apiClient.rerunL3Group(selectedProjectId, groupId, {
@@ -307,16 +385,36 @@ export function L3View() {
   };
 
   const handleRelease = async (approved: boolean) => {
+    if (!approved) {
+      const ok = await confirmImpact(
+        { action: "gate_reject", rework_group_ids: reworkGroups },
+        `打回指定模块返工 · ${reworkGroups.join("、") || "默认切片组"}`
+      );
+      if (!ok) return;
+    }
+    const releaseFields = {
+      ...(typeof l3State.artifact_version === "number"
+        ? { artifact_version: l3State.artifact_version }
+        : {}),
+      ...(l3State.workspace_fingerprint
+        ? { workspace_fingerprint: l3State.workspace_fingerprint }
+        : {}),
+      ...(finalReport?.evidence_digest
+        ? { evidence_digest: finalReport.evidence_digest }
+        : {}),
+      ...(l3State.spec_version ? { spec_version: l3State.spec_version } : {}),
+    };
     const next = await runAction(
       () =>
         apiClient.decideL3Release(
           selectedProjectId,
           approved
-            ? { approved: true, note: releaseNote.trim() }
+            ? { approved: true, note: releaseNote.trim(), ...releaseFields }
             : {
                 approved: false,
                 rework_group_ids: reworkGroups,
                 note: releaseNote.trim(),
+                ...releaseFields,
               }
         ),
       approved ? "正式封版失败" : "打回返工失败"
@@ -332,8 +430,28 @@ export function L3View() {
     );
   };
 
+  const handleRecovery = async (action: "reverify" | "rerun") => {
+    const next = await runAction(
+      () =>
+        apiClient.applyRecovery(selectedProjectId, {
+          action,
+          note: recoveryNote.trim() || undefined,
+        }),
+      action === "reverify" ? "恢复校验失败" : "恢复重跑失败"
+    );
+    if (!next) return;
+    setL3State(next);
+    setRecoveryNote("");
+    await afterSync();
+    pushToast(
+      action === "reverify" ? "已按选择重新校验保留成果" : "已按选择重跑未完成步骤",
+      "ok"
+    );
+  };
+
   return (
     <div className="legacy-screen" style={{ minHeight: "100%" }}>
+      {impactDialog}
       <main>
         <header className="screen-header">
           <div className="screen-brand">
@@ -343,7 +461,7 @@ export function L3View() {
             <div>
               <h1>执行产出</h1>
               <div className="sub">
-                {projectName} · {L3_STATUS_LABELS[l3State.status]}
+                {projectName} · {canRetry ? L3_STATUS_LABELS.BLOCKED : L3_STATUS_LABELS[l3State.status]}
                 {l3State.engine_id ? ` · 引擎 ${l3State.engine_id}` : ""}
                 {` · 修订 r${l3State.revision}`}
                 {l3State.released_at
@@ -385,7 +503,7 @@ export function L3View() {
               disabled={isBusy}
               onClick={() => void handleRunWaves()}
             >
-              运行就绪波次
+              {canRetry ? "重试未完成波次" : "运行就绪波次"}
             </button>
             <button
               type="button"
@@ -414,6 +532,125 @@ export function L3View() {
             </a>
           </div>
         </header>
+
+        {canRetry && (
+          <div className="err-banner" role="status">
+            {interruption?.message || "上一次执行已中断。"} 已合流切片可继续使用。
+          </div>
+        )}
+
+        {l3State.stale_reason && (
+          <div className="err-banner" role="status">
+            当前产物已失效：{l3State.stale_reason}
+          </div>
+        )}
+
+        {l3State.recovery && (
+          <section className="screen-card" role="status" aria-label="执行恢复">
+            <h2>
+              <span>执行恢复</span>
+              <small>
+                {l3State.recovery.status === "interrupted"
+                  ? "上次执行被中断"
+                  : l3State.recovery.status === "recovering"
+                  ? "正在恢复"
+                  : "已恢复"}
+              </small>
+            </h2>
+            <div className="chips" style={{ marginTop: 0 }}>
+              <span
+                className={`chip ${
+                  l3State.recovery.status === "recovered" ? "done" : "pend"
+                }`.trim()}
+              >
+                {l3State.recovery.status === "interrupted"
+                  ? "中断待处理"
+                  : l3State.recovery.status === "recovering"
+                  ? "恢复中"
+                  : "恢复完成"}
+              </span>
+              {l3State.recovery.requires_human_choice &&
+                l3State.recovery.status !== "recovered" && (
+                  <span className="chip pend">需人工选择恢复方式</span>
+                )}
+              {typeof l3State.recovery.kept_artifact_version === "number" && (
+                <span className="chip">
+                  保留版本 v{l3State.recovery.kept_artifact_version}
+                </span>
+              )}
+              {l3State.recovery.resolved_action && (
+                <span className="chip">
+                  已选处理：
+                  {l3State.recovery.resolved_action === "reverify"
+                    ? "重新校验"
+                    : l3State.recovery.resolved_action === "rerun"
+                    ? "重跑"
+                    : l3State.recovery.resolved_action}
+                </span>
+              )}
+            </div>
+            {l3State.recovery.reason && (
+              <div className="sub">中断原因：{l3State.recovery.reason}</div>
+            )}
+            {l3State.recovery.incomplete_step && (
+              <div className="sub">
+                未完成步骤：{l3State.recovery.incomplete_step}
+              </div>
+            )}
+            {l3State.recovery.preserved &&
+              l3State.recovery.preserved.length > 0 && (
+                <div className="sub">
+                  保留成果：{l3State.recovery.preserved.join("、")}
+                </div>
+              )}
+            {l3State.recovery.invalidated &&
+              l3State.recovery.invalidated.length > 0 && (
+                <div className="sub">
+                  失效项：{l3State.recovery.invalidated.join("、")}
+                </div>
+              )}
+            {l3State.recovery.resolved_at && (
+              <div className="sub">
+                恢复处理时间：{l3State.recovery.resolved_at}
+              </div>
+            )}
+            {l3State.recovery.requires_human_choice &&
+              l3State.recovery.status !== "recovered" && (
+                <div className="exec-actions">
+                  <div
+                    className="exec-feedback"
+                    style={{ flex: "1 1 100%", width: "auto" }}
+                  >
+                    <input
+                      type="text"
+                      value={recoveryNote}
+                      onChange={(e) => setRecoveryNote(e.target.value)}
+                      placeholder="恢复备注（可选）…"
+                    />
+                  </div>
+                  <span>
+                    重新校验：核对保留成果并补跑校验，不重做已完成产出；重跑：重跑未完成步骤。
+                  </span>
+                  <button
+                    type="button"
+                    className="quiet-btn btn-xs"
+                    disabled={isBusy}
+                    onClick={() => void handleRecovery("reverify")}
+                  >
+                    ↻ 重新校验保留成果（reverify）
+                  </button>
+                  <button
+                    type="button"
+                    className="quiet-btn danger-outline btn-xs"
+                    disabled={isBusy}
+                    onClick={() => void handleRecovery("rerun")}
+                  >
+                    ↻ 重跑未完成步骤（rerun）
+                  </button>
+                </div>
+              )}
+          </section>
+        )}
 
         <div className="stats" id="stats">
           <div className="stat">
@@ -545,6 +782,7 @@ export function L3View() {
                     {task.last_feedback && (
                       <div className="sub">反馈：{task.last_feedback}</div>
                     )}
+                    <CandidateSnapshotInfo task={task} />
                     <L3ReviewControls
                       note={reviewNotes[task.task_id] ?? ""}
                       onNoteChange={(value) =>
@@ -696,7 +934,13 @@ export function L3View() {
                   : group.node?.status === "merged"
                     ? 100
                     : 0;
-              const statusLabel = latestReceipt?.merged
+              const running = group.tasks.some((task) => task.status === "running");
+              const blocked = group.tasks.some((task) => task.status === "blocked");
+              const statusLabel = running
+                ? "制作中"
+                : blocked
+                ? "阻断"
+                : latestReceipt?.merged
                 ? "已原子合流"
                 : group.node
                   ? NODE_STATUS_LABELS[group.node.status]
@@ -872,6 +1116,7 @@ export function L3View() {
                               人工复核备注：{task.manual_review_note}
                             </div>
                           )}
+                          <CandidateSnapshotInfo task={task} />
                           {task.status === "awaiting_manual_review" && (
                             <L3ReviewControls
                               note={reviewNotes[task.task_id] ?? ""}

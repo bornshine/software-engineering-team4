@@ -55,7 +55,7 @@ export function ScreenView({ onNavigate }: ScreenViewProps) {
 
   const activeSnapshot =
     snapshot && snapshot.overview.project_id === selectedProjectId ? snapshot : null;
-  const liveOverview = overview ?? activeSnapshot?.overview ?? null;
+  const liveOverview = activeSnapshot?.overview ?? overview;
   const nodes = activeSnapshot?.dag_nodes ?? [];
   const edges = activeSnapshot?.dag_edges ?? [];
   const anchors = activeSnapshot?.highlight_anchors ?? [];

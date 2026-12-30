@@ -1,25 +1,33 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { apiClient } from "../api/client";
 import type {
   AdjudicationCase,
+  AdjudicationOption,
+  CandidateCheckResponse,
   EngineCatalogItem,
   SliceInspectMode,
+  TaskCandidateResponse,
 } from "../api/types";
 import { useWorkspace } from "../state/WorkspaceContext";
+import { useImpactConfirm } from "./ImpactConfirm";
+import {
+  autoQaLabel,
+  candidateReviewLabel,
+  verifyTaskCandidate,
+} from "./l3/candidateGate";
 import {
   ADJUDICATION_TRIGGER_LABELS,
   formatMinutes,
 } from "../utils/labels";
 
-function isUserTyping(): boolean {
-  const active = document.activeElement;
-  if (!active) return false;
+function isEditingOutsideAttention(active: EventTarget | null): boolean {
+  if (!(active instanceof HTMLElement) || active.closest("[data-attention-dialog]")) return false;
   const tag = active.tagName.toLowerCase();
   return (
     tag === "input" ||
     tag === "textarea" ||
     tag === "select" ||
-    (active as HTMLElement).isContentEditable
+    active.isContentEditable
   );
 }
 
@@ -58,14 +66,28 @@ export function AttentionModal() {
   const [releaseNote, setReleaseNote] = useState("");
   const [reworkGroups, setReworkGroups] = useState<string[]>([]);
   const [manualSvg, setManualSvg] = useState("");
+  const [candidate, setCandidate] = useState<TaskCandidateResponse | null>(null);
+  const [candidateError, setCandidateError] = useState("");
+  const [candidateChecking, setCandidateChecking] = useState(false);
+  const [candidateCheck, setCandidateCheck] = useState<CandidateCheckResponse | null>(null);
+  const [reviewError, setReviewError] = useState("");
+  const [extraMinutesText, setExtraMinutesText] = useState("");
+  const [unlimited, setUnlimited] = useState(false);
+  const [decisionError, setDecisionError] = useState("");
+  const [selectedOption, setSelectedOption] = useState<AdjudicationOption["option_id"] | null>(null);
+  const [submittingDecision, setSubmittingDecision] = useState(false);
+  const optionGroupName = useId();
+  const { confirmImpact, dialog: impactDialog } = useImpactConfirm(selectedProjectId);
 
   useEffect(() => {
-    const check = () => setTypingPaused(isUserTyping());
-    window.addEventListener("focusin", check);
-    window.addEventListener("focusout", check);
+    const onFocusIn = (event: FocusEvent) => setTypingPaused(isEditingOutsideAttention(event.target));
+    const onFocusOut = (event: FocusEvent) => setTypingPaused(isEditingOutsideAttention(event.relatedTarget));
+    setTypingPaused(isEditingOutsideAttention(document.activeElement));
+    window.addEventListener("focusin", onFocusIn);
+    window.addEventListener("focusout", onFocusOut);
     return () => {
-      window.removeEventListener("focusin", check);
-      window.removeEventListener("focusout", check);
+      window.removeEventListener("focusin", onFocusIn);
+      window.removeEventListener("focusout", onFocusOut);
     };
   }, []);
 
@@ -89,16 +111,56 @@ export function AttentionModal() {
         typeof activeAttentionItem.payload.rel_path === "string"
           ? activeAttentionItem.payload.rel_path
           : "";
+      const reviewTaskId =
+        typeof activeAttentionItem.payload.task_id === "string"
+          ? activeAttentionItem.payload.task_id
+          : "";
+      let cancelled = false;
+      setReviewError("");
+      setCandidate(null);
+      setCandidateError("");
+      setCandidateCheck(null);
+      setCandidateChecking(false);
+      if (reviewTaskId) {
+        apiClient
+          .getTaskCandidate(selectedProjectId, reviewTaskId)
+          .then((res) => {
+            if (cancelled) return;
+            setCandidate(res);
+            setCandidateError("");
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            setCandidateError(err instanceof Error ? err.message : String(err));
+          });
+      } else {
+        setCandidateError("待复核项缺少 task_id，无法核对候选。");
+      }
       if (relPath.endsWith(".svg")) {
         apiClient
           .getL3ArtifactContent(selectedProjectId, relPath)
-          .then((res) => setManualSvg(res.content))
-          .catch(() => setManualSvg(""));
+          .then((res) => {
+            if (!cancelled) setManualSvg(res.content);
+          })
+          .catch(() => {
+            if (!cancelled) setManualSvg("");
+          });
       } else {
         setManualSvg("");
       }
+      return () => {
+        cancelled = true;
+      };
     }
   }, [activeAttentionItem, selectedProjectId, l2State?.selected_engine]);
+
+  useEffect(() => {
+    setDecisionNote("");
+    setExtraMinutesText("");
+    setUnlimited(false);
+    setDecisionError("");
+    setSelectedOption(null);
+  }, [selectedProjectId, activeAttentionItem?.item_id]);
 
   if (
     !activeAttentionItem ||
@@ -124,17 +186,86 @@ export function AttentionModal() {
   };
 
   const adjCaseId = typeof payload.case_id === "string" ? payload.case_id : "";
-  const adjCase: AdjudicationCase | undefined =
-    l2State?.adjudication_cases.find((c) => c.case_id === adjCaseId) ??
-    l2State?.adjudication_cases.find((c) => c.status === "open");
+  const adjCase: AdjudicationCase | undefined = l2State?.adjudication_cases.find(
+    (c) => c.status === "open" && (!adjCaseId || c.case_id === adjCaseId)
+  );
+
+  const selectDecision = (optionId: AdjudicationOption["option_id"]) => {
+    if (submittingDecision) return;
+    setSelectedOption(optionId);
+    setDecisionError("");
+  };
+
+  const submitDecision = async (optionId: AdjudicationOption["option_id"]) => {
+    if (!adjCase || submittingDecision || selectedOption !== optionId) return;
+    setDecisionError("");
+    const minutes = Number(extraMinutesText);
+    const note = decisionNote.trim();
+    const addBudget = optionId === "D_add_budget";
+    if (addBudget && !unlimited && (!Number.isFinite(minutes) || minutes <= 0)) {
+      setDecisionError("方案 D 需要填写大于 0 的授权分钟，或勾选不限时授权。");
+      return;
+    }
+    if (optionId === "B_revise_spec" && !note) {
+      setDecisionError("请在裁决批注中填写方案 B 的修订要求。");
+      return;
+    }
+    setSubmittingDecision(true);
+    try {
+      if (optionId === "B_revise_spec") {
+        const ok = await confirmImpact(
+          { action: "revision" },
+          `受控改案（方案 B） · ${adjCase.case_id}`
+        );
+        if (!ok) return;
+      }
+      const next = await runAction(
+        () => apiClient.decideL2Adjudication(selectedProjectId, adjCase.case_id, {
+          option_id: optionId,
+          decision_note: note,
+          ...(addBudget ? { authorized_extra_minutes: unlimited ? null : minutes, unlimited } : {}),
+        }),
+        "裁决执行失败"
+      );
+      if (next) {
+        setL2State(next);
+        await afterAction();
+      }
+    } finally {
+      setSubmittingDecision(false);
+    }
+  };
 
   const sliceGroupId = typeof payload.group_id === "string" ? payload.group_id : "";
   const taskId = typeof payload.task_id === "string" ? payload.task_id : "";
   const relPath = typeof payload.rel_path === "string" ? payload.rel_path : "";
   const modelSlot = typeof payload.slot === "string" ? payload.slot : undefined;
+  const snapshotFields =
+    l3State && typeof l3State.artifact_version === "number"
+      ? {
+          snapshot_version: l3State.artifact_version,
+          snapshot_fingerprint: l3State.workspace_fingerprint ?? "",
+        }
+      : l3State?.workspace_fingerprint
+      ? { snapshot_fingerprint: l3State.workspace_fingerprint }
+      : {};
+  const releaseFields = {
+    ...(l3State && typeof l3State.artifact_version === "number"
+      ? { artifact_version: l3State.artifact_version }
+      : {}),
+    ...(l3State?.workspace_fingerprint
+      ? { workspace_fingerprint: l3State.workspace_fingerprint }
+      : {}),
+    ...(l3State?.final_report?.evidence_digest
+      ? { evidence_digest: l3State.final_report.evidence_digest }
+      : {}),
+    ...(l3State?.spec_version ? { spec_version: l3State.spec_version } : {}),
+  };
+  const reviewTaskRecord = taskId ? l3State?.tasks[taskId] : undefined;
 
   return (
-    <div className="studio-attn-backdrop">
+    <>
+    <div className="studio-attn-backdrop" data-attention-dialog>
       <div
         className={`studio-attn-card${isDanger ? " is-danger" : ""}`}
         role="dialog"
@@ -239,7 +370,7 @@ export function AttentionModal() {
                   </div>
                   {l2State.schedule.over_budget && (
                     <div className="warn-banner" style={{ marginTop: 4 }}>
-                      ⚠ 当前排期已超出时间预算，系统将交紧急裁决室生成带时间账单方案。
+                      ⚠ 当前排期仍超出时间预算，请确认预计耗时后决定是否放行。
                     </div>
                   )}
                 </div>
@@ -309,7 +440,11 @@ export function AttentionModal() {
                   className="studio-btn"
                   onClick={async () => {
                     const next = await runAction(
-                      () => apiClient.inspectL2Slice(selectedProjectId, sliceGroupId, { action: "skip" }),
+                      () =>
+                        apiClient.inspectL2Slice(selectedProjectId, sliceGroupId, {
+                          action: "skip",
+                          ...snapshotFields,
+                        }),
                       "跳过切片检验失败"
                     );
                     if (next) {
@@ -325,7 +460,11 @@ export function AttentionModal() {
                   className="studio-btn"
                   onClick={async () => {
                     const next = await runAction(
-                      () => apiClient.inspectL2Slice(selectedProjectId, sliceGroupId, { action: "switch_direct" }),
+                      () =>
+                        apiClient.inspectL2Slice(selectedProjectId, sliceGroupId, {
+                          action: "switch_direct",
+                          ...snapshotFields,
+                        }),
                       "切换免检直通失败"
                     );
                     if (next) {
@@ -338,14 +477,45 @@ export function AttentionModal() {
                 </button>
                 <button
                   type="button"
+                  className="studio-btn danger-outline"
+                  onClick={async () => {
+                    const ok = await confirmImpact(
+                      { action: "manual_reject", group_id: sliceGroupId },
+                      `切片退回重做 · ${sliceGroupId}`
+                    );
+                    if (!ok) return;
+                    const next = await runAction(
+                      () =>
+                        apiClient.inspectL2Slice(selectedProjectId, sliceGroupId, {
+                          action: "reject",
+                          ...snapshotFields,
+                        }),
+                      "切片退回重做失败"
+                    );
+                    if (next) {
+                      setL2State(next);
+                      await afterAction();
+                    }
+                  }}
+                >
+                  退回重做
+                </button>
+                <button
+                  type="button"
                   className="studio-btn gold-outline"
                   disabled={!tweakText.trim()}
                   onClick={async () => {
+                    const ok = await confirmImpact(
+                      { action: "micro_tweak", group_id: sliceGroupId },
+                      `提交限域微调 · ${sliceGroupId}`
+                    );
+                    if (!ok) return;
                     const next = await runAction(
                       () =>
                         apiClient.inspectL2Slice(selectedProjectId, sliceGroupId, {
                           action: "micro_tweak",
                           tweak_request: tweakText.trim(),
+                          ...snapshotFields,
                         }),
                       "提交切片微调失败"
                     );
@@ -363,7 +533,11 @@ export function AttentionModal() {
                   className="studio-btn primary"
                   onClick={async () => {
                     const next = await runAction(
-                      () => apiClient.inspectL2Slice(selectedProjectId, sliceGroupId, { action: "approve" }),
+                      () =>
+                        apiClient.inspectL2Slice(selectedProjectId, sliceGroupId, {
+                          action: "approve",
+                          ...snapshotFields,
+                        }),
                       "通过切片检验失败"
                     );
                     if (next) {
@@ -394,53 +568,156 @@ export function AttentionModal() {
               {adjCase.snapshot.error_summary && (
                 <div className="panel-sub" style={{ margin: 0 }}>摘要：{adjCase.snapshot.error_summary}</div>
               )}
-              <div className="studio-form-field">
-                <span>裁决批注（可选）</span>
+              <label className="studio-form-field">
+                <span>裁决批注（方案 B 必填）</span>
                 <input
                   className="studio-attn-input"
                   placeholder="补充你的拍板说明……"
                   value={decisionNote}
-                  onChange={(e) => setDecisionNote(e.target.value)}
+                  disabled={submittingDecision}
+                  onChange={(e) => {
+                    setDecisionNote(e.target.value);
+                    setDecisionError("");
+                  }}
                 />
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
-                {adjCase.options.map((opt) => (
-                  <div key={opt.option_id} className="studio-attn-item" style={{ margin: 0 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
-                      <strong>{opt.title}</strong>
-                      <span className={`chip ${opt.delta_minutes <= 0 ? "ok" : "gold"}`}>
-                        {opt.delta_minutes >= 0 ? "+" : ""}
-                        {opt.delta_minutes.toFixed(1)}m
-                      </span>
-                    </div>
-                    <div style={{ color: "var(--text-sub)", fontSize: 12.5, lineHeight: 1.6 }}>{opt.description}</div>
-                    <div className="panel-sub" style={{ margin: 0 }}>
-                      可复用 {opt.reusable_node_ids.length} 组 · 标脏 {opt.dirty_node_ids.length} 组 · 裁减 {opt.cut_node_ids.length} 组
-                    </div>
-                    <div className="panel-sub" style={{ margin: 0 }}>{opt.tradeoff_note}</div>
-                    <button
-                      type="button"
-                      className="studio-btn primary btn-xs"
-                      onClick={async () => {
-                        const next = await runAction(
-                          () =>
-                            apiClient.decideL2Adjudication(selectedProjectId, adjCase.case_id, {
-                              option_id: opt.option_id,
-                              decision_note: decisionNote.trim(),
-                            }),
-                          "裁决执行失败"
-                        );
-                        if (next) {
-                          setL2State(next);
-                          setDecisionNote("");
-                          await afterAction();
-                        }
-                      }}
+              </label>
+              {adjCase.budget && (
+                <div className="gov-chip-row" style={{ marginBottom: 6 }}>
+                  <span className="gov-chip">
+                    原预算 {formatMinutes(adjCase.budget.original_budget_minutes)}
+                  </span>
+                  <span className="gov-chip">
+                    当前授权总额{" "}
+                    {adjCase.budget.unlimited
+                      ? "不限时"
+                      : adjCase.budget.authorized_minutes !== null &&
+                        adjCase.budget.authorized_minutes !== undefined
+                      ? formatMinutes(adjCase.budget.authorized_minutes)
+                      : "—"}
+                  </span>
+                  <span className="gov-chip">
+                    实际已耗 {formatMinutes(adjCase.budget.actual_minutes)}
+                  </span>
+                  <span className="gov-chip">
+                    剩余预计 {formatMinutes(adjCase.budget.remaining_estimated_minutes)}
+                  </span>
+                  <span className="gov-chip">
+                    预计总耗 {formatMinutes(adjCase.budget.projected_total_minutes)}
+                  </span>
+                  <span
+                    className={`gov-pill ${
+                      adjCase.budget.unapproved && (adjCase.budget.overrun_minutes ?? 0) > 0
+                        ? "is-warn"
+                        : ""
+                    }`}
+                  >
+                    {adjCase.budget.unapproved
+                      ? `未批准超期 ${formatMinutes(adjCase.budget.overrun_minutes)}`
+                      : "无未批准超期"}
+                  </span>
+                </div>
+              )}
+              <div className="studio-attn-options" role="radiogroup" aria-label="紧急裁决方案">
+                {adjCase.options.map((opt) => {
+                  const selected = selectedOption === opt.option_id;
+                  const newAuth = opt.new_unlimited
+                    ? "不限时"
+                    : opt.new_authorized_minutes !== null &&
+                      opt.new_authorized_minutes !== undefined
+                    ? formatMinutes(opt.new_authorized_minutes)
+                    : "不新增授权";
+                  return (
+                    <div
+                      key={opt.option_id}
+                      className={`studio-attn-item studio-attn-option${selected ? " is-selected" : ""}`}
+                      onClick={() => selectDecision(opt.option_id)}
                     >
-                      采纳此方案
-                    </button>
-                  </div>
-                ))}
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
+                        <label className="studio-attn-option-label">
+                          <input
+                            type="radio"
+                            name={optionGroupName}
+                            checked={selected}
+                            disabled={submittingDecision}
+                            onChange={() => selectDecision(opt.option_id)}
+                          />
+                          <strong>{opt.title}</strong>
+                        </label>
+                        <span className={`chip ${opt.delta_minutes <= 0 ? "ok" : "gold"}`}>
+                          {opt.delta_minutes >= 0 ? "+" : ""}
+                          {opt.delta_minutes.toFixed(1)}m
+                        </span>
+                      </div>
+                      <div style={{ color: "var(--text-sub)", fontSize: 12.5, lineHeight: 1.6 }}>{opt.description}</div>
+                      <div className="panel-sub" style={{ margin: 0 }}>
+                        可复用 {opt.reusable_node_ids.length} 组 · 标脏 {opt.dirty_node_ids.length} 组 · 裁减 {opt.cut_node_ids.length} 组
+                      </div>
+                      <div className="panel-sub" style={{ margin: 0 }}>
+                        预计总耗 {formatMinutes(opt.projected_total_minutes)} · 新增授权 {newAuth}
+                        {typeof opt.requires_reacceptance === "boolean"
+                          ? ` · ${opt.requires_reacceptance ? "需重新验收" : "无需重新验收"}`
+                          : ""}
+                      </div>
+                      {opt.keeps && (
+                        <div className="panel-sub" style={{ margin: 0 }}>保留：{opt.keeps}</div>
+                      )}
+                      {opt.loses && (
+                        <div className="panel-sub" style={{ margin: 0 }}>失去 / 放弃：{opt.loses}</div>
+                      )}
+                      {opt.workaround_mode && (
+                        <div className="panel-sub" style={{ margin: 0 }}>
+                          临时绕行模式：只保证当前阻塞点可用，后续仍可能需要返工。
+                        </div>
+                      )}
+                      <div className="panel-sub" style={{ margin: 0 }}>{opt.tradeoff_note}</div>
+                      {opt.option_id === "D_add_budget" && (
+                        <div className="studio-form-field" style={{ marginTop: 4 }}>
+                          <label className="studio-form-field">
+                            <span>新增授权分钟</span>
+                            <input
+                              className="studio-attn-input"
+                              type="number"
+                              min={0}
+                              step="any"
+                              value={extraMinutesText}
+                              disabled={submittingDecision || unlimited}
+                              onChange={(e) => {
+                                setExtraMinutesText(e.target.value);
+                                selectDecision(opt.option_id);
+                              }}
+                            />
+                          </label>
+                          <label className="studio-attn-option-label">
+                            <input
+                              type="checkbox"
+                              checked={unlimited}
+                              disabled={submittingDecision}
+                              onChange={(e) => {
+                                setUnlimited(e.target.checked);
+                                selectDecision(opt.option_id);
+                              }}
+                            />
+                            不限时授权（勾选后无需填写分钟）
+                          </label>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        className="studio-btn primary btn-xs"
+                        disabled={!selected || submittingDecision}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void submitDecision(opt.option_id);
+                        }}
+                      >
+                        {submittingDecision && selected ? "正在执行裁决…" : `采纳 ${opt.option_id.split("_")[0]} 方案`}
+                      </button>
+                      {selected && decisionError && (
+                        <div className="err-banner" role="alert">{decisionError}</div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -449,7 +726,7 @@ export function AttentionModal() {
           {item.kind === "model_failure" && (
             <div className="studio-attn-item">
               <div className="err-banner">
-                模型调用失败且池内自动探活切模已耗尽。你可以先补充环境变量或新增备用模型，或一键再次探活切模重试。
+                模型调用失败且备用模型暂不可用。可配置备用模型或重新探活，测通后回到对应阶段重试任务。
               </div>
               <div className="studio-attn-actions" style={{ justifyContent: "flex-end" }}>
                 <button type="button" className="studio-btn" onClick={() => setModelCenterOpen(true)}>
@@ -461,18 +738,18 @@ export function AttentionModal() {
                   onClick={async () => {
                     const res = await runAction(
                       () => apiClient.retryModelAttention(selectedProjectId, item.item_id, { slot: modelSlot }),
-                      "探活切模重试失败"
+                      "探活切模失败"
                     );
                     if (res) {
                       await afterAction();
                       pushToast(
-                        `已切换槽位 ${res.switched_slot} → ${res.new_model_id}：${res.message}`,
+                        res.probe_ok ? `槽位 ${res.switched_slot} 模型可用。请返回对应阶段重试任务。` : res.message,
                         res.probe_ok ? "ok" : "warn"
                       );
                     }
                   }}
                 >
-                  一键探活切模重试
+                  探活并切换模型
                 </button>
               </div>
             </div>
@@ -484,6 +761,92 @@ export function AttentionModal() {
               <div className="panel-sub" style={{ margin: 0, fontFamily: "var(--font-mono)" }}>
                 任务：{taskId} · 文件：{relPath || "—"}
               </div>
+              {candidateError ? (
+                <div className="err-banner">
+                  读取任务候选失败：{candidateError}。候选缺失或损坏时禁止批准/退回，请刷新后重新核对。
+                </div>
+              ) : !candidate ? (
+                <div className="panel-sub" style={{ margin: 0 }}>
+                  正在核对后端任务候选快照……
+                </div>
+              ) : (
+                <div className="studio-attn-checklist">
+                  <div className="studio-attn-check-row">
+                    <span>
+                      候选快照：<code>{candidate.candidate_id || "缺失"}</code> · 版本{" "}
+                      <strong>v{candidate.candidate_version ?? "—"}</strong> · 指纹{" "}
+                      <code>
+                        {candidate.candidate_fingerprint
+                          ? `${candidate.candidate_fingerprint.slice(0, 16)}…`
+                          : "缺失"}
+                      </code>
+                    </span>
+                  </div>
+                  <div className="studio-attn-check-row">
+                    <span className="gov-pill is-warn">
+                      {candidateReviewLabel(candidate.review_status)}
+                    </span>
+                    <span
+                      className={`chip ${
+                        candidate.auto_qa_passed === true
+                          ? "ok"
+                          : candidate.auto_qa_passed === false
+                          ? "gold"
+                          : ""
+                      }`}
+                    >
+                      {autoQaLabel(candidate.auto_qa_passed)}
+                    </span>
+                    {candidate.mock && <span className="chip gold">Mock 模拟候选</span>}
+                    <button
+                      type="button"
+                      className="studio-btn btn-xs"
+                      disabled={candidateChecking}
+                      onClick={async () => {
+                        setCandidateChecking(true);
+                        setCandidateCheck(null);
+                        try {
+                          const res = await apiClient.checkTaskCandidate(
+                            selectedProjectId,
+                            taskId,
+                            {}
+                          );
+                          setCandidateCheck(res);
+                        } catch (err) {
+                          setCandidateCheck({
+                            project_id: selectedProjectId,
+                            task_id: taskId,
+                            candidate_id: "",
+                            candidate_version: 0,
+                            candidate_fingerprint: "",
+                            passed: false,
+                            issues: [err instanceof Error ? err.message : String(err)],
+                            preview_index_html: "",
+                            mock: false,
+                          });
+                        } finally {
+                          setCandidateChecking(false);
+                        }
+                      }}
+                    >
+                      {candidateChecking ? "校验中…" : "重新校验候选预览"}
+                    </button>
+                  </div>
+                  {candidateCheck && (
+                    <div className="studio-attn-check-row">
+                      <span>
+                        {candidateCheck.passed ? "候选复核通过（自动检查）" : "候选复核未通过"}
+                        ：
+                        {candidateCheck.issues.length > 0
+                          ? `问题 ${candidateCheck.issues.join("；")}`
+                          : "无问题"}
+                        {candidateCheck.mock ? " · 离线模拟" : ""}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+              {reviewError && <div className="err-banner">{reviewError}</div>}
               {manualSvg && (
                 <div
                   className="studio-svg-preview"
@@ -512,8 +875,28 @@ export function AttentionModal() {
                   type="button"
                   className="studio-btn danger-outline"
                   onClick={async () => {
+                    setReviewError("");
+                    const gate = await verifyTaskCandidate(selectedProjectId, taskId, {
+                      version: reviewTaskRecord?.candidate_version,
+                      fingerprint: reviewTaskRecord?.candidate_fingerprint,
+                    });
+                    if (!gate.ok || !gate.candidate) {
+                      setReviewError(gate.message ?? "候选校验失败，禁止退回。");
+                      return;
+                    }
+                    const ok = await confirmImpact(
+                      { action: "manual_reject", task_id: taskId },
+                      `退回任务重做 · ${taskId}`
+                    );
+                    if (!ok) return;
                     const next = await runAction(
-                      () => apiClient.reviewL3Task(selectedProjectId, taskId, { approved: false, note: reviewNote.trim() }),
+                      () =>
+                        apiClient.reviewL3Task(selectedProjectId, taskId, {
+                          approved: false,
+                          note: reviewNote.trim(),
+                          candidate_version: gate.candidate!.candidate_version,
+                          candidate_fingerprint: gate.candidate!.candidate_fingerprint,
+                        }),
                       "退回重做失败"
                     );
                     if (next) {
@@ -529,8 +912,23 @@ export function AttentionModal() {
                   type="button"
                   className="studio-btn primary"
                   onClick={async () => {
+                    setReviewError("");
+                    const gate = await verifyTaskCandidate(selectedProjectId, taskId, {
+                      version: reviewTaskRecord?.candidate_version,
+                      fingerprint: reviewTaskRecord?.candidate_fingerprint,
+                    });
+                    if (!gate.ok || !gate.candidate) {
+                      setReviewError(gate.message ?? "候选校验失败，禁止批准。");
+                      return;
+                    }
                     const next = await runAction(
-                      () => apiClient.reviewL3Task(selectedProjectId, taskId, { approved: true, note: reviewNote.trim() }),
+                      () =>
+                        apiClient.reviewL3Task(selectedProjectId, taskId, {
+                          approved: true,
+                          note: reviewNote.trim(),
+                          candidate_version: gate.candidate!.candidate_version,
+                          candidate_fingerprint: gate.candidate!.candidate_fingerprint,
+                        }),
                       "批准通过失败"
                     );
                     if (next) {
@@ -610,12 +1008,18 @@ export function AttentionModal() {
                   className="studio-btn danger-outline"
                   disabled={reworkGroups.length === 0}
                   onClick={async () => {
+                    const ok = await confirmImpact(
+                      { action: "gate_reject", rework_group_ids: reworkGroups },
+                      `打回指定模块返工 · ${reworkGroups.join("、")}`
+                    );
+                    if (!ok) return;
                     const next = await runAction(
                       () =>
                         apiClient.decideL3Release(selectedProjectId, {
                           approved: false,
                           rework_group_ids: reworkGroups,
                           note: releaseNote.trim(),
+                          ...releaseFields,
                         }),
                       "打回返工失败"
                     );
@@ -638,6 +1042,7 @@ export function AttentionModal() {
                         apiClient.decideL3Release(selectedProjectId, {
                           approved: true,
                           note: releaseNote.trim(),
+                          ...releaseFields,
                         }),
                       "正式封版失败"
                     );
@@ -671,5 +1076,7 @@ export function AttentionModal() {
         </div>
       </div>
     </div>
+      {impactDialog}
+    </>
   );
 }

@@ -1,6 +1,8 @@
 import { ROUTES } from "./contract";
 import type {
   BuildVerifyResult,
+  CandidateCheckRequest,
+  CandidateCheckResponse,
   DeleteProjectResponse,
   EngineListResponse,
   EngineScaffoldRequest,
@@ -10,6 +12,9 @@ import type {
   ErrorEnvelope,
   EventListResponse,
   HealthResponse,
+  HumanDecisionListResponse,
+  ImpactPreview,
+  ImpactPreviewRequest,
   L1ApplyRevisionRequest,
   L1AuditRepairRequest,
   L1BoundaryRequest,
@@ -37,6 +42,7 @@ import type {
   L3RollbackTaskRequest,
   L3RunWaveRequest,
   L3State,
+  JobListResponse,
   ModelDeleteResponse,
   ModelEntryUpsertRequest,
   ModelPoolConfig,
@@ -49,10 +55,12 @@ import type {
   ProjectCreateRequest,
   ProjectListResponse,
   ProjectOverview,
+  RecoveryActionRequest,
   RetryModelAttentionRequest,
   RetryModelAttentionResponse,
   RoutingStrategyRequest,
   ScreenSnapshotResponse,
+  TaskCandidateResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -382,6 +390,17 @@ export const apiClient = {
       method: "POST",
     }),
 
+  // Governance (HUM-07 / CON-02 / ST-07) — frozen routes, GO_WORKSTREAMS 2.1
+  listDecisions: (projectId: string) =>
+    requestJson<HumanDecisionListResponse>(ROUTES.governanceDecisions(projectId)),
+  listJobs: (projectId: string) =>
+    requestJson<JobListResponse>(ROUTES.governanceJobs(projectId)),
+  previewImpact: (projectId: string, body: ImpactPreviewRequest) =>
+    requestJson<ImpactPreview>(ROUTES.governanceImpact(projectId), {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
   // L3
   getL3State: (projectId: string) =>
     requestJson<L3State>(ROUTES.l3State(projectId)),
@@ -427,6 +446,22 @@ export const apiClient = {
     requestJson<L3State>(ROUTES.l3FinalVerify(projectId), { method: "POST" }),
   decideL3Release: (projectId: string, body: L3GateReleaseRequest) =>
     requestJson<L3State>(ROUTES.l3GateRelease(projectId), {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  applyRecovery: (projectId: string, body: RecoveryActionRequest) =>
+    requestJson<L3State>(ROUTES.l3Recovery(projectId), {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getTaskCandidate: (projectId: string, taskId: string) =>
+    requestJson<TaskCandidateResponse>(ROUTES.l3TaskCandidate(projectId, taskId)),
+  checkTaskCandidate: (
+    projectId: string,
+    taskId: string,
+    body: CandidateCheckRequest = {}
+  ) =>
+    requestJson<CandidateCheckResponse>(ROUTES.l3TaskCandidateCheck(projectId, taskId), {
       method: "POST",
       body: JSON.stringify(body),
     }),

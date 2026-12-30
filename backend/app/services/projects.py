@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import socket
+import sqlite3
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 from app.config import Settings
-from app.db import Database, utc_now_iso
+from app.db import Database, OptimisticLockError, utc_now_iso
 from app.errors import WorkbenchError
 from app.events import EventBus
 from app.models.common import (
@@ -37,6 +40,34 @@ L1_STAGE_PROGRESS = {
     "STEP5_REVIEW": 38.0,
     "FROZEN": 40.0,
 }
+
+JOB_RECORD_FIELDS = (
+    "job_id",
+    "project_id",
+    "layer",
+    "operation",
+    "actor",
+    "target",
+    "status",
+    "current_step",
+    "started_at",
+    "updated_at",
+    "finished_at",
+    "result_summary",
+    "error",
+)
+JOB_LAYERS = ("l1", "l2", "l3", "api")
+JOB_STATUSES = ("running", "completed", "failed", "interrupted", "recovering")
+
+
+def job_record_from_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a persisted jobs row into valid JobRecord fields (CON-02)."""
+    data = {key: str(row.get(key) or "") for key in JOB_RECORD_FIELDS}
+    layer = data["layer"]
+    data["layer"] = layer if layer in JOB_LAYERS else "api"
+    status = data["status"]
+    data["status"] = status if status in JOB_STATUSES else "failed"
+    return data
 
 
 def safe_rmtree(path: Path, retries: int = 5, delay_sec: float = 0.12) -> None:
@@ -73,14 +104,37 @@ class ProjectService:
             raise WorkbenchError("PROJECT_NOT_FOUND", details={"project_id": project_id})
         return row
 
-    def load_all(self, project_id: str) -> tuple[dict[str, Any], L1State, L2State, L3State]:
-        row = self._require_row(project_id)
+    def ensure_project(self, project_id: str) -> None:
+        self._require_row(project_id)
+
+    def _load_layer_states(self, row: dict[str, Any]) -> tuple[L1State, L2State, L3State]:
         l1 = L1State.model_validate(json.loads(row["l1_state_json"]))
         l1.revision = int(row["l1_revision"])
         l2 = L2State.model_validate(json.loads(row["l2_state_json"]))
         l2.revision = int(row["l2_revision"])
         l3 = L3State.model_validate(json.loads(row["l3_state_json"]))
         l3.revision = int(row["l3_revision"])
+        if l3.status == "RUNNING":
+            active_job = self.locks.get_active_job(row["project_id"])
+            if active_job is None or active_job.layer != "l3":
+                unfinished = [task for task in l3.tasks.values() if task.status == "running"]
+                l3.status = "BLOCKED" if unfinished else "READY"
+                for task in unfinished:
+                    task.status = "blocked"
+        # Older adjudications could resume L2 before Gate 2 had initialized L3.
+        if (
+            l2.status in ("RUNNING", "PAUSED")
+            and l3.status == "IDLE"
+            and l2.schedule is not None
+            and l2.adjudication_cases
+            and all(case.status == "resolved" for case in l2.adjudication_cases)
+        ):
+            l2.status = "AWAITING_PLAN_APPROVAL"
+        return l1, l2, l3
+
+    def load_all(self, project_id: str) -> tuple[dict[str, Any], L1State, L2State, L3State]:
+        row = self._require_row(project_id)
+        l1, l2, l3 = self._load_layer_states(row)
         return row, l1, l2, l3
 
     def create_project(self, req: ProjectCreateRequest) -> ProjectOverview:
@@ -315,12 +369,7 @@ class ProjectService:
         return persisted_model_failures + projected
 
     def build_overview(self, row: dict[str, Any]) -> ProjectOverview:
-        l1 = L1State.model_validate(json.loads(row["l1_state_json"]))
-        l1.revision = int(row["l1_revision"])
-        l2 = L2State.model_validate(json.loads(row["l2_state_json"]))
-        l2.revision = int(row["l2_revision"])
-        l3 = L3State.model_validate(json.loads(row["l3_state_json"]))
-        l3.revision = int(row["l3_revision"])
+        l1, l2, l3 = self._load_layer_states(row)
 
         progress = L1_STAGE_PROGRESS.get(l1.stage, 0.0)
         if l2.status != "IDLE":
@@ -396,14 +445,19 @@ class ProjectService:
         *,
         current_layer: str | None = None,
         time_budget_minutes: float | None = None,
+        expected_revision: int | None = None,
     ) -> L1State:
-        rev = self.db.update_layer_state(
-            project_id,
-            layer="l1",
-            state=l1.model_dump(mode="json"),
-            current_layer=current_layer,
-            time_budget_minutes=time_budget_minutes,
-        )
+        try:
+            rev = self.db.update_layer_state(
+                project_id,
+                layer="l1",
+                state=l1.model_dump(mode="json"),
+                current_layer=current_layer,
+                time_budget_minutes=time_budget_minutes,
+                expected_revision=expected_revision,
+            )
+        except OptimisticLockError as exc:
+            raise WorkbenchError("STATE_CONFLICT", details={"layer": exc.layer, "expected": exc.expected, "actual": exc.actual}) from exc
         l1.revision = rev
         self.event_bus.emit_layer_sync(project_id, "l1", rev)
         overview = self.get_overview(project_id)
@@ -417,14 +471,19 @@ class ProjectService:
         *,
         current_layer: str | None = None,
         status: str | None = None,
+        expected_revision: int | None = None,
     ) -> L2State:
-        rev = self.db.update_layer_state(
-            project_id,
-            layer="l2",
-            state=l2.model_dump(mode="json"),
-            current_layer=current_layer,
-            status=status,
-        )
+        try:
+            rev = self.db.update_layer_state(
+                project_id,
+                layer="l2",
+                state=l2.model_dump(mode="json"),
+                current_layer=current_layer,
+                status=status,
+                expected_revision=expected_revision,
+            )
+        except OptimisticLockError as exc:
+            raise WorkbenchError("STATE_CONFLICT", details={"layer": exc.layer, "expected": exc.expected, "actual": exc.actual}) from exc
         l2.revision = rev
         self.event_bus.emit_layer_sync(project_id, "l2", rev)
         overview = self.get_overview(project_id)
@@ -438,19 +497,425 @@ class ProjectService:
         *,
         current_layer: str | None = None,
         status: str | None = None,
+        expected_revision: int | None = None,
     ) -> L3State:
-        rev = self.db.update_layer_state(
-            project_id,
-            layer="l3",
-            state=l3.model_dump(mode="json"),
-            current_layer=current_layer,
-            status=status,
-        )
+        try:
+            rev = self.db.update_layer_state(
+                project_id,
+                layer="l3",
+                state=l3.model_dump(mode="json"),
+                current_layer=current_layer,
+                status=status,
+                expected_revision=expected_revision,
+            )
+        except OptimisticLockError as exc:
+            raise WorkbenchError("STATE_CONFLICT", details={"layer": exc.layer, "expected": exc.expected, "actual": exc.actual}) from exc
         l3.revision = rev
         self.event_bus.emit_layer_sync(project_id, "l3", rev)
         overview = self.get_overview(project_id)
         self.event_bus.emit_overview(project_id, overview.model_dump(mode="json"))
         return l3
+
+    def save_plan_approval(
+        self,
+        project_id: str,
+        l2: L2State,
+        l3: L3State,
+        *,
+        expected_l2_revision: int | None = None,
+        expected_l3_revision: int | None = None,
+    ) -> L2State:
+        try:
+            l2.revision, l3.revision = self.db.update_production_states(
+                project_id,
+                l2_state=l2.model_dump(mode="json"),
+                l3_state=l3.model_dump(mode="json"),
+                current_layer="l2",
+                expected_l2_revision=expected_l2_revision,
+                expected_l3_revision=expected_l3_revision,
+            )
+        except OptimisticLockError as exc:
+            raise WorkbenchError("STATE_CONFLICT", details={"layer": exc.layer, "expected": exc.expected, "actual": exc.actual}) from exc
+        self.event_bus.emit_layer_sync(project_id, "l2", l2.revision)
+        self.event_bus.emit_layer_sync(project_id, "l3", l3.revision)
+        self.event_bus.emit_overview(project_id, self.get_overview(project_id).model_dump(mode="json"))
+        return l2
+
+    def save_l2_l3_transaction(
+        self,
+        project_id: str,
+        l2: L2State,
+        l3: L3State,
+        *,
+        current_layer: str = "l3",
+        expected_l2_revision: int | None = None,
+        expected_l3_revision: int | None = None,
+    ) -> tuple[L2State, L3State]:
+        """Commit L2 and L3 state in one SQLite transaction.
+
+        Used by L3 artifact commits so a receipt, artifact version, and the
+        corresponding L2 scheduling state can never be observed half-applied.
+        """
+        try:
+            l2.revision, l3.revision = self.db.update_production_states(
+                project_id,
+                l2_state=l2.model_dump(mode="json"),
+                l3_state=l3.model_dump(mode="json"),
+                current_layer=current_layer,
+                expected_l2_revision=expected_l2_revision,
+                expected_l3_revision=expected_l3_revision,
+            )
+        except OptimisticLockError as exc:
+            raise WorkbenchError("STATE_CONFLICT", details={"layer": exc.layer, "expected": exc.expected, "actual": exc.actual}) from exc
+        self.event_bus.emit_layer_sync(project_id, "l2", l2.revision)
+        self.event_bus.emit_layer_sync(project_id, "l3", l3.revision)
+        self.event_bus.emit_overview(project_id, self.get_overview(project_id).model_dump(mode="json"))
+        return l2, l3
+
+    # ------------------------------------------------------------------
+    # Human decision ledger (HUM-01..HUM-03)
+    # ------------------------------------------------------------------
+
+    def record_decision(
+        self,
+        project_id: str,
+        *,
+        gate: str,
+        action: str,
+        target_kind: str,
+        target_id: str,
+        object_version: str = "",
+        object_fingerprint: str = "",
+        spec_version: str = "",
+        report_verified_at: str = "",
+        note: str = "",
+        actor: str = "人类导演",
+        client_request_id: str = "",
+    ) -> HumanDecision:
+        from app.models.governance import HumanDecision
+
+        if client_request_id:
+            existing = self.db.find_human_decision_by_request(project_id, client_request_id)
+            if existing is not None:
+                if (
+                    existing.get("gate") == gate
+                    and existing.get("action") == action
+                    and existing.get("target_id") == target_id
+                    and existing.get("target_kind") == target_kind
+                ):
+                    return HumanDecision(**existing)
+                raise WorkbenchError(
+                    "IDEMPOTENCY_CONFLICT",
+                    meaning="相同幂等请求编号已用于另一项人工决定，已拒绝混淆两者的结果。",
+                    details={"client_request_id": client_request_id, "existing_decision_id": existing.get("decision_id", "")},
+                )
+        decision = HumanDecision(
+            decision_id=f"dec_{uuid.uuid4().hex[:14]}",
+            project_id=project_id,
+            gate=gate,  # type: ignore[arg-type]
+            action=action,
+            target_kind=target_kind,  # type: ignore[arg-type]
+            target_id=target_id,
+            object_version=object_version,
+            object_fingerprint=object_fingerprint,
+            spec_version=spec_version,
+            report_verified_at=report_verified_at,
+            note=note,
+            actor=actor or "人类导演",
+            client_request_id=client_request_id,
+            created_at=utc_now_iso(),
+        )
+        try:
+            self.db.append_human_decision(decision.model_dump(mode="json"))
+        except sqlite3.IntegrityError:
+            # CON-03/CON-08: a concurrent retry with the same idempotency key
+            # won the race; return the already-persisted decision instead of
+            # writing a duplicate or surfacing an internal error.
+            if not client_request_id:
+                raise
+            existing = self.db.find_human_decision_by_request(project_id, client_request_id)
+            if existing is not None and (
+                existing.get("gate") == gate
+                and existing.get("action") == action
+                and existing.get("target_kind") == target_kind
+                and existing.get("target_id") == target_id
+            ):
+                return HumanDecision(**existing)
+            raise WorkbenchError(
+                "IDEMPOTENCY_CONFLICT",
+                meaning="相同幂等请求编号已用于另一项人工决定，已拒绝混淆两者的结果。",
+                details={"client_request_id": client_request_id, "existing_decision_id": (existing or {}).get("decision_id", "")},
+            ) from None
+        return decision
+
+    def find_decision_by_request(self, project_id: str, client_request_id: str) -> HumanDecision | None:
+        if not client_request_id:
+            return None
+        row = self.db.find_human_decision_by_request(project_id, client_request_id)
+        if row is None:
+            return None
+        from app.models.governance import HumanDecision
+
+        return HumanDecision(**row)
+
+    def list_decisions(self, project_id: str) -> list[HumanDecision]:
+        from app.models.governance import HumanDecision
+
+        self._require_row(project_id)
+        return [HumanDecision(**row) for row in self.db.list_human_decisions(project_id)]
+
+    def invalidate_decisions(
+        self,
+        project_id: str,
+        *,
+        reason: str,
+        gates: list[str] | None = None,
+        target_kinds: list[str] | None = None,
+        target_ids: list[str] | None = None,
+    ) -> list[str]:
+        return self.db.invalidate_human_decisions(
+            project_id,
+            gates=gates,
+            target_kinds=target_kinds,
+            target_ids=target_ids,
+            reason=reason,
+        )
+
+    def list_jobs(self, project_id: str) -> list[dict[str, Any]]:
+        self._require_row(project_id)
+        return self.db.list_jobs(project_id)
+
+    def list_job_records(self, project_id: str) -> list["JobRecord"]:
+        from app.models.governance import JobRecord
+
+        return [JobRecord(**job_record_from_row(row)) for row in self.list_jobs(project_id)]
+
+    def start_job(
+        self,
+        project_id: str,
+        *,
+        layer: str,
+        operation: str,
+        actor: str = "人类导演",
+        target: str = "",
+        job_id: str = "",
+        current_step: str = "",
+        client_request_id: str = "",
+    ) -> "JobRecord":
+        """Persist a running job (rule CON-02/CON-04); refreshes the active job.
+
+        * When the caller already runs inside ``LockManager.exclusive_job`` the
+          lock's active job row is adopted and enriched, so the job list and the
+          overview's active job never diverge.
+        * Replaying the same ``client_request_id`` (or explicit ``job_id``)
+          returns the existing record instead of creating a duplicate.
+        """
+        from app.models.governance import JobRecord
+
+        self._require_row(project_id)
+        now = utc_now_iso()
+        normalized_layer = layer if layer in JOB_LAYERS else "api"
+        active = self.locks.get_active_job(project_id)
+        if active is not None:
+            if active.layer != normalized_layer and active.layer != "api":
+                raise WorkbenchError(
+                    "JOB_CONFLICT",
+                    layer=normalized_layer,
+                    meaning=f"项目正在执行「{active.operation}」（{active.layer}），无法同时登记新的「{operation}」作业。",
+                    details={
+                        "active_job_id": active.job_id,
+                        "active_layer": active.layer,
+                        "active_operation": active.operation,
+                        "active_actor": active.actor,
+                        "started_at": active.started_at,
+                        "possible_other_process": False,
+                    },
+                )
+            active.operation = operation or active.operation
+            active.actor = actor or active.actor
+            if target:
+                active.target = target
+            self.db.update_job(
+                active.job_id,
+                project_id=project_id,
+                status="running",
+                operation=active.operation,
+                actor=active.actor,
+                target=active.target,
+                current_step=current_step or operation,
+                client_request_id=client_request_id or None,
+            )
+            row = self.db.get_job(active.job_id)
+            if row is not None:
+                return JobRecord(**job_record_from_row(row))
+        if client_request_id:
+            existing = self.db.find_job_by_request(project_id, client_request_id)
+            if existing is not None:
+                return JobRecord(**job_record_from_row(existing))
+        if job_id:
+            existing = self.db.get_job(job_id)
+            if existing is not None:
+                return JobRecord(**job_record_from_row(existing))
+        record = JobRecord(
+            job_id=job_id or f"job_{uuid.uuid4().hex[:12]}",
+            project_id=project_id,
+            layer=normalized_layer,  # type: ignore[arg-type]
+            operation=operation,
+            actor=actor,
+            target=target,
+            status="running",
+            current_step=current_step or operation,
+            started_at=now,
+            updated_at=now,
+        )
+        payload = record.model_dump(mode="json")
+        payload.update(
+            {
+                "client_request_id": client_request_id,
+                "owner_pid": os.getpid(),
+                "owner_host": socket.gethostname(),
+            }
+        )
+        self.db.create_job(payload)
+        self.db.mark_interrupted_jobs(project_id, keep_job_id=record.job_id)
+        return record
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        status: str | None = None,
+        current_step: str | None = None,
+        result_summary: str | None = None,
+        summary: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        # ``summary`` is accepted as a friendly alias for ``result_summary``
+        # (frozen signature in GO_WORKSTREAMS 2.2 uses ``result_summary``).
+        if result_summary is None and summary is not None:
+            result_summary = summary
+        self.db.update_job(
+            job_id,
+            status=status,
+            current_step=current_step,
+            result_summary=result_summary,
+            error=error,
+            finished_at=utc_now_iso() if status in {"completed", "failed", "interrupted"} else None,
+        )
+
+    def finish_job(
+        self,
+        job_id: str,
+        *,
+        status: str = "completed",
+        result_summary: str = "",
+        summary: str | None = None,
+        error: str = "",
+        current_step: str | None = None,
+    ) -> None:
+        if summary is not None:
+            result_summary = summary
+        self.update_job(
+            job_id,
+            status=status,
+            result_summary=result_summary,
+            error=error,
+            current_step=current_step,
+        )
+
+    # ------------------------------------------------------------------
+    # Startup reconciliation (CON-07)
+    # ------------------------------------------------------------------
+
+    def reconcile_startup(self) -> list[str]:
+        """Mark orphaned ``running`` jobs as interrupted and record a recovery marker.
+
+        A project is only reconciled when no live executor owns its job slot
+        (checked through the cross-process job lock).  Human decisions, L3
+        candidates, receipts, drafts (tasks) and the last complete artifact
+        version are never deleted; the marker explains what to do next and the
+        project row carries ``status='recovery_required'`` until resolved.
+        """
+        from app.models.governance import RecoveryInfo
+
+        reconciled: list[str] = []
+        for row in self.db.list_projects():
+            project_id = row["project_id"]
+            if not any(job.get("status") == "running" for job in self.db.list_jobs(project_id)):
+                continue
+            # A live local or remote executor still owns the project slot.
+            probe = self.locks.probe_project_slot(project_id)
+            if probe is None:
+                continue
+            try:
+                if self.locks.get_active_job(project_id) is not None:
+                    continue
+                try:
+                    self.db.ensure_writer(project_id)
+                except WorkbenchError:
+                    # Another live backend instance is the writer for this project.
+                    continue
+                interrupted = self.db.mark_interrupted_jobs(project_id)
+                if not interrupted:
+                    continue
+                fresh = self.db.get_project_row(project_id)
+                if fresh is None:
+                    continue
+                l3 = L3State.model_validate(json.loads(fresh["l3_state_json"]))
+                l3.revision = int(fresh["l3_revision"])
+                last_job = interrupted[-1]
+                now = utc_now_iso()
+                preserved = [
+                    "human_decisions",
+                    "l3_candidates",
+                    "l3_tasks",
+                    "l3_receipts",
+                    "l2_schedule",
+                    f"artifact_version:{l3.artifact_version}",
+                ]
+                if l3.workspace_fingerprint:
+                    preserved.append(f"workspace_fingerprint:{l3.workspace_fingerprint}")
+                incomplete_step = f"{last_job.get('layer', '')}:{last_job.get('operation', '')}"
+                if last_job.get("current_step"):
+                    incomplete_step = f"{incomplete_step} · {last_job['current_step']}"
+                l3.recovery = RecoveryInfo(
+                    status="interrupted",
+                    reason=(
+                        f"启动对账发现无执行者的作业「{last_job.get('operation', '')}」已中断，"
+                        "已保留最后完整版本、人工决定、候选与草稿；请选择重新校验或重新执行。"
+                    ),
+                    incomplete_step=incomplete_step,
+                    preserved=preserved,
+                    invalidated=[],
+                    kept_artifact_version=int(l3.artifact_version),
+                    kept_workspace_fingerprint=l3.workspace_fingerprint,
+                    requires_human_choice=True,
+                    options=["reverify", "rerun"],
+                    detected_at=now,
+                )
+                for task in l3.tasks.values():
+                    if task.status == "running":
+                        task.status = "blocked"
+                if l3.status == "RUNNING":
+                    l3.status = "BLOCKED"
+                self.save_l3(project_id, l3, current_layer="l3", status="recovery_required")
+                self.event_bus.emit_event(
+                    project_id=project_id,
+                    layer="l3",
+                    kind="recovery_detected",
+                    actor="工作台",
+                    title="启动对账：发现中断作业",
+                    message=l3.recovery.reason,
+                    payload={
+                        "interrupted_job_ids": [job.get("job_id", "") for job in interrupted],
+                        "options": ["reverify", "rerun"],
+                        "detected_at": now,
+                    },
+                )
+                reconciled.append(project_id)
+            finally:
+                probe.release()
+        return reconciled
 
     def record_model_failure_attention(
         self,
@@ -506,6 +971,8 @@ class ProjectService:
                 )
             )
         ]
+        if len(filtered) == len(items):
+            return
         self.db.update_attention_items(project_id, filtered)
         overview = self.get_overview(project_id)
         self.event_bus.emit_overview(project_id, overview.model_dump(mode="json"))

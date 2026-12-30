@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from typing import Any, TypeVar
+from collections.abc import Callable
+from typing import Any, TypeVar, cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -13,9 +14,9 @@ from app.errors import WorkbenchError
 from app.events import EventBus
 from app.llm.pool import ModelPoolManager
 from app.llm.transport import (
-    EmptyBodyRetryableError,
     LLMResponse,
     LLMTransport,
+    StreamProgress,
     TransportError,
     TruncationError,
 )
@@ -95,9 +96,7 @@ def extract_json_payload(raw_text: str) -> str:
 
 
 class LLMClient:
-    """Structured LLM client with concurrency semaphore, empty-200 transport retry,
-    bounded JSON format repair, and probe-before-hot-switch resilience.
-    """
+    """One deadline and retry policy for text, structured output and model fallback."""
 
     def __init__(
         self,
@@ -148,178 +147,11 @@ class LLMClient:
         temperature: float = 0.7,
         reasoning_effort: str | None = "low",
     ) -> tuple[T, dict[str, Any]]:
-        """Invoke a specific fast/flash pool model directly (for parallel multi-model Roll dealing
-        and roundtable review), recording stats and falling back cleanly to slot-level
-        invoke_structured on failure.
-        """
-        schema_hint = json.dumps(schema.model_json_schema(), ensure_ascii=False)
-        full_system = (
-            f"{system_prompt.strip()}\n\n"
-            "必须严格返回合法 JSON（不要 Markdown 围栏、不要多余解释），满足以下 JSON Schema：\n"
-            f"{schema_hint}"
+        result, meta = await self._invoke(
+            slot, system_prompt, user_prompt, schema=schema, preferred=entry,
+            project_id=project_id, temperature=temperature, reasoning_effort=reasoning_effort,
         )
-        try:
-            resp, _retries = await self._call_with_transport_retries(
-                entry,
-                full_system,
-                user_prompt,
-                json_mode=entry.supports_json_mode,
-                temperature=temperature,
-                reasoning_effort=reasoning_effort,
-                max_transport_retries=1,
-            )
-            payload_str = extract_json_payload(resp.text)
-            parsed = schema.model_validate_json(payload_str)
-            self._db.record_model_stat(
-                model_id=entry.model_id,
-                slot=slot,
-                latency_sec=resp.latency_sec,
-                first_pass=True,
-                last_error="",
-            )
-            return parsed, {
-                "model_id": entry.model_id,
-                "model": entry.model_name or entry.display_name,
-                "family": entry.family,
-                "latency_sec": resp.latency_sec,
-                "repair_rounds": 0,
-                "switched_from": "",
-            }
-        except Exception:
-            return await self.invoke_structured(
-                slot,
-                schema,
-                system_prompt,
-                user_prompt,
-                project_id=project_id,
-                temperature=temperature,
-            )
-
-    async def _call_with_transport_retries(
-        self,
-        entry: ModelEntry,
-        system_prompt: str,
-        user_prompt: str,
-        *,
-        json_mode: bool,
-        temperature: float,
-        reasoning_effort: str | None = None,
-        max_transport_retries: int = 2,
-    ) -> tuple[LLMResponse, int]:
-        """Run transport call retrying empty-200 / transient network errors WITHOUT
-        consuming JSON format repair rounds.
-        """
-        retries = 0
-        while True:
-            try:
-                async with self._semaphore:
-                    resp = await self._transport.complete(
-                        entry,
-                        system_prompt,
-                        user_prompt,
-                        json_mode=json_mode,
-                        temperature=temperature,
-                        reasoning_effort=reasoning_effort,
-                    )
-                return resp, retries
-            except TruncationError:
-                raise
-            except EmptyBodyRetryableError:
-                if retries >= max_transport_retries:
-                    raise
-                retries += 1
-                await asyncio.sleep(0.01)
-            except TransportError as exc:
-                if exc.retryable and exc.kind in {"network_error", "http_502", "http_503", "http_504"} and retries < max_transport_retries:
-                    retries += 1
-                    await asyncio.sleep(0.01)
-                    continue
-                raise
-
-    async def _select_and_switch_backup(
-        self,
-        slot: str,
-        *,
-        from_model_id: str,
-        tried_ids: set[str],
-        avoid_families: set[str],
-        reason: str,
-        project_id: str | None,
-    ) -> ModelEntry | None:
-        candidates = self._pool.list_fallback_candidates(
-            slot,
-            exclude_ids=tried_ids,
-            avoid_families=avoid_families,
-        )
-        for cand in candidates:
-            tried_ids.add(cand.model_id)
-            ok, latency_ms, message = await self._transport.probe_entry(cand)
-            if not ok:
-                self._pool.set_cooldown(cand.model_id, 60.0, f"探活失败：{message}")
-                continue
-            self._pool.hot_switch_slot(slot, cand.model_id)
-            if project_id:
-                self._event_bus.emit_event(
-                    project_id=project_id,
-                    layer="system",
-                    kind="model_switch",
-                    actor="model_pool",
-                    title="模型已自动探活切换",
-                    message=(
-                        f"槽位 {slot} 从 {from_model_id or '未就绪模型'} "
-                        f"探活切换至 {cand.display_name}（{cand.transport.upper()} / {cand.family}）。"
-                        f"原因：{reason}"
-                    ),
-                    payload={
-                        "slot": slot,
-                        "from_model_id": from_model_id,
-                        "to_model_id": cand.model_id,
-                        "to_display_name": cand.display_name,
-                        "to_family": cand.family,
-                        "to_transport": cand.transport,
-                        "reason": reason,
-                        "probe_latency_ms": latency_ms,
-                    },
-                )
-            return cand
-        return None
-
-    async def _resolve_initial_entry(
-        self,
-        slot: str,
-        *,
-        tried_ids: set[str],
-        avoid_families: set[str],
-        project_id: str | None,
-    ) -> ModelEntry:
-        primary = self._pool.resolve_slot_model(slot)
-        if primary is not None and primary.key_present:
-            tried_ids.add(primary.model_id)
-            return primary
-
-        from_id = primary.model_id if primary is not None else getattr(self._pool.get_config().slots, slot, "")
-        if primary is not None:
-            tried_ids.add(primary.model_id)
-            reason = f"主模型 {primary.display_name} 缺少可用密钥或环境未就绪"
-        else:
-            reason = f"槽位 {slot} 主模型未启用、不存在或正处于冷却中"
-
-        switched = await self._select_and_switch_backup(
-            slot,
-            from_model_id=from_id,
-            tried_ids=tried_ids,
-            avoid_families=avoid_families,
-            reason=reason,
-            project_id=project_id,
-        )
-        if switched is not None:
-            return switched
-
-        raise WorkbenchError(
-            "MODEL_UNAVAILABLE",
-            meaning=f"槽位 {slot} 当前无可用模型（{reason}），且池内备用模型探活全部失败。",
-            details={"slot": slot, "tried_models": sorted(tried_ids)},
-        )
+        return cast(T, result), meta
 
     async def invoke_structured(
         self,
@@ -332,200 +164,12 @@ class LLMClient:
         avoid_families: set[str] | None = None,
         temperature: float = 0.4,
     ) -> tuple[T, dict[str, Any]]:
-        effective_avoid = self._effective_avoid_families(slot, avoid_families)
-        tried_ids: set[str] = set()
-        current = await self._resolve_initial_entry(
-            slot,
-            tried_ids=tried_ids,
-            avoid_families=effective_avoid,
-            project_id=project_id,
+        result, meta = await self._invoke(
+            slot, system_prompt, user_prompt, schema=schema, project_id=project_id,
+            avoid_families=avoid_families, temperature=temperature,
+            reasoning_effort="low" if slot in ("creative_review", "fast_utility") else None,
         )
-
-        schema_hint = json.dumps(schema.model_json_schema(), ensure_ascii=False)
-        initial_system = (
-            f"{system_prompt.strip()}\n\n"
-            "必须严格返回合法 JSON（不要 Markdown 围栏、不要多余解释），满足以下 JSON Schema：\n"
-            f"{schema_hint}"
-        )
-
-        last_error_code = "MODEL_UNAVAILABLE"
-        last_error_msg = ""
-        switched_from = ""
-        switch_count = 0
-        total_transport_retries = 0
-        total_latency = 0.0
-        max_format_repairs = 2
-
-        while True:
-            repair_rounds = 0
-            prompt_for_round = user_prompt
-            switched = False
-
-            while True:
-                try:
-                    slot_reasoning = (
-                        "low" if slot in ("creative_review", "fast_utility") else None
-                    )
-                    resp, t_retries = await self._call_with_transport_retries(
-                        current,
-                        initial_system,
-                        prompt_for_round,
-                        json_mode=True,
-                        temperature=temperature,
-                        reasoning_effort=slot_reasoning,
-                    )
-                    total_transport_retries += t_retries
-                    total_latency += resp.latency_sec
-                except TruncationError as exc:
-                    last_error_code = "MODEL_TRUNCATED"
-                    last_error_msg = exc.message
-                    self._pool.set_cooldown(current.model_id, exc.cooldown_sec, exc.message)
-                    self._db.record_model_stat(
-                        model_id=current.model_id,
-                        slot=slot,
-                        latency_sec=0.1,
-                        first_pass=False,
-                        last_error=exc.message,
-                    )
-                    backup = await self._select_and_switch_backup(
-                        slot,
-                        from_model_id=current.model_id,
-                        tried_ids=tried_ids,
-                        avoid_families=effective_avoid,
-                        reason=exc.message,
-                        project_id=project_id,
-                    )
-                    if backup is not None:
-                        if not switched_from:
-                            switched_from = current.model_id
-                        current = backup
-                        switch_count += 1
-                        switched = True
-                        break
-                    raise WorkbenchError(
-                        "MODEL_TRUNCATED",
-                        meaning=f"槽位 {slot} 输出被截断或思考超限，且备用模型耗尽：{exc.message}",
-                        details={"slot": slot, "tried_models": sorted(tried_ids)},
-                    ) from exc
-                except TransportError as exc:
-                    last_error_code = "MODEL_UNAVAILABLE"
-                    last_error_msg = exc.message
-                    self._pool.set_cooldown(current.model_id, exc.cooldown_sec, exc.message)
-                    self._db.record_model_stat(
-                        model_id=current.model_id,
-                        slot=slot,
-                        latency_sec=0.1,
-                        first_pass=False,
-                        last_error=exc.message,
-                    )
-                    backup = await self._select_and_switch_backup(
-                        slot,
-                        from_model_id=current.model_id,
-                        tried_ids=tried_ids,
-                        avoid_families=effective_avoid,
-                        reason=exc.message,
-                        project_id=project_id,
-                    )
-                    if backup is not None:
-                        if not switched_from:
-                            switched_from = current.model_id
-                        current = backup
-                        switch_count += 1
-                        switched = True
-                        break
-                    raise WorkbenchError(
-                        "MODEL_UNAVAILABLE",
-                        meaning=f"槽位 {slot} 调用失败且池内备用模型全部不可用：{exc.message}",
-                        details={"slot": slot, "tried_models": sorted(tried_ids)},
-                    ) from exc
-
-                try:
-                    extracted = extract_json_payload(resp.text)
-                    parsed_obj = json.loads(extracted)
-                    validated = schema.model_validate(parsed_obj)
-                    first_pass = repair_rounds == 0 and switch_count == 0
-                    self._db.record_model_stat(
-                        model_id=current.model_id,
-                        slot=slot,
-                        latency_sec=total_latency,
-                        first_pass=first_pass,
-                        last_error="",
-                    )
-                    meta = {
-                        "model_id": current.model_id,
-                        "display_name": current.display_name,
-                        "provider": current.provider,
-                        "family": current.family,
-                        "transport": current.transport,
-                        "slot": slot,
-                        "latency_sec": round(total_latency, 3),
-                        "first_pass": first_pass,
-                        "repair_rounds": repair_rounds,
-                        "transport_retries": total_transport_retries,
-                        "switched_from": switched_from,
-                        "switch_count": switch_count,
-                    }
-                    return validated, meta
-                except (ValueError, json.JSONDecodeError, ValidationError) as parse_exc:
-                    last_error_code = "MODEL_FORMAT_INVALID"
-                    last_error_msg = str(parse_exc)
-                    if repair_rounds >= max_format_repairs:
-                        self._pool.set_cooldown(
-                            current.model_id,
-                            60.0,
-                            f"结构化输出纠偏耗尽：{last_error_msg[:200]}",
-                        )
-                        self._db.record_model_stat(
-                            model_id=current.model_id,
-                            slot=slot,
-                            latency_sec=total_latency,
-                            first_pass=False,
-                            last_error=last_error_msg[:300],
-                        )
-                        backup = await self._select_and_switch_backup(
-                            slot,
-                            from_model_id=current.model_id,
-                            tried_ids=tried_ids,
-                            avoid_families=effective_avoid,
-                            reason=f"结构化输出连续 {max_format_repairs} 轮纠偏仍失败",
-                            project_id=project_id,
-                        )
-                        if backup is not None:
-                            if not switched_from:
-                                switched_from = current.model_id
-                            current = backup
-                            switch_count += 1
-                            switched = True
-                            break
-                        raise WorkbenchError(
-                            "MODEL_FORMAT_INVALID",
-                            meaning=(
-                                f"槽位 {slot} 结构化输出经 {max_format_repairs} 轮自动纠偏及切模后仍未通过校验："
-                                f"{last_error_msg[:300]}"
-                            ),
-                            details={
-                                "slot": slot,
-                                "repair_rounds": repair_rounds,
-                                "tried_models": sorted(tried_ids),
-                            },
-                        ) from parse_exc
-
-                    repair_rounds += 1
-                    prompt_for_round = (
-                        f"{user_prompt}\n\n"
-                        f"【第 {repair_rounds} 轮格式纠偏】你上一次的输出未通过严格校验，请只输出修正后的合法 JSON。\n"
-                        f"上一次原始输出摘录：\n{resp.text[:1500]}\n\n"
-                        f"精确校验错误：\n{last_error_msg[:1000]}"
-                    )
-
-            if not switched:
-                break
-
-        raise WorkbenchError(
-            last_error_code,
-            meaning=f"槽位 {slot} 调用失败：{last_error_msg}",
-            details={"slot": slot, "tried_models": sorted(tried_ids)},
-        )
+        return cast(T, result), meta
 
     async def invoke_text(
         self,
@@ -537,109 +181,218 @@ class LLMClient:
         avoid_families: set[str] | None = None,
         temperature: float = 0.5,
     ) -> tuple[str, dict[str, Any]]:
-        effective_avoid = self._effective_avoid_families(slot, avoid_families)
-        tried_ids: set[str] = set()
-        current = await self._resolve_initial_entry(
-            slot,
-            tried_ids=tried_ids,
-            avoid_families=effective_avoid,
-            project_id=project_id,
+        result, meta = await self._invoke(
+            slot, system_prompt, user_prompt, project_id=project_id,
+            avoid_families=avoid_families, temperature=temperature,
+        )
+        return cast(str, result), meta
+
+    async def _call_with_transport_retries(
+        self,
+        entry: ModelEntry,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        deadline: float,
+        json_mode: bool,
+        temperature: float,
+        reasoning_effort: str | None,
+        on_progress: Callable[[StreamProgress], None],
+    ) -> tuple[LLMResponse, int]:
+        loop = asyncio.get_running_loop()
+        for retry in range(3):
+            try:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await self._semaphore.acquire()
+                except TimeoutError as exc:
+                    raise TransportError(
+                        "排队等待模型并发槽位超时", kind="queue_timeout", retryable=False
+                    ) from exc
+                try:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise TransportError("模型调用时间预算耗尽", kind="timeout", retryable=False)
+                    response = await self._transport.complete(
+                        entry, system_prompt, user_prompt,
+                        json_mode=json_mode,
+                        temperature=temperature,
+                        reasoning_effort=reasoning_effort,
+                        timeout_sec=remaining,
+                        on_progress=on_progress,
+                    )
+                finally:
+                    self._semaphore.release()
+                return response, retry
+            except TransportError as exc:
+                transient = exc.kind in {
+                    "empty_body", "connect_timeout", "network_error",
+                    "http_408", "http_429", "http_500", "http_502", "http_503", "http_504", "http_529",
+                }
+                delay = max(exc.retry_after_sec or 0.0, 0.25 * 2 ** retry)
+                if (
+                    retry == 2 or not exc.retryable or not transient or exc.partial_response
+                    or loop.time() + delay >= deadline
+                ):
+                    raise
+                await asyncio.sleep(delay)
+        raise AssertionError("All model transport attempts must return or raise")
+
+    async def _invoke(
+        self,
+        slot: CapabilitySlot,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        schema: type[T] | None = None,
+        preferred: ModelEntry | None = None,
+        project_id: str | None = None,
+        avoid_families: set[str] | None = None,
+        temperature: float,
+        reasoning_effort: str | None = None,
+    ) -> tuple[T | str, dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._settings.llm_request_timeout_sec
+        primary = self._pool.resolve_slot_model(slot)
+        configured_id = preferred.model_id if preferred else getattr(self._pool.get_config().slots, slot)
+        ordered: dict[str, ModelEntry] = {}
+        for entry in (preferred, primary):
+            if entry and entry.enabled and entry.key_present and not self._pool.is_cooled_down(entry):
+                ordered.setdefault(entry.model_id, entry)
+        ordered.update(
+            (entry.model_id, entry)
+            for entry in self._pool.list_fallback_candidates(
+                slot,
+                exclude_ids=set(ordered),
+                avoid_families=self._effective_avoid_families(slot, avoid_families),
+            )
+            if entry.key_present
         )
 
-        switched_from = ""
-        switch_count = 0
-        total_transport_retries = 0
-        total_latency = 0.0
+        if schema is not None:
+            system_prompt = (
+                f"{system_prompt.strip()}\n\n"
+                "必须严格返回合法 JSON（不要 Markdown 围栏、不要多余解释），满足以下 JSON Schema：\n"
+                f"{json.dumps(schema.model_json_schema(), ensure_ascii=False)}"
+            )
 
-        while True:
-            try:
-                resp, t_retries = await self._call_with_transport_retries(
-                    current,
-                    system_prompt,
-                    user_prompt,
-                    json_mode=False,
-                    temperature=temperature,
+        attempted: list[str] = []
+        last_error: ValueError | TransportError | None = None
+        last_code = "MODEL_UNAVAILABLE"
+        repair_round = 0
+
+        for entry in ordered.values():
+            now = loop.time()
+            if now >= deadline:
+                break
+            if self._pool.is_cooled_down(entry):
+                continue
+            model_deadline = min(deadline, now + self._transport.model_timeout(entry))
+            from_id = attempted[-1] if attempted else configured_id
+            if project_id and from_id and from_id != entry.model_id:
+                self._event_bus.emit_event(
+                    project_id=project_id, layer="system", kind="model_switch", actor="model_pool",
+                    title="本次请求使用备用模型",
+                    message=f"槽位 {slot} 使用 {entry.display_name} 继续当前请求。",
+                    payload={
+                        "slot": slot, "from_model_id": from_id, "to_model_id": entry.model_id,
+                        "to_display_name": entry.display_name, "to_family": entry.family,
+                        "to_transport": entry.transport,
+                        "reason": str(last_error)[:300] if last_error else "首选模型暂不可用",
+                    },
                 )
-                total_transport_retries += t_retries
-                total_latency += resp.latency_sec
-                first_pass = switch_count == 0
+            attempted.append(entry.model_id)
+            last_progress_at = -float("inf")
+
+            def report(progress: StreamProgress) -> None:
+                nonlocal last_progress_at
+                current_time = loop.time()
+                if project_id and current_time - last_progress_at >= 5.0:
+                    last_progress_at = current_time
+                    self._event_bus.emit_stream_delta(
+                        project_id, layer="system", track=f"model:{slot}",
+                        label="正在接收模型流式输出", progress=0.0,
+                        detail=f"{entry.display_name} · 已接收 {progress.chunks} 个输出事件",
+                        active_actor=entry.display_name,
+                    )
+
+            prompt = user_prompt
+            model_retries = 0
+            for repair_round in range(3 if schema else 1):
+                try:
+                    response, retries = await self._call_with_transport_retries(
+                        entry, system_prompt, prompt, deadline=model_deadline,
+                        json_mode=schema is not None and entry.supports_json_mode,
+                        temperature=temperature, reasoning_effort=reasoning_effort,
+                        on_progress=report,
+                    )
+                    model_retries += retries
+                except TransportError as exc:
+                    last_error = exc
+                    last_code = "MODEL_TRUNCATED" if isinstance(exc, TruncationError) else "MODEL_UNAVAILABLE"
+                    if exc.kind != "queue_timeout":
+                        self._pool.set_cooldown(entry.model_id, exc.cooldown_sec, exc.message)
+                    break
+
+                try:
+                    result = schema.model_validate_json(extract_json_payload(response.text)) if schema else response.text
+                except (ValueError, ValidationError) as exc:
+                    last_error = exc
+                    last_code = "MODEL_FORMAT_INVALID"
+                    if repair_round == 2:
+                        self._pool.set_cooldown(entry.model_id, 60.0, "结构化输出纠偏耗尽")
+                        break
+                    prompt = (
+                        f"{user_prompt}\n\n"
+                        f"【第 {repair_round + 1} 轮格式纠偏】请只输出修正后的合法 JSON。\n"
+                        f"上一次输出摘录：\n{response.text[:1500]}\n\n"
+                        f"精确校验错误：\n{str(exc)[:1000]}"
+                    )
+                    continue
+
+                elapsed = round(loop.time() - now, 3)
+                switch_count = max(0, len(attempted) - 1) + int(bool(configured_id and attempted[0] != configured_id))
+                model_first_pass = repair_round == 0 and model_retries == 0
                 self._db.record_model_stat(
-                    model_id=current.model_id,
-                    slot=slot,
-                    latency_sec=total_latency,
-                    first_pass=first_pass,
-                    last_error="",
+                    model_id=entry.model_id, slot=slot, latency_sec=elapsed,
+                    first_pass=model_first_pass, last_error="",
                 )
-                meta = {
-                    "model_id": current.model_id,
-                    "display_name": current.display_name,
-                    "provider": current.provider,
-                    "family": current.family,
-                    "transport": current.transport,
-                    "slot": slot,
-                    "latency_sec": round(total_latency, 3),
-                    "first_pass": first_pass,
-                    "transport_retries": total_transport_retries,
-                    "switched_from": switched_from,
-                    "switch_count": switch_count,
+                metrics = {
+                    "streamed": bool(response.raw_meta.get("streamed")),
+                    "chunks": response.raw_meta.get("chunks", 0),
+                    "first_output_sec": response.raw_meta.get("first_output_sec"),
+                    "first_content_sec": response.raw_meta.get("first_content_sec"),
+                    "usage": response.raw_meta.get("usage"),
                 }
-                return resp.text, meta
-            except TruncationError as exc:
-                self._pool.set_cooldown(current.model_id, exc.cooldown_sec, exc.message)
-                self._db.record_model_stat(
-                    model_id=current.model_id,
-                    slot=slot,
-                    latency_sec=0.1,
-                    first_pass=False,
-                    last_error=exc.message,
-                )
-                backup = await self._select_and_switch_backup(
-                    slot,
-                    from_model_id=current.model_id,
-                    tried_ids=tried_ids,
-                    avoid_families=effective_avoid,
-                    reason=exc.message,
-                    project_id=project_id,
-                )
-                if backup is not None:
-                    if not switched_from:
-                        switched_from = current.model_id
-                    current = backup
-                    switch_count += 1
-                    continue
-                raise WorkbenchError(
-                    "MODEL_TRUNCATED",
-                    meaning=f"槽位 {slot} 文本输出被截断且无可用备用模型：{exc.message}",
-                    details={"slot": slot, "tried_models": sorted(tried_ids)},
-                ) from exc
-            except TransportError as exc:
-                self._pool.set_cooldown(current.model_id, exc.cooldown_sec, exc.message)
-                self._db.record_model_stat(
-                    model_id=current.model_id,
-                    slot=slot,
-                    latency_sec=0.1,
-                    first_pass=False,
-                    last_error=exc.message,
-                )
-                backup = await self._select_and_switch_backup(
-                    slot,
-                    from_model_id=current.model_id,
-                    tried_ids=tried_ids,
-                    avoid_families=effective_avoid,
-                    reason=exc.message,
-                    project_id=project_id,
-                )
-                if backup is not None:
-                    if not switched_from:
-                        switched_from = current.model_id
-                    current = backup
-                    switch_count += 1
-                    continue
-                raise WorkbenchError(
-                    "MODEL_UNAVAILABLE",
-                    meaning=f"槽位 {slot} 文本调用失败且无可用备用模型：{exc.message}",
-                    details={"slot": slot, "tried_models": sorted(tried_ids)},
-                ) from exc
+                if project_id:
+                    self._event_bus.emit_event(
+                        project_id=project_id, layer="system", kind="model_call_completed", actor="模型调度层",
+                        title=f"模型调用完成 · {slot}",
+                        message=f"{entry.display_name} · {elapsed:.1f}s",
+                        payload={"slot": slot, "model_id": entry.model_id, "latency_sec": elapsed, **metrics},
+                    )
+                return result, {
+                    "model_id": entry.model_id, "model": entry.model_name,
+                    "display_name": entry.display_name, "provider": entry.provider, "family": entry.family,
+                    "transport": entry.transport, "slot": slot, "latency_sec": elapsed,
+                    "first_pass": model_first_pass and switch_count == 0, "repair_rounds": repair_round,
+                    "transport_retries": model_retries, "switch_count": switch_count,
+                    "switched_from": configured_id if switch_count else "",
+                    **metrics,
+                }
+
+            self._db.record_model_stat(
+                model_id=entry.model_id, slot=slot, latency_sec=loop.time() - now,
+                first_pass=False, last_error=str(last_error)[:300],
+            )
+
+        reason = str(last_error)[:300] if last_error else "没有已启用且可用的模型"
+        budget_exhausted = loop.time() >= deadline
+        raise WorkbenchError(
+            last_code,
+            meaning=f"槽位 {slot} {'已到请求总时限' if budget_exhausted else '可用模型调用耗尽'}：{reason}",
+            details={"slot": slot, "tried_models": attempted, "repair_rounds": repair_round},
+        ) from last_error
 
     async def probe_and_switch_slot(
         self,

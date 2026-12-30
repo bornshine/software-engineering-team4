@@ -104,7 +104,16 @@ async def decide_adjudication(
     req: L2AdjudicationDecideRequest,
     c: AppContainer = Depends(get_container),
 ) -> L2State:
-    return await c.l2_engine.decide_adjudication(project_id, case_id, req)
+    decided = await c.l2_engine.decide_adjudication(project_id, case_id, req)
+    if decided.status == "RUNNING":
+        # A human adjudication only resolves the decision gate.  Resume the
+        # runnable L3 waves in the background so the operator does not have to
+        # click "运行就绪波次" again after every decision.
+        c.l3_engine.schedule_auto_resume(project_id)
+        # Let the background task register its active job before the response
+        # is returned, so the UI immediately reflects the running state.
+        await asyncio.sleep(0)
+    return decided
 
 
 @router.post("/smoke-verify", response_model=BuildVerifyResult, summary="触发当前工作区构建与冒烟校验")

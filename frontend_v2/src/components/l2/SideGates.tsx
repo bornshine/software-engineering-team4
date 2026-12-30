@@ -32,14 +32,15 @@ interface SideGatesProps {
   onRejectPlan: () => void;
   onInspect: (
     nodeId: string,
-    action: "approve" | "skip" | "switch_direct" | "micro_tweak",
+    action: "approve" | "skip" | "switch_direct" | "micro_tweak" | "reject",
     tweak?: string
   ) => Promise<boolean>;
   onDecideCase: (
     caseId: string,
     optionId: AdjudicationOption["option_id"],
     decisionNote: string,
-    directorName: string
+    directorName: string,
+    extra?: { authorized_extra_minutes?: number | null; unlimited?: boolean }
   ) => Promise<void>;
   onGoL3: () => void;
   onOpenAdjudication: () => void;
@@ -57,7 +58,9 @@ interface SliceInspectCardProps {
 function SliceInspectCard({ node, busy, onInspect }: SliceInspectCardProps) {
   const [tweak, setTweak] = useState("");
 
-  const run = async (action: "approve" | "skip" | "switch_direct" | "micro_tweak") => {
+  const run = async (
+    action: "approve" | "skip" | "switch_direct" | "micro_tweak" | "reject"
+  ) => {
     const isTweak = action === "micro_tweak";
     if (isTweak && !tweak.trim()) return;
     const ok = await onInspect(node.node_id, action, isTweak ? tweak.trim() : undefined);
@@ -115,6 +118,14 @@ function SliceInspectCard({ node, busy, onInspect }: SliceInspectCardProps) {
           onClick={() => void run("switch_direct")}
         >
           切免检直通
+        </button>
+        <button
+          type="button"
+          className="quiet-btn danger-outline"
+          disabled={busy}
+          onClick={() => void run("reject")}
+        >
+          退回重做
         </button>
         <button
           type="button"

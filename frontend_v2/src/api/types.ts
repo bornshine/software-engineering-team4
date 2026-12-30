@@ -246,6 +246,10 @@ export interface ModelEntry {
   supports_json_mode: boolean;
   max_output_tokens: number;
   timeout_sec: number;
+  streaming?: boolean;
+  first_output_timeout_sec?: number | null;
+  stream_idle_timeout_sec?: number | null;
+  reasoning_effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
   quality_tier: number;
   speed_tier: number;
   capabilities: CapabilitySlot[];
@@ -778,6 +782,221 @@ export interface L1ApplyRevisionRequest {
   director_name?: string;
 }
 
+// --- Human Governance, Budget, Jobs & Recovery (backend/app/models/governance.py) ---
+// FROZEN in docs/GO_WORKSTREAMS.md 2.1/2.3. Additive: every field has a backend default.
+
+export type GateKind =
+  | "plan_approval"
+  | "slice_inspect"
+  | "manual_review"
+  | "rollback"
+  | "gate_release"
+  | "rework"
+  | "revision"
+  | "adjudication"
+  | "recovery"
+  | "budget_authorization"
+  | "control";
+
+export type HumanDecisionValue =
+  | "approved"
+  | "rejected"
+  | "skipped"
+  | "direct"
+  | "micro_tweak"
+  | "rework"
+  | "rollback"
+  | "revision"
+  | "released"
+  | "authorized"
+  | "paused"
+  | "resumed"
+  | "recovered";
+
+export interface HumanDecision {
+  decision_id: string;
+  project_id: string;
+  gate: GateKind;
+  action: string;
+  target_kind: "project" | "task" | "slice" | "release";
+  target_id: string;
+  object_version?: string;
+  object_fingerprint?: string;
+  spec_version?: string;
+  report_verified_at?: string;
+  note?: string;
+  actor?: string;
+  client_request_id?: string;
+  created_at?: string;
+  invalidated?: boolean;
+  invalidated_reason?: string;
+  invalidated_at?: string;
+}
+
+export interface HumanDecisionListResponse {
+  project_id: string;
+  items: HumanDecision[];
+}
+
+export interface JobRecord {
+  job_id: string;
+  project_id: string;
+  layer: "l1" | "l2" | "l3" | "api";
+  operation: string;
+  actor?: string;
+  target?: string;
+  status?: "running" | "completed" | "failed" | "interrupted" | "recovering";
+  current_step?: string;
+  started_at?: string;
+  updated_at?: string;
+  finished_at?: string;
+  result_summary?: string;
+  error?: string;
+}
+
+export interface JobListResponse {
+  project_id: string;
+  items: JobRecord[];
+}
+
+export interface RecoveryInfo {
+  status: "interrupted" | "recovering" | "recovered";
+  reason?: string;
+  incomplete_step?: string;
+  preserved?: string[];
+  invalidated?: string[];
+  kept_artifact_version?: number;
+  kept_workspace_fingerprint?: string;
+  requires_human_choice?: boolean;
+  options?: string[];
+  detected_at?: string;
+  resolved_action?: string;
+  resolved_at?: string;
+  attempts?: Record<string, unknown>[];
+}
+
+export interface RecoveryActionRequest {
+  action: "reverify" | "rerun";
+  note?: string;
+}
+
+export interface BudgetAuthorization {
+  authorization_id: string;
+  minutes?: number | null;
+  unlimited?: boolean;
+  scope?: string;
+  scope_group_ids?: string[];
+  note?: string;
+  case_id?: string;
+  option_id?: string;
+  projected_total_minutes?: number;
+  authorized_total_minutes?: number | null;
+  created_at?: string;
+}
+
+export interface BudgetEvent {
+  event_id: string;
+  kind: "initial" | "checkpoint" | "overrun" | "authorization" | "revision" | "rollback" | "final_verify";
+  authorized_minutes?: number | null;
+  unlimited?: boolean;
+  estimated_total_minutes?: number;
+  actual_minutes?: number;
+  remaining_estimated_minutes?: number;
+  overrun_minutes?: number;
+  source?: string;
+  note?: string;
+  created_at?: string;
+}
+
+export interface BudgetLedger {
+  original_budget_minutes?: number;
+  authorized_minutes?: number | null;
+  unlimited_authorized?: boolean;
+  actual_minutes?: number;
+  remaining_estimated_minutes?: number;
+  estimated_total_minutes?: number;
+  unapproved_overrun_minutes?: number;
+  overrun_visible?: boolean;
+  deadline_at?: string;
+  deadline_overdue?: boolean;
+  authorizations?: BudgetAuthorization[];
+  events?: BudgetEvent[];
+  last_evaluated_at?: string;
+}
+
+export interface BudgetContext {
+  original_budget_minutes?: number;
+  authorized_minutes?: number | null;
+  unlimited?: boolean;
+  actual_minutes?: number;
+  remaining_estimated_minutes?: number;
+  projected_total_minutes?: number;
+  overrun_minutes?: number;
+  unapproved?: boolean;
+  note?: string;
+}
+
+export type ImpactPreviewAction =
+  | "rerun_group"
+  | "rollback_task"
+  | "manual_reject"
+  | "gate_reject"
+  | "micro_tweak"
+  | "revision";
+
+export interface ImpactPreview {
+  project_id: string;
+  action: string;
+  affected_node_ids?: string[];
+  preserved_node_ids?: string[];
+  affected_task_ids?: string[];
+  invalidated_decisions?: string[];
+  invalidated_reports?: string[];
+  release_will_invalidate?: boolean;
+  requires_reconfirm?: boolean;
+  message?: string;
+}
+
+export interface ImpactPreviewRequest {
+  action: ImpactPreviewAction;
+  group_id?: string;
+  task_id?: string;
+  rework_group_ids?: string[];
+}
+
+export interface TaskCandidateResponse {
+  project_id: string;
+  task_id: string;
+  group_id?: string;
+  candidate_id?: string;
+  candidate_version?: number;
+  candidate_fingerprint?: string;
+  candidate_files?: string[];
+  auto_qa_passed?: boolean | null;
+  spec_version?: string;
+  revision_id?: string;
+  review_status?: string;
+  preview_index_html?: string;
+  mock?: boolean;
+}
+
+export interface CandidateCheckRequest {
+  viewport_width?: number;
+  viewport_height?: number;
+}
+
+export interface CandidateCheckResponse {
+  project_id: string;
+  task_id: string;
+  candidate_id: string;
+  candidate_version: number;
+  candidate_fingerprint: string;
+  passed: boolean;
+  issues: string[];
+  preview_index_html: string;
+  mock: boolean;
+}
+
 // --- L2 Production Schedule & Adjudication (backend/app/models/l2.py) ---
 
 export type L2Status =
@@ -837,6 +1056,9 @@ export interface TaskSpec {
   acceptance_clauses: string[];
   base_minutes: number;
   est_minutes: number;
+  source_spec_version?: string;
+  source_revision_id?: string;
+  requirement_source?: string;
 }
 
 export interface TaskGraphNode {
@@ -864,6 +1086,23 @@ export interface TaskGraphNode {
   tasks: TaskSpec[];
   exported_interfaces: ExportedInterface[];
   asset_ids: string[];
+  // ST-02..ST-04 / TWK-02 / TWK-03 / HUM-07 (additive, optional for old data)
+  source_spec_version?: string;
+  source_revision_id?: string;
+  requirement_summary?: string;
+  merged_candidate_id?: string;
+  merged_candidate_version?: number;
+  merged_candidate_fingerprint?: string;
+  merged_artifact_version?: number;
+  human_outcome?: "none" | "approved" | "skipped" | "direct" | "rejected" | "workaround";
+  human_decision_at?: string;
+  human_decision_actor?: string;
+  stale?: boolean;
+  stale_reason?: string;
+  stale_since?: string;
+  last_review_feedback?: string;
+  execution_mode?: "standard" | "micro_tweak";
+  open_tweak_order_id?: string;
 }
 
 export interface TaskGraphEdge {
@@ -927,10 +1166,20 @@ export interface SliceInspectRecord {
   record_id: string;
   group_id: string;
   anchor_id: string;
-  action: "approve" | "skip" | "switch_direct" | "micro_tweak";
+  action: "approve" | "skip" | "switch_direct" | "micro_tweak" | "reject";
   note: string;
   scope_guard: ScopeGuardDecision | null;
   created_at: string;
+  action_id?: string;
+  actor?: string;
+  snapshot_version?: number;
+  snapshot_fingerprint?: string;
+  snapshot_candidate_id?: string;
+  decision_id?: string;
+  stale?: boolean;
+  invalidated_reason?: string;
+  hint_presented?: boolean;
+  hint_text?: string;
 }
 
 export interface SituationSnapshot {
@@ -945,7 +1194,12 @@ export interface SituationSnapshot {
 }
 
 export interface AdjudicationOption {
-  option_id: "A_workaround" | "B_revise_spec" | "C_scope_tradeoff";
+  option_id:
+    | "A_workaround"
+    | "B_revise_spec"
+    | "C_scope_tradeoff"
+    | "D_add_budget"
+    | "E_pause_or_stop";
   title: string;
   description: string;
   delta_minutes: number;
@@ -953,6 +1207,14 @@ export interface AdjudicationOption {
   reusable_node_ids: string[];
   cut_node_ids: string[];
   tradeoff_note: string;
+  // REV-03 / BUD-03
+  keeps?: string;
+  loses?: string;
+  requires_reacceptance?: boolean;
+  projected_total_minutes?: number;
+  new_authorized_minutes?: number | null;
+  new_unlimited?: boolean;
+  workaround_mode?: boolean;
 }
 
 export interface ControlledRevisionOrder {
@@ -964,6 +1226,12 @@ export interface ControlledRevisionOrder {
   affected_req_ids: string[];
   situation_summary: string;
   issued_at: string;
+  revision_id?: string;
+  previous_spec_version?: string;
+  base_spec_sha256?: string;
+  actor?: string;
+  status?: "issued" | "applied";
+  applied_at?: string;
 }
 
 export interface AdjudicationCase {
@@ -980,6 +1248,72 @@ export interface AdjudicationCase {
   revision_order: ControlledRevisionOrder | null;
   created_at: string;
   resolved_at: string;
+  // BUD-02/03/04
+  budget?: BudgetContext;
+  budget_scope?: "project" | "group";
+  merged_node_ids?: string[];
+  authorized_at_open_minutes?: number | null;
+  projected_total_at_open_minutes?: number;
+  snapshot_artifact_version?: number;
+  last_updated_at?: string;
+  decision_id?: string;
+  decided_by?: string;
+}
+
+export interface MicroTweakOrder {
+  order_id: string;
+  project_id: string;
+  group_id: string;
+  requirement_id: string;
+  raw_requirement: string;
+  spec_version: string;
+  revision_id?: string;
+  snapshot_version?: number;
+  snapshot_fingerprint?: string;
+  snapshot_candidate_id?: string;
+  target_disciplines?: string[];
+  target_task_ids?: string[];
+  target_asset_ids?: string[];
+  target_files?: string[];
+  write_scopes?: string[];
+  reason?: string;
+  actor?: string;
+  status?: "issued" | "applied" | "failed";
+  result_classification?: "" | "changed_in_scope" | "no_change_needed" | "failed";
+  result_summary?: string;
+  resulting_candidate_id?: string;
+  resulting_candidate_version?: number;
+  resulting_candidate_fingerprint?: string;
+  created_at?: string;
+  completed_at?: string;
+  decision_id?: string;
+  stale?: boolean;
+  stale_reason?: string;
+}
+
+export interface RevisionRecord {
+  revision_id: string;
+  project_id: string;
+  previous_spec_version: string;
+  new_spec_version: string;
+  previous_spec_sha256?: string;
+  new_spec_sha256?: string;
+  reason: string;
+  diff_summary?: string[];
+  affected_req_ids?: string[];
+  affected_node_ids?: string[];
+  affected_task_ids?: string[];
+  affected_asset_ids?: string[];
+  preserved_deliverables?: string[];
+  invalidated_decisions?: string[];
+  invalidated_scope?: string[];
+  reestimated_total_minutes?: number;
+  elapsed_minutes_before?: number;
+  case_id?: string;
+  actor?: string;
+  status?: "applied" | "partial" | "rejected";
+  error?: string;
+  applied_at?: string;
 }
 
 export interface ReuseLedgerItem {
@@ -1010,6 +1344,19 @@ export interface L2State {
   adjudication_cases: AdjudicationCase[];
   reuse_ledger: ReuseLedgerItem[];
   revision: number;
+  // --- additive governance state ---
+  budget?: BudgetLedger;
+  micro_tweak_orders?: MicroTweakOrder[];
+  revisions?: RevisionRecord[];
+  current_revision_id?: string;
+  execution_strategy?: "standard" | "economy";
+  pause_requested?: boolean;
+  plan_approved_at?: string;
+  plan_approved_by?: string;
+  plan_approval_spec_version?: string;
+  definition_of_done?: string[];
+  scope_summary?: string[];
+  open_question_summaries?: string[];
 }
 
 export interface L2GateEngineRequest {
@@ -1020,16 +1367,34 @@ export interface L2GatePlanRequest {
   approved: boolean;
   slice_inspect_mode: SliceInspectMode;
   auto_approve_audit?: boolean;
+  note?: string;
+  actor?: string;
+  expected_revision?: number | null;
+  client_request_id?: string;
 }
 
 export interface L2ControlRequest {
   action: "pause" | "resume" | "set_inspect_mode";
   slice_inspect_mode?: SliceInspectMode | null;
+  note?: string;
+  actor?: string;
+  expected_revision?: number | null;
+  client_request_id?: string;
 }
 
 export interface L2SliceInspectRequest {
-  action: "approve" | "skip" | "switch_direct" | "micro_tweak";
+  action: "approve" | "skip" | "switch_direct" | "micro_tweak" | "reject";
   tweak_request?: string;
+  note?: string;
+  target_disciplines?: string[];
+  target_asset_ids?: string[];
+  target_files?: string[];
+  snapshot_version?: number;
+  snapshot_fingerprint?: string;
+  actor?: string;
+  expected_revision?: number | null;
+  client_request_id?: string;
+  hint_presented?: boolean;
 }
 
 export interface L2OpenAdjudicationRequest {
@@ -1037,12 +1402,23 @@ export interface L2OpenAdjudicationRequest {
   title: string;
   problem_statement: string;
   target_group_id?: string;
+  expected_revision?: number | null;
+  client_request_id?: string;
 }
 
 export interface L2AdjudicationDecideRequest {
-  option_id: "A_workaround" | "B_revise_spec" | "C_scope_tradeoff";
+  option_id:
+    | "A_workaround"
+    | "B_revise_spec"
+    | "C_scope_tradeoff"
+    | "D_add_budget"
+    | "E_pause_or_stop";
   decision_note?: string;
   director_name?: string;
+  authorized_extra_minutes?: number | null;
+  unlimited?: boolean;
+  expected_revision?: number | null;
+  client_request_id?: string;
 }
 
 // --- L3 Execution, Artifacts & Playable Preview (backend/app/models/l3.py) ---
@@ -1105,9 +1481,29 @@ export interface TaskExecutionRecord {
   consecutive_same_error: number;
   last_feedback: string;
   manual_review_note: string;
+  // ST-01 / ST-04 / HUM-04 / TWK-03 (additive)
+  accepted_artifact_version?: number;
+  candidate_id?: string;
+  candidate_version?: number;
+  candidate_fingerprint?: string;
+  candidate_files?: string[];
+  candidate_dir?: string;
+  approved_candidate_version?: number;
+  approved_candidate_fingerprint?: string;
+  auto_qa_passed?: boolean | null;
+  review_status?: "none" | "awaiting" | "approved" | "rejected" | "stale";
+  stale?: boolean;
+  stale_reason?: string;
+  stale_since?: string;
+  source_spec_version?: string;
+  source_revision_id?: string;
+  execution_mode?: "standard" | "micro_tweak";
+  open_tweak_order_id?: string;
 }
 
 export interface MergeAndVerifyReceipt {
+  receipt_id?: string;
+  transaction_id?: string;
   group_id: string;
   wave_index: number;
   merged: boolean;
@@ -1122,6 +1518,13 @@ export interface MergeAndVerifyReceipt {
   circuit_breaker_tripped: boolean;
   error_summary: string;
   completed_at: string;
+  artifact_version?: number;
+  workspace_fingerprint?: string;
+  source_spec_version?: string;
+  source_revision_id?: string;
+  merged_candidate_ids?: string[];
+  task_versions?: Record<string, number>;
+  receipt_kind?: "merge" | "rollback" | "reverify" | "placeholder";
 }
 
 export interface ArtifactEntry {
@@ -1144,6 +1547,46 @@ export interface FinalVerificationReport {
   qa_summary: string;
   blocking_issues: string[];
   verified_at: string;
+  artifact_version?: number;
+  workspace_fingerprint?: string;
+  evidence_digest?: string;
+  file_count?: number;
+  spec_version?: string;
+  revision_id?: string;
+  actual_minutes?: number;
+  authorized_minutes?: number | null;
+  budget_unlimited?: boolean;
+  estimated_total_minutes?: number;
+  overrun_minutes?: number;
+  unapproved_overrun?: boolean;
+  requirement_coverage?: Record<string, string>[];
+  tweak_results?: Record<string, string>[];
+  micro_tweak_order_ids?: string[];
+  invalidated_decisions?: string[];
+  stale_evidence?: string[];
+  verdict_note?: string;
+}
+
+export interface L3Transaction {
+  transaction_id: string;
+  kind: "merge" | "rollback";
+  status: "prepared" | "committed" | "rolled_back" | "recovery_required";
+  group_id?: string;
+  task_id?: string;
+  target_version?: number;
+  base_artifact_version?: number;
+  target_artifact_version?: number;
+  base_fingerprint?: string;
+  target_fingerprint?: string;
+  backup_dir?: string;
+  affected_files?: string[];
+  created_files?: string[];
+  before_l2_revision?: number;
+  before_l3_revision?: number;
+  receipt_id?: string;
+  error?: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface L3State {
@@ -1159,25 +1602,53 @@ export interface L3State {
   released_at: string;
   release_note: string;
   revision: number;
+  // CON-04 / ST-06 / REV-05 (additive)
+  artifact_version?: number;
+  workspace_fingerprint?: string;
+  last_committed_tx_id?: string;
+  active_transaction?: L3Transaction | null;
+  recovery?: RecoveryInfo | null;
+  attempts?: Record<string, unknown>[];
+  spec_version?: string;
+  revision_id?: string;
+  released_artifact_version?: number;
+  released_workspace_fingerprint?: string;
+  released_evidence_digest?: string;
+  stale_reason?: string;
 }
 
 export interface L3RunWaveRequest {
   run_until_pause?: boolean;
   require_manual_review?: boolean;
+  actor?: string;
+  expected_revision?: number | null;
+  client_request_id?: string;
 }
 
 export interface L3RerunGroupRequest {
   feedback?: string;
   target_disciplines?: string[];
+  actor?: string;
+  expected_revision?: number | null;
+  client_request_id?: string;
 }
 
 export interface L3ManualReviewRequest {
   approved: boolean;
   note?: string;
+  candidate_version?: number | null;
+  candidate_fingerprint?: string;
+  actor?: string;
+  expected_revision?: number | null;
+  client_request_id?: string;
 }
 
 export interface L3RollbackTaskRequest {
   version: number;
+  note?: string;
+  actor?: string;
+  expected_revision?: number | null;
+  client_request_id?: string;
 }
 
 export interface L3ArtifactListResponse {
@@ -1196,4 +1667,11 @@ export interface L3GateReleaseRequest {
   approved: boolean;
   rework_group_ids?: string[];
   note?: string;
+  artifact_version?: number;
+  workspace_fingerprint?: string;
+  evidence_digest?: string;
+  spec_version?: string;
+  actor?: string;
+  expected_revision?: number | null;
+  client_request_id?: string;
 }

@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 import re
+import shutil
+import sys
 import uuid
 from html import escape as xml_escape
 from pathlib import Path
@@ -19,6 +21,7 @@ from app.models.l1 import (
     AuditIssue,
     AuditReport,
     ConflictItem,
+    ControlledRevisionRecord,
     CopywritingPack,
     DetailDesignPack,
     DisciplineRestatement,
@@ -331,9 +334,107 @@ class _ExperienceAuditLLMOutput(BaseModel):
     issues: list[_AuditIssueRaw] = Field(default_factory=list)
 
 
+class _RevisionRequirementPatch(BaseModel):
+    """Controlled-revision patch: only req_id + the three allowed mutable fields.
+
+    ``extra="allow"`` is deliberate: out-of-scope keys returned by a model are
+    captured (instead of silently dropped/coerced) and then rejected
+    programmatically by ``apply_controlled_revision`` (REV-02).
+    """
+
+    model_config = {"extra": "allow"}
+
+    req_id: str
+    title: str | None = None
+    description: str | None = None
+    acceptance_criteria: str | None = None
+
+
 class _RevisionLLMOutput(BaseModel):
-    updated_requirements: list[RequirementItem] = Field(default_factory=list)
+    updated_requirements: list[_RevisionRequirementPatch] = Field(default_factory=list)
     revision_decision_note: str = ""
+
+
+# REV-02 structural-intent guard.  A controlled revision may only rewrite the
+# title/description/acceptance_criteria of accepted requirements; any human
+# request that needs new/deleted requirements, module changes, asset ownership
+# changes, req-id changes or slicing changes must be rejected with
+# "需要重新规划" instead of being silently applied.
+_REVISION_STRUCTURAL_INTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "新增或删除需求",
+        re.compile(r"(新增|增加|添加|追加|扩充|删除|移除|去掉|砍掉|取消).{0,10}(需求|需求项|子需求)"),
+    ),
+    (
+        "新增、删除或调整模块",
+        re.compile(
+            r"(新增|增加|添加|删除|移除|合并|拆分|重命名|调整|修改|变更|重组).{0,6}模块|模块结构"
+            r"|模块.{0,10}(迁移|移到|移入|改到|换到|换为|改为|并入|合并|拆分)"
+        ),
+    ),
+    (
+        "修改需求编号",
+        re.compile(
+            r"(修改|变更|更改|调整|改|换|迁移|移动|切换|转移).{0,14}(需求编号|req_id|编号)"
+            r"|(需求编号|req_id|编号).{0,10}(改为|改成|变更|修改|调整|改到|换|删|新增)"
+        ),
+    ),
+    (
+        "修改所属模块",
+        re.compile(
+            r"(修改|变更|更改|调整|改|换|迁移|移动|切换|转移|挂).{0,14}(所属模块|模块归属|module_id|挂到|移到)"
+            r"|(所属模块|模块归属|module_id).{0,10}(改为|改成|变更|修改|调整|改到|换|移|挂)"
+        ),
+    ),
+    (
+        "修改资产归属",
+        re.compile(
+            r"(修改|变更|更改|调整|改|换|迁移|转移|划归|归).{0,14}(资产归属|所属资产|资产编号|asset_ids)"
+            r"|(资产归属|所属资产|资产编号|asset_ids).{0,10}(改为|改成|变更|修改|调整|改到|换|移|划归)"
+        ),
+    ),
+    (
+        "调整切片划分",
+        re.compile(r"切片划分|切片方式|任务图|重新规划|重新切片|重新划分|(拆分|合并|重排|调整|修改|变更|重做).{0,4}切片"),
+    ),
+    (
+        "改写结构对象",
+        re.compile(
+            r"(把|将).{0,24}(模块|编号|资产|切片).{0,10}(改|换|删|移|迁|调整|拆分|合并)"
+            r"|(把|将).{0,30}(移到|迁到|换到|挂到|改到).{0,8}(模块|切片|资产)"
+        ),
+    ),
+)
+
+_REVISION_NEGATIONS: tuple[str, ...] = (
+    "不得",
+    "不要",
+    "不可",
+    "不能",
+    "无需",
+    "不需要",
+    "禁止",
+    "不准",
+    "勿",
+    "别",
+    "保持",
+    "保留",
+    "不变",
+)
+
+
+def _revision_structural_intent(raw_requirement: str) -> str:
+    text = raw_requirement or ""
+    for label, pattern in _REVISION_STRUCTURAL_INTENT_PATTERNS:
+        for match in pattern.finditer(text):
+            prefix = text[max(0, match.start() - 8) : match.start()]
+            suffix = text[match.end() : match.end() + 6]
+            if any(neg in prefix for neg in _REVISION_NEGATIONS):
+                continue
+            if "不变" in suffix or "不改" in suffix:
+                continue
+            return label
+    return ""
 
 
 # --- SVG Whiteboard Generator (Pure Deterministic) ---
@@ -2345,6 +2446,16 @@ class L1Engine:
         if l1.stage == "FROZEN":
             raise WorkbenchError("INVALID_STATE", layer="l1", meaning="策划案已冻结，无法重新执行详设。")
 
+        # CON-02: long-running L1 steps register a running job record for the
+        # unified runtime console, and always finalize it (success or failure).
+        job = self.projects.start_job(
+            project_id,
+            layer="l1",
+            operation="详细设计展开",
+            actor="详设产线",
+            target=project_id,
+        )
+        job_ok = False
         try:
             async with self.locks.exclusive_job(
                 project_id=project_id,
@@ -2482,8 +2593,19 @@ class L1Engine:
                         "进入 Step 4 双轨体检。"
                     ),
                 )
+            job_ok = True
             return l1
         finally:
+            try:
+                err = sys.exc_info()[1]
+                self.projects.finish_job(
+                    job.job_id,
+                    status="completed" if job_ok else "failed",
+                    result_summary="已生成总策划案及 4 张纯需求表" if job_ok else "",
+                    error="" if job_ok else (str(err) if err else "L1 详细设计展开未完成"),
+                )
+            except Exception:
+                pass
             try:
                 self.event_bus.emit_overview(
                     project_id,
@@ -2710,38 +2832,62 @@ class L1Engine:
         if l1.stage == "FROZEN":
             raise WorkbenchError("INVALID_STATE", layer="l1", meaning="策划案已冻结，无需重复体检。")
 
-        issues_4a = self._run_4a_rules(l1)
-        issues_4b, exp_summary = await self._run_4b_experience(
-            project_id=project_id,
-            row=row,
-            l1=l1,
-        )
-        combined = issues_4a + issues_4b
-        passed = not any(i.severity == "blocker" and not i.waived for i in combined)
-
-        l1.audit_report = AuditReport(
-            passed=passed,
-            repair_round=l1.audit_report.repair_round,
-            max_repair_rounds=l1.audit_report.max_repair_rounds or 2,
-            circuit_broken=l1.audit_report.circuit_broken and not passed,
-            issues=combined,
-            experience_summary=exp_summary,
-        )
-        l1.stage = "STEP5_REVIEW" if passed else "STEP4_AUDIT"
-        l1 = self.projects.save_l1(project_id, l1)
-        blocker_count = sum(1 for i in combined if i.severity == "blocker" and not i.waived)
-        self.event_bus.emit_event(
-            project_id=project_id,
+        job = self.projects.start_job(
+            project_id,
             layer="l1",
-            kind="l1_audit_completed",
+            operation="双轨体检",
             actor="双轨体检官",
-            title="Step 4 · 双轨体检通过" if passed else "Step 4 · 体检发现阻断问题",
-            message=(
-                f"4A 硬规则与 4B 体验体检通过（提醒 {len(combined)} 项），已进入 Step 5 导演终审。"
-                if passed
-                else f"检出 {blocker_count} 项阻断问题，请执行定向修补或人工裁决。"
-            ),
+            target=project_id,
         )
+        try:
+            issues_4a = self._run_4a_rules(l1)
+            issues_4b, exp_summary = await self._run_4b_experience(
+                project_id=project_id,
+                row=row,
+                l1=l1,
+            )
+            combined = issues_4a + issues_4b
+            passed = not any(i.severity == "blocker" and not i.waived for i in combined)
+
+            l1.audit_report = AuditReport(
+                passed=passed,
+                repair_round=l1.audit_report.repair_round,
+                max_repair_rounds=l1.audit_report.max_repair_rounds or 2,
+                circuit_broken=l1.audit_report.circuit_broken and not passed,
+                issues=combined,
+                experience_summary=exp_summary,
+            )
+            l1.stage = "STEP5_REVIEW" if passed else "STEP4_AUDIT"
+            l1 = self.projects.save_l1(project_id, l1)
+            blocker_count = sum(1 for i in combined if i.severity == "blocker" and not i.waived)
+            self.event_bus.emit_event(
+                project_id=project_id,
+                layer="l1",
+                kind="l1_audit_completed",
+                actor="双轨体检官",
+                title="Step 4 · 双轨体检通过" if passed else "Step 4 · 体检发现阻断问题",
+                message=(
+                    f"4A 硬规则与 4B 体验体检通过（提醒 {len(combined)} 项），已进入 Step 5 导演终审。"
+                    if passed
+                    else f"检出 {blocker_count} 项阻断问题，请执行定向修补或人工裁决。"
+                ),
+            )
+        except Exception as exc:
+            try:
+                self.projects.finish_job(job.job_id, status="failed", error=str(exc))
+            except Exception:
+                pass
+            raise
+        try:
+            self.projects.finish_job(
+                job.job_id,
+                status="completed",
+                result_summary=(
+                    f"双轨体检通过（提醒 {len(combined)} 项）" if passed else f"检出 {blocker_count} 项阻断问题"
+                ),
+            )
+        except Exception:
+            pass
         return l1
 
     def _apply_bidirectional_repair(self, l1: L1State) -> None:
@@ -3009,64 +3155,107 @@ class L1Engine:
         signed_at: str,
         l1: L1State,
         enabled_golden_sparks: list[str],
+        revision_record: ControlledRevisionRecord | None = None,
     ) -> tuple[str, str]:
-        snap_dir = self.settings.specs_dir / project_id / f"v{spec_version}"
-        snap_dir.mkdir(parents=True, exist_ok=True)
+        parent = self.settings.specs_dir / project_id
+        parent.mkdir(parents=True, exist_ok=True)
+        snap_dir = parent / f"v{spec_version}"
+        if snap_dir.exists():
+            # REV-03: never overwrite an existing snapshot; a leftover target
+            # directory would be an orphan and must not be silently reused.
+            raise WorkbenchError(
+                "STATE_CONFLICT",
+                layer="l1",
+                meaning=f"目标版本 v{spec_version} 的快照目录已存在，拒绝覆盖或复用孤儿快照。",
+                details={"spec_version": spec_version, "snapshot_dir": str(snap_dir)},
+            )
 
-        (snap_dir / "master_plan.md").write_text(
-            l1.detail_pack.master_plan_markdown,
-            encoding="utf-8",
-            newline="\n",
-        )
-        requirements_payload = {
-            "system_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.system_requirements],
-            "scene_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.scene_requirements],
-            "art_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.art_requirements],
-            "audio_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.audio_requirements],
-        }
-        (snap_dir / "requirements.json").write_text(
-            json.dumps(requirements_payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        (snap_dir / "highlight_anchors.json").write_text(
-            json.dumps([a.model_dump(mode="json") for a in l1.skeleton.highlight_anchors], ensure_ascii=False, indent=2)
-            + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        (snap_dir / "copywriting.json").write_text(
-            json.dumps(l1.detail_pack.copywriting.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        (snap_dir / "skeleton.json").write_text(
-            json.dumps(l1.skeleton.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-
-        canonical_sha256 = compute_canonical_sha256(snap_dir)
-        manifest = {
-            "project_id": project_id,
-            "spec_version": spec_version,
-            "canonical_sha256": canonical_sha256,
-            "signed_by": signed_by,
-            "signed_at": signed_at,
-            "enabled_golden_sparks": enabled_golden_sparks,
-            "files": [
+        # Write into a private staging directory and rename at the very end, so
+        # a failed write never leaves a half-built snapshot at the final path.
+        staging = parent / f".v{spec_version}.tmp-{uuid.uuid4().hex[:8]}"
+        try:
+            staging.mkdir(parents=True, exist_ok=False)
+            (staging / "master_plan.md").write_text(
+                l1.detail_pack.master_plan_markdown,
+                encoding="utf-8",
+                newline="\n",
+            )
+            requirements_payload = {
+                "system_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.system_requirements],
+                "scene_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.scene_requirements],
+                "art_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.art_requirements],
+                "audio_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.audio_requirements],
+            }
+            (staging / "requirements.json").write_text(
+                json.dumps(requirements_payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (staging / "highlight_anchors.json").write_text(
+                json.dumps([a.model_dump(mode="json") for a in l1.skeleton.highlight_anchors], ensure_ascii=False, indent=2)
+                + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (staging / "copywriting.json").write_text(
+                json.dumps(l1.detail_pack.copywriting.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (staging / "skeleton.json").write_text(
+                json.dumps(l1.skeleton.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            files = [
                 "copywriting.json",
                 "highlight_anchors.json",
                 "master_plan.md",
                 "requirements.json",
                 "skeleton.json",
-            ],
-        }
-        (snap_dir / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+            ]
+            if revision_record is not None:
+                # REV-01: the immutable snapshot itself carries the verbatim
+                # human requirement, case id, authorizer and timestamp.
+                (staging / "revision.json").write_text(
+                    json.dumps(revision_record.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                files.append("revision.json")
+            files.sort()
+
+            canonical_sha256 = compute_canonical_sha256(staging)
+            manifest: dict[str, Any] = {
+                "project_id": project_id,
+                "spec_version": spec_version,
+                "canonical_sha256": canonical_sha256,
+                "signed_by": signed_by,
+                "signed_at": signed_at,
+                "enabled_golden_sparks": enabled_golden_sparks,
+                "files": files,
+            }
+            if revision_record is not None:
+                manifest.update(
+                    {
+                        "adjudication_case_id": revision_record.adjudication_case_id,
+                        "base_spec_version": revision_record.base_spec_version,
+                        "raw_requirement": revision_record.raw_requirement,
+                        "revision_requirement": revision_record.revision_requirement,
+                        "authorized_by": revision_record.authorized_by,
+                        "applied_at": revision_record.applied_at,
+                        "revision": revision_record.model_dump(mode="json"),
+                    }
+                )
+            (staging / "manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            staging.rename(snap_dir)
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         return str(snap_dir.resolve()), canonical_sha256
 
     def freeze_bundle(self, project_id: str, req: L1FreezeRequest) -> L1State:
@@ -3117,20 +3306,30 @@ class L1Engine:
             design_decisions=list(l1.skeleton.design_decisions),
             enabled_golden_sparks=list(req.enabled_golden_sparks),
         )
-        l1.frozen_bundle = bundle
-        l1.stage = "FROZEN"
         l1.revision_history.append(
             {
+                "revision_id": f"rev_{spec_version}",
                 "spec_version": spec_version,
                 "base_spec_version": "",
                 "adjudication_case_id": "",
                 "summary": "导演终审签字首次冻结策划包",
+                "raw_requirement": "",
+                "revision_requirement": "",
+                "revision_summary": "",
                 "affected_req_ids": "",
+                "changed_req_ids": "",
+                "changed_fields": "",
                 "canonical_sha256": canonical_sha,
                 "signed_by": req.director_name.strip(),
+                "authorized_by": req.director_name.strip(),
                 "signed_at": signed_at,
+                "applied_at": signed_at,
+                "model_note": "",
             }
         )
+        bundle.revision_history = [dict(entry) for entry in l1.revision_history]
+        l1.frozen_bundle = bundle
+        l1.stage = "FROZEN"
         l1 = self.projects.save_l1(project_id, l1)
         self.event_bus.emit_event(
             project_id=project_id,
@@ -3152,14 +3351,121 @@ class L1Engine:
                 meaning="仅已冻结的策划包支持接收 L2 受控改案单升版。",
             )
 
+        # ---------------- REV-01: authoritative human requirement ----------------
+        case_id = req.adjudication_case_id.strip()
+        if not case_id:
+            raise WorkbenchError(
+                "VALIDATION_ERROR",
+                layer="l1",
+                meaning="受控改案单缺少裁决案件编号，无法追溯人工原始要求。",
+            )
+        # The human's ruled requirement is authoritative.  Prefer the explicit
+        # raw_requirement field; revision_requirement / revision_summary are
+        # legacy aliases.  It is NEVER cleaned, shortened or rewritten.
+        raw_requirement = (
+            req.raw_requirement
+            if req.raw_requirement.strip()
+            else (req.revision_requirement if req.revision_requirement.strip() else req.revision_summary)
+        )
+        if not raw_requirement.strip():
+            raise WorkbenchError(
+                "VALIDATION_ERROR",
+                layer="l1",
+                meaning="受控改案单缺少人类原始修订要求，禁止由模型代为拟写或总结。",
+            )
+        actor = req.director_name.strip() or "人类导演"
+        affected_set = {rid.strip() for rid in req.affected_req_ids if rid and rid.strip()}
+        affected_sorted = sorted(affected_set)
+        if not affected_sorted:
+            raise WorkbenchError(
+                "VALIDATION_ERROR",
+                layer="l1",
+                meaning="定向修订必须明确受理的 affected_req_ids，拒绝无范围的整体改写。",
+                details={"adjudication_case_id": case_id},
+            )
+
+        # ---------------- REV-03: idempotent replay of the same order ----------
+        for entry in l1.revision_history:
+            if str(entry.get("adjudication_case_id", "")) != case_id:
+                continue
+            prior_raw = (
+                entry.get("raw_requirement")
+                or entry.get("revision_requirement")
+                or entry.get("revision_summary")
+                or entry.get("summary")
+                or ""
+            )
+            prior_affected = sorted(
+                x.strip() for x in str(entry.get("affected_req_ids", "")).split(",") if x.strip()
+            )
+            if prior_raw == raw_requirement and prior_affected == affected_sorted:
+                # Already applied: return the current frozen version unchanged,
+                # never invoke the model or bump the version a second time.
+                return l1
+            raise WorkbenchError(
+                "IDEMPOTENCY_CONFLICT",
+                layer="l1",
+                meaning="同一裁决案件编号已用于不同修订要求或不同影响范围，拒绝覆盖既有版本。",
+                details={"adjudication_case_id": case_id},
+            )
+
         current_ver = l1.frozen_bundle.spec_version
         base_ver = req.base_spec_version.strip() or current_ver
-        anchor_ver = current_ver if _parse_version_tuple(current_ver) >= _parse_version_tuple(base_ver) else base_ver
-        new_version = _bump_minor_version(anchor_ver)
-        affected_set = {rid.strip() for rid in req.affected_req_ids if rid.strip()}
+        if base_ver.lstrip("vV") != current_ver.lstrip("vV"):
+            raise WorkbenchError(
+                "STATE_CONFLICT",
+                layer="l1",
+                meaning=f"改案单基于旧版本 {base_ver}，当前冻结版本为 {current_ver}，请基于最新版本重新提交。",
+                details={"base_spec_version": base_ver, "current_spec_version": current_ver},
+            )
+
+        # ---------------- REV-02: human asks for out-of-scope structure --------
+        structural_label = _revision_structural_intent(raw_requirement)
+        if structural_label:
+            raise WorkbenchError(
+                "VALIDATION_ERROR",
+                layer="l1",
+                meaning=(
+                    f"该人工诉求涉及「{structural_label}」，超出定向修订范围（仅允许在受影响需求内修改标题、描述、验收标准）。"
+                    "需要重新规划，原冻结版本保持不变，请走结构重排或新裁决流程。"
+                ),
+                details={
+                    "adjudication_case_id": case_id,
+                    "reason": "out_of_scope_structure",
+                    "intent": structural_label,
+                    "spec_version": current_ver,
+                },
+            )
 
         all_reqs = self._all_requirements(l1.detail_pack)
-        affected_items = [r for r in all_reqs if r.req_id in affected_set]
+        req_by_id = {r.req_id: r for r in all_reqs}
+        unknown = [rid for rid in affected_sorted if rid not in req_by_id]
+        if unknown:
+            raise WorkbenchError(
+                "VALIDATION_ERROR",
+                layer="l1",
+                meaning="受影响需求编号不存在于当前冻结包中，拒绝越界修改。",
+                details={"adjudication_case_id": case_id, "unknown_req_ids": unknown},
+            )
+
+        new_version = _bump_minor_version(current_ver)
+        target_snap_dir = self.settings.specs_dir / project_id / f"v{new_version}"
+        if target_snap_dir.exists():
+            raise WorkbenchError(
+                "STATE_CONFLICT",
+                layer="l1",
+                meaning=f"目标版本 v{new_version} 的快照目录已存在，拒绝覆盖或复用历史/孤儿快照。",
+                details={"spec_version": new_version},
+            )
+
+        # Work on a deep copy; the persisted/original L1 state stays untouched
+        # until the new snapshot and state are both successfully written.
+        work = l1.model_copy(deep=True)
+        assert work.frozen_bundle is not None
+        work_by_id = {r.req_id: r for r in self._all_requirements(work.detail_pack)}
+        affected_items = [work_by_id[rid] for rid in affected_sorted]
+        allowed_fields = ("title", "description", "acceptance_criteria")
+        model_note_raw = ""
 
         if row["execution_mode"] == "real":
             parsed, _meta = await self._invoke_llm(
@@ -3168,55 +3474,160 @@ class L1Engine:
                 schema=_RevisionLLMOutput,
                 system_prompt=(
                     "你是游策工作台主策划，正在执行 L2 紧急裁决受控改案单升版。"
-                    "请仅针对受影响需求更新描述与验收标准，保持 req_id 与 module_id 不变，"
+                    "人类在裁决中拍板的原始修订要求拥有最高权威，必须逐字遵循其意图，"
+                    "不得总结、弱化、截断或改写该要求。"
+                    "请仅针对 affected_req_ids 内需求更新 title、description、acceptance_criteria，"
+                    "保持 req_id、module_id、category、asset_ids 等所有结构与归属字段不变，"
                     "严禁引入任何引擎实现黑名单词。"
+                    "若该要求需要新增/删除需求、改变模块结构、资产归属、需求编号或切片划分，"
+                    "则不要输出任何需求补丁，并在 revision_decision_note 中注明需要重新规划。"
                 ),
                 user_prompt=(
                     f"项目：{row['project_name']}\n"
-                    f"裁决案件：{req.adjudication_case_id}\n"
+                    f"裁决案件：{case_id}\n"
                     f"基础版本：{base_ver} -> 新版本：{new_version}\n"
-                    f"改案摘要：{req.revision_summary}\n"
-                    f"受影响需求：{[r.model_dump(mode='json') for r in affected_items]}"
+                    "人类原始修订要求（权威、必须完整遵循，不得改写/弱化/截断）：\n"
+                    f"<<<RAW_REQUIREMENT\n{raw_requirement}\nRAW_REQUIREMENT>>>\n"
+                    f"允许受理的受影响需求编号（仅限这些）：{affected_sorted}\n"
+                    f"受影响需求现状：{[r.model_dump(mode='json') for r in affected_items]}"
                 ),
                 temperature=0.25,
             )
-            updated_map = {r.req_id: r for r in parsed.updated_requirements}
-            for table in (
-                l1.detail_pack.system_requirements,
-                l1.detail_pack.scene_requirements,
-                l1.detail_pack.art_requirements,
-                l1.detail_pack.audio_requirements,
-            ):
-                for idx, item in enumerate(table):
-                    if item.req_id in updated_map:
-                        upd = updated_map[item.req_id]
-                        table[idx] = item.model_copy(
-                            update={
-                                "title": _clean_text(upd.title),
-                                "description": _clean_text(upd.description),
-                                "acceptance_criteria": _clean_text(upd.acceptance_criteria),
-                            }
+            model_note_raw = parsed.revision_decision_note.strip()
+            if "重新规划" in model_note_raw or "重新切片" in model_note_raw:
+                raise WorkbenchError(
+                    "VALIDATION_ERROR",
+                    layer="l1",
+                    meaning=(
+                        "模型执行改案时判定该诉求需要重新规划（涉及需求增删、模块结构、资产归属、编号或切片划分），"
+                        "超出定向修订范围，已拒绝生成新版本。"
+                    ),
+                    details={"adjudication_case_id": case_id, "reason": "out_of_scope_structure"},
+                    retryable=False,
+                )
+            seen_patch_ids: set[str] = set()
+            updated_map: dict[str, _RevisionRequirementPatch] = {}
+            for patch in parsed.updated_requirements:
+                pid = patch.req_id.strip()
+                if pid not in affected_set:
+                    raise WorkbenchError(
+                        "VALIDATION_ERROR",
+                        layer="l1",
+                        meaning="模型返回的修订结果越界：包含不在本次受理 affected_req_ids 内的需求编号。",
+                        details={
+                            "adjudication_case_id": case_id,
+                            "reason": "model_out_of_scope_req",
+                            "out_of_scope_req_ids": [pid],
+                            "affected_req_ids": affected_sorted,
+                        },
+                        retryable=True,
+                    )
+                if pid in seen_patch_ids:
+                    raise WorkbenchError(
+                        "MODEL_FORMAT_INVALID",
+                        layer="l1",
+                        meaning=f"模型返回了重复的需求补丁：{pid}。",
+                        details={"adjudication_case_id": case_id, "req_id": pid},
+                    )
+                seen_patch_ids.add(pid)
+                extra = patch.model_extra or {}
+                if extra:
+                    raise WorkbenchError(
+                        "VALIDATION_ERROR",
+                        layer="l1",
+                        meaning=(
+                            "模型返回的修订结果包含越界字段："
+                            f"{sorted(extra.keys())}；定向修订只允许 title/description/acceptance_criteria。"
+                        ),
+                        details={
+                            "adjudication_case_id": case_id,
+                            "reason": "model_out_of_scope_field",
+                            "out_of_scope_fields": sorted(extra.keys()),
+                            "req_id": pid,
+                        },
+                        retryable=True,
+                    )
+                if patch.title is None and patch.description is None and patch.acceptance_criteria is None:
+                    raise WorkbenchError(
+                        "MODEL_FORMAT_INVALID",
+                        layer="l1",
+                        meaning="模型返回的需求补丁未提供任何允许字段（title/description/acceptance_criteria）。",
+                        details={"adjudication_case_id": case_id, "req_id": pid},
+                    )
+                updated_map[pid] = patch
+            for rid in affected_sorted:
+                patch = updated_map.get(rid)
+                if patch is None:
+                    continue
+                target = work_by_id[rid]
+                for fld in allowed_fields:
+                    value = getattr(patch, fld)
+                    if value is None:
+                        continue
+                    cleaned = _clean_text(value)
+                    if not cleaned.strip():
+                        raise WorkbenchError(
+                            "VALIDATION_ERROR",
+                            layer="l1",
+                            meaning=f"模型将需求 {rid} 的 {fld} 改写为空，拒绝写入空白内容。",
+                            details={"adjudication_case_id": case_id, "req_id": rid, "field": fld},
+                            retryable=True,
                         )
-            decision_note = _clean_text(parsed.revision_decision_note.strip() or req.revision_summary.strip())
+                    setattr(target, fld, cleaned)
         else:
-            rev_text = _clean_text(req.revision_summary.strip())
+            rev_text = _clean_text(raw_requirement.strip())
             for item in affected_items:
                 tag = f"【v{new_version} 受控改案：{rev_text}】"
                 if tag not in item.description:
-                    item.description = f"{item.description} {tag}"
-            decision_note = f"[v{new_version} 受控改案/{req.adjudication_case_id}] {rev_text}"
+                    item.description = f"{item.description} {tag}".strip()
 
-        l1.skeleton.design_decisions.append(decision_note)
-        l1.detail_pack.master_plan_markdown = self._build_master_plan_markdown(
+        # ---------------- REV-03: real effective change required ----------------
+        changes: list[dict[str, str]] = []
+        changed_req_ids: list[str] = []
+        changed_fields: list[str] = []
+        for rid in affected_sorted:
+            before = req_by_id[rid]
+            after = work_by_id[rid]
+            rid_changed = False
+            for fld in allowed_fields:
+                old_val = getattr(before, fld)
+                new_val = getattr(after, fld)
+                if old_val != new_val:
+                    rid_changed = True
+                    changes.append(
+                        {
+                            "req_id": rid,
+                            "field": fld,
+                            "old": old_val,
+                            "new": new_val,
+                        }
+                    )
+                    if fld not in changed_fields:
+                        changed_fields.append(fld)
+            if rid_changed:
+                changed_req_ids.append(rid)
+        if not changes:
+            # No effective change: do not bump the version, do not write a
+            # snapshot, do not mutate state.  Return the original version.
+            return l1
+
+        decision_entry = f"[v{new_version} 受控改案/{case_id}] 人类原始修订要求：{_clean_text(raw_requirement)}"
+        if model_note_raw:
+            decision_entry += f"（模型执行说明：{_short_text(_clean_text(model_note_raw), 200)}）"
+        if work.skeleton.design_decisions and work.skeleton.design_decisions[-1] == decision_entry:
+            pass
+        else:
+            work.skeleton.design_decisions.append(decision_entry)
+        work.detail_pack.master_plan_markdown = self._build_master_plan_markdown(
             project_name=row["project_name"],
             idea_text=row["idea_text"],
-            constraints=l1.hard_constraints,
-            skeleton=l1.skeleton,
-            detail=l1.detail_pack,
+            constraints=work.hard_constraints,
+            skeleton=work.skeleton,
+            detail=work.detail_pack,
         )
 
         # Ensure revised bundle still passes 4A deterministic hard rules
-        issues_4a = self._run_4a_rules(l1)
+        issues_4a = self._run_4a_rules(work)
         blockers_4a = [i for i in issues_4a if i.severity == "blocker"]
         if blockers_4a:
             raise WorkbenchError(
@@ -3227,62 +3638,107 @@ class L1Engine:
             )
 
         signed_at = utc_now_iso()
-        snap_dir, canonical_sha = self._write_immutable_snapshot(
-            project_id=project_id,
+        revision_id = f"rev_{new_version}"
+        record = ControlledRevisionRecord(
+            revision_id=revision_id,
+            adjudication_case_id=case_id,
+            base_spec_version=current_ver,
             spec_version=new_version,
-            signed_by=req.director_name.strip(),
-            signed_at=signed_at,
-            l1=l1,
-            enabled_golden_sparks=list(l1.frozen_bundle.enabled_golden_sparks),
+            raw_requirement=raw_requirement,
+            revision_requirement=raw_requirement,
+            revision_summary=raw_requirement,
+            summary=raw_requirement,
+            affected_req_ids=affected_sorted,
+            changed_req_ids=changed_req_ids,
+            changed_fields=changed_fields,
+            changes=changes,
+            model_note=model_note_raw,
+            authorized_by=actor,
+            applied_at=signed_at,
         )
-        l1.frozen_bundle = FrozenPlanBundle(
-            project_id=project_id,
-            spec_version=new_version,
-            canonical_sha256=canonical_sha,
-            signed_by=req.director_name.strip(),
-            signed_at=signed_at,
-            snapshot_dir=snap_dir,
-            hard_constraints=l1.hard_constraints.model_copy(deep=True),
-            pitch_10s=l1.skeleton.pitch_10s,
-            master_plan_markdown=l1.detail_pack.master_plan_markdown,
-            experience_beats=[b.model_copy(deep=True) for b in l1.skeleton.experience_beats],
-            modules=[m.model_copy(deep=True) for m in l1.skeleton.modules],
-            highlight_anchors=[a.model_copy(deep=True) for a in l1.skeleton.highlight_anchors],
-            system_requirements=[r.model_copy(deep=True) for r in l1.detail_pack.system_requirements],
-            scene_requirements=[r.model_copy(deep=True) for r in l1.detail_pack.scene_requirements],
-            art_requirements=[r.model_copy(deep=True) for r in l1.detail_pack.art_requirements],
-            audio_requirements=[r.model_copy(deep=True) for r in l1.detail_pack.audio_requirements],
-            copywriting=l1.detail_pack.copywriting.model_copy(deep=True),
-            restatements=[r.model_copy(deep=True) for r in l1.detail_pack.restatements],
-            design_decisions=list(l1.skeleton.design_decisions),
-            enabled_golden_sparks=list(l1.frozen_bundle.enabled_golden_sparks),
-        )
-        l1.revision_history.append(
-            {
+
+        snap_dir = self.settings.specs_dir / project_id / f"v{new_version}"
+        existed_before = snap_dir.exists()
+        try:
+            written_dir, canonical_sha = self._write_immutable_snapshot(
+                project_id=project_id,
+                spec_version=new_version,
+                signed_by=actor,
+                signed_at=signed_at,
+                l1=work,
+                enabled_golden_sparks=list(l1.frozen_bundle.enabled_golden_sparks),
+                revision_record=record,
+            )
+            history_entry: dict[str, str] = {
+                "revision_id": revision_id,
                 "spec_version": new_version,
-                "base_spec_version": base_ver,
-                "adjudication_case_id": req.adjudication_case_id,
-                "summary": req.revision_summary,
-                "affected_req_ids": ",".join(sorted(affected_set)),
+                "base_spec_version": current_ver,
+                "adjudication_case_id": case_id,
+                "summary": raw_requirement,
+                # REV-01: verbatim human requirement under every adopted alias.
+                "raw_requirement": raw_requirement,
+                "revision_requirement": raw_requirement,
+                "revision_summary": raw_requirement,
+                "affected_req_ids": ",".join(affected_sorted),
+                "changed_req_ids": ",".join(changed_req_ids),
+                "changed_fields": ",".join(changed_fields),
                 "canonical_sha256": canonical_sha,
-                "signed_by": req.director_name.strip(),
+                "signed_by": actor,
+                "authorized_by": actor,
                 "signed_at": signed_at,
+                "applied_at": signed_at,
+                "model_note": model_note_raw,
             }
-        )
-        l1.stage = "FROZEN"
-        l1 = self.projects.save_l1(project_id, l1)
+            history = work.revision_history + [history_entry]
+            work.frozen_bundle = FrozenPlanBundle(
+                project_id=project_id,
+                spec_version=new_version,
+                canonical_sha256=canonical_sha,
+                signed_by=actor,
+                signed_at=signed_at,
+                snapshot_dir=written_dir,
+                hard_constraints=work.hard_constraints.model_copy(deep=True),
+                pitch_10s=work.skeleton.pitch_10s,
+                master_plan_markdown=work.detail_pack.master_plan_markdown,
+                experience_beats=[b.model_copy(deep=True) for b in work.skeleton.experience_beats],
+                modules=[m.model_copy(deep=True) for m in work.skeleton.modules],
+                highlight_anchors=[a.model_copy(deep=True) for a in work.skeleton.highlight_anchors],
+                system_requirements=[r.model_copy(deep=True) for r in work.detail_pack.system_requirements],
+                scene_requirements=[r.model_copy(deep=True) for r in work.detail_pack.scene_requirements],
+                art_requirements=[r.model_copy(deep=True) for r in work.detail_pack.art_requirements],
+                audio_requirements=[r.model_copy(deep=True) for r in work.detail_pack.audio_requirements],
+                copywriting=work.detail_pack.copywriting.model_copy(deep=True),
+                restatements=[r.model_copy(deep=True) for r in work.detail_pack.restatements],
+                design_decisions=list(work.skeleton.design_decisions),
+                enabled_golden_sparks=list(l1.frozen_bundle.enabled_golden_sparks),
+                revision_record=record,
+                revision_history=[dict(e) for e in history],
+            )
+            work.revision_history = history
+            work.revisions.append(record)
+            work.stage = "FROZEN"
+            saved = self.projects.save_l1(project_id, work)
+        except Exception:
+            # REV-03: a failed revision must not leave a new version or orphan
+            # snapshot behind; the original frozen version stays authoritative.
+            if not existed_before and snap_dir.exists():
+                shutil.rmtree(snap_dir, ignore_errors=True)
+            raise
         self.event_bus.emit_event(
             project_id=project_id,
             layer="l1",
             kind="l1_controlled_revision_applied",
-            actor=req.director_name.strip(),
+            actor=actor,
             title=f"策划包已受控升版 v{new_version}",
-            message=f"源于裁决案件 {req.adjudication_case_id}，影响 {len(affected_set)} 条需求，新摘要 {canonical_sha[:16]}…",
+            message=f"源于裁决案件 {case_id}，影响 {len(affected_sorted)} 条需求，新快照 {canonical_sha[:16]}…",
             payload={
                 "spec_version": new_version,
-                "base_spec_version": base_ver,
+                "base_spec_version": current_ver,
                 "canonical_sha256": canonical_sha,
-                "adjudication_case_id": req.adjudication_case_id,
+                "revision_id": revision_id,
+                "adjudication_case_id": case_id,
+                "raw_requirement": raw_requirement,
+                "authorized_by": actor,
             },
         )
-        return l1
+        return saved

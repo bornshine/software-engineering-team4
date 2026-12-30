@@ -125,6 +125,14 @@ export const ROUTES = {
       { project_id: projectId, item_id: itemId }
     ),
 
+  // --- Governance (HUM-07 / CON-02 / ST-07), frozen in GO_WORKSTREAMS 2.1 ---
+  governanceDecisions: (projectId: string) =>
+    buildContractUrl("GET", "/api/v1/projects/{project_id}/governance/decisions", { project_id: projectId }),
+  governanceJobs: (projectId: string) =>
+    buildContractUrl("GET", "/api/v1/projects/{project_id}/governance/jobs", { project_id: projectId }),
+  governanceImpact: (projectId: string) =>
+    buildContractUrl("POST", "/api/v1/projects/{project_id}/governance/impact", { project_id: projectId }),
+
   l1State: (projectId: string) =>
     buildContractUrl("GET", "/api/v1/projects/{project_id}/l1/state", { project_id: projectId }),
   l1Boundary: (projectId: string) =>
@@ -229,5 +237,21 @@ export const ROUTES = {
       "GET",
       "/api/v1/projects/{project_id}/l3/preview/{file_path:path}",
       { project_id: projectId, file_path: filePath }
+    ),
+
+  // --- Recovery & task candidate (CON-07 / ST-08 / HUM-02/04/08) ---
+  l3Recovery: (projectId: string) =>
+    buildContractUrl("POST", "/api/v1/projects/{project_id}/l3/recovery", { project_id: projectId }),
+  l3TaskCandidate: (projectId: string, taskId: string) =>
+    buildContractUrl(
+      "GET",
+      "/api/v1/projects/{project_id}/l3/tasks/{task_id}/candidate",
+      { project_id: projectId, task_id: taskId }
+    ),
+  l3TaskCandidateCheck: (projectId: string, taskId: string) =>
+    buildContractUrl(
+      "POST",
+      "/api/v1/projects/{project_id}/l3/tasks/{task_id}/candidate/check",
+      { project_id: projectId, task_id: taskId }
     ),
 } as const;

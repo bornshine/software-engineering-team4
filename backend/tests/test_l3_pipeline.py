@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 import wave
 import xml.etree.ElementTree as ET
@@ -22,6 +23,7 @@ from app.models.engine import (
     PreviewInfo,
 )
 from app.models.l2 import (
+    AudioAssetContractItem,
     L2State,
     TaskGraphEdge,
     TaskGraphNode,
@@ -36,12 +38,15 @@ from app.models.l3 import (
     L3RunWaveRequest,
     MergeAndVerifyReceipt,
 )
+from app.models.governance import CandidateCheckRequest, RecoveryActionRequest
 from app.services.l3_engine import (
     GeneratedCodeOutput,
+    GeneratedSvgOutput,
     L3Engine,
     QAReviewOutput,
     compute_error_fingerprint,
     compute_preview_key,
+    wire_html5_module_scripts,
 )
 from app.services.locks import LockManager
 from app.services.projects import ProjectService
@@ -236,6 +241,7 @@ class FakeL2Engine:
     def __init__(self, projects: ProjectService) -> None:
         self.projects = projects
         self.receipts: list[MergeAndVerifyReceipt] = []
+        self.audio_contract: list[AudioAssetContractItem] = []
 
     def next_ready_wave_packages(self, project_id: str) -> list[WaveTaskPackage]:
         _, _, l2, _ = self.projects.load_all(project_id)
@@ -280,16 +286,27 @@ class FakeL2Engine:
             asset_ids=all_assets,
             write_scopes=all_scopes,
             acceptance_clauses=all_clauses,
+            audio_contract=(
+                self.audio_contract
+                if any(t.discipline == "audio" for t in node.tasks)
+                else []
+            ),
         )
 
-    async def ingest_l3_receipt(self, project_id: str, receipt: MergeAndVerifyReceipt) -> L2State:
+    async def ingest_l3_receipt(
+        self,
+        project_id: str,
+        receipt: MergeAndVerifyReceipt,
+        *,
+        persist: bool = True,
+    ) -> L2State:
         self.receipts.append(receipt)
         _, _, l2, _ = self.projects.load_all(project_id)
         node = next(n for n in l2.nodes if n.node_id == receipt.group_id)
         if receipt.circuit_breaker_tripped:
             node.status = "blocked"
             l2.status = "AWAITING_ADJUDICATION"
-            return self.projects.save_l2(project_id, l2)
+            return self.projects.save_l2(project_id, l2) if persist else l2
         if receipt.merged:
             node.status = "merged"
             # Unlock downstream nodes whose dependencies are now satisfied
@@ -303,7 +320,7 @@ class FakeL2Engine:
                 l2.status = "AWAITING_RELEASE"
         else:
             node.status = "dirty"
-        return self.projects.save_l2(project_id, l2)
+        return self.projects.save_l2(project_id, l2) if persist else l2
 
 
 def _seed_full_l2_dag(projects: ProjectService, project_id: str) -> None:
@@ -622,6 +639,116 @@ async def test_foundation_rework_never_falls_back_to_static_scaffold(tmp_path: P
     assert "rework-repair" in css_text
 
 
+def test_twk05_wire_html5_module_scripts_is_byte_idempotent(tmp_path: Path) -> None:
+    """[TWK-05] 自动挂载模块脚本必须幂等：重复合流只增删目标模块，不污染 index.html 其他字节。"""
+    workspace = tmp_path / "ws"
+    (workspace / "src" / "modules").mkdir(parents=True)
+    html = (
+        "<!DOCTYPE html>\n<html>\n<body>\n"
+        '  <script src="runtime/asset_loader.js"></script>\n'
+        "</body>\n</html>\n"
+    )
+    index = workspace / "index.html"
+    index.write_text(html, encoding="utf-8")
+    (workspace / "src" / "modules" / "core_game.js").write_text("// core\n", encoding="utf-8")
+
+    assert wire_html5_module_scripts(index, workspace) is True
+    once = index.read_text(encoding="utf-8")
+    assert once.count("<!-- GAMECRAFT_MODULES_START -->") == 1
+    assert '  <script src="src/modules/core_game.js"></script>' in once
+
+    # Re-wiring with no module change must not touch the file at all
+    assert wire_html5_module_scripts(index, workspace) is False
+    assert index.read_text(encoding="utf-8") == once
+    assert wire_html5_module_scripts(index, workspace) is False
+
+    # Adding a target module adds exactly one script line, no accumulating blank lines
+    (workspace / "src" / "modules" / "grp_feature.js").write_text("// feature\n", encoding="utf-8")
+    assert wire_html5_module_scripts(index, workspace) is True
+    twice = index.read_text(encoding="utf-8")
+    assert twice.count("<!-- GAMECRAFT_MODULES_START -->") == 1
+    assert "\n\n<!-- GAMECRAFT_MODULES_START -->" not in twice
+    assert '  <script src="src/modules/grp_feature.js"></script>' in twice
+    assert twice == once.replace(
+        "  <!-- GAMECRAFT_MODULES_END -->",
+        '  <script src="src/modules/grp_feature.js"></script>\n  <!-- GAMECRAFT_MODULES_END -->',
+    )
+    # And further re-wiring is still a no-op
+    assert wire_html5_module_scripts(index, workspace) is False
+    assert index.read_text(encoding="utf-8") == twice
+
+
+@pytest.mark.asyncio
+async def test_hum04_foundation_reject_rework_produces_previewable_candidate(tmp_path: Path) -> None:
+    """[HUM-04][HUM-08] 首组 foundation 候选被退回后重跑仍产出可预览候选，不因缺 index.html 卡死闭环。"""
+    settings, projects, plugin, llm, l2, l3, pid = _build_env(tmp_path, execution_mode="mock")
+    first = await l3.run_waves(
+        pid, L3RunWaveRequest(run_until_pause=True, require_manual_review=True)
+    )
+    assert first.status == "AWAITING_MANUAL_REVIEW"
+    task = first.tasks["task_foundation"]
+    assert task.status == "awaiting_manual_review"
+    first_candidate = l3.get_task_candidate(pid, "task_foundation")
+    assert first_candidate.preview_index_html != ""
+    assert first_candidate.candidate_version == 1
+    assert "<html" in first_candidate.preview_index_html.lower()
+
+    # [HUM-03][HUM-04] 退回需要具体原因并原样进入返工反馈
+    rejected = l3.review_task(
+        pid,
+        "task_foundation",
+        L3ManualReviewRequest(
+            approved=False,
+            note="请增强标题对比度与 HUD 可读性",
+            candidate_version=first_candidate.candidate_version,
+            candidate_fingerprint=first_candidate.candidate_fingerprint,
+            client_request_id="reject-foundation-1",
+        ),
+    )
+    assert rejected.tasks["task_foundation"].status == "rework"
+    assert rejected.tasks["task_foundation"].last_feedback == "请增强标题对比度与 HUD 可读性"
+
+    # second strict round: foundation rework must still deliver a persisted, previewable candidate
+    second = await l3.run_waves(
+        pid, L3RunWaveRequest(run_until_pause=True, require_manual_review=True)
+    )
+    assert second.status == "AWAITING_MANUAL_REVIEW"
+    task2 = second.tasks["task_foundation"]
+    assert task2.status == "awaiting_manual_review"
+    assert task2.candidate_version == 2
+    candidate_dir = Path(task2.candidate_dir)
+    assert (candidate_dir / "index.html").is_file()
+    assert (candidate_dir / "styles.css").is_file()
+    cand = l3.get_task_candidate(pid, "task_foundation")
+    assert cand.candidate_version == 2
+    assert cand.candidate_fingerprint == task2.candidate_fingerprint
+    assert cand.auto_qa_passed is True
+    assert cand.review_status == "awaiting"
+    check = l3.check_task_candidate(pid, "task_foundation", CandidateCheckRequest())
+    assert check.passed is True, check.issues
+    assert check.candidate_version == 2
+    assert check.preview_index_html != ""
+    # the human rejection reason reached the rework output
+    assert "rework-repair" in (candidate_dir / "styles.css").read_text(encoding="utf-8")
+
+    approved = l3.review_task(
+        pid,
+        "task_foundation",
+        L3ManualReviewRequest(
+            approved=True,
+            note="返工后通过",
+            candidate_version=cand.candidate_version,
+            candidate_fingerprint=cand.candidate_fingerprint,
+            client_request_id="approve-foundation-2",
+        ),
+    )
+    assert approved.tasks["task_foundation"].status == "merged"
+    assert approved.tasks["task_foundation"].review_status == "approved"
+    assert any(r.group_id == "grp_foundation" and r.merged for r in approved.receipts)
+    decisions = projects.list_decisions(pid)
+    assert {"rejected", "approved"} <= {d.action for d in decisions}
+
+
 @pytest.mark.asyncio
 async def test_real_mode_model_failure_records_attention_and_raises(tmp_path: Path) -> None:
     async def failing_llm(slot: str, **kwargs: Any) -> Any:
@@ -636,17 +763,26 @@ async def test_real_mode_model_failure_records_attention_and_raises(tmp_path: Pa
     settings, projects, plugin, llm, l2, l3, pid = _build_env(
         tmp_path, execution_mode="real", llm_handler=failing_llm
     )
-    _, _, l2_state, _ = projects.load_all(pid)
-    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
-    pilot.tasks = [pilot.tasks[0]]
-    projects.save_l2(pid, l2_state)
-
     with pytest.raises(WorkbenchError) as exc_info:
         await l3.run_waves(pid, L3RunWaveRequest(run_until_pause=False))
     assert exc_info.value.envelope.code == "MODEL_TRUNCATED"
 
     overview = projects.get_overview(pid)
     assert any(item.kind == "model_failure" and item.payload.get("slot") == "system_code" for item in overview.attention_items)
+    assert overview.is_running is False
+    assert overview.l3_status == "BLOCKED"
+    state = l3.get_state(pid)
+    assert state.tasks["task_foundation"].status == "merged"
+    assert state.tasks["task_pilot_sys"].status == "blocked"
+    assert state.tasks["task_pilot_art"].status == "pending"
+    assert [r.wave_index for r in state.receipts if r.merged] == [0]
+    assert {package.group_id for package in l2.next_ready_wave_packages(pid)} == {"grp_pilot"}
+
+    state.status = "RUNNING"
+    state.tasks["task_pilot_sys"].status = "running"
+    projects.save_l3(pid, state)
+    assert l3.get_state(pid).status == "BLOCKED"
+    assert projects.build_screen_snapshot(pid).l3_status == "BLOCKED"
 
 
 @pytest.mark.asyncio
@@ -691,6 +827,9 @@ async def test_incremental_manifest_merge_and_rollback_task(tmp_path: Path) -> N
     ):
         assert expected_id in assets, f"Missing merged asset: {expected_id}"
         assert (workspace / assets[expected_id]["path"]).exists()
+    audio_paths = [workspace / assets[asset_id]["path"] for asset_id in ("sfx_collect", "sfx_hit", "sfx_click")]
+    assert len(set(audio_paths)) == 3
+    assert len({path.read_bytes() for path in audio_paths}) == 3
 
     # Record v1 content and preview key
     core_js_path = workspace / "src" / "modules" / "core_game.js"
@@ -714,6 +853,13 @@ async def test_incremental_manifest_merge_and_rollback_task(tmp_path: Path) -> N
     assert state_rb.tasks["task_pilot_sys"].current_version == 1
     assert core_js_path.read_text(encoding="utf-8") == v1_content
     assert state_rb.preview_key != state_v2.preview_key
+    assert state_rb.final_report is None
+    _, _, l2_rb, _ = projects.load_all(pid)
+    rb_nodes = {n.node_id: n.status for n in l2_rb.nodes}
+    assert rb_nodes["grp_feature"] != "merged"
+    assert rb_nodes["grp_integration"] != "merged"
+    assert rb_nodes["grp_final"] != "merged"
+    assert l2_rb.status != "AWAITING_RELEASE"
 
     # Feature slice assets must remain intact after rollback
     manifest_after = json.loads((workspace / "asset_manifest.json").read_text(encoding="utf-8"))
@@ -815,10 +961,23 @@ async def test_mock_full_wave_playable_artifacts_and_honest_verdict_truth(tmp_pa
         l3.read_artifact_content(pid, "../app.db")
     assert trav_exc.value.envelope.code == "VALIDATION_ERROR"
 
-    # Gate release approval succeeds when release_ready is True
-    released = l3.gate_release(pid, L3GateReleaseRequest(approved=True, note="试玩通过封版"))
-    assert released.status == "RELEASED"
-    assert released.released_at != ""
+    # [HUM-06] mock 终验只用于演练：即使 release_ready 为真也不得冒充真实交付正式封版
+    with pytest.raises(WorkbenchError) as mock_exc:
+        l3.gate_release(
+            pid,
+            L3GateReleaseRequest(
+                approved=True,
+                note="试玩通过封版",
+                artifact_version=state.artifact_version,
+                workspace_fingerprint=state.workspace_fingerprint,
+                evidence_digest=state.final_report.evidence_digest,
+                spec_version=state.final_report.spec_version,
+            ),
+        )
+    assert mock_exc.value.envelope.code == "L3_RELEASE_GATE_BLOCKED"
+    still_pending = l3.get_state(pid)
+    assert still_pending.status == "AWAITING_RELEASE_GATE"
+    assert still_pending.released_at == ""
 
 
 @pytest.mark.asyncio
@@ -869,3 +1028,452 @@ async def test_manual_review_pause_approve_and_reject(tmp_path: Path) -> None:
     assert rejected.tasks[waiting_task.task_id].status == "rework"
     assert rejected.tasks[waiting_task.task_id].rework_count == 1
     assert "样式层次" in rejected.tasks[waiting_task.task_id].last_feedback
+
+
+@pytest.mark.asyncio
+async def test_new_round_resets_stale_same_error_breaker_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, projects, plugin, llm, l2, l3, pid = _build_env(tmp_path, execution_mode="mock")
+    done = await l3.run_waves(pid, L3RunWaveRequest(run_until_pause=False))
+    assert done.status == "AWAITING_RELEASE_GATE"
+
+    # Simulate the state left behind by the blocked round that triggered adjudication.
+    _, _, _, stale = projects.load_all(pid)
+    pilot_records = [rec for rec in stale.tasks.values() if rec.group_id == "grp_pilot"]
+    assert pilot_records
+    for rec in pilot_records:
+        rec.status = "blocked"
+        rec.consecutive_same_error = 1
+        rec.last_error_fingerprint = "stale-old-error-fingerprint"
+    projects.save_l3(pid, stale)
+
+    observed_at_round_start: list[tuple[str, int, str]] = []
+    original_produce = l3._produce_single_task
+
+    async def spy_produce(*args: Any, **kwargs: Any) -> Any:
+        rec = kwargs.get("rec")
+        if rec is not None:
+            observed_at_round_start.append(
+                (rec.task_id, rec.consecutive_same_error, rec.last_error_fingerprint)
+            )
+        return await original_produce(*args, **kwargs)
+
+    monkeypatch.setattr(l3, "_produce_single_task", spy_produce)
+    resumed = await l3.rerun_group(
+        pid,
+        "grp_pilot",
+        L3RerunGroupRequest(feedback="按裁决意见开启新一轮重做"),
+    )
+
+    assert observed_at_round_start, "新一轮应实际进入执行"
+    assert all(count == 0 and fingerprint == "" for _, count, fingerprint in observed_at_round_start)
+    assert resumed.tasks["task_pilot_sys"].status == "merged"
+
+
+@pytest.mark.asyncio
+async def test_real_audio_contract_blocks_unregistered_ids_and_recovers_with_feedback(
+    tmp_path: Path,
+) -> None:
+    contract = [
+        AudioAssetContractItem(asset_id="sfx_collect", label="收集"),
+        AudioAssetContractItem(asset_id="sfx_hit", label="主动命中"),
+        AudioAssetContractItem(asset_id="sfx_click", label="点击"),
+        AudioAssetContractItem(asset_id="sfx_fail", label="失败熄灯"),
+    ]
+    system_attempt = {"n": 0}
+
+    async def audio_contract_llm(slot: str, **kwargs: Any) -> Any:
+        if slot == "system_code":
+            system_attempt["n"] += 1
+            if system_attempt["n"] == 1:
+                # The LLM invents an alias that the deterministic producer never emits.
+                code = 'window.SFX = { defeat: "sfx_defeat" };\n'
+                code += "// Existing behavior.\n" * 800 + "window.keepExistingBehavior = true;\n"
+            else:
+                code = 'window.SFX = { defeat: "sfx_fail" };\n'
+            return FakeLLMResult(
+                GeneratedCodeOutput(file_path="src/modules/core_game.js", code=code),
+                model_id="coder-real",
+                family="family_c",
+            )
+        if slot == "independent_qa":
+            return FakeLLMResult(
+                QAReviewOutput(passed=True, summary="主程序仅引用已登记 sfx_fail"),
+                model_id="qa-real",
+                family="family_q",
+            )
+        raise AssertionError(f"Unexpected slot in real audio-contract test: {slot}")
+
+    settings, projects, plugin, llm, l2, l3, pid = _build_env(
+        tmp_path, execution_mode="real", llm_handler=audio_contract_llm
+    )
+    l2.audio_contract = contract
+    # Keep only the system + deterministic audio tasks for a focused real run.
+    _, _, l2_state, _ = projects.load_all(pid)
+    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
+    pilot.tasks = [pilot.tasks[0], pilot.tasks[2]]
+    projects.save_l2(pid, l2_state)
+
+    state = await l3.rerun_group(pid, "grp_pilot", L3RerunGroupRequest())
+
+    assert state.tasks["task_pilot_sys"].status == "merged"
+    receipt = next(r for r in state.receipts if r.group_id == "grp_pilot")
+    assert receipt.merged is True
+    mech_map = {c.name: c for c in receipt.mechanical_checks}
+    assert mech_map["audio_asset_contract"].passed is True
+    assert "4 个登记音频" in mech_map["audio_asset_contract"].detail
+    # Every registered cue, including sfx_fail (not named by the system task),
+    # was deterministically produced and registered.
+    workspace = settings.workspaces_dir / pid
+    manifest = json.loads((workspace / "asset_manifest.json").read_text(encoding="utf-8"))
+    for item in contract:
+        assert item.asset_id in manifest["assets"]
+        assert (workspace / manifest["assets"][item.asset_id]["path"]).is_file()
+
+    system_calls = [kwargs for slot, kwargs in llm.calls if slot == "system_code"]
+    assert len(system_calls) == 2
+    first_prompt = system_calls[0]["user_prompt"]
+    second_prompt = system_calls[1]["user_prompt"]
+    assert "权威音频资产契约" in first_prompt
+    assert "sfx_fail" in first_prompt and "sfx_collect" in first_prompt
+    assert "sfx_defeat" in second_prompt and "未登记" in second_prompt
+    assert "sfx_fail" in second_prompt  # actionable replacement hint survives feedback path
+    assert "window.keepExistingBehavior = true" in second_prompt
+    qa_calls = [kwargs for slot, kwargs in llm.calls if slot == "independent_qa"]
+    assert qa_calls and "权威音频资产契约" in qa_calls[0]["user_prompt"]
+    assert "sfx_fail" in qa_calls[0]["user_prompt"]
+
+    # A later slice reuses the WAV. The file is unchanged but still reviewable.
+    await l3._run_single_independent_qa(
+        project_id=pid,
+        execution_mode="real",
+        sandbox_dir=workspace,
+        pkg=l2.build_wave_task_package(pid, "grp_pilot"),
+        changed_files=["src/modules/core_game.js"],
+        producer_families=["family_c"],
+    )
+    reused_prompt = llm.calls[-1][1]["user_prompt"]
+    audio_facts = json.loads(reused_prompt.split("WAV 客观指标：", 1)[1])
+    cue = audio_facts[manifest["assets"]["sfx_fail"]["path"]]
+    assert cue["asset_ids"] == ["sfx_fail"] and cue["reused"] is True
+    assert cue["seconds"] > 0 and cue["pcm16_peak"] > 0 and cue["sha256"]
+
+
+@pytest.mark.asyncio
+async def test_exhausted_varying_qa_failures_block_and_open_adjudication(
+    tmp_path: Path,
+) -> None:
+    """Divergent retries must not send run_waves back to the same dirty node forever."""
+    qa_calls = {"n": 0}
+
+    async def always_different_qa(slot: str, **kwargs: Any) -> Any:
+        if slot == "system_code":
+            return FakeLLMResult(
+                GeneratedCodeOutput(
+                    file_path="src/modules/core_game.js",
+                    code="window.__RETRY_GUARD__ = true;\n",
+                ),
+                model_id="coder-real",
+                family="family_c",
+            )
+        if slot == "independent_qa":
+            qa_calls["n"] += 1
+            n = qa_calls["n"]
+            return FakeLLMResult(
+                QAReviewOutput(
+                    passed=False,
+                    summary=f"第 {n} 次质检发现不同的真实实现缺陷",
+                    defects=[f"缺陷编号 {n}: 每次反馈都不同，不能靠同错指纹熔断"],
+                ),
+                model_id="qa-real",
+                family="family_q",
+            )
+        raise AssertionError(f"Unexpected slot: {slot}")
+
+    settings, projects, plugin, llm, l2, l3, pid = _build_env(
+        tmp_path, execution_mode="real", llm_handler=always_different_qa
+    )
+    _, _, l2_state, _ = projects.load_all(pid)
+    foundation = next(n for n in l2_state.nodes if n.node_id == "grp_foundation")
+    foundation.status = "merged"
+    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
+    # Only the real system task, so QA is the only failing gate.
+    pilot.tasks = [pilot.tasks[0]]
+    pilot.status = "ready"
+    projects.save_l2(pid, l2_state)
+
+    state = await l3.run_waves(pid, L3RunWaveRequest(run_until_pause=False))
+
+    pilot_receipt = next(r for r in state.receipts if r.group_id == "grp_pilot")
+    assert pilot_receipt.merged is False
+    assert pilot_receipt.circuit_breaker_tripped is True
+    assert state.status == "BLOCKED"
+    assert qa_calls["n"] == 3  # exactly MAX_REWORK_ATTEMPTS, no outer-loop spin
+    _, _, l2_after, _ = projects.load_all(pid)
+    assert l2_after.status == "AWAITING_ADJUDICATION"
+    assert all(
+        rec.status == "blocked"
+        for rec in state.tasks.values()
+        if rec.group_id == "grp_pilot"
+    )
+
+
+# ---------------------------------------------------------------------------
+# P0 transaction integrity: stale-report rejection, downstream invalidation,
+# concurrent-control exclusion and crash recovery.
+# ---------------------------------------------------------------------------
+
+
+def _tree_content(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+@pytest.mark.asyncio
+async def test_release_rejects_artifact_tampered_after_final_verification(
+    tmp_path: Path,
+) -> None:
+    settings, projects, plugin, llm, l2, l3, pid = _build_env(tmp_path, execution_mode="mock")
+    state = await l3.run_waves(pid, L3RunWaveRequest(run_until_pause=False))
+    assert state.status == "AWAITING_RELEASE_GATE"
+    assert state.final_report is not None and state.final_report.release_ready is True
+
+    workspace = settings.workspaces_dir / pid
+    core = workspace / "src" / "modules" / "core_game.js"
+    core.write_text(core.read_text(encoding="utf-8") + "\n// tampered after final verification\n", encoding="utf-8")
+
+    with pytest.raises(WorkbenchError) as exc_info:
+        l3.gate_release(pid, L3GateReleaseRequest(approved=True, note="试玩通过"))
+    assert exc_info.value.envelope.code == "L3_RELEASE_GATE_BLOCKED"
+
+    blocked = l3.get_state(pid)
+    assert blocked.status == "BLOCKED"
+    assert blocked.final_report is not None
+    assert blocked.final_report.release_ready is False
+    assert any("终验报告不一致" in issue for issue in blocked.final_report.blocking_issues)
+    _, _, l2_after, _ = projects.load_all(pid)
+    assert l2_after.status != "RELEASED"
+
+
+@pytest.mark.asyncio
+async def test_accepted_rerun_invalidates_downstream_and_old_final_report(
+    tmp_path: Path,
+) -> None:
+    settings, projects, plugin, llm, l2, l3, pid = _build_env(tmp_path, execution_mode="mock")
+    state = await l3.run_waves(pid, L3RunWaveRequest(run_until_pause=False))
+    assert state.final_report is not None and state.final_report.release_ready is True
+    old_version = state.artifact_version
+
+    await l3.rerun_group(
+        pid,
+        "grp_pilot",
+        L3RerunGroupRequest(feedback="强化玩家移动手感与基础反馈", target_disciplines=["system"]),
+    )
+    after = l3.get_state(pid)
+    assert after.final_report is None
+    assert after.status != "AWAITING_RELEASE_GATE"
+    assert after.artifact_version == old_version + 1
+    _, _, l2_after, _ = projects.load_all(pid)
+    nodes = {n.node_id: n.status for n in l2_after.nodes}
+    assert nodes["grp_foundation"] == "merged"
+    assert nodes["grp_pilot"] == "merged"
+    assert nodes["grp_feature"] != "merged"
+    assert nodes["grp_feature"] in {"pending", "ready"}
+    assert nodes["grp_integration"] != "merged"
+    assert nodes["grp_final"] != "merged"
+    assert l2_after.status != "AWAITING_RELEASE"
+    events = [e for e in after.receipts if e.group_id == "grp_pilot" and e.merged]
+    assert len(events) >= 2
+
+    with pytest.raises(WorkbenchError) as exc_info:
+        l3.gate_release(pid, L3GateReleaseRequest(approved=True))
+    assert exc_info.value.envelope.code == "L3_RELEASE_GATE_BLOCKED"
+
+
+@pytest.mark.asyncio
+async def test_sync_manual_controls_reject_mutation_while_job_active(
+    tmp_path: Path,
+) -> None:
+    settings, projects, plugin, llm, l2, l3, pid = _build_env(tmp_path, execution_mode="mock")
+    state = await l3.run_waves(pid, L3RunWaveRequest(run_until_pause=False))
+    assert state.status == "AWAITING_RELEASE_GATE"
+    task_id = next(t.task_id for t in state.tasks.values() if t.group_id == "grp_pilot")
+
+    async with l3.locks.exclusive_job(
+        project_id=pid,
+        layer="l3",
+        operation="测试占用后台任务",
+        actor="测试",
+    ):
+        calls = [
+            lambda: l3.gate_release(pid, L3GateReleaseRequest(approved=False, note="重来")),
+            lambda: l3.review_task(pid, task_id, L3ManualReviewRequest(approved=True, note="通过")),
+            lambda: l3.rollback_task(pid, task_id, L3RollbackTaskRequest(version=1)),
+        ]
+        for call in calls:
+            with pytest.raises(WorkbenchError) as exc_info:
+                call()
+            assert exc_info.value.envelope.code == "JOB_CONFLICT"
+    # Releasing the simulated job leaves the real state untouched.
+    assert l3.get_state(pid).status == "AWAITING_RELEASE_GATE"
+
+
+@pytest.mark.asyncio
+async def test_interrupted_merge_journal_restores_workspace_on_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings, projects, plugin, llm, l2, l3, pid = _build_env(tmp_path, execution_mode="mock")
+    initial = await l3.run_waves(pid, L3RunWaveRequest(run_until_pause=False))
+    assert initial.status == "AWAITING_RELEASE_GATE"
+    workspace = settings.workspaces_dir / pid
+    baseline = _tree_content(workspace)
+    baseline_version = initial.artifact_version
+
+    flags = {"deny_commit": True, "allow_recovery": False}
+    original_save = projects.save_l2_l3_transaction
+    original_recover = l3._recover_active_transaction_locked
+
+    def flaky_save(*args: Any, **kwargs: Any) -> Any:
+        if flags["deny_commit"]:
+            raise RuntimeError("simulated crash before database commit")
+        return original_save(*args, **kwargs)
+
+    def gated_recover(project_id: str) -> bool:
+        if not flags["allow_recovery"]:
+            return False
+        return original_recover(project_id)
+
+    monkeypatch.setattr(projects, "save_l2_l3_transaction", flaky_save)
+    monkeypatch.setattr(l3, "_recover_active_transaction_locked", gated_recover)
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        await l3.rerun_group(
+            pid,
+            "grp_pilot",
+            L3RerunGroupRequest(feedback="新的崩溃恢复测试反馈", target_disciplines=["system"]),
+        )
+
+    # Simulate a hard process death: the live files/database are still in the
+    # half-applied state and the durable journal must survive to the next boot.
+    _, _, l2_mid, l3_mid = projects.load_all(pid)
+    assert l3_mid.active_transaction is not None
+    assert l3_mid.active_transaction.status in {"prepared", "recovery_required"}
+    assert _tree_content(workspace) != baseline
+
+    flags["deny_commit"] = False
+    flags["allow_recovery"] = True
+    recovered = l3.recover_incomplete_transactions(pid)
+    assert recovered == [pid]
+
+    after = l3.get_state(pid)
+    assert after.active_transaction is None
+    assert after.status == "BLOCKED"
+    assert after.artifact_version == baseline_version
+    assert _tree_content(workspace) == baseline
+    recovered_events = [e for e in after.receipts if e.group_id == "grp_pilot" and e.merged]
+    assert len(recovered_events) == len([e for e in initial.receipts if e.group_id == "grp_pilot" and e.merged])
+    tx_root = settings.data_dir / "transactions" / pid
+    assert not tx_root.exists() or list(tx_root.iterdir()) == []
+
+    # [CON-07][ST-08] 事务恢复后仍保留待人工选择的恢复标记，不冒充正常运行
+    assert after.recovery is not None
+    assert after.recovery.status == "interrupted"
+    assert after.recovery.requires_human_choice is True
+    assert set(after.recovery.options) >= {"reverify", "rerun"}
+
+    # [CON-07][CON-08] reverify 重新核对最后完整版本，成功后才清除待恢复状态
+    resolved = l3.apply_recovery_action(
+        pid, RecoveryActionRequest(action="reverify", note="核对最后完整版本")
+    )
+    assert resolved.recovery is not None
+    assert resolved.recovery.status == "recovered"
+    assert resolved.recovery.resolved_action == "reverify"
+    assert resolved.recovery.resolved_at != ""
+    assert resolved.recovery.requires_human_choice is False
+    assert resolved.artifact_version == baseline_version
+    assert _tree_content(workspace) == baseline
+    assert resolved.active_transaction is None
+    row_after = projects.db.get_project_row(pid)
+    assert row_after is not None and row_after["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_real_multi_file_art_task_produces_and_registers_every_planned_svg(
+    tmp_path: Path,
+) -> None:
+    """[HUM-08] 多规范文件美术任务须按规范路径逐份产出并登记全部资产，
+    避免真实模型一次只返回一个 SVG 导致同一“未登记”错误反复返工直到熔断。"""
+    assets = [
+        "ui_aura_timer_bar",
+        "fx_lamp_focus_cone",
+        "fx_light_shot",
+        "fx_hit_spark",
+        "art_coin_drop",
+    ]
+    scopes = [
+        f"assets/svg/mod_shield_parry/art_keeper_and_shield/{index:02d}-{aid}.svg"
+        for index, aid in enumerate(assets, start=4)
+    ]
+    art_prompts: list[str] = []
+
+    async def multi_svg_llm(slot: str, **kwargs: Any) -> Any:
+        if slot == "content_design":
+            prompt = kwargs["user_prompt"]
+            art_prompts.append(prompt)
+            target_match = re.search(r"本次规范文件路径：([^\n]+)", prompt)
+            assert target_match is not None
+            target = target_match.group(1).strip()
+            ids_match = re.search(r"目标 asset_ids：\[(.*?)\]", prompt)
+            assert ids_match is not None
+            aid = ids_match.group(1).split(",")[0].strip().strip("'\"")
+            # The real model returns exactly one SVG per structured call.
+            svg = (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+                '<circle cx="32" cy="32" r="22" fill="#ffd54f"/>'
+                f"<title>{aid}</title></svg>"
+            )
+            return FakeLLMResult(
+                GeneratedSvgOutput(asset_id=aid, file_path=target, svg_markup=svg, label=aid),
+                model_id="art-real",
+                family="family_art",
+            )
+        if slot == "independent_qa":
+            return FakeLLMResult(
+                QAReviewOutput(passed=True, summary="全部规范 SVG 已产出并登记"),
+                model_id="qa-real",
+                family="family_qa",
+            )
+        raise AssertionError(f"Unexpected slot in real multi-svg art test: {slot}")
+
+    settings, projects, plugin, llm, l2, l3, pid = _build_env(
+        tmp_path, execution_mode="real", llm_handler=multi_svg_llm
+    )
+    _, _, l2_state, _ = projects.load_all(pid)
+    pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
+    art_task = next(t for t in pilot.tasks if t.discipline == "art")
+    art_task.asset_ids = list(assets)
+    art_task.write_scopes = list(scopes)
+    pilot.tasks = [art_task]
+    projects.save_l2(pid, l2_state)
+
+    state = await l3.rerun_group(pid, "grp_pilot", L3RerunGroupRequest())
+
+    task = state.tasks[art_task.task_id]
+    assert task.status == "merged"
+    receipt = next(r for r in state.receipts if r.group_id == "grp_pilot")
+    assert receipt.merged is True
+    mech_map = {c.name: c for c in receipt.mechanical_checks}
+    assert mech_map["asset_naming_contract"].passed is True
+    workspace = settings.workspaces_dir / pid
+    manifest = json.loads((workspace / "asset_manifest.json").read_text(encoding="utf-8"))
+    for aid, scope in zip(assets, scopes):
+        assert manifest["assets"][aid]["path"] == scope
+        assert (workspace / scope).is_file()
+        assert aid in (workspace / scope).read_text(encoding="utf-8")
+    assert len(art_prompts) == len(assets)
+    assert len(llm.calls) >= len(assets)

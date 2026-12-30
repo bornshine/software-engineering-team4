@@ -25,6 +25,7 @@ class Settings:
     contract_path: Path
     llm_max_concurrency: int
     reasoning_char_cap: int
+    llm_request_timeout_sec: float = 600.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -62,6 +63,7 @@ class Settings:
             contract_path=root / "contracts" / "api_contract.json",
             llm_max_concurrency=max(1, int(os.environ.get("WORKBENCH_LLM_MAX_CONCURRENCY", "4"))),
             reasoning_char_cap=max(2000, int(os.environ.get("WORKBENCH_REASONING_CHAR_CAP", "36000"))),
+            llm_request_timeout_sec=max(5.0, float(os.environ.get("WORKBENCH_LLM_REQUEST_TIMEOUT_SEC", "600"))),
         )
 
     def ensure_dirs(self) -> None:

@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import inspect
+import json
+import logging
 import mimetypes
 import re
 from pathlib import Path
@@ -9,7 +14,10 @@ from fastapi.responses import Response
 
 from app.api import AppContainer, get_container
 from app.errors import WorkbenchError
+from app.models.governance import RecoveryActionRequest, TaskCandidateResponse
 from app.models.l3 import (
+    CandidateCheckRequest,
+    CandidateCheckResponse,
     L3ArtifactContentResponse,
     L3ArtifactListResponse,
     L3GateReleaseRequest,
@@ -21,6 +29,8 @@ from app.models.l3 import (
 )
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}/l3", tags=["l3"])
+
+logger = logging.getLogger(__name__)
 
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
@@ -117,6 +127,113 @@ def _parse_range_header(header_value: str, total_size: int) -> tuple[int, int] |
     return (start, min(end, total_size - 1))
 
 
+async def _resolve(value: object) -> object:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _hash_payload(payload: dict) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+# Serializes concurrent in-process requests that share the same idempotency key
+# so a double-click / network retry cannot execute the engine twice while the
+# first request is still awaiting long-running work (CON-03/CON-06).
+_idempotency_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def _idempotency_lock(project_id: str, client_request_id: str) -> asyncio.Lock:
+    key = (project_id, client_request_id)
+    lock = _idempotency_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _idempotency_locks[key] = lock
+    return lock
+
+
+async def _guarded_l3_mutation(
+    c: AppContainer,
+    project_id: str,
+    *,
+    scope: str,
+    req: object,
+    call: object,
+) -> L3State:
+    """Runtime-level CON-03/CON-06 guard for L3 human mutations.
+
+    * Project must exist (unified 404 envelope).
+    * A replayed ``client_request_id`` with the same request hash returns the
+      original response without touching state; reusing the key for a
+      different payload is rejected with IDEMPOTENCY_CONFLICT.
+    * ``expected_revision`` is compared with the persisted L3 revision before
+      any write; a stale revision returns STATE_CONFLICT and writes nothing.
+      The engine still performs its own atomic revision check under its lock.
+    """
+    c.projects.ensure_project(project_id)
+    client_request_id = str(getattr(req, "client_request_id", "") or "")
+    payload = req.model_dump(mode="json")  # type: ignore[attr-defined]
+    request_hash = _hash_payload(payload)
+
+    async def _execute() -> L3State:
+        if client_request_id:
+            cached = c.db.get_idempotent_response(project_id, client_request_id)
+            if cached is not None:
+                if cached.get("scope") != scope or cached.get("request_hash") != request_hash:
+                    raise WorkbenchError(
+                        "IDEMPOTENCY_CONFLICT",
+                        meaning="相同幂等请求编号已用于另一项 L3 请求，已拒绝混淆两者的结果。",
+                        details={"client_request_id": client_request_id, "scope": scope},
+                    )
+                try:
+                    return L3State.model_validate_json(cached["response_json"])
+                except Exception:
+                    logger.exception("invalid cached idempotent response for %s", scope)
+        expected = getattr(req, "expected_revision", None)
+        if expected is not None:
+            row = c.db.get_project_row(project_id)
+            if row is None:
+                raise WorkbenchError("PROJECT_NOT_FOUND", details={"project_id": project_id})
+            actual = int(row["l3_revision"])
+            if int(expected) != actual:
+                raise WorkbenchError(
+                    "STATE_CONFLICT",
+                    layer="l3",
+                    details={"layer": "l3", "expected": int(expected), "actual": actual},
+                )
+        result = await _resolve(call())  # type: ignore[operator]
+        if client_request_id:
+            try:
+                c.db.save_idempotent_response(
+                    project_id,
+                    client_request_id,
+                    scope=scope,
+                    request_hash=request_hash,
+                    response=result.model_dump(mode="json"),  # type: ignore[union-attr]
+                )
+            except Exception:
+                logger.exception("failed to persist idempotent response for %s", scope)
+        return result  # type: ignore[return-value]
+
+    if not client_request_id:
+        return await _execute()
+    async with _idempotency_lock(project_id, client_request_id):
+        return await _execute()
+
+
+def _require_l3_task(c: AppContainer, project_id: str, task_id: str) -> None:
+    c.projects.ensure_project(project_id)
+    state = c.l3_engine.get_state(project_id)
+    if task_id not in state.tasks:
+        raise WorkbenchError(
+            "TASK_NOT_FOUND",
+            layer="l3",
+            details={"project_id": project_id, "task_id": task_id},
+        )
+
+
 @router.get("/state", response_model=L3State, summary="获取 L3 执行产出、实物与试玩状态")
 async def get_l3_state(
     project_id: str,
@@ -131,7 +248,9 @@ async def run_waves(
     req: L3RunWaveRequest = Body(default_factory=L3RunWaveRequest),
     c: AppContainer = Depends(get_container),
 ) -> L3State:
-    return await c.l3_engine.run_waves(project_id, req)
+    return await _guarded_l3_mutation(
+        c, project_id, scope="l3.run_waves", req=req, call=lambda: c.l3_engine.run_waves(project_id, req)
+    )
 
 
 @router.post("/groups/{group_id}/rerun", response_model=L3State, summary="重跑指定任务组或局部热微调")
@@ -141,7 +260,13 @@ async def rerun_group(
     req: L3RerunGroupRequest = Body(default_factory=L3RerunGroupRequest),
     c: AppContainer = Depends(get_container),
 ) -> L3State:
-    return await c.l3_engine.rerun_group(project_id, group_id, req)
+    return await _guarded_l3_mutation(
+        c,
+        project_id,
+        scope=f"l3.rerun_group:{group_id}",
+        req=req,
+        call=lambda: c.l3_engine.rerun_group(project_id, group_id, req),
+    )
 
 
 @router.post("/tasks/{task_id}/review", response_model=L3State, summary="L3 人工实物审阅（批准或退回重做）")
@@ -151,7 +276,13 @@ async def review_task(
     req: L3ManualReviewRequest,
     c: AppContainer = Depends(get_container),
 ) -> L3State:
-    return c.l3_engine.review_task(project_id, task_id, req)
+    return await _guarded_l3_mutation(
+        c,
+        project_id,
+        scope=f"l3.review_task:{task_id}",
+        req=req,
+        call=lambda: c.l3_engine.review_task(project_id, task_id, req),
+    )
 
 
 @router.post("/tasks/{task_id}/rollback", response_model=L3State, summary="将单任务产出回滚到指定历史快照版本")
@@ -161,7 +292,13 @@ async def rollback_task(
     req: L3RollbackTaskRequest,
     c: AppContainer = Depends(get_container),
 ) -> L3State:
-    return c.l3_engine.rollback_task(project_id, task_id, req)
+    return await _guarded_l3_mutation(
+        c,
+        project_id,
+        scope=f"l3.rollback_task:{task_id}",
+        req=req,
+        call=lambda: c.l3_engine.rollback_task(project_id, task_id, req),
+    )
 
 
 @router.get("/artifacts", response_model=L3ArtifactListResponse, summary="列出项目主工作区 SVG/WAV/代码实物与历史版本")
@@ -195,7 +332,55 @@ async def gate_release(
     req: L3GateReleaseRequest,
     c: AppContainer = Depends(get_container),
 ) -> L3State:
-    return c.l3_engine.gate_release(project_id, req)
+    return await _guarded_l3_mutation(
+        c,
+        project_id,
+        scope="l3.gate_release",
+        req=req,
+        call=lambda: c.l3_engine.gate_release(project_id, req),
+    )
+
+
+@router.post("/recovery", response_model=L3State, summary="处理中断作业恢复（重新校验或重新执行）")
+async def apply_recovery(
+    project_id: str,
+    req: RecoveryActionRequest,
+    c: AppContainer = Depends(get_container),
+) -> L3State:
+    c.projects.ensure_project(project_id)
+    result = c.l3_engine.apply_recovery_action(project_id, req)
+    return await _resolve(result)  # type: ignore[return-value]
+
+
+@router.get(
+    "/tasks/{task_id}/candidate",
+    response_model=TaskCandidateResponse,
+    summary="读取任务候选快照与自动校验结果",
+)
+async def get_task_candidate(
+    project_id: str,
+    task_id: str,
+    c: AppContainer = Depends(get_container),
+) -> TaskCandidateResponse:
+    _require_l3_task(c, project_id, task_id)
+    result = c.l3_engine.get_task_candidate(project_id, task_id)
+    return await _resolve(result)  # type: ignore[return-value]
+
+
+@router.post(
+    "/tasks/{task_id}/candidate/check",
+    response_model=CandidateCheckResponse,
+    summary="对任务候选快照执行确定性预览检查",
+)
+async def check_task_candidate(
+    project_id: str,
+    task_id: str,
+    req: CandidateCheckRequest = Body(default_factory=CandidateCheckRequest),
+    c: AppContainer = Depends(get_container),
+) -> CandidateCheckResponse:
+    _require_l3_task(c, project_id, task_id)
+    result = c.l3_engine.check_task_candidate(project_id, task_id, req)
+    return await _resolve(result)  # type: ignore[return-value]
 
 
 @router.get("/preview/{file_path:path}", summary="同源托管项目试玩入口与 Range-206 媒体文件")
