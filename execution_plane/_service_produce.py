@@ -28,6 +28,7 @@ from se_contracts.write_scope import is_path_allowed
 
 from .ai import NOTE_MAX_CHARS, Calls, RepairPatchRejected
 from .integ_runtime import (
+    _allocate_excerpt_caps as _integ_allocate_excerpt_caps,
     collect_reference as _collect_integ_reference,
     enrich_context as _enrich_integ_context,
     integ_params as _integ_params,
@@ -67,11 +68,18 @@ _TOTAL_REJECTION_FEEDBACK_MAX_CHARS = 3500
 QA_FINAL_REWORK_CHECKLIST_TITLE = (
     "【终检 QA-FINAL 必须同时满足的整改清单（严禁在单组返修中漏改）】"
 )
-#: INTEG-RUNTIME 联调参考摘录总字符预算与优先级单文件上限（通用 2D，无项目特判）。
-INTEG_REF_TOTAL_CHAR_BUDGET = 36000
+#: INTEG-RUNTIME 联调参考摘录三层优先级预算（通用 2D，无项目特判）：
+#: 1) 反馈/QA-FINAL 点名文件与主入口保留完整/高预算全文；
+#: 2) 只读 JSON 契约摘要（*_system.json / generated/*.json /
+#:    module_binding.json）独立保底 12000 字符，绝不被无关辅助文件挤掉；
+#: 3) 其余未点名写域辅助文件按剩余预算裁剪并附显式截断标记。
+#: 总字符仍严格封顶 46000（不退回 155KB 膨胀）。
+INTEG_REF_TOTAL_CHAR_BUDGET = 46000
 INTEG_REF_NAMED_FILE_CHAR_CAP = 24000
 INTEG_REF_AUX_FILE_CHAR_CAP = 3200
 INTEG_REF_PRIORITY_FLOOR_CHARS = 2400
+INTEG_REF_READONLY_JSON_RESERVE_CHARS = 12000
+INTEG_REF_READONLY_JSON_FILE_CAP = 6000
 INTEG_REF_MAIN_ENTRY_BASENAMES = frozenset({
     "main.gd", "main.tscn", "main.js", "index.html",
 })
@@ -80,6 +88,10 @@ INTEG_REF_AUX_TRUNCATION_MARKER = (
 )
 INTEG_REF_NAMED_TRUNCATION_MARKER = (
     "\n...[为控制上下文体积已截断，请结合 previous_feedback 聚焦本轮需修改部分]...\n"
+)
+INTEG_REF_READONLY_JSON_TRUNCATION_MARKER = (
+    "\n...[为控制上下文体积已截断，只读 JSON 结构摘要保留关键字段/计数；"
+    "完整数据运行时读取]...\n"
 )
 _INTEG_REF_PATH_RE = re.compile(
     r"(?:game/[A-Za-z0-9_./-]+"
@@ -530,17 +542,33 @@ def _apply_integ_reference_budget(
     total_budget=None,
     named_cap=None,
     aux_cap=None,
+    readonly_reserve=None,
+    readonly_cap=None,
 ):
     """Clamp ``integ_reference.files`` under a strict total char budget.
 
-    Files named in previous feedback (and common main entry files) keep a high
-    per-file budget so the producer sees complete context for the files it must
-    edit; all other auxiliary files are trimmed to a short head summary with an
-    explicit truncation marker. Pure function; no project-specific hardcoding.
+    Three explicit tiers inside ``budget``:
+    1. Files named in previous feedback / QA-FINAL checklist and common main
+       entry files keep a high per-file budget (complete/high-budget text);
+    2. Read-only JSON consumption surfaces (``*_system.json`` /
+       ``generated/*.json`` / ``module_binding.json``) get a guaranteed
+       reserve so their ``_summarize_json`` structural summaries always stay
+       non-empty even when write-domain files are huge;
+    3. Remaining unmentioned write-domain auxiliary files are trimmed to the
+       leftover budget with an explicit truncation marker.
+    Pure function; no project-specific hardcoding.
     """
     budget = int(total_budget if total_budget is not None else INTEG_REF_TOTAL_CHAR_BUDGET)
     named_limit = int(named_cap if named_cap is not None else INTEG_REF_NAMED_FILE_CHAR_CAP)
     aux_limit = int(aux_cap if aux_cap is not None else INTEG_REF_AUX_FILE_CHAR_CAP)
+    reserve_chars = int(
+        readonly_reserve
+        if readonly_reserve is not None
+        else INTEG_REF_READONLY_JSON_RESERVE_CHARS
+    )
+    readonly_limit = int(
+        readonly_cap if readonly_cap is not None else INTEG_REF_READONLY_JSON_FILE_CAP
+    )
     normalized = []
     for entry in entries or []:
         if not isinstance(entry, dict):
@@ -553,54 +581,129 @@ def _apply_integ_reference_budget(
             raw = str(entry.get("text_excerpt") or "")
         base = {key: value for key, value in entry.items() if key != "_full_text"}
         base["path"] = path
-        normalized.append({"entry": base, "text": raw, "path": path})
+        normalized.append({
+            "entry": base,
+            "text": raw,
+            "path": path,
+            "write_domain": bool(entry.get("write_domain")),
+            "overlaid": entry.get("source") == "previous_rejected_version",
+        })
     mentioned = _integ_reference_mentioned_paths(
         prev_fb, [entry["path"] for entry in normalized]
     )
-    for entry in normalized:
+    for idx, entry in enumerate(normalized):
         basename = entry["path"].rsplit("/", 1)[-1].lower()
-        entry["explicit"] = entry["path"] in mentioned
-        entry["priority"] = bool(
-            entry["explicit"] or basename in INTEG_REF_MAIN_ENTRY_BASENAMES
+        explicit = entry["path"] in mentioned
+        main_entry = basename in INTEG_REF_MAIN_ENTRY_BASENAMES
+        entry["explicit"] = explicit
+        entry["main_entry"] = main_entry
+        entry["priority"] = bool(explicit or main_entry)
+        entry["readonly_json"] = bool(
+            entry["path"].lower().endswith(".json")
+            and not entry["write_domain"]
+            and not entry["overlaid"]
         )
-    ordered = (
-        [entry for entry in normalized if entry["explicit"]]
-        + [entry for entry in normalized if not entry["explicit"] and entry["priority"]]
-        + [entry for entry in normalized if not entry["priority"]]
-    )
+        entry["index"] = idx
 
-    def _floor(entry):
-        length = len(entry["text"])
-        if entry["priority"]:
-            return min(length, INTEG_REF_PRIORITY_FLOOR_CHARS)
-        return min(length, 2400)
+    explicit_entries = [entry for entry in normalized if entry["explicit"]]
+    main_entries = [
+        entry for entry in normalized
+        if not entry["explicit"] and entry["main_entry"]
+    ]
+    tier1 = explicit_entries + main_entries
+    tier2 = [
+        entry for entry in normalized
+        if not entry["priority"] and entry["readonly_json"]
+    ]
+    tier3 = [
+        entry for entry in normalized
+        if not entry["priority"] and not entry["readonly_json"]
+    ]
 
-    result = []
-    remaining = budget
-    for index, entry in enumerate(ordered):
-        later_floor = sum(_floor(later) for later in ordered[index + 1:])
-        desired = named_limit if entry["priority"] else aux_limit
-        available = max(0, remaining - later_floor)
-        cap = min(desired, available)
-        text = entry["text"]
-        base = dict(entry["entry"])
-        if len(text) <= cap:
-            excerpt = text
-            base.pop("truncated", None)
+    # Tier 2: guaranteed read-only JSON structural summary reserve.
+    tier2_caps = {}
+    tier2_used = 0
+    if tier2:
+        tier2_wants = [min(len(entry["text"]), readonly_limit) for entry in tier2]
+        want_total = sum(tier2_wants)
+        if tier1 or tier3:
+            tier2_budget = min(reserve_chars, budget, want_total)
         else:
+            tier2_budget = min(budget, want_total)
+        caps = _integ_allocate_excerpt_caps(tier2_wants, tier2_budget)
+        for entry, cap in zip(tier2, caps):
+            tier2_caps[entry["index"]] = int(cap)
+        tier2_used = sum(tier2_caps.values())
+
+    # Tier 1 + 3: named/main-entry first, then remaining auxiliaries.
+    rest = tier1 + tier3
+    remaining = max(0, budget - tier2_used)
+    base_floors = [
+        min(len(entry["text"]), INTEG_REF_PRIORITY_FLOOR_CHARS)
+        for entry in rest
+    ]
+    floor_total = sum(base_floors)
+    floor_scale = 1.0
+    if floor_total > remaining and floor_total > 0:
+        floor_scale = (remaining / floor_total) if remaining > 0 else 0.0
+    floors = []
+    for base_floor_val in base_floors:
+        if base_floor_val <= 0 or remaining <= 0:
+            floors.append(0)
+        elif floor_scale < 1.0:
+            floors.append(min(base_floor_val, max(1, int(base_floor_val * floor_scale))))
+        else:
+            floors.append(base_floor_val)
+    rest_caps = {}
+    rest_remaining = remaining
+    for pos, entry in enumerate(rest):
+        later_floor = sum(floors[pos + 1:])
+        available = max(0, rest_remaining - later_floor)
+        desired = named_limit if entry["priority"] else aux_limit
+        cap = min(len(entry["text"]), desired, available)
+        rest_caps[entry["index"]] = int(cap)
+        rest_remaining -= int(cap)
+
+    tier2_indices = set(tier2_caps)
+    ordered = tier1 + tier2 + tier3
+    result = []
+    for entry in ordered:
+        idx = entry["index"]
+        if idx in tier2_indices:
+            cap = tier2_caps[idx]
+            marker = INTEG_REF_READONLY_JSON_TRUNCATION_MARKER
+        else:
+            cap = rest_caps.get(idx, 0)
             marker = (
                 INTEG_REF_NAMED_TRUNCATION_MARKER
                 if entry["explicit"]
                 else INTEG_REF_AUX_TRUNCATION_MARKER
             )
+        text = entry["text"]
+        if not text or cap <= 0:
+            # 绝不向模型塞入 0 字符空壳占位。
+            continue
+        base = dict(entry["entry"])
+        had_truncated = bool(base.get("truncated"))
+        prev_text_chars = base.get("text_chars")
+        if len(text) <= cap:
+            excerpt = text
+            if not had_truncated:
+                base.pop("truncated", None)
+            elif prev_text_chars is not None:
+                base["text_chars"] = prev_text_chars
+        else:
             if cap > len(marker):
                 excerpt = text[: cap - len(marker)] + marker
             else:
                 excerpt = text[:cap]
             base["truncated"] = True
-            base["text_chars"] = len(text)
+            try:
+                prev_chars = int(prev_text_chars or 0)
+            except (TypeError, ValueError):
+                prev_chars = 0
+            base["text_chars"] = max(prev_chars, len(text))
         base["text_excerpt"] = excerpt
-        remaining = max(0, remaining - len(excerpt))
         result.append(base)
     return result
 
@@ -1321,6 +1424,9 @@ class _ServiceProduceMixin:
                         producer_served_model = "deterministic-web-scaffold"
                         producer_fallback_used = False
                     else:
+                        incremental_rework = _supports_incremental_rework(
+                            task.kind, is_integ_runtime, item
+                        )
                         replay_rules = ""
                         if task.kind == TaskKind.TECH:
                             # 骨架口径：TECH 只搭骨架，不下发 SYS 全量业务硬要求。
@@ -1331,7 +1437,12 @@ class _ServiceProduceMixin:
                             )
                         elif is_integ_runtime:
                             # 联调口径：接运行时而非再写 SYS，SYS 全量业务硬要求不下发。
-                            replay_rules = _integ_produce_rules(_integ_params(session, bundle))
+                            # 增量返工标志透传：系统提示统一切换为增量修补口径，
+                            # 不再与 rework_patch_prompt 重复或自相矛盾。
+                            replay_rules = _integ_produce_rules(
+                                _integ_params(session, bundle),
+                                incremental_rework=incremental_rework,
+                            )
                         elif is_godot_sys:
                             replay_rules = GODOT_SYS_PRODUCE_RULES
                         elif task.kind == TaskKind.SYS:
@@ -1362,38 +1473,29 @@ class _ServiceProduceMixin:
                                 "编码验收场景 expect 的状态变化与事件触发，语义方向以场景原文为准）"
                                 "及写域内测试文件。"
                             )
-                        incremental_rework = _supports_incremental_rework(
-                            task.kind, is_integ_runtime, item
-                        )
                         rework_patch_prompt = ""
-                        if incremental_rework:
-                            if is_integ_runtime:
-                                rework_patch_prompt = (
-                                    "【返工增量修补模式】integ_reference 中标有 source=\"previous_rejected_version\" "
-                                    "的条目即是你上一版完整提交原文。本轮返工只需在 files 中返回**需要修改或新增的文件**"
-                                    "（例如只返回被 QA 点名有缺陷的那 1~2 个文件），未列出的上一版写域文件将由平台自动"
-                                    "原样保留合并（如需显式删除旧文件可附加 \"delete_paths\":[\"...\"]），严禁整包重抄"
-                                    "未改动文件以免触发输出长度截断。"
+                        if incremental_rework and not is_integ_runtime:
+                            # INTEG-RUNTIME 的增量修补指引已由
+                            # produce_rules_for(..., incremental_rework=True)
+                            # 统一注入，这里不再重复追加同义段落。
+                            prev_scope_paths = [
+                                str(pf["path"]).replace("\\", "/").lstrip("./")
+                                for pf in (item["versions"][-1].get("files") or [])
+                                if isinstance(pf, dict) and isinstance(pf.get("path"), str)
+                                and is_path_allowed(
+                                    str(pf["path"]).replace("\\", "/").lstrip("./"),
+                                    item["write_scope"],
                                 )
-                            else:
-                                prev_scope_paths = [
-                                    str(pf["path"]).replace("\\", "/").lstrip("./")
-                                    for pf in (item["versions"][-1].get("files") or [])
-                                    if isinstance(pf, dict) and isinstance(pf.get("path"), str)
-                                    and is_path_allowed(
-                                        str(pf["path"]).replace("\\", "/").lstrip("./"),
-                                        item["write_scope"],
-                                    )
-                                ]
-                                ctx["previous_version_paths"] = prev_scope_paths
-                                rework_patch_prompt = (
-                                    "【返工增量修补模式】你上一版已提交写域文件："
-                                    f"{'、'.join(prev_scope_paths)}。"
-                                    "本轮返工只需在 files 中返回**需要修改或新增的文件**（须为该文件的完整新内容），"
-                                    "未列出的上一版未改动写域文件将由平台自动原样保留合并"
-                                    "（如需显式删除旧文件可附加 \"delete_paths\":[\"...\"]），"
-                                    "严禁整包重抄未改动文件以免触发输出长度截断。"
-                                )
+                            ]
+                            ctx["previous_version_paths"] = prev_scope_paths
+                            rework_patch_prompt = (
+                                "【返工增量修补模式】你上一版已提交写域文件："
+                                f"{'、'.join(prev_scope_paths)}。"
+                                "本轮返工只需在 files 中返回**需要修改或新增的文件**（须为该文件的完整新内容），"
+                                "未列出的上一版未改动写域文件将由平台自动原样保留合并"
+                                "（如需显式删除旧文件可附加 \"delete_paths\":[\"...\"]），"
+                                "严禁整包重抄未改动文件以免触发输出长度截断。"
+                            )
                         result = calls.call(agent,
                             '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                             '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'

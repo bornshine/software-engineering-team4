@@ -71,7 +71,7 @@ class TestItem33ReasoningGuard(unittest.TestCase):
                 effective_reasoning_guard_chars(16384),
                 DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS,
             )
-            self.assertEqual(effective_reasoning_guard_chars(32768), 131072)
+            self.assertEqual(effective_reasoning_guard_chars(32768), 65536)
             self.assertGreaterEqual(
                 effective_reasoning_guard_chars(49152),
                 DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS,

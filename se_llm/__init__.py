@@ -50,6 +50,12 @@ from .http_client import (
     resolve_provider_api_key,
     update_endpoint_param_caps,
 )
+from .http_limits import (
+    DEFAULT_STREAM_EFFECTIVE_MAX_BYTES,
+    DEFAULT_STREAM_WIRE_MAX_BYTES,
+    stream_effective_max_bytes,
+    stream_wire_max_bytes,
+)
 
 __all__ = [
     "CLI_METADATA",
@@ -57,7 +63,9 @@ __all__ = [
     "DEFAULT_MAGPIE_API_BASE",
     "DEFAULT_OLLAMA_HOST",
     "DEFAULT_REASONING_GUARD_CHARS",
+    "DEFAULT_STREAM_EFFECTIVE_MAX_BYTES",
     "DEFAULT_STREAM_REASONING_GUARD_CHARS",
+    "DEFAULT_STREAM_WIRE_MAX_BYTES",
     "GENERIC_MODEL_PLACEHOLDERS",
     "MODEL_PRICING_PER_1M",
     "REASONING_EFFORTS",
@@ -95,5 +103,7 @@ __all__ = [
     "reset_endpoint_param_caps",
     "resolve_cli_executable",
     "resolve_provider_api_key",
+    "stream_effective_max_bytes",
+    "stream_wire_max_bytes",
     "update_endpoint_param_caps",
 ]

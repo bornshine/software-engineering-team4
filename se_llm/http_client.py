@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from se_llm.http_limits import gateway_slot, read_body
+from se_llm.http_limits import (
+    DEFAULT_STREAM_EFFECTIVE_MAX_BYTES,
+    DEFAULT_STREAM_WIRE_MAX_BYTES,
+    gateway_slot,
+    read_body,
+    stream_effective_max_bytes,
+    stream_wire_max_bytes,
+)
 import json
 import logging
 import math
@@ -180,6 +187,7 @@ _ENDPOINT_PARAM_CAP_ALIASES: Tuple[Tuple[str, str], ...] = (
     ("no_rf", "no_response_format"),
     ("no_temp", "no_temperature"),
     ("no_reasoning", "no_reasoning_effort"),
+    ("no_thinking", "no_thinking_param"),
 )
 
 
@@ -494,18 +502,101 @@ class StreamReadResult:
     reasoning_chars: int = 0
     first_chunk_seconds: Optional[float] = None
     chunks: int = 0
+    #: 解析到的 SSE ``data:`` 事件数（含无效/错误事件，不含 ``[DONE]``）。
+    events: int = 0
+    #: 原始 SSE 传输字节累加（所有行字节，含 JSON 信封/心跳注释）。
+    wire_bytes: int = 0
+    #: 解析后有效 ``content + reasoning`` 的 UTF-8 字节累加。
+    effective_bytes: int = 0
     timed_out: bool = False
     too_large: bool = False
+    #: 精确超限原因：``wire_limit_exceeded`` / ``effective_body_too_large``。
+    limit_reason: str = ""
     finish_reason: Optional[str] = None
     saw_done: bool = False
     saw_finish_reason: bool = False
     stream_truncated: bool = False
     end_reason: str = ""
     reasoning_runaway: bool = False
+    #: 仅在推理流内部检测到兜圈重复时置 True（仍归入 reasoning_runaway 早停）。
+    reasoning_loop_detected: bool = False
     reasoning_only_seconds: Optional[float] = None
     reasoning_stalled: bool = False
     error_message: str = ""
     error_obj: Any = None
+
+
+# ---------------------------------------------------------------------------
+# 增量滑动窗口循环检测（兜圈思考早停）：保守启发式，绝不误杀多样化长链推理。
+# ---------------------------------------------------------------------------
+REASONING_LOOP_MIN_CHARS = 20000
+REASONING_LOOP_CHECK_INCREMENT = 4000
+REASONING_LOOP_SEGMENT_CHARS = 1000
+REASONING_LOOP_SEGMENTS = 4
+REASONING_LOOP_SHINGLE_K = 16
+REASONING_LOOP_DUPLICATE_SIMILARITY = 0.85
+REASONING_LOOP_LOW_DIVERSITY_RATIO = 0.45
+_LONG_CHAR_RUN_RE = re.compile(r"(.)\1{31,}")
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+
+
+def _normalize_loop_text(text: str) -> str:
+    """Lowercase + collapse whitespace and degenerate single-char padding runs."""
+    raw = str(text or "").lower()
+    # 合成测试/异常填充可能出现单字符超长重复（如 "r"*5000），不是真实兜圈推理；
+    # 折叠成单字符避免误杀，同时保留正常自然语言复读结构供后续检测。
+    raw = _LONG_CHAR_RUN_RE.sub(r"\1", raw)
+    return _WHITESPACE_RUN_RE.sub(" ", raw).strip()
+
+
+def _loop_shingles(segment: str) -> set:
+    if len(segment) < REASONING_LOOP_SHINGLE_K:
+        return {segment} if segment else set()
+    return {
+        segment[index:index + REASONING_LOOP_SHINGLE_K]
+        for index in range(0, len(segment) - REASONING_LOOP_SHINGLE_K + 1)
+    }
+
+
+def detect_reasoning_loop(reasoning_text: str) -> bool:
+    """Detect obvious repetitive/looping reasoning in the tail window.
+
+    Uses 4 consecutive ~1000-char normalized segments. Flags a loop only when
+    all/most segments are near-duplicates (cluster or 2-cycle) or when the
+    window-wide new-information ratio is extremely low. Normal diverse
+    chain-of-thought reasoning stays far below these conservative thresholds.
+    """
+    normalized = _normalize_loop_text(reasoning_text)
+    window_chars = REASONING_LOOP_SEGMENT_CHARS * REASONING_LOOP_SEGMENTS
+    if len(normalized) < window_chars:
+        return False
+    tail = normalized[-window_chars:]
+    segments = [
+        tail[index * REASONING_LOOP_SEGMENT_CHARS:(index + 1) * REASONING_LOOP_SEGMENT_CHARS]
+        for index in range(REASONING_LOOP_SEGMENTS)
+    ]
+    shingles = [_loop_shingles(segment) for segment in segments]
+    if any(not item for item in shingles):
+        return False
+    high_pairs: list = []
+    for left in range(REASONING_LOOP_SEGMENTS):
+        for right in range(left + 1, REASONING_LOOP_SEGMENTS):
+            denominator = min(len(shingles[left]), len(shingles[right])) or 1
+            similarity = len(shingles[left] & shingles[right]) / denominator
+            if similarity >= REASONING_LOOP_DUPLICATE_SIMILARITY:
+                high_pairs.append((left, right))
+    # (a) ≥3 个段彼此近似重复（同一段落反复复读）。
+    if len(high_pairs) >= 3:
+        return True
+    # (b) 两对不相交的近似重复（A/B 交替兜圈或 A/A + B/B）。
+    for first_index, first_pair in enumerate(high_pairs):
+        for second_pair in high_pairs[first_index + 1:]:
+            if not (set(first_pair) & set(second_pair)):
+                return True
+    # (c) 整个窗口新信息率极低（大量重复片段）。
+    total_shingles = sum(len(item) for item in shingles) or 1
+    distinct = len(set().union(*shingles))
+    return (distinct / total_shingles) <= REASONING_LOOP_LOW_DIVERSITY_RATIO
 
 
 def read_openai_stream(
@@ -514,7 +605,9 @@ def read_openai_stream(
     idle_timeout_sec: float,
     deadline: Optional[float] = None,
     content_deadline: Optional[float] = None,
-    max_bytes: int = 32 * 1024 * 1024,
+    max_bytes: Optional[int] = None,
+    wire_max_bytes: Optional[int] = None,
+    effective_max_bytes: Optional[int] = None,
     reasoning_guard_seconds: float = 0.0,
     reasoning_guard_chars: int = 0,
     reasoning_stall_seconds: float = 0.0,
@@ -532,12 +625,42 @@ def read_openai_stream(
     against stalled or runaway reasoning-only streams, supports optional
     heartbeat callbacks, and falls back to ``read_body`` for simplified mocks
     without ``readline``.
+
+    Budgets:
+    - ``wire_max_bytes`` bounds raw bytes read off the wire (SSE envelope,
+      comments, JSON framing); default 32 MB via
+      ``SE_LLM_STREAM_WIRE_MAX_BYTES``.
+    - ``effective_max_bytes`` bounds decoded ``content + reasoning`` UTF-8
+      bytes; default 8 MB via ``SE_LLM_STREAM_EFFECTIVE_MAX_BYTES``.
+    - Legacy callers that pass only ``max_bytes`` keep the original behavior:
+      the value bounds both wire and effective bytes.
     """
     raw_idle = float(idle_timeout_sec) if idle_timeout_sec else 90.0
     idle_sec = max(0.1, raw_idle)
     stall_sec = max(0.0, float(reasoning_stall_seconds or 0.0))
     guard_sec = max(0.0, float(reasoning_guard_seconds or 0.0))
     guard_chars = max(0, int(reasoning_guard_chars or 0))
+
+    def _resolve_budget(explicit: Optional[int], legacy: Optional[int], env_value: int) -> int:
+        if explicit is not None:
+            try:
+                return max(0, int(explicit))
+            except (TypeError, ValueError):
+                pass
+        if legacy is not None:
+            try:
+                return max(0, int(legacy))
+            except (TypeError, ValueError):
+                pass
+        try:
+            return max(1, int(env_value))
+        except (TypeError, ValueError):
+            return 1
+
+    wire_limit = _resolve_budget(wire_max_bytes, max_bytes, stream_wire_max_bytes())
+    effective_limit = _resolve_budget(
+        effective_max_bytes, max_bytes, stream_effective_max_bytes()
+    )
     started = clock()
     last_activity = started
     default_deadline = started + max(idle_sec * 4.0, 600.0)
@@ -557,7 +680,10 @@ def read_openai_stream(
     finish_reason: Optional[str] = None
     usage: Optional[Dict[str, Any]] = None
     model_name = ""
-    total_bytes = 0
+    wire_bytes = 0
+    effective_bytes = 0
+    events = 0
+    next_loop_check_at = REASONING_LOOP_MIN_CHARS
     reasoning_started: Optional[float] = None
     last_chunk_at: Optional[float] = None
     reasoning_chars_seen = 0
@@ -592,18 +718,23 @@ def read_openai_stream(
     )
 
     def _consume_line(raw_line: Any, *, allow_truncated_tail: bool, can_peek_eof: bool) -> bool:
-        nonlocal total_bytes, is_plain, model_name, usage, finish_reason
+        nonlocal wire_bytes, effective_bytes, events, next_loop_check_at
+        nonlocal is_plain, model_name, usage, finish_reason
         nonlocal reasoning_started, last_chunk_at, reasoning_chars_seen, last_heartbeat
         if isinstance(raw_line, str):
             line_bytes = raw_line.encode("utf-8", errors="replace")
             item = raw_line.strip()
         else:
             line_bytes = bytes(raw_line)
-            item = line_bytes.decode("utf-8", errors="replace").strip()
-        total_bytes += len(line_bytes)
-        if total_bytes > max_bytes:
+            item = None
+        wire_bytes += len(line_bytes)
+        outcome.wire_bytes = wire_bytes
+        if wire_limit > 0 and wire_bytes > wire_limit:
             outcome.too_large = True
+            outcome.limit_reason = "wire_limit_exceeded"
             return True
+        if item is None:
+            item = line_bytes.decode("utf-8", errors="replace").strip()
         if not item:
             return False
         if is_plain is None:
@@ -619,6 +750,8 @@ def read_openai_stream(
         if data == "[DONE]":
             outcome.saw_done = True
             return True
+        events += 1
+        outcome.events = events
         try:
             chunk = json.loads(data)
         except ValueError:
@@ -626,7 +759,7 @@ def read_openai_stream(
                 if allow_truncated_tail and content_parts:
                     return True
                 if content_parts and can_peek_eof and has_readline:
-                    nxt = resp.readline(max_bytes + 1)
+                    nxt = resp.readline(wire_limit + 1 if wire_limit > 0 else (1 << 62))
                     if not nxt:
                         return True
                 raise
@@ -673,25 +806,45 @@ def read_openai_stream(
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                     if isinstance(content, str) and content:
                         content_parts.append(content)
+                        effective_bytes += len(content.encode("utf-8", errors="replace"))
                     if isinstance(reasoning, str) and reasoning:
                         reasoning_parts.append(reasoning)
                         reasoning_chars_seen += len(reasoning)
+                        effective_bytes += len(reasoning.encode("utf-8", errors="replace"))
+                    outcome.effective_bytes = effective_bytes
+                    if effective_limit > 0 and effective_bytes > effective_limit:
+                        outcome.too_large = True
+                        outcome.limit_reason = "effective_body_too_large"
+                        return True
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
                     outcome.saw_finish_reason = True
         if content_parts:
             reasoning_started = None
-        elif reasoning_parts and (guard_sec > 0 or guard_chars > 0 or stall_sec > 0):
-            elapsed = clock() - (reasoning_started or started)
-            outcome.reasoning_only_seconds = round(elapsed, 3)
-            too_long = guard_sec > 0 and elapsed >= guard_sec
-            too_many = guard_chars > 0 and reasoning_chars_seen >= guard_chars
-            if too_long or too_many:
-                outcome.reasoning_runaway = True
-                outcome.content_chars = 0
-                outcome.reasoning_chars = reasoning_chars_seen
-                outcome.reasoning_stalled = False
-                return True
+        elif reasoning_parts:
+            if reasoning_chars_seen >= next_loop_check_at:
+                next_loop_check_at = reasoning_chars_seen + REASONING_LOOP_CHECK_INCREMENT
+                if detect_reasoning_loop("".join(reasoning_parts)[-16000:]):
+                    outcome.reasoning_runaway = True
+                    outcome.reasoning_loop_detected = True
+                    outcome.content_chars = 0
+                    outcome.reasoning_chars = reasoning_chars_seen
+                    outcome.reasoning_stalled = False
+                    outcome.reasoning_only_seconds = round(
+                        clock() - (reasoning_started or started), 3
+                    )
+                    return True
+            if guard_sec > 0 or guard_chars > 0 or stall_sec > 0:
+                elapsed = clock() - (reasoning_started or started)
+                outcome.reasoning_only_seconds = round(elapsed, 3)
+                too_long = guard_sec > 0 and elapsed >= guard_sec
+                too_many = guard_chars > 0 and reasoning_chars_seen >= guard_chars
+                if too_long or too_many:
+                    outcome.reasoning_runaway = True
+                    outcome.content_chars = 0
+                    outcome.reasoning_chars = reasoning_chars_seen
+                    outcome.reasoning_stalled = False
+                    return True
         if on_heartbeat is not None:
             beat = clock()
             if beat - last_heartbeat >= 15.0:
@@ -724,7 +877,7 @@ def read_openai_stream(
                 outcome.reasoning_only_seconds = round(now - (reasoning_started or started), 3)
                 break
             try:
-                line = resp.readline(max_bytes + 1)
+                line = resp.readline(wire_limit + 1 if wire_limit > 0 else (1 << 62))
             except TimeoutError:
                 timed_out_at = clock()
                 if (
@@ -761,11 +914,11 @@ def read_openai_stream(
                 break
             if not line:
                 break
-            is_done_line = (
-                line.strip() == b"data: [DONE]"
-                if isinstance(line, (bytes, bytearray))
-                else str(line).strip() == "data: [DONE]"
-            )
+            if isinstance(line, (bytes, bytearray)):
+                is_done_line = len(line) <= 32 and line.strip() == b"data: [DONE]"
+            else:
+                line_text = str(line)
+                is_done_line = len(line_text) <= 32 and line_text.strip() == "data: [DONE]"
             if is_done_line:
                 outcome.saw_done = True
                 break
@@ -779,7 +932,7 @@ def read_openai_stream(
     else:
         salvaged_incomplete = False
         try:
-            raw_bytes = read_body(resp, idle_sec, max_bytes)
+            raw_bytes = read_body(resp, idle_sec, wire_limit if wire_limit > 0 else (1 << 62))
         except IncompleteRead as exc:
             if not allow_incomplete_read or not exc.partial:
                 raise
@@ -815,6 +968,8 @@ def read_openai_stream(
             outcome.error_message = (_error_message_from_upstream(err_obj) or str(err_obj))[:1000]
             return outcome
         choices = parsed.get("choices") or []
+        c_text: Any = None
+        r_text: Any = None
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             c0 = choices[0]
             msg = c0.get("message") or c0.get("delta") or {}
@@ -828,6 +983,26 @@ def read_openai_stream(
             if c0.get("finish_reason"):
                 outcome.finish_reason = c0["finish_reason"]
                 outcome.saw_finish_reason = True
+        effective_bytes = (
+            (len(c_text.encode("utf-8", errors="replace")) if isinstance(c_text, str) else 0)
+            + (len(r_text.encode("utf-8", errors="replace")) if isinstance(r_text, str) else 0)
+        )
+        outcome.effective_bytes = effective_bytes
+        if effective_limit > 0 and effective_bytes > effective_limit:
+            outcome.too_large = True
+            outcome.limit_reason = "effective_body_too_large"
+            outcome.end_reason = "effective_body_too_large"
+            return outcome
+        if (
+            (not isinstance(c_text, str) or not c_text)
+            and isinstance(r_text, str)
+            and outcome.reasoning_chars >= REASONING_LOOP_MIN_CHARS
+            and detect_reasoning_loop(r_text[-16000:])
+        ):
+            outcome.reasoning_runaway = True
+            outcome.reasoning_loop_detected = True
+            outcome.end_reason = "reasoning_runaway"
+            return outcome
         outcome.end_reason = "finish_reason" if outcome.saw_finish_reason else "json"
         outcome.raw["_stream_meta"] = {
             "saw_done": outcome.saw_done,
@@ -845,7 +1020,7 @@ def read_openai_stream(
     if outcome.timed_out:
         outcome.end_reason = "timed_out"
     elif outcome.too_large:
-        outcome.end_reason = "too_large"
+        outcome.end_reason = outcome.limit_reason or "too_large"
     elif outcome.reasoning_runaway:
         outcome.end_reason = "reasoning_runaway"
     elif outcome.error_obj is not None:
@@ -911,7 +1086,8 @@ def _read_sse_or_json_dict(
     outcome = read_openai_stream(
         resp,
         idle_timeout_sec=idle_sec,
-        max_bytes=8 * 1024 * 1024,
+        wire_max_bytes=stream_wire_max_bytes(),
+        effective_max_bytes=stream_effective_max_bytes(),
         reasoning_guard_seconds=reasoning_guard_seconds,
         reasoning_guard_chars=reasoning_guard_chars,
         reasoning_stall_seconds=reasoning_stall_seconds,
@@ -919,7 +1095,10 @@ def _read_sse_or_json_dict(
     if outcome.timed_out:
         raise TimeoutError("读取流式响应超时")
     if outcome.too_large:
-        raise ConnectionError("响应体超过读取上限")
+        raise ConnectionError(
+            f"响应体超过读取上限（{outcome.limit_reason or 'body_too_large'}："
+            f"wire={outcome.wire_bytes}B, effective={outcome.effective_bytes}B, events={outcome.events}）"
+        )
     if outcome.reasoning_runaway:
         raise TimeoutError("模型推理失控/停滞，未在限定窗口内产出内容")
     if outcome.error_message:

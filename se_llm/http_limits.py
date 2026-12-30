@@ -1,6 +1,7 @@
 """Bound buffered HTTP bodies and local gateway queue time."""
 from contextlib import contextmanager
 from http.client import IncompleteRead
+import os
 import socket
 import threading
 import time
@@ -8,6 +9,34 @@ import time
 # JSON/SSE buffers, including base64 images. Execution bridges may carry archives.
 MAX_BODY_BYTES = 32 * 1024 * 1024
 MAX_BRIDGE_BYTES = 128 * 1024 * 1024
+
+#: 流式传输双预算（原始 SSE 信封 vs 解析后的有效 content+reasoning）：
+#: 原始传输硬上限 32 MB 防 OOM（含 SSE 行/JSON 信封/心跳注释），
+#: 有效业务正文上限 8 MB（UTF-8 字节，content + reasoning）。
+#: 两者均可通过环境变量覆盖；解析后的小事件流不能因为信封膨胀被误判超限。
+DEFAULT_STREAM_WIRE_MAX_BYTES = 32 * 1024 * 1024
+DEFAULT_STREAM_EFFECTIVE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return int(default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return int(default)
+    return value if value > 0 else int(default)
+
+
+def stream_wire_max_bytes() -> int:
+    """原始 SSE 传输字节上限（``SE_LLM_STREAM_WIRE_MAX_BYTES`` 可覆盖）。"""
+    return _positive_int_env("SE_LLM_STREAM_WIRE_MAX_BYTES", DEFAULT_STREAM_WIRE_MAX_BYTES)
+
+
+def stream_effective_max_bytes() -> int:
+    """有效 ``content + reasoning`` UTF-8 字节上限（``SE_LLM_STREAM_EFFECTIVE_MAX_BYTES`` 可覆盖）。"""
+    return _positive_int_env("SE_LLM_STREAM_EFFECTIVE_MAX_BYTES", DEFAULT_STREAM_EFFECTIVE_MAX_BYTES)
 
 
 def read_body(response, timeout, limit=MAX_BODY_BYTES):

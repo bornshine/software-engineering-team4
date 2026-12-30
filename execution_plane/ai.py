@@ -13,7 +13,12 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from graphlib import TopologicalSorter
 from http.client import HTTPException
-from se_llm.http_limits import gateway_slot, read_body
+from se_llm.http_limits import (
+    gateway_slot,
+    read_body,
+    stream_effective_max_bytes,
+    stream_wire_max_bytes,
+)
 import hashlib
 import json
 import logging
@@ -210,12 +215,14 @@ DEFAULT_REASONING_STALL_SECONDS = 45
 #: 兼容既有调用方/测试）；``Calls._call_api`` 默认使用下方 ``effective_reasoning_guard_chars``
 #: （按输出预算缩放、默认不低于 120000），避免高速思考模型（如 deepseek-flash）在 30~90 秒
 #: 正常深度推理时被 36k 一刀切误杀。
-#: 实际生效的默认推理字符上限下限（覆盖高速思考模型正常 45k~100k 字符深度推理）。
-DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS = 120000
-#: 生效字符上限随 ``max_tokens`` 输出预算缩放（每 token 约 4 字符）并封顶，
+#: 实际生效的默认推理字符上限下限（覆盖高速思考模型正常 30k~45k 字符深度推理，
+#: 又避免纯思考吃光 32K max_tokens 输出预算导致 finish_reason=length 零正文）。
+DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS = 48000
+MIN_EFFECTIVE_REASONING_GUARD_CHARS = 48000
+#: 生效字符上限随 ``max_tokens`` 输出预算按通用比例缩放（每 token 约 2 字符）并封顶，
 #: 防止真正失控的推理无限消耗连接；显式环境变量覆盖始终优先。
-REASONING_GUARD_CHARS_PER_TOKEN = 4
-MAX_EFFECTIVE_REASONING_GUARD_CHARS = 240000
+REASONING_GUARD_CHARS_PER_TOKEN = 2
+MAX_EFFECTIVE_REASONING_GUARD_CHARS = 80000
 #: 复杂多文件 JSON 产出（如 INTEG-RUNTIME 联调包）的默认输出 token 安全预算。
 DEFAULT_COMPLEX_OUTPUT_MAX_TOKENS = 32768
 #: 推理触发的重试不再原样重发：在用户载荷追加通用精简推理约束（仅注入一次）。
@@ -324,8 +331,9 @@ def effective_reasoning_guard_chars(max_tokens: int = 0) -> int:
 
     An explicit ``SE_EXEC_AI_REASONING_GUARD_CHARS`` value (including ``0`` to
     disable) always wins.  Otherwise the default scales with the output token
-    budget so fast thinking models are not falsely killed at the legacy 36k
-    wall, while still capping true reasoning runaway loops.
+    budget using the generic ratio ``min(80000, max(48000, max_tokens * 2))``:
+    high enough not to falsely kill healthy long reasoning, low enough to stop
+    pure reasoning from burning the whole output token budget before any JSON.
     """
     override = _reasoning_guard_chars_env_override()
     if override is not None:
@@ -334,11 +342,43 @@ def effective_reasoning_guard_chars(max_tokens: int = 0) -> int:
         budget = max(0, int(max_tokens or 0))
     except (TypeError, ValueError):
         budget = 0
-    scaled = budget * REASONING_GUARD_CHARS_PER_TOKEN if budget > 0 else 0
-    return max(
-        DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS,
-        min(MAX_EFFECTIVE_REASONING_GUARD_CHARS, scaled),
+    if budget <= 0:
+        return DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS
+    scaled = int(budget * REASONING_GUARD_CHARS_PER_TOKEN)
+    return min(
+        MAX_EFFECTIVE_REASONING_GUARD_CHARS,
+        max(MIN_EFFECTIVE_REASONING_GUARD_CHARS, scaled),
     )
+
+
+def effective_reasoning_guard_seconds(
+    timeout: float,
+    explicit_guard_sec: float = 0.0,
+    *,
+    default_guard_sec: float | None = None,
+) -> float:
+    """Resolve the pure-reasoning time guard so it trips before the total timeout.
+
+    An explicit ``spec.reasoning_guard_sec`` always wins.  Otherwise, when
+    ``timeout >= 60`` the guard is capped at ``max(45, timeout * 0.6)`` so a
+    240s call aborts runaway reasoning at 144s and leaves room to retry instead
+    of coinciding with the 240s total timeout.
+    """
+    explicit = float(explicit_guard_sec or 0.0)
+    if explicit > 0:
+        return explicit
+    guard = (
+        float(default_guard_sec)
+        if default_guard_sec is not None
+        else float(default_reasoning_guard_seconds())
+    )
+    try:
+        total_timeout = float(timeout or 0.0)
+    except (TypeError, ValueError):
+        total_timeout = 0.0
+    if total_timeout >= 60.0:
+        guard = min(guard, max(45.0, total_timeout * 0.6))
+    return max(1.0, guard)
 
 
 def _default_reasoning_effort_for_spec(spec: "Model") -> str:
@@ -487,6 +527,37 @@ def _lowered_reasoning_effort(
     if current in ("medium", "high", "xhigh", "max"):
         return "low"
     return ""
+
+
+#: 经步骤 0 实测验证原生支持思考关闭参数的端点（DeepSeek 官方 API：
+#: ``thinking: {"type": "disabled"}`` 返回 HTTP 200、reasoning_content=0、
+#: 正常输出 JSON；``reasoning_effort: "none"`` 同样可用）。只对已验证端点
+#: 在「推理重试轮次」注入，绝不向未验证提供商盲注未知字段。
+_VERIFIED_THINKING_DISABLE_PROVIDERS = frozenset({"deepseek"})
+_VERIFIED_THINKING_DISABLE_HOSTS = frozenset({"api.deepseek.com"})
+
+
+def _verified_thinking_disable_param(
+    provider: str,
+    api_base: str,
+    model: str = "",
+    caps: dict | None = None,
+) -> dict | None:
+    """Return a verified thinking-disable payload for retry rounds, else None."""
+    caps = caps if isinstance(caps, dict) else {}
+    if caps.get("no_thinking_param") or caps.get("no_thinking"):
+        return None
+    prov = normalize_http_provider(provider)
+    host = ""
+    try:
+        host = (urlsplit(str(api_base or "")).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    if host in _VERIFIED_THINKING_DISABLE_HOSTS or host.endswith(".deepseek.com"):
+        return {"thinking": {"type": "disabled"}}
+    if not host and prov in _VERIFIED_THINKING_DISABLE_PROVIDERS:
+        return {"thinking": {"type": "disabled"}}
+    return None
 
 
 def _start_nonstream_heartbeat(callback, interval: float = 15.0):
@@ -1114,13 +1185,18 @@ class _StreamOutcome:
     reasoning_chars: int = 0
     first_chunk_seconds: float | None = None
     chunks: int = 0
+    events: int = 0
+    wire_bytes: int = 0
+    effective_bytes: int = 0
     timed_out: bool = False
     too_large: bool = False
+    limit_reason: str = ""
     #: 流里最后一个 ``finish_reason``（``stop`` / ``length`` / ...），用于区分截断与正常结束。
     finish_reason: str | None = None
     #: 推理失控：已持续产出 reasoning 却迟迟没有 content（``auto`` 路由组命中
     #: 不支持 ``reasoning_effort=none`` 的成员时就会这样，idle timeout 不会触发）。
     reasoning_runaway: bool = False
+    reasoning_loop_detected: bool = False
     reasoning_only_seconds: float | None = None
     reasoning_stalled: bool = False
     #: 上游在 SSE chunk 中返回的 ``error`` 摘要（用于可诊断报错）。
@@ -1149,7 +1225,8 @@ def _read_stream_response(
         idle_timeout_sec=idle_timeout,
         deadline=deadline,
         content_deadline=started + max((deadline - started) * 2.5, 600.0),
-        max_bytes=MAX_RESPONSE_BYTES,
+        wire_max_bytes=stream_wire_max_bytes(),
+        effective_max_bytes=stream_effective_max_bytes(),
         reasoning_guard_seconds=reasoning_guard_seconds,
         reasoning_guard_chars=reasoning_guard_chars,
         reasoning_stall_seconds=reasoning_stall_seconds,
@@ -1162,14 +1239,38 @@ def _read_stream_response(
         reasoning_chars=res.reasoning_chars,
         first_chunk_seconds=res.first_chunk_seconds,
         chunks=res.chunks,
+        events=res.events,
+        wire_bytes=res.wire_bytes,
+        effective_bytes=res.effective_bytes,
         timed_out=res.timed_out,
         too_large=res.too_large,
+        limit_reason=res.limit_reason,
         finish_reason=res.finish_reason,
         reasoning_runaway=res.reasoning_runaway,
+        reasoning_loop_detected=res.reasoning_loop_detected,
         reasoning_only_seconds=res.reasoning_only_seconds,
         reasoning_stalled=res.reasoning_stalled,
         error_message=res.error_message,
     )
+
+
+def _stream_trace_details(outcome: _StreamOutcome | None) -> dict:
+    """Standard stream diagnostics persisted in every stream failure detail."""
+    if outcome is None:
+        return {
+            "wire_bytes": 0,
+            "effective_bytes": 0,
+            "events": 0,
+            "finish_reason": None,
+            "reasoning_loop_detected": False,
+        }
+    return {
+        "wire_bytes": int(outcome.wire_bytes or 0),
+        "effective_bytes": int(outcome.effective_bytes or 0),
+        "events": int(outcome.events or 0),
+        "finish_reason": outcome.finish_reason,
+        "reasoning_loop_detected": bool(outcome.reasoning_loop_detected),
+    }
 
 
 def _message_diagnostics(raw: dict, protocol: str) -> dict:
@@ -1270,12 +1371,21 @@ _CIRCUIT_NON_TRIPPING_REASONS = frozenset({
     "empty_content",
     "reasoning_runaway",
 })
+#: 传输层体积超限属于模型/端点可用性问题（不是生产者语义质量错误），
+#: 即使以 ERR_EXEC_AI_RESPONSE 上报也必须计入熔断以支持切模。
+_CIRCUIT_TRANSPORT_FAILURE_REASONS = frozenset({
+    "body_too_large",
+    "wire_limit_exceeded",
+    "effective_body_too_large",
+})
 
 
 def _circuit_failure_counts(exc: "OrchestratorError") -> bool:
+    reason = str((exc.details or {}).get("reason") or "")
+    if reason in _CIRCUIT_TRANSPORT_FAILURE_REASONS:
+        return True
     if exc.code == "ERR_EXEC_AI_RESPONSE":
         return False
-    reason = str((exc.details or {}).get("reason") or "")
     return reason not in _CIRCUIT_NON_TRIPPING_REASONS
 
 
@@ -1773,14 +1883,15 @@ class Calls:
         try:
             return self._call_primary(spec, instructions, context, attempts=spec.max_attempts)
         except OrchestratorError as primary_exc:
+            actual_attempts = self._actual_attempts(primary_exc, spec.max_attempts)
             if fallback is None:
                 self.last_error = self._error_entry(
-                    primary_exc, spec, attempts=spec.max_attempts, fallback_attempted=False
+                    primary_exc, spec, attempts=actual_attempts, fallback_attempted=False
                 )
                 logger.warning(
                     "模型调用失败 [model=%s attempts=%s timeout=%ss]: %s",
                     spec.model,
-                    spec.max_attempts,
+                    actual_attempts,
                     spec.timeout_sec,
                     primary_exc.message,
                 )
@@ -1812,7 +1923,10 @@ class Calls:
                     details,
                 )
                 self.last_error = self._error_entry(
-                    merged, fallback, attempts=1, fallback_attempted=True
+                    merged,
+                    fallback,
+                    attempts=self._actual_attempts(merged, 1),
+                    fallback_attempted=True,
                 )
                 logger.error(
                     "模型 %s 与备用模型 %s 均调用失败: %s",
@@ -1831,15 +1945,34 @@ class Calls:
 
     def _error_entry(self, exc: BaseException, spec: Model, *, attempts: int, fallback_attempted: bool) -> dict:
         message = exc.message if isinstance(exc, OrchestratorError) else str(exc)
+        details = exc.details if isinstance(exc, OrchestratorError) else {}
+        actual = self._actual_attempts(exc, attempts)
         return {
             "error_code": exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__,
             "message": self.guard.redact_text(message)[:500],
-            "details": self.guard.redact_obj(exc.details) if isinstance(exc, OrchestratorError) else {},
+            "details": self.guard.redact_obj(details) if isinstance(exc, OrchestratorError) else {},
             "model": spec.model,
-            "attempts": attempts,
+            "attempts": actual,
             "timeout_seconds": getattr(spec, "timeout_sec", CALL_TIMEOUT),
             "fallback_attempted": fallback_attempted,
         }
+
+    @staticmethod
+    def _actual_attempts(exc: BaseException, default: int) -> int:
+        """Prefer the exception's recorded real attempt count over spec.max_attempts."""
+        if isinstance(exc, OrchestratorError):
+            details = exc.details if isinstance(exc.details, dict) else {}
+            try:
+                value = int(details.get("attempts") or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                return value
+        try:
+            fallback_value = int(default)
+        except (TypeError, ValueError):
+            fallback_value = 1
+        return max(1, fallback_value)
 
     def _api_once(
         self,
@@ -1955,7 +2088,12 @@ class Calls:
         else:
             use_stream = bool(spec.stream)
         idle_timeout = float(spec.stream_idle_timeout or 0) or float(default_stream_idle_timeout())
-        guard_seconds = float(spec.reasoning_guard_sec or 0) or float(default_reasoning_guard_seconds())
+        guard_seconds = effective_reasoning_guard_seconds(
+            clamp_http_timeout(
+                spec.timeout_sec, default=CALL_TIMEOUT, minimum=1.0, maximum=MAX_CALL_TIMEOUT
+            ),
+            float(spec.reasoning_guard_sec or 0),
+        )
         guard_chars = effective_reasoning_guard_chars(max_tokens)
         stall_seconds = float(spec.reasoning_stall_sec or 0) or float(default_reasoning_stall_seconds())
         raw_bytes = b""
@@ -1976,10 +2114,15 @@ class Calls:
         truncated_retried = False
         used_stream = False
         cached_max_tokens_cap: int | None = None
+        #: 仅重试轮次使用的已实测思考关闭参数（首轮保持既有契约不变）。
+        thinking_disable_param: dict | None = None
+        thinking_param_rejected = False
+        attempt_thinking_applied = False
 
         def _apply_reasoning_retry_mitigation(reason: str) -> None:
             """Break identical reasoning-only/runaway retries (prompt + safe effort/budget)."""
             nonlocal prompt_user, effort, include_effort, max_tokens, guard_chars
+            nonlocal thinking_disable_param
             if REASONING_RETRY_HINT_MARKER not in prompt_user:
                 prompt_user = prompt_user + REASONING_RETRY_HINT
             lowered = _lowered_reasoning_effort(
@@ -1988,6 +2131,17 @@ class Calls:
             if lowered:
                 effort = lowered
                 include_effort = True
+            if (
+                thinking_disable_param is None
+                and not thinking_param_rejected
+                and not bool(caps.get("no_thinking_param"))
+                and not bool(caps.get("no_thinking"))
+            ):
+                verified_thinking = _verified_thinking_disable_param(
+                    provider, stream_options_base or base or "", spec.model, caps
+                )
+                if verified_thinking:
+                    thinking_disable_param = verified_thinking
             if include_max_tokens:
                 target = _safe_complex_output_max_tokens(spec)
                 if cached_max_tokens_cap is not None:
@@ -1996,12 +2150,13 @@ class Calls:
                     max_tokens = target
             guard_chars = effective_reasoning_guard_chars(max_tokens)
             logger.warning(
-                "执行 AI 推理重试采取精简约束 [model=%s reason=%s effort=%s max_tokens=%s chars_guard=%s]。",
+                "执行 AI 推理重试采取精简约束 [model=%s reason=%s effort=%s max_tokens=%s chars_guard=%s thinking_disable=%s]。",
                 spec.model,
                 reason,
                 effort or "-",
                 max_tokens,
                 guard_chars,
+                bool(thinking_disable_param),
             )
 
         if caps.get("max_tokens_cap") is not None:
@@ -2030,10 +2185,18 @@ class Calls:
                 and target.path == "/compatible-mode/v1/chat/completions"
             )
             if protocol == "openai_compat":
-                if include_effort or include_max_tokens or use_stream or (aliyun_qwen and include_thinking):
+                if (
+                    include_effort
+                    or include_max_tokens
+                    or use_stream
+                    or thinking_disable_param is not None
+                    or (aliyun_qwen and include_thinking)
+                ):
                     payload = json.loads(request.data)
                     if include_effort:
                         payload["reasoning_effort"] = effort
+                    if thinking_disable_param:
+                        payload.update(thinking_disable_param)
                     if include_max_tokens:
                         if use_max_completion_tokens:
                             payload["max_completion_tokens"] = max_tokens
@@ -2046,6 +2209,9 @@ class Calls:
                     if aliyun_qwen and include_thinking:
                         payload["enable_thinking"] = False
                     request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            attempt_thinking_applied = bool(
+                protocol == "openai_compat" and thinking_disable_param is not None
+            )
             self.count += 1
             deadline = _monotonic() + timeout
             used_stream = bool(use_stream and protocol == "openai_compat")
@@ -2084,6 +2250,7 @@ class Calls:
                                         "billable_calls": self.billable_calls,
                                         "non_billable_calls": self.non_billable_count,
                                         "failed_attempts_by_reason": dict(self.failed_attempts_by_reason),
+                                        **_stream_trace_details(outcome),
                                     },
                                 ) from None
                             if outcome.reasoning_runaway:
@@ -2100,13 +2267,18 @@ class Calls:
                                     "reasoning_guard_chars": guard_chars,
                                     "reasoning_stall_seconds": stall_seconds,
                                     "reasoning_stalled": outcome.reasoning_stalled,
-                                    "finish_reason": outcome.finish_reason,
+                                    "reasoning_loop_detected": outcome.reasoning_loop_detected,
                                     "reasoning_effort": effort or None,
                                     "max_tokens": max_tokens or None,
+                                    **_stream_trace_details(outcome),
                                 }
                                 if attempt < total_attempts and not reasoning_runaway_retried:
                                     reasoning_runaway_retried = True
-                                    _apply_reasoning_retry_mitigation("reasoning_runaway")
+                                    _apply_reasoning_retry_mitigation(
+                                        "reasoning_loop_detected"
+                                        if outcome.reasoning_loop_detected
+                                        else "reasoning_runaway"
+                                    )
                                     if outcome.reasoning_stalled:
                                         logger.warning(
                                             "执行 AI 推理停滞中止 [model=%s attempt=%s/%s]: %ss 内没有任何 chunk"
@@ -2170,20 +2342,57 @@ class Calls:
                                         "reasoning_chars": outcome.reasoning_chars,
                                         "first_chunk_seconds": outcome.first_chunk_seconds,
                                         "stream_idle_timeout": idle_timeout,
+                                        **_stream_trace_details(outcome),
                                     },
                                 ) from None
                             if outcome.too_large:
+                                limit_reason = outcome.limit_reason or "body_too_large"
+                                if (
+                                    outcome.reasoning_chars > 0
+                                    and outcome.content_chars == 0
+                                    and attempt < total_attempts
+                                    and not reasoning_runaway_retried
+                                ):
+                                    reasoning_runaway_retried = True
+                                    _apply_reasoning_retry_mitigation(
+                                        "body_too_large"
+                                        if limit_reason == "body_too_large"
+                                        else limit_reason
+                                    )
+                                    logger.warning(
+                                        "执行 AI 流式响应超限中止 [model=%s attempt=%s/%s]: limit=%s "
+                                        "wire=%sB effective=%sB events=%s reasoning=%s 字符 content=0，"
+                                        "按推理精简/关闭思考重试一次。",
+                                        spec.model,
+                                        attempt,
+                                        total_attempts,
+                                        limit_reason,
+                                        outcome.wire_bytes,
+                                        outcome.effective_bytes,
+                                        outcome.events,
+                                        outcome.reasoning_chars,
+                                    )
+                                    continue
+                                reason = (
+                                    "wire_limit_exceeded"
+                                    if limit_reason == "wire_limit_exceeded"
+                                    else "body_too_large"
+                                )
                                 raise OrchestratorError(
-                                    "ERR_EXEC_AI_RESPONSE",
+                                    "ERR_EXEC_AI_PROVIDER",
                                     f"模型 {spec.model} 的响应超过读取上限。",
                                     {
-                                        "reason": "body_too_large",
+                                        "reason": reason,
+                                        "limit_reason": limit_reason,
                                         "max_bytes": MAX_RESPONSE_BYTES,
+                                        "wire_max_bytes": stream_wire_max_bytes(),
+                                        "effective_max_bytes": stream_effective_max_bytes(),
                                         "attempts": attempt,
                                         "timeout_seconds": timeout,
                                         "model": spec.model,
                                         "content_chars": outcome.content_chars,
                                         "reasoning_chars": outcome.reasoning_chars,
+                                        **_stream_trace_details(outcome),
                                     },
                                 ) from None
                             if outcome.chunks > 0 and outcome.content_chars == 0 and outcome.reasoning_chars > 0:
@@ -2202,6 +2411,7 @@ class Calls:
                                     "reasoning_guard_chars": guard_chars,
                                     "reasoning_stall_seconds": stall_seconds,
                                     "reasoning_only_seconds": outcome.reasoning_only_seconds,
+                                    **_stream_trace_details(outcome),
                                     "finish_reason": finish or None,
                                     "reasoning_effort": effort or None,
                                     "max_tokens": max_tokens or None,
@@ -2256,6 +2466,7 @@ class Calls:
                                         "content_chars": outcome.content_chars,
                                         "reasoning_chars": outcome.reasoning_chars,
                                         "chunks": outcome.chunks,
+                                        **_stream_trace_details(outcome),
                                     },
                                 ) from None
                         else:
@@ -2415,6 +2626,12 @@ class Calls:
                         include_effort = False
                         cap_updates["no_reasoning_effort"] = True
                         rebuilt = True
+                    if thinking_disable_param is not None and "thinking" in low:
+                        # 重试轮次注入的思考关闭参数被 400 拒绝：立即剥离并缓存端点不支持。
+                        thinking_disable_param = None
+                        thinking_param_rejected = True
+                        cap_updates["no_thinking_param"] = True
+                        rebuilt = True
                     if include_rf and mentions_rf:
                         include_rf = False
                         cap_updates["no_response_format"] = True
@@ -2559,11 +2776,17 @@ class Calls:
                 _stop_nonstream_heartbeat(hb_handle)
         if raw is None and len(raw_bytes) > MAX_RESPONSE_BYTES:
             raise OrchestratorError(
-                "ERR_EXEC_AI_RESPONSE",
+                "ERR_EXEC_AI_PROVIDER",
                 f"模型 {spec.model} 的响应超过读取上限。",
                 {
                     "reason": "body_too_large",
+                    "limit_reason": "wire_limit_exceeded",
                     "max_bytes": MAX_RESPONSE_BYTES,
+                    "wire_bytes": len(raw_bytes),
+                    "effective_bytes": 0,
+                    "events": 0,
+                    "finish_reason": None,
+                    "reasoning_loop_detected": False,
                     "attempts": attempt,
                     "timeout_seconds": timeout,
                     "model": spec.model,
@@ -2664,6 +2887,10 @@ class Calls:
             result = parse_model_json(content_text)
             if not isinstance(result, dict):
                 raise ValueError("expected object")
+            if attempt_thinking_applied:
+                update_endpoint_param_caps(
+                    provider, stream_options_base, spec.model, thinking_disable_supported=True
+                )
             return result
         except (ValueError, KeyError, IndexError, AttributeError, TypeError):
             if used_stream and content_text.strip() and not stream_fallback_done:

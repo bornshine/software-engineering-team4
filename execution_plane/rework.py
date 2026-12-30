@@ -186,6 +186,9 @@ _MACHINE_REASONS = frozenset({
     "server_error", "upstream_error", "provider_unavailable",
     "service_unavailable", "bad_gateway", "gateway_timeout",
     "overloaded", "capacity",
+    # 响应体/推理体超出传输上限属于机器/传输失败（不是生产者语义拒绝），
+    # 必须判 NO_VERDICT、不污染生产者 feedback、不清零 machine_failure_streak。
+    "body_too_large", "wire_limit_exceeded", "effective_body_too_large",
 })
 _MACHINE_MESSAGE_HINTS = (
     "429", "too many requests", "rate limit", "限流", "超时", "timeout",

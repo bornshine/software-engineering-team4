@@ -582,8 +582,16 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
     return [{"ac_id": f"{TASK_ID}-AC{i + 1}", "text": text} for i, text in enumerate(texts)]
 
 
-def produce_rules_for(params: Dict[str, Any]) -> str:
-    """参数化生产提示：只引用本项目真实 SYS/NAR/事件，不带其它项目语义。"""
+def produce_rules_for(
+    params: Dict[str, Any], incremental_rework: bool = False,
+) -> str:
+    """参数化生产提示：只引用本项目真实 SYS/NAR/事件，不带其它项目语义。
+
+    ``incremental_rework=True`` 时系统提示只下发「增量返工修补」口径：
+    只需返回需修改/新增文件，未改动写域文件由平台自动保留合并，绝不再出现
+    「整包替换/必须完整重交全部必备文件/漏交即删除」等自相矛盾指令。
+    ``incremental_rework=False``（首轮生产或非增量模式）保留首轮必交付说明。
+    """
     sys_ids = list(params.get("system_req_ids") or [])
     declarations = _declaration_paths(sys_ids)
     events = list(params.get("event_ids") or [])
@@ -690,6 +698,34 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
         + ("、".join(events) if events else "本项目契约无事件，则不注入任何编造事件")
         + "），经普通事件通道注入（不直接改 ST_ 字段），重复初始化/读档"
         "不重复注入。")
+    if incremental_rework:
+        required_block = (
+            f"必交付文件清单：{required}。本轮为返工增量修补：最终交付包仍须"
+            "具备上述全部文件，但本轮只需在 files 中返回需要修改或新增的文件"
+            "（须为该文件完整新内容），未列出的上一版写域文件将由平台自动原样"
+            "保留合并（如需显式删除旧文件可附加 \"delete_paths\":[\"...\"]），"
+            "不会因未重交而删除旧文件；静态门以平台合并后的整包为准。"
+        )
+        rework_block = (
+            "【返工增量修补模式】integ_reference 中标有 "
+            "source=\"previous_rejected_version\" 的条目即你上一版完整提交"
+            "原文；在上一版原文基础上只改 previous_feedback 点名的问题，"
+            "严禁整包重抄未改动文件以免触发输出长度截断，不得重写/重构/"
+            "改名/删减已通过断言；唯一例外是旧集成测试里的内嵌自造声明，"
+            "必须删除改加载真实声明（无 SYS 时直接删除），其余断言逐字保留。"
+        )
+    else:
+        required_block = (
+            f"必交付文件：{required}（整包替换：必须完整重交全部必备文件，"
+            "漏交即删除上一版对应文件、静态门整包拒绝）。"
+        )
+        rework_block = (
+            "改版/返工最小修改：integ_reference 已含当前 head 联调写域文件原文"
+            "（未标 truncated 即完整原文），在上一版原文基础上只改 "
+            "previous_feedback 点名的问题，未提及文件逐字保留重交，不得重写/"
+            "重构/改名/删减断言；唯一例外是旧集成测试里的内嵌自造声明，必须"
+            "删除改加载真实声明（无 SYS 时直接删除），其余断言逐字保留。"
+        )
     return (
         GENERIC_2D_QUALITY_RULES
         + "硬性要求（INTEG-RUNTIME 联调，全部满足）：把已合入内容与 generated "
@@ -717,8 +753,8 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
         "禁止 Date.now、new Date、Math.random、performance.now、"
         "crypto.randomUUID、localeCompare 字面量（GDScript 同理禁止随机/"
         "系统时间驱动业务状态），排序用数值 seq+稳定并列规则。"
-        f"必交付文件：{required}（整包替换：改版/返工也必须完整重交全部"
-        "必备文件，漏交即删除上一版对应文件、静态门整包拒绝）。集成测试"
+        + required_block
+        + "集成测试"
         "断言输入->状态/反馈闭环（无 SYS 时只断言入口加载与索引反馈），"
         "失败非零退出，不弱化断言、不在测试重写业务。测试断言硬规矩："
         "禁止恒真/空洞断言（assert(true)、只断言状态非空、断言终局属于"
@@ -730,11 +766,8 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
         f"写域：files[].path 全在授权写域内（{scope}）；禁产 *_system.json、"
         "game/src/generated/*、module_binding.json、contracts/、"
         "game/contracts/、game/package.json、game/data/、game/assets/。"
-        "改版/返工最小修改：integ_reference 已含当前 head 联调写域文件原文"
-        "（未标 truncated 即完整原文），在上一版原文基础上只改 "
-        "previous_feedback 点名的问题，未提及文件逐字保留重交，不得重写/"
-        "重构/改名/删减断言；唯一例外是旧集成测试里的内嵌自造声明，必须"
-        "删除改加载真实声明（无 SYS 时直接删除），其余断言逐字保留。"
+        + rework_block
+        +
         "输出前逐条自检与 previous_feedback；不返回摘录/省略号/不完整文件。"
     )
 
@@ -770,8 +803,8 @@ def review_note_for(params: Dict[str, Any]) -> str:
         "事件通道注入；输入是否适配为 {input:id,seq} 且 seq 单调；资源路径"
         "是否正确；入口是否可加载（HTML 带 Node 环境守卫 / Godot 主场景与"
         "脚本引用正确）；产物是否无 SKELETON/placeholder/占位/TODO/未实现"
-        f"残留；必备文件（{required}）是否都在交付清单内（整包替换漏交即删"
-        "旧文件，缺一必判 FAIL）且集成测试真实断言闭环。任一不满足判 FAIL "
+        f"残留；必备文件（{required}）是否都在交付清单内（缺一必判 FAIL）"
+        "且集成测试真实断言闭环。任一不满足判 FAIL "
         "并指明文件与位置。"
     )
 
@@ -837,6 +870,20 @@ def group_entry(*, business_milestones: Sequence[str], engine: Any = None) -> Di
     }
 
 
+#: SYS 任务 ``build_output_contract`` 专属的系统声明编写规则字段；INTEG-RUNTIME
+#: 的写域禁止产 ``*_system.json``（见 scope_override_for），这些规则若残留在
+#: output_contract 中会与写域覆盖规则直接冲突，enrich_context 必须彻底清除。
+_SYS_DECLARATION_CONTRACT_KEYS = (
+    "initial_state_rule",
+    "transitions_rule",
+    "frame_policy_rule",
+    "contract_grounding_rule",
+    "contract_id_array_rule",
+    "scenario_vocabulary",
+    "symbol_rule",
+)
+
+
 def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, Any]:
     """给 pack_task_context 的空 SYS 上下文补联调需求/AC/契约面（原地修改）。
 
@@ -875,9 +922,13 @@ def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, 
             "inputs": [{"id": i.id, "req_id": i.req_id} for i in contract.inputs],
         }
     out = dict(ctx.get("output_contract") or {})
+    had_sys_declaration_rules = any(
+        key in out for key in _SYS_DECLARATION_CONTRACT_KEYS
+    )
+    for key in _SYS_DECLARATION_CONTRACT_KEYS:
+        out.pop(key, None)
     out["required_files"] = list(params["required_files"])
     out["max_files"] = max(int(out.get("max_files") or 0), 16)
-    out.pop("transitions_rule", None)
     declarations = _declaration_paths(params["system_req_ids"])
     if declarations:
         declaration_note = (
@@ -888,11 +939,20 @@ def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, 
         declaration_note = (
             "本项目无 SYS：集成测试禁止内嵌 transitions/on_input/on_event "
             "自造系统声明，不得编造系统逻辑。")
-    out["notes"] = (
-        "必交付 " + "、".join(params["required_files"])
-        + "；整包替换漏交即删除旧文件、静态门整包拒绝。"
-        + declaration_note
-        + "核心放写域内（" + "、".join(params["write_scope"]) + "）。")
+    if had_sys_declaration_rules:
+        out["notes"] = (
+            "必交付 " + "、".join(params["required_files"])
+            + "；缺一静态门整包拒绝（返工增量模式下未改动写域文件由平台"
+            "自动保留合并，不会删除旧文件）。"
+            + declaration_note
+            + "核心放写域内（" + "、".join(params["write_scope"]) + "）。")
+    else:
+        # 与 L2 共享契约 enrich_context 保持逐字段一致（最小上下文路径）。
+        out["notes"] = (
+            "必交付 " + "、".join(params["required_files"])
+            + "；整包替换漏交即删除旧文件、静态门整包拒绝。"
+            + declaration_note
+            + "核心放写域内（" + "、".join(params["write_scope"]) + "）。")
     ctx["output_contract"] = out
     # 旧通用 guidance 与参数化 guidance 二选一，避免无 SYS/Godot 时口径打架。
     notes = [n for n in (ctx.get("guidance_notes") or []) if n != GUIDANCE_NOTE]
@@ -927,13 +987,57 @@ _REFERENCE_FIXED = [*WRITE_SCOPE[:6]]
 #: 参考摘录上限：此前单文件 16000 / 总量 110000 且 JSON 整份注入是联调
 #: 生产超时（reasoning 近 10 万字符）主因；精简版单文件 8000/总量 48000
 #: 又把 runtime_core（20350 字符）与两集成测试（17203/8745）截断/漏掉，
-#: 改版只能凭记忆整包重写、反复退化。现口径：写域文件原文优先全量
-#: （当前 head 写域原文合计约 60367 字符），单文件 24000 覆盖最大写域
-#: 文件；JSON 仍结构摘要（运行时 fetch 全量、生产者只需形状）且殿后
-#: 共用剩余预算，总量 80000 封顶防超时（审校侧摘录正文已剥除）。
+#: 改版只能凭记忆整包重写、反复退化。现口径：
+#: - 写域原文独立预算 ``_WRITE_DOMAIN_CAP``（60000），单文件 24000 覆盖最大
+#:   写域文件、优先保留入口文件；
+#: - 只读 JSON 消费面（*_system.json / generated/*.json /
+#:   module_binding.json）独立保底 16000 字符，对每个文件强制
+#:   ``_summarize_json`` 结构摘要，绝不再被写域旧代码吃光预算饿死为 0；
+#: - 只读平台源码（rule_runtime）保留至少 4000 字符余量；
+#: - 总输出仍严格不超过 ``_TOTAL_CAP=80000``，防 reasoning 失控。
 _PER_FILE_CAP = 24000
 _JSON_SUMMARY_CAP = 6000
 _TOTAL_CAP = 80000
+_READONLY_JSON_CAP = 16000
+_READONLY_SOURCE_FLOOR_CHARS = 4000
+_WRITE_DOMAIN_CAP = (
+    _TOTAL_CAP - _READONLY_JSON_CAP - _READONLY_SOURCE_FLOOR_CHARS
+)
+_READONLY_JSON_TRUNCATION_MARKER = (
+    "…[只读 JSON 摘要已按预算截断，关键字段/计数见前文，全量数据运行时读取]"
+)
+
+
+def _allocate_excerpt_caps(lengths: Sequence[int], budget: int) -> List[int]:
+    """按水位均分把字符预算分给多个条目，短条目用不完的份额回流给长条目。
+
+    ``lengths`` 为每个条目期望的最大摘录长度，返回值每项 <= 期望值且总和
+    <= ``budget``；预算足够时全部拿满，不足时每个条目仍保持非空（当
+    ``budget >= 条目数``）。纯函数，无项目特判。
+    """
+    items = [max(0, int(length or 0)) for length in lengths]
+    if not items:
+        return []
+    remaining = max(0, int(budget))
+    caps = [0] * len(items)
+    if sum(items) <= remaining:
+        return list(items)
+    open_idx = [idx for idx, length in enumerate(items) if length > 0]
+    while open_idx and remaining > 0:
+        share = remaining / len(open_idx)
+        satisfied = [idx for idx in open_idx if items[idx] <= share]
+        if satisfied:
+            for idx in satisfied:
+                caps[idx] = items[idx]
+                remaining -= items[idx]
+                open_idx.remove(idx)
+            continue
+        base, extra = divmod(remaining, len(open_idx))
+        for pos, idx in enumerate(open_idx):
+            caps[idx] = min(items[idx], base + (1 if pos < extra else 0))
+        remaining = 0
+        break
+    return caps
 
 
 def _summarize_json(value: Any, depth: int = 0) -> Any:
@@ -954,7 +1058,18 @@ def _summarize_json(value: Any, depth: int = 0) -> Any:
         })
         if key_sets:
             summary["item_key_sets"] = key_sets[:12]
-        summary["sample"] = [_summarize_json(v, depth + 1) for v in value[:2]]
+        if value and all(
+            not isinstance(v, (dict, list)) for v in value
+        ):
+            # 标量数组（states/events/inputs/ID 列表）保留更多样本，
+            # 让只读契约摘要能看到完整状态/事件表而不仅是前两条。
+            summary["sample"] = [
+                _summarize_json(v, depth + 1) for v in value[:24]
+            ]
+        else:
+            summary["sample"] = [
+                _summarize_json(v, depth + 1) for v in value[:2]
+            ]
         return summary
     if isinstance(value, str) and len(value) > 160:
         return value[:160] + "…"
@@ -982,13 +1097,15 @@ def collect_reference(
     """从总工程 head 工作树摘录联调相关文件（只读，带截断标记）。
 
     生产者默认看不到总工程现有文件；联调必须对齐现有入口/模块接口与
-    系统声明/generated 形状，故在生产上下文注入摘录。顺序即优先级：
-    全部联调写域文件原文在前（HTML: main.js/index.html/四 modules/
+    系统声明/generated 形状，故在生产上下文注入摘录。写域原文与只读
+    JSON 消费面预算解耦：写域原文（HTML: main.js/index.html/四 modules/
     gdd-m01/tests；Godot: project.godot/scenes/scripts/src/main.gd/
-    tests，改版最小修改、未提及文件逐字保留靠它），只读消费面 JSON
-    结构摘要殿后共用剩余预算——预算紧张时先牺牲摘要，绝不截断写域
-    原文。repo 不存在时返回空清单并注明，生产提示已要求按契约形状
-    通用处理。
+    tests）最多占 ``_WRITE_DOMAIN_CAP``；全部只读 JSON 契约/索引
+    （*_system.json / generated/*.json / module_binding.json）独立保底
+    ``_READONLY_JSON_CAP`` 并逐个生成 ``_summarize_json`` 紧凑结构摘要，
+    无论写域旧代码多大都不会被饿死为 0 字符；只读平台源码保留余量。
+    总输出严格 <= ``_TOTAL_CAP``。repo 不存在时返回空清单并注明，生产
+    提示已要求按契约形状通用处理。
     """
     godot = engine_family(engine) == "godot"
     reference_fixed = (
@@ -997,19 +1114,18 @@ def collect_reference(
         ("game/scenes/", "game/scripts/", "game/tests/integration/")
         if godot else _REFERENCE_WRITE_DIRS)
     files: List[Dict[str, Any]] = []
-    total = 0
     if repo is not None and Path(repo).is_dir():
         root = Path(repo)
-        rels: List[str] = []
+        write_rels: List[str] = []
         seen = set()
 
-        def add(rel: str) -> None:
+        def add_write(rel: str) -> None:
             if rel not in seen and (root / rel).is_file():
                 seen.add(rel)
-                rels.append(rel)
+                write_rels.append(rel)
 
         for rel in reference_fixed:
-            add(rel)
+            add_write(rel)
         for write_dir in reference_write_dirs:
             base = root / write_dir
             if base.is_dir():
@@ -1017,7 +1133,7 @@ def collect_reference(
                     rel = path.relative_to(root).as_posix()
                     if rel.endswith("/module_binding.json"):
                         continue  # 受管禁写文件，只进 JSON 摘要面
-                    add(rel)
+                    add_write(rel)
         if not godot:
             modules_root = root / "game" / "src" / "modules"
             if modules_root.is_dir():
@@ -1026,40 +1142,141 @@ def collect_reference(
                         rel = path.relative_to(root).as_posix()
                         if rel.endswith("/module_binding.json"):
                             continue
-                        add(rel)
-        write_domain = list(rels)
-        add("game/package.json")
+                        add_write(rel)
+        write_domain = list(write_rels)
+        readonly_json_rels: List[str] = []
+        readonly_source_rels: List[str] = []
+
+        def add_readonly(rel: str) -> None:
+            norm = str(rel).replace("\\", "/")
+            if norm in seen or not (root / norm).is_file():
+                return
+            seen.add(norm)
+            if norm.lower().endswith(".json"):
+                readonly_json_rels.append(norm)
+            else:
+                readonly_source_rels.append(norm)
+
+        add_readonly("game/package.json")
         # 只读平台规则运行时契约原文（非写域，殿后不挤占写域预算），避免生产者臆造
         # canonInput(actionObj) / result.events / step() 跑 tick 等接口错配。
-        add("game/tools/rule_runtime.gd" if godot else "game/src/platform/rule_runtime.mjs")
+        add_readonly(
+            "game/tools/rule_runtime.gd" if godot else "game/src/platform/rule_runtime.mjs")
         for pattern in _REFERENCE_GLOBS:
             for path in sorted(root.glob(pattern)):
                 if path.is_file():
-                    add(path.relative_to(root).as_posix())
-        for rel in rels:
-            if total >= _TOTAL_CAP:
-                files.append({"path": rel, "omitted": "reference_budget_exhausted"})
-                continue
+                    add_readonly(path.relative_to(root).as_posix())
+
+        def _read(rel: str) -> Optional[str]:
             try:
-                text = (root / rel).read_text(encoding="utf-8", errors="replace")
+                return (root / rel).read_text(encoding="utf-8", errors="replace")
             except OSError:
-                continue
-            cap = min(_PER_FILE_CAP, _TOTAL_CAP - total)
-            excerpt = _reference_excerpt(rel, text, cap)
-            total += len(excerpt)
-            entry: Dict[str, Any] = {"path": rel, "text_excerpt": excerpt}
-            if rel in write_domain:
+                return None
+
+        # 1) 写域原文：入口文件优先保留完整原文，其余写域文件均分写域预算。
+        write_texts = []
+        for rel in write_domain:
+            text = _read(rel)
+            if text is not None:
+                write_texts.append((rel, text))
+        write_used = 0
+        if write_texts:
+            fixed_set = set(reference_fixed)
+            priority = [(rel, text) for rel, text in write_texts if rel in fixed_set]
+            others = [(rel, text) for rel, text in write_texts if rel not in fixed_set]
+            write_caps: Dict[str, int] = {}
+            other_floor = sum(min(len(text), 600) for _, text in others)
+            remaining_write = _WRITE_DOMAIN_CAP
+            for idx, (rel, text) in enumerate(priority):
+                later_floor = other_floor + sum(
+                    min(len(t), 600) for _, t in priority[idx + 1:]
+                )
+                available = max(0, remaining_write - later_floor)
+                cap = min(len(text), _PER_FILE_CAP, available)
+                write_caps[rel] = cap
+                remaining_write -= cap
+            if others:
+                other_caps = _allocate_excerpt_caps(
+                    [min(len(text), _PER_FILE_CAP) for _, text in others],
+                    max(0, remaining_write),
+                )
+                for (rel, _text), cap in zip(others, other_caps):
+                    write_caps[rel] = cap
+            for rel, text in write_texts:
+                cap = int(write_caps.get(rel, 0))
+                if not text or cap <= 0:
+                    continue
+                excerpt = text[:cap]
+                entry: Dict[str, Any] = {"path": rel, "text_excerpt": excerpt}
                 entry["write_domain"] = True
-            if len(excerpt) < len(text):
-                entry["truncated"] = True
-                entry["text_chars"] = len(text)
-            files.append(entry)
+                if len(excerpt) < len(text):
+                    entry["truncated"] = True
+                    entry["text_chars"] = len(text)
+                files.append(entry)
+                write_used += len(excerpt)
+
+        # 2) 只读 JSON 消费面：独立保底预算 + 强制结构摘要，逐个非空。
+        json_entries = []
+        for rel in readonly_json_rels:
+            text = _read(rel)
+            if text is None:
+                continue
+            summary = _reference_excerpt(rel, text, _JSON_SUMMARY_CAP)
+            json_entries.append((rel, text, summary))
+        json_used = 0
+        if json_entries:
+            json_pool = min(
+                _READONLY_JSON_CAP, sum(len(summary) for _, _, summary in json_entries)
+            )
+            json_caps = _allocate_excerpt_caps(
+                [len(summary) for _, _, summary in json_entries], json_pool
+            )
+            for (rel, text, summary), cap in zip(json_entries, json_caps):
+                if cap <= 0:
+                    continue
+                if len(summary) <= cap:
+                    excerpt = summary
+                else:
+                    marker = _READONLY_JSON_TRUNCATION_MARKER
+                    if cap > len(marker):
+                        excerpt = summary[: cap - len(marker)] + marker
+                    else:
+                        excerpt = summary[:cap]
+                entry = {"path": rel, "text_excerpt": excerpt}
+                if len(excerpt) < len(text):
+                    entry["truncated"] = True
+                    entry["text_chars"] = len(text)
+                files.append(entry)
+                json_used += len(excerpt)
+
+        # 3) 只读平台源码（如 rule_runtime）：使用剩余预算，至少保留保底余量。
+        source_entries = []
+        for rel in readonly_source_rels:
+            text = _read(rel)
+            if text is not None:
+                source_entries.append((rel, text))
+        if source_entries:
+            remaining_total = max(0, _TOTAL_CAP - write_used - json_used)
+            source_caps = _allocate_excerpt_caps(
+                [min(len(text), _PER_FILE_CAP) for _, text in source_entries],
+                remaining_total,
+            )
+            for (rel, text), cap in zip(source_entries, source_caps):
+                if not text or cap <= 0:
+                    continue
+                excerpt = text[:cap]
+                entry = {"path": rel, "text_excerpt": excerpt}
+                if len(excerpt) < len(text):
+                    entry["truncated"] = True
+                    entry["text_chars"] = len(text)
+                files.append(entry)
     return {
         "source": "total_project_head",
         "head_commit": head,
         "note": ("只读摘录：联调写域文件（write_domain=true）为当前 head "
                  "原文，未标 truncated 即完整——改版在上一版基础上最小"
-                 "修改、未提及文件逐字保留重交；其余 JSON 为结构摘要，"
+                 "修改、未提及文件逐字保留（增量返工时由平台自动保留合并）；"
+                 "只读 JSON 为结构摘要，"
                  "写域外禁止改写。"),
         "files": files,
     }
