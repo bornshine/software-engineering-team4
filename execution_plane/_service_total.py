@@ -1502,8 +1502,10 @@ class _ServiceTotalMixin:
             if isinstance(value, dict):
                 for name, item in value.items():
                     if name in {"l1_reports", "l2_reports", "l1_report", "l2_report",
-                                "integ_l1", "check_records"}:
-                        continue  # nested reports mention every task; top-level evidence is authoritative
+                                "integ_l1", "check_records",
+                                "cross_scope_upstream_findings",
+                                "upstream_observations"}:
+                        continue  # nested reports / cross-scope upstream audit are not current-group rework targets
                     if name in {"path", "file", "check_id", "evidence_ref", "ref",
                                 "task_id", "item_id", "suspect_upstream_task_id"} \
                             and isinstance(item, str) and item:

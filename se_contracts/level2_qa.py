@@ -43,6 +43,7 @@ from .schemas import (
     TaskRecord,
     VerifyFinding,
 )
+from .write_scope import is_path_allowed as _is_path_allowed
 from se_llm import (
     DEFAULT_MAGPIE_API_BASE,
     clamp_http_timeout,
@@ -1098,6 +1099,254 @@ def _normalize_findings(
     return normalized, " ".join(extra_notes)
 
 
+# ---------------------------------------------------------------------------
+# 单包/单组合流 L2 QA 跨写域归责确定性护栏（通用，无项目特判）
+# ---------------------------------------------------------------------------
+
+
+_L2_FAILING_PATH_LINE_RE = re.compile(r"(?::\d+){1,2}$")
+
+
+def _l2_failing_path_candidates(value: Any) -> List[str]:
+    """Normalize a failing_symbol_or_path into repo-relative path candidates.
+
+    Supports ``res://`` prefix removal, ``\\`` -> ``/``, ``:line``/``:line:col``
+    and ``::symbol`` suffix stripping. Free-form prose / non-path symbols return
+    an empty list so callers never treat a vague symbol as a repo file.
+    """
+    if not isinstance(value, str):
+        return []
+    raw = value.strip().strip("`'\"")
+    if not raw or any(ch.isspace() for ch in raw):
+        return []
+    text = raw
+    res_scheme = text.lower().startswith("res://")
+    if res_scheme:
+        text = text[6:]
+    text = text.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    if "::" in text:
+        text = text.split("::", 1)[0]
+    text = _L2_FAILING_PATH_LINE_RE.sub("", text)
+    text = text.strip().rstrip(".,;")
+    if not text or text.startswith("../") or "/../" in text or text.endswith("/.."):
+        return []
+    if ":" in text:
+        return []
+    candidates: List[str] = []
+    if res_scheme and not text.startswith("game/"):
+        candidates.append("game/" + text)
+    candidates.append(text)
+    seen: List[str] = []
+    for item in candidates:
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
+def normalize_l2_failing_path(value: Any, workdir: Optional[Path] = None) -> Optional[str]:
+    """Resolve a finding's failing_symbol_or_path to a real repo file path.
+
+    When ``workdir`` is provided the returned path MUST exist as a file in the
+    candidate worktree (fail-closed: hallucinated paths stay blocking).
+    """
+    candidates = _l2_failing_path_candidates(value)
+    if not candidates:
+        return None
+    if workdir is None:
+        return candidates[0]
+    root = Path(workdir)
+    for candidate in candidates:
+        try:
+            if (root / candidate).is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _l2_path_in_scope(
+    path: str,
+    write_scope: Optional[List[str]],
+    changed_paths: Optional[List[str]],
+) -> bool:
+    normalized = str(path or "").replace("\\", "/")
+    if not normalized:
+        return False
+    changed = {
+        str(item).replace("\\", "/").strip().casefold()
+        for item in (changed_paths or [])
+        if str(item or "").strip()
+    }
+    if normalized.casefold() in changed:
+        return True
+    scopes = [str(item) for item in (write_scope or []) if str(item or "").strip()]
+    if _is_path_allowed(normalized, scopes):
+        return True
+    lowered = normalized.casefold()
+    lowered_scopes = [item.replace("\\", "/").casefold() for item in scopes]
+    return bool(lowered_scopes) and _is_path_allowed(lowered, lowered_scopes)
+
+
+def _l2_published_groups(published_plan: Any) -> Dict[str, Any]:
+    if not isinstance(published_plan, dict):
+        return {}
+    groups = published_plan.get("groups")
+    if isinstance(groups, dict):
+        return groups
+    if published_plan and all(isinstance(v, dict) for v in published_plan.values()):
+        if any(
+            isinstance(v, dict)
+            and any(key in v for key in ("group_id", "task_ids", "item_policies"))
+            for v in published_plan.values()
+        ):
+            return published_plan
+    return {}
+
+
+def _l2_owner_group_for_finding(
+    failing_path: str,
+    suspect_upstream_task_id: Optional[str],
+    *,
+    current_group_id: Optional[str],
+    published_plan: Any,
+) -> Optional[str]:
+    groups = _l2_published_groups(published_plan)
+    if not groups:
+        return None
+    current = str(current_group_id or "")
+    suspect = str(suspect_upstream_task_id or "").strip()
+    if suspect:
+        for gid, entry in groups.items():
+            if not isinstance(entry, dict):
+                continue
+            group_id = str(entry.get("group_id") or gid)
+            if current and group_id == current:
+                continue
+            task_ids = {str(t) for t in (entry.get("task_ids") or []) if str(t)}
+            policy_ids = {
+                str(key) for key in (entry.get("item_policies") or {})
+                if isinstance(entry.get("item_policies"), dict)
+            }
+            if suspect in task_ids or suspect in policy_ids:
+                return group_id
+    matches = set()
+    for gid, entry in groups.items():
+        if not isinstance(entry, dict):
+            continue
+        group_id = str(entry.get("group_id") or gid)
+        if current and group_id == current:
+            continue
+        scopes: List[str] = []
+        raw_entry_scope = entry.get("write_scope") or entry.get("writable_paths")
+        if isinstance(raw_entry_scope, (list, tuple)):
+            scopes.extend(str(item) for item in raw_entry_scope if str(item or "").strip())
+        policies = entry.get("item_policies")
+        if isinstance(policies, dict):
+            for policy in policies.values():
+                if not isinstance(policy, dict):
+                    continue
+                raw_scope = policy.get("write_scope") or policy.get("writable_paths")
+                if isinstance(raw_scope, (list, tuple)):
+                    scopes.extend(str(item) for item in raw_scope if str(item or "").strip())
+        if scopes and _l2_path_in_scope(failing_path, scopes, []):
+            matches.add(group_id)
+    if len(matches) == 1:
+        return next(iter(matches))
+    return None
+
+
+def classify_single_package_l2_finding(
+    finding: Any,
+    *,
+    workdir: Optional[Path],
+    group_write_scope: Optional[List[str]],
+    package_changed_paths: Optional[List[str]],
+    group_task_ids: Any = (),
+    current_group_id: Optional[str] = None,
+    published_plan: Any = None,
+) -> Dict[str, Any]:
+    """Deterministically classify one single-package L2 QA finding.
+
+    Only a FAIL finding whose ``failing_symbol_or_path`` resolves to a real
+    repository file OUTSIDE this group's write scope and OUTSIDE the package's
+    declared changed paths is diverted as a cross-scope upstream observation.
+    Everything ambiguous (no path, non-repo path, in-scope/changed path,
+    REQUIREMENT_DEFECT, suspect owned by this group) stays blocking.
+    """
+    if isinstance(finding, dict):
+        def _get(key: str, default: Any = None) -> Any:
+            return finding.get(key, default)
+    else:
+        def _get(key: str, default: Any = None) -> Any:
+            return getattr(finding, key, default)
+
+    defect_type = str(_get("defect_type") or "").strip().upper()
+    failure_category = str(
+        _get("failure_category") or _get("category") or ""
+    ).strip().upper()
+    suspect = str(_get("suspect_upstream_task_id") or "").strip() or None
+    raw_path = _get("failing_symbol_or_path")
+    result: Dict[str, Any] = {
+        "cross_scope_upstream": False,
+        "reason": "",
+        "failing_path": None,
+        "suspect_upstream_task_id": suspect,
+        "owner_group_id": None,
+        "record": None,
+    }
+    if defect_type == "REQUIREMENT_DEFECT" or failure_category == "REQUIREMENT_DEFECT":
+        result["reason"] = "requirement_defect"
+        return result
+    if workdir is None:
+        result["reason"] = "workdir_missing"
+        return result
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        result["reason"] = "missing_failing_path"
+        return result
+    normalized = normalize_l2_failing_path(raw_path, workdir=workdir)
+    if not normalized:
+        result["reason"] = "not_repo_file"
+        return result
+    result["failing_path"] = normalized
+    current_tasks = {str(t) for t in (group_task_ids or []) if str(t)}
+    if suspect and suspect in current_tasks:
+        result["reason"] = "suspect_in_current_group"
+        return result
+    if _l2_path_in_scope(normalized, group_write_scope, package_changed_paths):
+        result["reason"] = "in_current_group_scope"
+        return result
+    scopes = [str(item) for item in (group_write_scope or []) if str(item or "").strip()]
+    if not scopes and not (suspect and suspect not in current_tasks):
+        result["reason"] = "scope_unknown"
+        return result
+    owner_group = _l2_owner_group_for_finding(
+        normalized,
+        suspect,
+        current_group_id=current_group_id,
+        published_plan=published_plan,
+    )
+    result.update(
+        cross_scope_upstream=True,
+        reason="cross_scope_upstream",
+        owner_group_id=owner_group,
+    )
+    result["record"] = {
+        "ac_id": str(_get("ac_id") or ""),
+        "failing_symbol_or_path": str(raw_path),
+        "failing_path": normalized,
+        "suspect_upstream_task_id": suspect,
+        "owner_group_id": owner_group,
+        "evidence": str(_get("evidence") or ""),
+        "fix_hint": str(_get("fix_hint") or ""),
+        "defect_type": defect_type or None,
+        "failure_category": failure_category or None,
+    }
+    return result
+
+
 def _allocate_excerpt_budgets(
     lengths: List[int], *, per_file_limit: int, total_budget: int
 ) -> List[int]:
@@ -2093,6 +2342,22 @@ def _apply_grounding_review(
     return reviewed, discarded, notes
 
 
+L2_PLACEHOLDER_SEMANTICS_GUIDANCE = (
+    "占位符语义辨别（通用规则）：严禁将元数据注释/说明字段（note/comment/"
+    "description 等非运行时渲染文本）中用于解释用途或禁止事项的“占位”字眼"
+    "机械误判为未实现占位符；真正的未实现占位符是指 TODO/FIXME/空桩逻辑/"
+    "演示假数据或玩家可见的占位文案。"
+)
+L2_SINGLE_PACKAGE_SCOPE_GUIDANCE = (
+    "单包写域边界约束：当处于单组/单包合流验收（payload 中 "
+    "single_package_scope.review_mode='single_package'，并提供本组 write_scope "
+    "与 changed_paths）时，只应针对本组写域或本次变更文件内的缺陷判本组 FAIL；"
+    "对上游只读已合入文件发现的疑似问题必须准确填写 failing_symbol_or_path 与 "
+    "suspect_upstream_task_id，不得把无权修改的上游文件缺陷算作当前组实现失职。"
+    "全工程终检（QA-FINAL）审阅范围是全库，不适用单包写域分流约束。"
+)
+
+
 def build_l2_review_messages(
     task: TaskRecord,
     ctx: Dict[str, Any],
@@ -2103,6 +2368,7 @@ def build_l2_review_messages(
     vision_enabled: bool = False,
     candidate_files: Optional[List[str]] = None,
     bundle: Any = None,
+    review_scope: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """构造带真实产出文件正文（及可选视觉预览图）的 L2 审阅消息体。
 
@@ -2144,6 +2410,7 @@ def build_l2_review_messages(
         "artifact_excerpts": excerpts,
         "deterministic_checks": _build_deterministic_checks(excerpts, changed_files),
         **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE} if is_bootstrap_tech else {}),
+        **({"single_package_scope": review_scope} if review_scope else {}),
     }
     items = payload_obj.get("acceptance_items")
     if isinstance(items, list) and items:
@@ -2235,6 +2502,8 @@ def build_l2_review_messages(
         + tech_guidance
         + art_aud_guidance
         + contract_guidance
+        + L2_PLACEHOLDER_SEMANTICS_GUIDANCE
+        + L2_SINGLE_PACKAGE_SCOPE_GUIDANCE
         + "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
         "若判 REQUIREMENT_DEFECT，必须逐字引用需求原文填入 requirement_quote。"
         "强制证据接地规则：任何关于文件缺失、脚本悬空、字段内容不符的 FAIL 指控，"
@@ -2371,6 +2640,7 @@ def run_level2_qa(
     raise_on_invalid_checks: bool = False,
     qa_config: Dict[str, Any] | None = None,
     approved_scenarios_frozen: bool = False,
+    review_scope: Optional[Dict[str, Any]] = None,
     _shard_depth: int = 0,
 ) -> Level2Report:
     """
@@ -2662,6 +2932,7 @@ def run_level2_qa(
                             raise_on_invalid_checks=raise_on_invalid_checks,
                             qa_config=qa_config,
                             approved_scenarios_frozen=approved_scenarios_frozen,
+                            review_scope=review_scope,
                             _shard_depth=_shard_depth + 1,
                         )
                         for shard in shards
@@ -2686,6 +2957,7 @@ def run_level2_qa(
         vision_enabled=vision_enabled,
         candidate_files=manifest_files,
         bundle=bundle,
+        review_scope=review_scope,
     )
 
     raw_stream = cfg.get("stream")

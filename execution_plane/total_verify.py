@@ -75,7 +75,10 @@ from se_contracts.integration import (
 )
 from se_contracts.integration_workspace import WorkspaceManager
 from se_contracts.level1 import run_level1_checks
-from se_contracts.level2_qa import run_level2_qa
+from se_contracts.level2_qa import (
+    classify_single_package_l2_finding,
+    run_level2_qa,
+)
 from se_contracts.protocol import ArtifactBlobStore, decode_artifact_entry
 from se_contracts.scenario_runner import (
     author_scenarios_for_sys,
@@ -550,6 +553,9 @@ class VerifyOutcome:
     #: message can carry its sha); None outside delegated mode.
     delegation_evidence: Optional[Dict[str, Any]] = None
     delegation_evidence_sha256: Optional[str] = None
+    #: Single-package L2 QA cross-scope upstream observations (audit only;
+    #: never blocking for the current group).
+    cross_scope_upstream_findings: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _checked_target(root: Path, path: str, scope: List[str]) -> Path:
@@ -851,6 +857,123 @@ def _pack_context_safe(
     return ctx
 
 
+def _l2_group_write_scope(session: SessionState, group_entry: Dict[str, Any]) -> List[str]:
+    """Authoritative write-scope union for one package group (mirrors landing)."""
+    task_ids = [str(t) for t in (group_entry.get("task_ids") or [])]
+    policies = group_entry.get("item_policies")
+    policies = policies if isinstance(policies, dict) else {}
+    engine = getattr(getattr(session, "tech_profile", None), "engine_plugin_id", None)
+    tasks = getattr(session, "tasks", None)
+    tasks = tasks if isinstance(tasks, dict) else {}
+    scopes: List[str] = []
+
+    def _add(raw: Any) -> None:
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text:
+                scopes.append(text)
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    scopes.append(item.strip())
+
+    for tid in task_ids:
+        policy = policies.get(tid) if isinstance(policies.get(tid), dict) else {}
+        if str(policy.get("landing") or "none").lower() == "required":
+            _add(f"game/data/landings/{tid.lower()}/")
+        if is_integ_task(tid):
+            _add(_integ_write_scope(engine))
+            continue
+        task = tasks.get(tid)
+        if task is not None:
+            raw_scope = policy.get("write_scope") or getattr(task, "writable_paths", None)
+            _add(raw_scope)
+        elif policy:
+            _add(policy.get("write_scope") or policy.get("writable_paths"))
+    return list(dict.fromkeys(scopes))
+
+
+def _l2_package_changed_paths(artifacts: Dict[str, Dict[str, Any]]) -> List[str]:
+    """Paths declared by this package's own artifacts (excludes managed outputs)."""
+    changed: List[str] = []
+    seen: set = set()
+    for artifact in (artifacts or {}).values():
+        if not isinstance(artifact, dict):
+            continue
+        for entry in artifact.get("files") or []:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            path = str(entry["path"]).replace("\\", "/").strip()
+            while path.startswith("./"):
+                path = path[2:]
+            path = path.lstrip("/")
+            if path and path not in seen:
+                seen.add(path)
+                changed.append(path)
+    return sorted(changed)
+
+
+def _mark_report_finding_cross_scope(
+    report_entry: Dict[str, Any], finding: Any, record: Dict[str, Any]
+) -> None:
+    """Annotate the serialized QA finding as non-blocking cross-scope audit."""
+    findings = report_entry.get("findings")
+    if not isinstance(findings, list):
+        return
+    target_ac = str(getattr(finding, "ac_id", "") or "")
+    target_ev = str(getattr(finding, "evidence", "") or "")
+    target_path = str(getattr(finding, "failing_symbol_or_path", "") or "")
+    matched = False
+    for fd in findings:
+        if not isinstance(fd, dict) or fd.get("cross_scope_upstream"):
+            continue
+        if str(fd.get("result") or "").upper() != "FAIL":
+            continue
+        if (
+            str(fd.get("ac_id") or "") == target_ac
+            and str(fd.get("evidence") or "") == target_ev
+            and str(fd.get("failing_symbol_or_path") or "") == target_path
+        ):
+            matched = True
+        if not matched:
+            continue
+        fd["cross_scope_upstream"] = True
+        fd["non_blocking_cross_scope"] = True
+        fd["owner_group_id"] = record.get("owner_group_id")
+        fd["failing_path"] = record.get("failing_path")
+        if record.get("suspect_upstream_task_id"):
+            fd["suspect_upstream_task_id"] = record["suspect_upstream_task_id"]
+        return
+    # Fallback: match by ac_id + failing path, then first unmarked FAIL AC.
+    for fd in findings:
+        if not isinstance(fd, dict) or fd.get("cross_scope_upstream"):
+            continue
+        if str(fd.get("result") or "").upper() != "FAIL":
+            continue
+        if (
+            str(fd.get("ac_id") or "") == target_ac
+            and str(fd.get("failing_symbol_or_path") or "") == target_path
+        ):
+            matched = True
+            break
+    if not matched:
+        for fd in findings:
+            if not isinstance(fd, dict) or fd.get("cross_scope_upstream"):
+                continue
+            if str(fd.get("result") or "").upper() != "FAIL":
+                continue
+            if str(fd.get("ac_id") or "") == target_ac:
+                break
+        else:
+            return
+    fd["cross_scope_upstream"] = True
+    fd["non_blocking_cross_scope"] = True
+    fd["owner_group_id"] = record.get("owner_group_id")
+    fd["failing_path"] = record.get("failing_path")
+    if record.get("suspect_upstream_task_id"):
+        fd["suspect_upstream_task_id"] = record["suspect_upstream_task_id"]
+
+
 def run_l2_group_reviews(
     session: SessionState,
     bundle: HandoffBundle,
@@ -874,6 +997,24 @@ def run_l2_group_reviews(
     l2_errors: Dict[str, Any] = {}
     req_defect_findings: List[Dict[str, Any]] = []
     l2_failures: List[str] = []
+    cross_scope_upstream_findings: List[Dict[str, Any]] = []
+    group_task_ids = {str(t) for t in (group_entry.get("task_ids") or [])}
+    current_group_id = str(group_entry.get("group_id") or "")
+    group_write_scope = _l2_group_write_scope(session, group_entry)
+    package_changed_paths = _l2_package_changed_paths(artifacts)
+    extra_review_set = {
+        str(rel).replace("\\", "/").strip()
+        for rel in (extra_review_files or [])
+        if str(rel or "").strip()
+    }
+    review_scope = {
+        "review_mode": "single_package",
+        "group_id": current_group_id or None,
+        "task_ids": sorted(group_task_ids),
+        "write_scope": list(group_write_scope),
+        "changed_paths": list(package_changed_paths),
+        "readonly_managed_paths": sorted(extra_review_set - set(package_changed_paths)),
+    }
     for tid in sorted(str(t) for t in (group_entry.get("task_ids") or [])):
         task = session.tasks.get(tid)
         if task is None or tid not in artifacts:
@@ -900,6 +1041,7 @@ def run_l2_group_reviews(
                 # 批准冻结场景集在场时，se_drive 覆盖缺口不归责生产者
                 # （L2 程序化复核据此 + 确定性回放通过剔除该类 clause）。
                 approved_scenarios_frozen=bool(approved_scenarios),
+                review_scope=review_scope,
             )
         except Exception as exc:
             if isinstance(exc, OrchestratorError):
@@ -925,33 +1067,72 @@ def run_l2_group_reviews(
             }
             logger.warning("total-merge L2 QA failed [task=%s]: %s", tid, message[:300])
             continue
-        l2_reports[tid] = {
+        report_entry = {
             **l2_rep.model_dump(mode="json"),
             **{key: t_ctx[key] for key in ("acceptance_basis_sha256", "acceptance_contract_sha256")
                if key in t_ctx},
         }
+        l2_reports[tid] = report_entry
         if l2_rep.decision != "PASS":
             # 只把 result=FAIL 的 finding 计为 failure（与 e8_receiver 同口径）。
             # grounding 复核把全部 clause 被反驳的 finding 转 PASS、evidence
             # 留剔除记录作审计；若不按 result 过滤，剔除记录本身会被当成
             # l2_failure 误杀整组（2026-12-21 TG-M05 SYS-002 现场）。
             failed_findings = [f for f in l2_rep.findings if f.result == "FAIL"]
-            if not failed_findings:
-                # decision=FAIL 却无 FAIL finding（模型判定不一致）：仍记一条
-                # 通用 failure，不放行假绿。
-                l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
+            blocking_failed: List[Any] = []
+            scoped_records: List[Dict[str, Any]] = []
             for finding in failed_findings:
                 if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
                     req_defect_findings.append(
                         {"task_id": tid, "finding": finding.model_dump(mode="json")}
                     )
+                    continue
+                classification = classify_single_package_l2_finding(
+                    finding,
+                    workdir=workdir,
+                    group_write_scope=group_write_scope,
+                    package_changed_paths=package_changed_paths,
+                    group_task_ids=group_task_ids,
+                    current_group_id=current_group_id or None,
+                    published_plan=published_plan,
+                )
+                if classification.get("cross_scope_upstream"):
+                    record = {
+                        "task_id": tid,
+                        **(classification.get("record") or {}),
+                    }
+                    cross_scope_upstream_findings.append(record)
+                    scoped_records.append(record)
+                    _mark_report_finding_cross_scope(report_entry, finding, record)
+                    continue
+                blocking_failed.append(finding)
+            if not failed_findings:
+                # decision=FAIL 却无 FAIL finding（模型判定不一致）：仍记一条
+                # 通用 failure，不放行假绿。
+                l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
+            for finding in blocking_failed:
+                l2_failures.append(f"[{tid}] {finding.evidence or finding.fix_hint or finding.ac_id}")
+            if scoped_records:
+                report_entry["cross_scope_upstream_findings"] = scoped_records
+                task_has_req_defect = any(
+                    item.get("task_id") == tid for item in req_defect_findings
+                )
+                if blocking_failed or task_has_req_defect:
+                    report_entry["blocking_decision"] = "FAIL"
                 else:
-                    l2_failures.append(f"[{tid}] {finding.evidence or finding.fix_hint or finding.ac_id}")
+                    # All QA FAIL findings for this task were cross-scope
+                    # upstream observations: the effective single-package
+                    # verdict is PASS while raw decision + findings stay in
+                    # cross_scope_upstream_findings for audit.
+                    report_entry["original_decision"] = l2_rep.decision
+                    report_entry["decision"] = "PASS"
+                    report_entry["blocking_decision"] = "PASS"
     return {
         "reports": l2_reports,
         "errors": l2_errors,
         "requirement_defects": req_defect_findings,
         "failures": l2_failures,
+        "cross_scope_upstream_findings": cross_scope_upstream_findings,
     }
 
 
@@ -1607,18 +1788,25 @@ def _verify_in_worktree(
         )
         outcome.l2_reports = l2_review["reports"]
         outcome.requirement_defects = l2_review["requirement_defects"]
+        cross_scope_findings = list(
+            l2_review.get("cross_scope_upstream_findings") or []
+        )
+        outcome.cross_scope_upstream_findings = cross_scope_findings
         if outcome.requirement_defects:
             outcome.verdict = "SUSPENDED_REQ_DEFECT"
+            req_evidence = {
+                "check_id": "L2.QA",
+                "requirement_defects": outcome.requirement_defects,
+                "findings": [d.get("finding") for d in outcome.requirement_defects],
+                "l2_reports": outcome.l2_reports,
+                "l1_reports": outcome.l1_reports,
+            }
+            if cross_scope_findings:
+                req_evidence["cross_scope_upstream_findings"] = cross_scope_findings
             outcome.failure = PackageFailure(
                 code=ERR_REQUIREMENT_DEFECT,
                 detail="独立 QA 判定需求缺陷，挂起报上帝裁决（降低标准/放弃该件），不发 CR。",
-                evidence={
-                    "check_id": "L2.QA",
-                    "requirement_defects": outcome.requirement_defects,
-                    "findings": [d.get("finding") for d in outcome.requirement_defects],
-                    "l2_reports": outcome.l2_reports,
-                    "l1_reports": outcome.l1_reports,
-                },
+                evidence=req_evidence,
             )
             outcome.verification.append(
                 {"check_id": "L2.QA", "result": "FAIL",
@@ -1635,10 +1823,14 @@ def _verify_in_worktree(
                 f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
                 for tid, entry in sorted(l2_review["errors"].items())[:3]
             )
+            model_evidence: Dict[str, Any] = {
+                "l2_errors": l2_review["errors"], "l2_reports": outcome.l2_reports,
+                "retryable": retryable, "check_id": "L2.QA",
+            }
+            if cross_scope_findings:
+                model_evidence["cross_scope_upstream_findings"] = cross_scope_findings
             raise IntegrationError(
-                "E8_L2_QA_MODEL_FAILED", first,
-                {"l2_errors": l2_review["errors"], "l2_reports": outcome.l2_reports,
-                 "retryable": retryable, "check_id": "L2.QA"},
+                "E8_L2_QA_MODEL_FAILED", first, model_evidence,
             )
         if l2_review["failures"] or l2_review["errors"]:
             failures = list(l2_review["failures"])
@@ -1650,17 +1842,34 @@ def _verify_in_worktree(
                 {"task_id": tid, "finding": finding}
                 for tid, rep in outcome.l2_reports.items()
                 for finding in (rep.get("findings") or [])
+                if not (isinstance(finding, dict) and finding.get("cross_scope_upstream"))
             ]
+            fail_evidence: Dict[str, Any] = {
+                "l2_failures": failures, "findings": findings,
+                "l2_reports": outcome.l2_reports, "l2_errors": l2_review["errors"],
+                "check_id": "L2.QA",
+            }
+            if cross_scope_findings:
+                fail_evidence["cross_scope_upstream_findings"] = cross_scope_findings
             raise IntegrationError(
                 "E8_L2_QA_FAILED", "; ".join(failures[:5]),
-                {"l2_failures": failures, "findings": findings,
-                 "l2_reports": outcome.l2_reports, "l2_errors": l2_review["errors"],
-                 "check_id": "L2.QA"},
+                fail_evidence,
+            )
+        pass_evidence: Dict[str, Any] = {"task_ids": sorted(outcome.l2_reports)}
+        pass_detail = (
+            f"独立 QA 通过（{len(outcome.l2_reports)} 项，"
+            f"mode={'mock' if is_mock else 'real'}）"
+        )
+        if cross_scope_findings:
+            pass_evidence["cross_scope_upstream_findings"] = cross_scope_findings
+            pass_detail += (
+                f"；跨写域上游观察 {len(cross_scope_findings)} 条已分流"
+                "（不阻断当前组，保留审计）"
             )
         outcome.verification.append(
             {"check_id": "L2.QA", "result": "PASS",
-             "detail": f"独立 QA 通过（{len(outcome.l2_reports)} 项，mode={'mock' if is_mock else 'real'}）",
-             "evidence": {"task_ids": sorted(outcome.l2_reports)}}
+             "detail": pass_detail,
+             "evidence": pass_evidence}
         )
 
     # 7b. v6 deterministic self-checks on the candidate tree: contract

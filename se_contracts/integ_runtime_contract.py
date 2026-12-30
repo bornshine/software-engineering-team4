@@ -22,6 +22,20 @@ TASK_ID = "INTEG-RUNTIME"
 CHECKPOINT = f"{GROUP_ID}-M1"
 TITLE = "运行时联调：系统声明与生成索引接入入口"
 
+#: INTEG-RUNTIME-AC4（HTML5 / Godot 双引擎通用口径，单一权威文本）。
+#: 检查对象仅限本组写域内交付/修改的运行时代码、场景与测试文件；上游只读
+#: 已合入文件与 JSON 元数据说明字段（note/comment/description 等非运行时
+#: 渲染文本）不得仅凭说明用途/禁止事项中的“占位”字眼机械判为未实现占位符。
+INTEG_RUNTIME_AC4_TEXT = (
+    "无骨架残留（检查对象仅限本组写域内交付/修改的运行时代码、场景与测试"
+    "文件）：上述文件不得含未实现占位符/骨架残留/SKELETON/placeholder/"
+    "TODO/FIXME/演示假数据或向玩家展示的占位文案，TECH 占位接线被真实"
+    "联调逻辑替换；上游只读已合入文件以及 JSON 元数据说明字段（如 note/"
+    "comment/description 中用于解释用途或禁止事项、注明“非台词、禁用于"
+    "界面”等非运行时渲染文本）不属于未实现占位符，不得仅凭其中“占位”"
+    "等字眼机械判 FAIL；真正骨架残留或运行时未实现占位仍须拒绝。"
+)
+
 #: 与 execution_plane.integ_runtime.WRITE_SCOPE 逐项一致（精确到文件/目录）。
 WRITE_SCOPE: List[str] = [
     "game/src/main.js",
@@ -446,8 +460,7 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
         ac1,
         ac2,
         ac3,
-        ("无骨架残留：全部产物文件不含 SKELETON、placeholder、占位、TODO、"
-         "未实现字样，TECH 占位接线被真实联调逻辑替换。"),
+        INTEG_RUNTIME_AC4_TEXT,
         ac5,
         ac6,
     ]

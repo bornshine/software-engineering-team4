@@ -401,7 +401,10 @@ class _TotalMergerVerifyMixin:
             self._emit(
                 project_id, spec_version, EVENT_TOTAL_MERGE_REJECTED,
                 {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
-                 "status": "SUSPENDED_REQ_DEFECT", "code": "REQUIREMENT_DEFECT"},
+                 "status": "SUSPENDED_REQ_DEFECT", "code": "REQUIREMENT_DEFECT",
+                 **({"cross_scope_upstream_findings":
+                     list(outcome.cross_scope_upstream_findings)}
+                    if outcome.cross_scope_upstream_findings else {})},
             )
             return receipt
 
@@ -420,7 +423,10 @@ class _TotalMergerVerifyMixin:
                 project_id, spec_version, EVENT_TOTAL_MERGE_REJECTED,
                 {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
                  "status": "REJECTED",
-                 "code": outcome.failure.code if outcome.failure else None},
+                 "code": outcome.failure.code if outcome.failure else None,
+                 **({"cross_scope_upstream_findings":
+                     list(outcome.cross_scope_upstream_findings)}
+                    if outcome.cross_scope_upstream_findings else {})},
             )
             return receipt
 
@@ -448,7 +454,10 @@ class _TotalMergerVerifyMixin:
             {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
              "candidate_commit": outcome.candidate_commit,
              "verification_mode": outcome.verification_mode,
-             "promotion_pending": pending},
+             "promotion_pending": pending,
+             **({"cross_scope_upstream_findings":
+                 list(outcome.cross_scope_upstream_findings)}
+                if outcome.cross_scope_upstream_findings else {})},
         )
         if pending:
             return receipt
@@ -659,6 +668,11 @@ class _TotalMergerVerifyMixin:
                 receipt={**receipt.model_dump(mode="json"), **extra},
             )
         receipt = MergeReceipt.model_validate({**receipt.model_dump(mode="json"), **extra})
+        cross_scope_audit = (
+            extra.get("cross_scope_upstream_findings")
+            or (receipt.model_extra or {}).get("cross_scope_upstream_findings")
+            or []
+        )
         self._emit(
             project_id, spec_version, EVENT_TOTAL_PACKAGE_MERGED,
             {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
@@ -666,7 +680,9 @@ class _TotalMergerVerifyMixin:
              "approved_by": approved_by, "dirty_groups": bookkeeping["dirty_groups"],
              "delegation_receipt": bool(extra.get("merge_audit_receipt")),
              "superseded_seam_receipts": committed["superseded_seam_receipts"],
-             "pending_seam_checkpoints": committed["pending_checkpoints"]},
+             "pending_seam_checkpoints": committed["pending_checkpoints"],
+             **({"cross_scope_upstream_findings": list(cross_scope_audit)}
+                if cross_scope_audit else {})},
         )
         if seam_ctx is not None and committed["pending_checkpoints"]:
             try:
@@ -1179,4 +1195,3 @@ class _TotalMergerVerifyMixin:
                 finally:
                     git.remove_worktree(checkout)
             return results
-

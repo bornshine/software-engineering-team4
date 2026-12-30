@@ -246,15 +246,23 @@ def _extract_total_rejection_feedback(
     # 3) Independent QA findings from l2_reports / l2_report / l2_findings.
     raw_findings: list = []
 
+    def _is_cross_scope_finding(value: Any) -> bool:
+        return isinstance(value, dict) and bool(
+            value.get("cross_scope_upstream")
+            or value.get("non_blocking_cross_scope")
+        )
+
     def _collect_findings(value: Any, depth: int = 0) -> None:
         if depth > 4 or len(raw_findings) >= 12:
             return
         if isinstance(value, dict):
             if "finding" in value and isinstance(value.get("finding"), dict):
-                raw_findings.append(value["finding"])
+                if not _is_cross_scope_finding(value["finding"]) and not _is_cross_scope_finding(value):
+                    raw_findings.append(value["finding"])
                 return
             if any(k in value for k in ("ac_id", "failing_symbol_or_path", "path", "fix_hint", "suggested_fix", "detail", "evidence")):
-                raw_findings.append(value)
+                if not _is_cross_scope_finding(value):
+                    raw_findings.append(value)
                 return
             for key in ("findings",):
                 if isinstance(value.get(key), list):
@@ -278,6 +286,8 @@ def _extract_total_rejection_feedback(
     finding_lines: list = []
     for finding in raw_findings:
         if not isinstance(finding, dict):
+            continue
+        if _is_cross_scope_finding(finding):
             continue
         if str(finding.get("result") or "").strip().upper() in {"PASS", "PASSED", "OK"}:
             continue

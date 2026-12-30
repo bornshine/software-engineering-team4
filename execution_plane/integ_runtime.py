@@ -42,6 +42,7 @@ from se_contracts.integ_runtime_contract import (
     GODOT_REQUIRED_TEST_FILES,
     GODOT_WRITE_SCOPE,
     GROUP_ID,
+    INTEG_RUNTIME_AC4_TEXT,
     REQUIRED_FILES,
     REQUIRED_TEST_FILES,
     TASK_ID,
@@ -178,9 +179,7 @@ ACCEPTANCE_CRITERIA: List[Dict[str, str]] = [
         "fetch）冒烟 import 并初始化不抛错；漏交静态门整包拒绝；"
         "并满足真实入口契约 real-entry/v1（game-start 按钮 + data-game-state "
         "精确 5 值，业务阶段写 data-game-phase，点击驱动真实玩法推进到 won/lost）。")},
-    {"ac_id": f"{TASK_ID}-AC4", "text": (
-        "无骨架残留：全部产物文件不含 SKELETON、placeholder、占位、TODO、"
-        "未实现字样，TECH 占位接线被真实联调逻辑替换。")},
+    {"ac_id": f"{TASK_ID}-AC4", "text": INTEG_RUNTIME_AC4_TEXT},
     {"ac_id": f"{TASK_ID}-AC5", "text": (
         "全系统与索引数据驱动接入：全部已合入 SYS 系统声明（SYS-001 与 "
         "SYS-002 都在内）注册进统一 systems 数组并在同一共享状态上推进；"
@@ -371,7 +370,47 @@ SCOPE_OVERRIDE = (
 )
 
 #: 静态残留扫描（生产侧检查 + 总合流确定性门共用）。
-RESIDUE_MARKERS = ("SKELETON", "placeholder", "占位", "TODO", "未实现")
+RESIDUE_MARKERS = ("SKELETON", "placeholder", "占位", "TODO", "FIXME", "未实现")
+
+#: JSON 元数据说明字段（非运行时渲染文本）：仅用于解释用途/禁止事项，不得
+#: 因其中出现“占位”等字眼被机械判为未实现占位符。仅对 .json 候选文件生效。
+JSON_METADATA_NOTE_KEYS = frozenset({
+    "note", "notes", "comment", "comments", "description", "descriptions",
+    "remark", "remarks", "memo", "annotation", "annotations",
+})
+
+
+def strip_json_metadata_notes(text: str) -> str:
+    """Return a residue-scan view of a JSON document without metadata notes.
+
+    Non-runtime metadata/explanation fields (``note`` / ``comment`` /
+    ``description`` etc.) are dropped from the scan so wording such as
+    “仅音效字幕占位，禁用于界面” is not misclassified as an unimplemented
+    placeholder. Runtime-visible fields (``text`` / ``label`` / code) remain
+    untouched; invalid JSON falls back to raw text (fail-closed).
+    """
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+
+    def _clean(value: Any) -> Any:
+        if isinstance(value, dict):
+            cleaned: Dict[str, Any] = {}
+            for key, item in value.items():
+                if str(key).strip().lower() in JSON_METADATA_NOTE_KEYS:
+                    cleaned[key] = ""
+                else:
+                    cleaned[key] = _clean(item)
+            return cleaned
+        if isinstance(value, list):
+            return [_clean(item) for item in value]
+        return value
+
+    try:
+        return json.dumps(_clean(data), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return text
 
 # ---------------------------------------------------------------------------
 # 参数化联调面（2026-12-19 Godot 全链路子任务 B）
@@ -574,8 +613,7 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
         ac1,
         ac2,
         ac3,
-        ("无骨架残留：全部产物文件不含 SKELETON、placeholder、占位、TODO、"
-         "未实现字样，TECH 占位接线被真实联调逻辑替换。"),
+        INTEG_RUNTIME_AC4_TEXT,
         ac5,
         ac6,
     ]
@@ -1650,7 +1688,12 @@ def static_violations(
         text = entry.get("text")
         if not isinstance(text, str):
             continue
-        lowered = text.lower()
+        residue_text = (
+            strip_json_metadata_notes(text)
+            if path.lower().endswith(".json")
+            else text
+        )
+        lowered = residue_text.lower()
         for marker in RESIDUE_MARKERS:
             if marker.lower() in lowered:
                 violations.append(f"{path} 含骨架残留字样 {marker}")

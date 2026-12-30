@@ -342,6 +342,10 @@ class _TotalMergerGitMixin:
         }
         if outcome.requirement_defects:
             data["requirement_defects"] = outcome.requirement_defects
+        if getattr(outcome, "cross_scope_upstream_findings", None):
+            data["cross_scope_upstream_findings"] = list(
+                outcome.cross_scope_upstream_findings
+            )
         if getattr(outcome, "delegation_evidence", None):
             # v6 delegated self-check evidence, persisted with the receipt
             # so the audit receipt can be minted at publish time (and

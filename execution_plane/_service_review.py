@@ -723,15 +723,23 @@ def _add_group_rejection_highlights(
     # 3) L2 QA findings.
     findings: list = []
 
+    def _is_cross_scope_finding(value) -> bool:
+        return isinstance(value, dict) and bool(
+            value.get("cross_scope_upstream")
+            or value.get("non_blocking_cross_scope")
+        )
+
     def _collect(value, depth=0):
         if depth > 4 or len(findings) >= 6:
             return
         if isinstance(value, dict):
             if isinstance(value.get("finding"), dict):
-                findings.append(value["finding"])
+                if not _is_cross_scope_finding(value["finding"]) and not _is_cross_scope_finding(value):
+                    findings.append(value["finding"])
                 return
             if any(k in value for k in ("ac_id", "failing_symbol_or_path", "fix_hint", "suggested_fix", "detail")):
-                findings.append(value)
+                if not _is_cross_scope_finding(value):
+                    findings.append(value)
                 return
             for key in ("l2_reports", "l2_report", "l2_findings", "findings"):
                 if key in value:
@@ -751,6 +759,8 @@ def _add_group_rejection_highlights(
         if len(highlights) >= limit:
             break
         if not isinstance(finding, dict):
+            continue
+        if _is_cross_scope_finding(finding):
             continue
         if str(finding.get("result") or "").strip().upper() in {"PASS", "PASSED", "OK"}:
             continue

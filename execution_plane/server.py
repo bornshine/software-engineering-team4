@@ -6434,6 +6434,11 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     "raw_detail": str(fail.get("detail") or "")[:1200],
                     "finding_count": len(ev.get("findings") or []) if isinstance(ev.get("findings"), list) else 0,
                     "requirement_defects": _compact_requirement_defects(p, fail, ev),
+                    "cross_scope_upstream_findings": list(
+                        ev.get("cross_scope_upstream_findings")
+                        or p.get("cross_scope_upstream_findings")
+                        or []
+                    ),
                 })
 
         # 检测是否存在实时总工程试玩入口

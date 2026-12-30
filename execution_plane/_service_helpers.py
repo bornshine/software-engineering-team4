@@ -149,6 +149,11 @@ def _sys_qa_findings(failure):
         tid, finding = entry.get("task_id"), entry.get("finding")
         if not isinstance(tid, str) or not tid.startswith("SYS-") or not finding:
             continue
+        if isinstance(finding, dict) and (
+            finding.get("cross_scope_upstream")
+            or finding.get("non_blocking_cross_scope")
+        ):
+            continue
         if isinstance(finding, dict) and finding.get("result") == "PASS":
             continue
         yield tid, "QA finding 原文：" + json.dumps(finding, ensure_ascii=False)
@@ -429,5 +434,4 @@ def _repair_input_file(entry: dict) -> dict:
     except UnicodeDecodeError:
         payload["base64"] = base64.b64encode(raw).decode("ascii")
     return payload
-
 
