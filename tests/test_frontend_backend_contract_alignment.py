@@ -633,6 +633,138 @@ const ui = ctx.__studioUiTruth__;
             f"Must not show green ok toast when failover autorun.accepted=false: {s_out['toasts']}",
         )
 
+    def test_err_exec_conflict_preserves_real_blockers_and_total_panel_translates_blockers(self) -> None:
+        l2_script = """
+global.window = { location: { pathname: "/", search: "", hash: "", origin: "http://127.0.0.1" }, addEventListener: () => {}, parent: null };
+global.window.parent = global.window;
+const l2 = require("./frontend/app.js");
+const out = {
+  structured: l2.formatApiError({
+    error_code: "ERR_EXEC_CONFLICT",
+    message: "run_qa_final 前置不满足：当前 head 缺少终检发布合同",
+    user_message: "执行层状态冲突：L2 与 L3 的项目、计划摘要或消息状态不一致，当前操作被拒绝。",
+    details: {
+      integration_code: "ERR_TOTAL_NOT_COMPLETE",
+      blockers: { RELEASE_CONTRACT_REQUIRED: ["v1.0.0"] },
+    },
+  }, 409),
+  seamEvidence: l2.formatApiError({
+    error_code: "ERR_EXEC_CONFLICT",
+    message: "declare_complete 前置不满足",
+    user_message: "执行层状态冲突：L2 与 L3 的项目、计划摘要或消息状态不一致，当前操作被拒绝。",
+    details: {
+      code: "ERR_SEAM_RECEIPTS_MISSING_OR_FAILED",
+      evidence: { blockers: { SEAM_RECEIPTS_MISSING_OR_FAILED: ["XINTEG-STATIC-01"] } },
+    },
+  }, 409),
+  fallbackGeneric: l2.formatApiError({
+    error_code: "ERR_EXEC_CONFLICT",
+    message: "请求失败",
+  }, 409),
+};
+console.log(JSON.stringify(out));
+"""
+        l2_out = json.loads(_run_node(l2_script))
+        self.assertIn("缺少终检发布合同", l2_out["structured"])
+        self.assertIn("RELEASE_CONTRACT_REQUIRED", l2_out["structured"])
+        self.assertNotIn("L2 与 L3 的项目、计划摘要或消息状态不一致", l2_out["structured"])
+        self.assertIn("跨模块接缝验证未通过", l2_out["seamEvidence"])
+        self.assertIn("XINTEG-STATIC-01", l2_out["seamEvidence"])
+        self.assertNotIn("L2 与 L3 的项目、计划摘要或消息状态不一致", l2_out["seamEvidence"])
+        self.assertIn("执行层状态冲突", l2_out["fallbackGeneric"])
+
+        exec_script = """
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync("frontend/execution.js", "utf8");
+const makeEl = () => ({ addEventListener: () => {}, querySelector: () => null, querySelectorAll: () => [], classList: { add: () => {}, remove: () => {}, toggle: () => {} }, style: {}, dataset: {} });
+const ctx = {
+  console, setTimeout, clearTimeout, setInterval, clearInterval, Date, Math, JSON, Number, String, Boolean, Array, Object, Set, Map, RegExp, Error, Promise,
+  esc: (s) => String(s ?? ""),
+  document: { getElementById: (id) => (id === "execution-board" || id === "execution-status" ? makeEl() : null), addEventListener: () => {}, hidden: false },
+  window: { addEventListener: () => {}, location: { pathname: "/execution/", search: "", hash: "", origin: "http://127.0.0.1" } },
+  IN_STUDIO: true,
+  EXECUTION_ENTRY: true,
+  API_BASE: "/execution",
+  withApiBase: (u) => u,
+};
+ctx.globalThis = ctx;
+vm.runInNewContext(code, ctx);
+const html = ctx.__executionUiTruth__.renderTotalIntegration({
+  remote_role: "execution",
+  groups: {},
+  integration: {
+    state: "COLLECTING",
+    expected_total: 8,
+    expected_merged: 8,
+    counts: { merged: 8 },
+    packages: [],
+    completion_blockers: { RELEASE_CONTRACT_REQUIRED: [] },
+    missing_expected_groups: [],
+  },
+});
+console.log(JSON.stringify({ html }));
+"""
+        ex_out = json.loads(_run_node(exec_script))
+        self.assertIn("缺少终检发布合同（需确认发布契约与批准场景）", ex_out["html"])
+        self.assertIn("RELEASE_CONTRACT_REQUIRED", ex_out["html"])
+        self.assertNotIn("未合流必需组", ex_out["html"])
+
+    def test_integration_code_titles_cover_all_real_backend_wire_values(self) -> None:
+        from se_contracts import integration as integ_mod
+        from se_contracts import seam_governance as seam_mod
+
+        expected_wire_codes = {
+            integ_mod.ERR_TOTAL_NOT_COMPLETE,
+            integ_mod.ERR_TOTAL_STATE_CONFLICT,
+            integ_mod.ERR_TOTAL_MOCK_NOT_RELEASABLE,
+            integ_mod.ERR_TOTAL_DIRTY_PACKAGES,
+            integ_mod.ERR_TOTAL_QA_FINAL_STALE,
+            integ_mod.ERR_TOTAL_QA_FINAL_NOT_PASSED,
+            integ_mod.ERR_TOTAL_QA_CONFIG_UNAVAILABLE,
+            integ_mod.ERR_TOTAL_PACKAGE_NOT_FOUND,
+            integ_mod.ERR_INTEGRATION_OWNER_DISABLED,
+            integ_mod.ERR_REQUIREMENT_DEFECT,
+            seam_mod.ERR_SEAM_RECEIPTS_MISSING_OR_FAILED,
+            seam_mod.ERR_SEAM_RUNNER_DIGEST_UNTRUSTED,
+            seam_mod.ERR_SEAM_RECEIPT_INCOMPLETE,
+            seam_mod.ERR_SEAM_SCENARIO_DIGEST_MISMATCH,
+            seam_mod.ERR_L2_SEAM_RERUN_DISAGREEMENT,
+            seam_mod.ERR_SEAM_REWORK_LIMIT_REACHED,
+        }
+        script = f"""
+global.window = {{ location: {{ pathname: "/", search: "", hash: "", origin: "http://127.0.0.1" }}, addEventListener: () => {{}}, parent: null }};
+global.window.parent = global.window;
+const l2 = require("./frontend/app.js");
+const codes = {json.dumps(sorted(expected_wire_codes), ensure_ascii=False)};
+const map = l2.INTEGRATION_CODE_TITLES_ZH || {{}};
+const results = {{}};
+for (const c of codes) {{
+  results[c] = {{
+    directKey: Object.prototype.hasOwnProperty.call(map, c),
+    title: l2.lookupIntegrationCodeTitle(c),
+    formattedNoBlockers: l2.formatApiError({{
+      error_code: "ERR_EXEC_CONFLICT",
+      message: "请求失败",
+      user_message: "执行层状态冲突：L2 与 L3 的项目、计划摘要或消息状态不一致，当前操作被拒绝。",
+      details: {{ integration_code: c }},
+    }}, 409),
+  }};
+}}
+console.log(JSON.stringify(results));
+"""
+        res = json.loads(_run_node(script))
+        for code in sorted(expected_wire_codes):
+            entry = res[code]
+            self.assertTrue(entry["directKey"], f"INTEGRATION_CODE_TITLES_ZH 缺少真实 wire 键: {code}")
+            self.assertTrue(entry["title"], f"lookupIntegrationCodeTitle({code}) 返回空标题")
+            self.assertIn(entry["title"], entry["formattedNoBlockers"])
+            self.assertNotIn(
+                "L2 与 L3 的项目、计划摘要或消息状态不一致",
+                entry["formattedNoBlockers"],
+                f"wire code {code} 被笼统文案覆盖: {entry['formattedNoBlockers']}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,9 +79,10 @@ class _TotalMergerGitMixin:
                         project_id, spec_version,
                         head_commit=head, head_tree=_tm().head_tree(git, head), repo_path=str(repo),
                     )
-                return row
+                return self._maybe_init_expected_groups(project_id, spec_version, row=row)
         self._init_baseline(project_id, spec_version, session=session, bundle=bundle)
-        return self.store.get_integration(project_id, spec_version) or row
+        row = self.store.get_integration(project_id, spec_version) or row
+        return self._maybe_init_expected_groups(project_id, spec_version, row=row)
 
     def _init_baseline(
         self,
@@ -497,13 +498,14 @@ class _TotalMergerGitMixin:
             self.store.update_integration(
                 project_id, spec_version, state=TotalIntegrationState.COLLECTING.value
             )
+        self._maybe_init_expected_groups(project_id, spec_version)
         self._maybe_auto_complete(project_id, spec_version)
         return {"superseded": superseded, "dirty_groups": dirtied,
                 "early_cutoff_groups": early_cutoff_groups,
                 "early_cutoff": cutoff, "graph_source": graph_source}
 
     def _maybe_auto_complete(self, project_id: str, spec_version: str) -> bool:
-        row = self.store.get_integration(project_id, spec_version)
+        row = self._maybe_init_expected_groups(project_id, spec_version)
         if not row or row.get("completion"):
             return False
         if row.get("state") == TotalIntegrationState.REWORK.value:
@@ -608,6 +610,43 @@ class _TotalMergerGitMixin:
         groups = published.get("groups") or {}
         return groups if set(groups) == set(plan.get("groups") or {}) else {}
 
+    def _maybe_init_expected_groups(
+        self,
+        project_id: str,
+        spec_version: str,
+        *,
+        row: Optional[Dict[str, Any]] = None,
+        plan: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Persist expected_groups from the authoritative published plan when NULL.
+
+        Only a non-revoked published plan with a valid group list is eligible.
+        A previously persisted list (manual ``set_expected_groups`` override)
+        is never overwritten.
+        """
+        row = row if row is not None else self.store.get_integration(project_id, spec_version)
+        if not row or row.get("expected_groups") is not None:
+            return row
+        if plan is None:
+            plan = self._current_plan(project_id, spec_version)
+        if not isinstance(plan, dict) or plan.get("revoked") or not isinstance(plan.get("published_plan"), dict):
+            return row
+        planned = self._planned_groups(plan)
+        if not isinstance(planned, dict) or not planned:
+            return row
+        try:
+            groups = [_validate_id(str(gid), "expected_group") for gid in sorted(planned)]
+        except IntegrationError:
+            return row
+        updated = self.store.update_integration(
+            project_id, spec_version, expected_groups=groups
+        )
+        logger.info(
+            "total expected_groups auto-initialized from published plan (%s/%s): %s",
+            project_id, spec_version, groups,
+        )
+        return updated
+
     def set_expected_groups(
         self,
         project_id: str,
@@ -644,17 +683,21 @@ class _TotalMergerGitMixin:
         # an approved optional exemption every planned group must merge.
         plan = self._current_plan(project_id, spec_version)
         formal = self.require_published_plan and not _tm().is_mock_qa_config(self._qa_config(project_id))
-        if formal and _tm().approved_scenario_files(plan.get("published_plan")) is None:
+        approved_scenarios = _tm().approved_scenario_files(plan.get("published_plan"))
+        if formal and approved_scenarios is None:
             blockers["APPROVED_ACCEPTANCE_BASIS_REQUIRED"] = []
-            return blockers, [], 0
         expected = sorted(self._planned_groups(plan))
         if not expected:
             blockers["PLAN_UNAVAILABLE"] = []
-            return blockers, [], 0
-        contract = self._release_contract(project_id, spec_version, required=False, plan=plan)
-        if formal and contract is None:
-            blockers["RELEASE_CONTRACT_REQUIRED"] = []
-            return blockers, expected, 0
+            contract = None
+        else:
+            contract = None
+            if not (formal and approved_scenarios is None):
+                contract = self._release_contract(
+                    project_id, spec_version, required=False, plan=plan
+                )
+                if formal and contract is None:
+                    blockers["RELEASE_CONTRACT_REQUIRED"] = []
         if contract and plan.get("published_plan"):
             expected = contract.required_groups
             optional = set(contract.optional_groups)
@@ -888,6 +931,7 @@ class _TotalMergerGitMixin:
                 self.run_pending_seams(project_id, spec_version, session=sess, bundle=bund)
             except Exception as exc:
                 logger.warning("reconcile run_pending_seams failed (%s/%s): %s", project_id, spec_version, exc)
+            self._maybe_init_expected_groups(project_id, spec_version)
             self._maybe_auto_complete(project_id, spec_version)
             return self._snapshot(project_id, spec_version)
 

@@ -196,6 +196,13 @@ def build_runtime_configs(
     }
     if handoff_root is not None:
         l3_cfg["handoff_root"] = str(handoff_root)
+    # 可选运营覆盖：基础配置中显式声明的 total_release_contracts 原样透传给
+    # L3；缺省时不注入，由 L3 从权威冻结 published_plan 自动派生通用合同。
+    operator_contracts = l2_cfg.get("total_release_contracts")
+    if isinstance(operator_contracts, list) and operator_contracts:
+        l3_cfg["total_release_contracts"] = [
+            dict(item) if isinstance(item, dict) else item for item in operator_contracts
+        ]
     return l2_cfg, l3_cfg
 
 

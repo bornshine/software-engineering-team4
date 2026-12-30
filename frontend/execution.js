@@ -91,8 +91,30 @@ const executionBoard = (() => {
   let liveWindowHeight = 480; // 0 (collapsed) | 340 | 480 | 640
   let liveHost = null;
 
-  function plainError(raw) {
-    return typeof humanizeErrorText === "function" ? humanizeErrorText(raw) : String(raw || "");
+  const EXEC_BLOCKER_LABELS_ZH = {
+    RELEASE_CONTRACT_REQUIRED: "缺少终检发布合同（需确认发布契约与批准场景）",
+    SCENARIO_APPROVAL_REQUIRED: "尚有验收场景未获 G2 审批",
+    SEAM_RECEIPTS_MISSING_OR_FAILED: "跨模块接缝验证未通过",
+    DIRTY_PACKAGES: "存在待重新合流的脏任务包",
+    MISSING_EXPECTED_GROUPS: "尚有必需组未合流",
+    REJECTED_PACKAGES: "存在被退回的任务包",
+    SUSPENDED_REQ_DEFECT_PACKAGES: "存在需求缺陷挂起的任务包（需先回流修改策划）",
+    IN_FLIGHT_PACKAGES: "仍有任务包正在合流/核验中",
+    NO_MERGED_PACKAGES: "尚未有任何已合流任务包",
+    COMPLETION_NOT_DECLARED: "尚未宣布全部交完（declare_complete）",
+  };
+
+  function formatCompletionBlockerHtml(code, items = []) {
+    const key = String(code || "").trim();
+    if (!key) return "";
+    const zh = EXEC_BLOCKER_LABELS_ZH[key] || "";
+    const list = Array.isArray(items) ? items.map((x) => String(x || "").trim()).filter(Boolean) : [];
+    const labelHtml = zh ? `${esc(zh)}（<code>${esc(key)}</code>）` : `<code>${esc(key)}</code>`;
+    return list.length ? `${labelHtml}：${esc(list.join("、"))}` : labelHtml;
+  }
+
+  function plainError(raw, details = null) {
+    return typeof humanizeErrorText === "function" ? humanizeErrorText(raw, details) : String(raw || "");
   }
 
   function _hasActiveAutoruns(val) {
@@ -3044,16 +3066,39 @@ const executionBoard = (() => {
     const finHtml = fin
       ? `<div class="exec-total-summary-item is-ok">最终交付：总工程 <code>${esc(fin.head_commit_short || (fin.head_commit || "").slice(0, 12) || "—")}</code> · 已合流包回执 ${(fin.package_receipts || []).length} 份${fin.release_tag ? ` · 发布标记 <code>${esc(fin.release_tag)}</code>` : ""}${fin.tree_archive_ref ? ` · 树归档 <code>${esc(String(fin.tree_archive_ref).slice(0, 24))}</code>` : ""}</div>`
       : "";
-    const compBlockers = Array.isArray(integ.completion_blockers)
+    const pkgRows = Array.isArray(integ.packages) ? integ.packages : [];
+    const mergedPkgIds = new Set(
+      pkgRows
+        .filter((p) => p && String(p.status || "").toUpperCase() === "MERGED" && p.group_id)
+        .map((p) => String(p.group_id))
+    );
+    const allExpectedAlreadyMerged = expectedTotal > 0 && (Number(counts.merged ?? expectedMerged ?? 0) >= expectedTotal);
+    const rawCompBlockers = Array.isArray(integ.completion_blockers)
       ? integ.completion_blockers.map((b) => [String(b), []])
       : integ.completion_blockers && typeof integ.completion_blockers === "object"
         ? Object.entries(integ.completion_blockers)
         : [];
-    const missingExp = Array.isArray(integ.missing_expected_groups) ? integ.missing_expected_groups : [];
+    const compBlockers = rawCompBlockers
+      .map(([k, v]) => {
+        const key = String(k || "").trim();
+        const arr = Array.isArray(v) ? v.map((x) => String(x || "").trim()).filter(Boolean) : [];
+        if (key === "MISSING_EXPECTED_GROUPS") {
+          if (allExpectedAlreadyMerged) return null;
+          const remaining = arr.filter((gid) => !mergedPkgIds.has(gid));
+          if (arr.length > 0 && remaining.length === 0) return null;
+          return [key, remaining];
+        }
+        return [key, arr];
+      })
+      .filter(Boolean);
+    const rawMissingExp = Array.isArray(integ.missing_expected_groups) ? integ.missing_expected_groups : [];
+    const missingExp = allExpectedAlreadyMerged
+      ? []
+      : rawMissingExp.map((g) => String(g || "").trim()).filter((g) => g && !mergedPkgIds.has(g));
     const blockersHtml = (compBlockers.length || missingExp.length)
       ? `<div class="exec-total-summary-item is-fail">
           <strong>完成/终检前置阻断：</strong>
-          ${compBlockers.map(([k, arr]) => `<code>${esc(k)}</code>${Array.isArray(arr) && arr.length ? `(${esc(arr.join("、"))})` : ""}`).join(" · ")}
+          ${compBlockers.map(([k, arr]) => formatCompletionBlockerHtml(k, arr)).join(" · ")}
           ${missingExp.length ? `${compBlockers.length ? " · " : ""}未合流必需组：<code>${esc(missingExp.join("、"))}</code>` : ""}
         </div>`
       : "";
@@ -3077,7 +3122,6 @@ const executionBoard = (() => {
           }).join("")}</div>
         </div>`
       : "";
-    const pkgRows = Array.isArray(integ.packages) ? integ.packages : [];
     const codeRejectedPkgs = pkgRows.filter((p) => p && p.status === "REJECTED");
     const reqDefectPkgs = pkgRows.filter((p) => p && p.status === "SUSPENDED_REQ_DEFECT");
     const rejectedPkgs = [...codeRejectedPkgs, ...reqDefectPkgs];
@@ -4494,6 +4538,8 @@ const executionBoard = (() => {
       buildCcrRequestPayload,
       getRunQaFinalBlockers,
       summarizeAutorunWaveResult,
+      formatCompletionBlockerHtml,
+      EXEC_BLOCKER_LABELS_ZH,
       VALID_CCR_CHANGE_TYPES,
     };
   }

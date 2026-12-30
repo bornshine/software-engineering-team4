@@ -784,6 +784,69 @@ class _ServiceTotalMixin:
         targets = merged or list(dispatched)
         return {tid for gid in targets if gid in groups for tid in groups[gid]["task_ids"]}
 
+    @staticmethod
+    def _integration_error_details(exc: IntegrationError) -> dict:
+        """Preserve legacy keys while surfacing structured integration blockers for API/UI."""
+        evidence = dict(exc.evidence) if isinstance(exc.evidence, dict) else {}
+        raw_message = str(exc)
+        details = {
+            "code": exc.code,
+            "integration_code": exc.code,
+            "message": raw_message,
+            "evidence": evidence,
+        }
+        if isinstance(evidence.get("blockers"), dict):
+            details["blockers"] = dict(evidence["blockers"])
+        missing_expected = evidence.get("missing_expected_groups")
+        if missing_expected is None:
+            missing_expected = evidence.get("missing_expected")
+        if isinstance(missing_expected, (list, tuple)):
+            details["missing_expected_groups"] = list(missing_expected)
+        for key in (
+            "blocking_groups",
+            "blocking_checkpoints",
+            "reason",
+            "group_id",
+            "candidate_commit",
+            "release_blockers",
+            "state",
+            "merged_count",
+        ):
+            if key in evidence and evidence[key] is not None:
+                details[key] = evidence[key]
+        return details
+
+    @staticmethod
+    def _integration_error_message(exc: IntegrationError) -> str:
+        base = str(exc).strip() or str(exc.code or "总合流执行冲突")
+        evidence = exc.evidence if isinstance(exc.evidence, dict) else {}
+        extras = []
+        blockers_map = evidence.get("blockers")
+        if isinstance(blockers_map, dict) and blockers_map:
+            parts = []
+            for b_key, b_vals in blockers_map.items():
+                if isinstance(b_vals, (list, tuple)) and b_vals:
+                    parts.append(f"{b_key}({', '.join(str(v) for v in b_vals)})")
+                else:
+                    parts.append(str(b_key))
+            if parts:
+                summary = "; ".join(parts)
+                if summary not in base:
+                    extras.append(f"blockers={summary}")
+        missing_expected = evidence.get("missing_expected_groups")
+        if missing_expected is None:
+            missing_expected = evidence.get("missing_expected")
+        if isinstance(missing_expected, (list, tuple)) and missing_expected:
+            missing_str = ", ".join(str(g) for g in missing_expected)
+            if missing_str not in base:
+                extras.append(f"missing_expected_groups=[{missing_str}]")
+        reason = evidence.get("reason")
+        if reason and str(reason) not in base:
+            extras.append(f"reason={reason}")
+        if not extras:
+            return base
+        return f"{base} [{' | '.join(extras)}]"
+
     def _total_group_phase_b(self, merger, key, plan, group, session, bundle, action, body, captured) -> dict:
         try:
             if action == "deliver":
@@ -828,8 +891,11 @@ class _ServiceTotalMixin:
                 return {"action": action, "status": "MACHINE_FAILURE", "machine_failure": True,
                         "failure": {"code": exc.code, "detail": str(exc), "evidence": exc.evidence}}
             if exc.code in TOTAL_RAISED_CONFLICT_CODES:
-                raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc),
-                                        {"code": exc.code, "evidence": exc.evidence}) from exc
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    self._integration_error_message(exc),
+                    self._integration_error_details(exc),
+                ) from exc
             return {"action": action, "status": "REJECTED", "verdict": "TECH_REJECTED",
                     "receipt": {"status": "REJECTED", "verdict": "TECH_REJECTED",
                                 "failure": {"code": exc.code, "detail": str(exc),
@@ -887,8 +953,11 @@ class _ServiceTotalMixin:
                                 "affected_groups": rework["affected_groups"],
                                 "task_ids": rework["task_ids"]} if rework else None)}
         except IntegrationError as exc:
-            raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc),
-                                    {"code": exc.code, "evidence": exc.evidence}) from exc
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT",
+                self._integration_error_message(exc),
+                self._integration_error_details(exc),
+            ) from exc
 
     def _apply_total_group_result(self, db, key, plan, session, action, body, captured, result, written):
         require(plan is not None, "执行计划已变化，请刷新后重试。")

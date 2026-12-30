@@ -58,6 +58,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+import yaml
+
+from se_contracts.entry_contract import ENTRY_INITIAL_STATE, default_html_cases
 from se_contracts.seam_governance import (
     STATIC_PREVIEW_ID,
     STATIC_SEAM_CHECKPOINT_ID,
@@ -159,7 +162,8 @@ from .total_verify import (
 from .release_evidence import (
     build_candidate_receipt, build_withdrawal_receipt, create_verified_tag, optional_withdrawal_paths,
     previous_writers, verify_release_history, verify_scenario_binding,
-    RELEASE_ENTRY_ENGINES, run_release_entry, verify_entry_evidence,
+    GODOT_ENTRY_ENGINE, HTML_ENTRY_ENGINES, RELEASE_ENTRY_ENGINES,
+    run_release_entry, verify_entry_evidence,
 )
 from .release_contract import ReleaseContract
 from .html_release_entry import run_html_entry
@@ -168,7 +172,12 @@ from se_contracts.release_plan import (
 from se_contracts.write_scope import get_scenario_dir
 from se_contracts.write_scope import is_path_allowed
 
-__all__ = ["TotalMerger", "synthesize_default_release_contract"]
+__all__ = [
+    "TotalMerger",
+    "derive_auto_release_contract",
+    "derive_godot_entry_cases",
+    "synthesize_default_release_contract",
+]
 
 logger = logging.getLogger("execution_plane.total_merger")
 
@@ -243,7 +252,13 @@ def synthesize_default_release_contract(
     try:
         frozen = approved_scenario_files(published_plan)
         if isinstance(frozen, dict):
-            scenario_files = dict(frozen)
+            for rel, entry in frozen.items():
+                if isinstance(entry, dict):
+                    digest = entry.get("sha256")
+                    if isinstance(digest, str) and digest:
+                        scenario_files[str(rel)] = digest
+                elif isinstance(entry, str) and entry:
+                    scenario_files[str(rel)] = entry
     except Exception:
         scenario_files = {}
     return {
@@ -257,6 +272,361 @@ def synthesize_default_release_contract(
         "optional_groups": optional_groups,
         "engine": engine,
     }
+
+
+_AUTO_RELEASE_CONTRACT_SOURCE = "auto_derived_from_approved_plan"
+#: 优先从这些 state_events 状态 ID 取可观测状态词表（se_state 优先于游戏阶段）。
+_PHASE_STATE_ID_PRIORITY = (
+    "se_state", "st_se_state", "game_state", "st_game_state",
+    "game_phase", "st_game_phase", "st_phase",
+    "game_status", "st_game_status", "st_status",
+)
+_WIN_STATE_RE = re.compile(
+    r"^(?:WON|WIN|WINNER|VICTORY|SUCCESS(?:FUL)?|SUCCEEDED|CLEAR(?:ED)?|COMPLETE(?:D)?|FINISH(?:ED)?)(?:_|$)",
+    re.IGNORECASE,
+)
+_LOSS_STATE_RE = re.compile(
+    r"^(?:LOST|LOSE|LOSS|DEFEAT(?:ED)?|FAIL(?:ED|URE)?|GAME_?OVER|DEAD|DIE(?:D)?|KILL(?:ED)?)(?:_|$)",
+    re.IGNORECASE,
+)
+_END_STATE_RE = re.compile(
+    r"^(?:END(?:ED)?|OVER|TERMINAT(?:E|ED)|STOP(?:PED)?|CLOSED)(?:_|$)",
+    re.IGNORECASE,
+)
+_SCENARIO_PHASE_KEY_RE = re.compile(r"(?:^|_)(?:PHASE|STATE|STATUS)$", re.IGNORECASE)
+
+
+def _enum_state_tokens(value_type: Any) -> List[str]:
+    """Parse ``enum(A|B|C)`` value_type into ordered tokens."""
+    match = re.match(r"^\s*enum\s*\((.*)\)\s*$", str(value_type or ""), re.IGNORECASE | re.DOTALL)
+    if not match:
+        return []
+    return [part.strip() for part in re.split(r"[|,]", match.group(1)) if part.strip()]
+
+
+def _state_contract_payload(state_events: Any) -> Optional[Dict[str, Any]]:
+    if state_events is None:
+        return None
+    if hasattr(state_events, "model_dump"):
+        try:
+            state_events = state_events.model_dump(mode="json")
+        except Exception:
+            return None
+    return state_events if isinstance(state_events, dict) else None
+
+
+def _phase_tokens_from_state_events(state_events: Any) -> List[str]:
+    """Extract observable game phase/terminal tokens from state_events.json."""
+    payload = _state_contract_payload(state_events)
+    if not payload:
+        return []
+    states = payload.get("states")
+    if not isinstance(states, list):
+        return []
+    ranked: List[Tuple[int, int, List[str]]] = []
+    for index, state in enumerate(states):
+        if not isinstance(state, dict):
+            continue
+        state_id = str(state.get("id") or "").strip()
+        values = _enum_state_tokens(state.get("value_type"))
+        if not state_id or not values:
+            continue
+        low_id = state_id.lower()
+        if low_id in _PHASE_STATE_ID_PRIORITY:
+            rank = _PHASE_STATE_ID_PRIORITY.index(low_id)
+        elif any(marker in low_id for marker in ("phase", "state", "status")):
+            rank = len(_PHASE_STATE_ID_PRIORITY)
+        else:
+            continue
+        ranked.append((rank, index, values))
+    tokens: List[str] = []
+    for _rank, _index, values in sorted(ranked, key=lambda item: (item[0], item[1])):
+        tokens.extend(values)
+    return tokens
+
+
+def _scenario_entry_plans(files: Any) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Parse approved frozen scenario YAML for phase tokens and simple entry plans."""
+    tokens: List[str] = []
+    plans: List[Dict[str, Any]] = []
+    if not isinstance(files, dict):
+        return tokens, plans
+    for rel in sorted(files):
+        entry = files.get(rel)
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str):
+            continue
+        try:
+            doc = yaml.safe_load(content)
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        scenarios = doc.get("scenarios")
+        if not isinstance(scenarios, list):
+            continue
+        for scenario in scenarios:
+            if not isinstance(scenario, dict):
+                continue
+            initial_state = scenario.get("initial_state")
+            initial_phase: Optional[str] = None
+            initial_pure_phase = False
+            if isinstance(initial_state, dict):
+                phase_items = [
+                    (str(k), str(v).strip())
+                    for k, v in initial_state.items()
+                    if isinstance(v, str) and v.strip()
+                    and (str(k).lower() in _PHASE_STATE_ID_PRIORITY
+                         or _SCENARIO_PHASE_KEY_RE.search(str(k).upper()))
+                ]
+                if phase_items:
+                    initial_phase = phase_items[0][1]
+                initial_pure_phase = len(initial_state) == 1 and len(phase_items) == 1
+            final_phase: Optional[str] = None
+            state_dicts: List[Any] = [initial_state]
+            final_expect = scenario.get("expect")
+            if isinstance(final_expect, dict):
+                final_state = final_expect.get("final_state")
+                state_dicts.append(final_state)
+                if isinstance(final_state, dict):
+                    for key, value in final_state.items():
+                        if (isinstance(value, str) and value.strip()
+                                and (str(key).lower() in _PHASE_STATE_ID_PRIORITY
+                                     or _SCENARIO_PHASE_KEY_RE.search(str(key).upper()))):
+                            final_phase = value.strip()
+                            break
+            actions: List[Tuple[str, str]] = []
+            complex_actions = False
+            for step in scenario.get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                step_expect = step.get("expect")
+                if isinstance(step_expect, dict):
+                    state_dicts.append(step_expect.get("final_state"))
+                for action in step.get("actions") or []:
+                    if not isinstance(action, dict):
+                        complex_actions = True
+                        continue
+                    if action.get("inject_event") or not action.get("input"):
+                        complex_actions = True
+                        continue
+                    actions.append((str(action.get("input")).strip(),
+                                    str(action.get("mode") or "").strip()))
+            for state_dict in state_dicts:
+                if not isinstance(state_dict, dict):
+                    continue
+                for key, value in state_dict.items():
+                    if not isinstance(value, str) or not value.strip():
+                        continue
+                    key_text = str(key).strip()
+                    if key_text.lower() in _PHASE_STATE_ID_PRIORITY or _SCENARIO_PHASE_KEY_RE.search(key_text.upper()):
+                        tokens.append(value.strip())
+            if initial_phase and final_phase:
+                plans.append({
+                    "initial": initial_phase,
+                    "final": final_phase,
+                    "initial_pure_phase": initial_pure_phase,
+                    "actions": actions,
+                    "complex_actions": complex_actions,
+                })
+    return tokens, plans
+
+
+def _unique_tokens(tokens: Sequence[str]) -> List[str]:
+    seen: Set[str] = set()
+    out: List[str] = []
+    for token in tokens:
+        text = str(token or "").strip()
+        if not text:
+            continue
+        folded = text.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        out.append(text)
+    return out
+
+
+def _is_terminal_state_token(token: str) -> bool:
+    text = str(token or "").strip()
+    return bool(_WIN_STATE_RE.match(text) or _LOSS_STATE_RE.match(text) or _END_STATE_RE.match(text))
+
+
+def _godot_state_value(token: str) -> Optional[str]:
+    """Map a state_events/scenario phase token to the observable se_state value.
+
+    Standard entry-contract values are matched case-insensitively (so a state
+    contract that actually declares PLAYING/WON/... yields ``playing``/``won``);
+    other projects keep their own declared names, lower-cased, instead of
+    having standard literals forced onto a game that does not use them.
+    """
+    text = str(token or "").strip()
+    if not text:
+        return None
+    return text.lower()[:128]
+
+
+def derive_godot_entry_cases(
+    published_plan: Optional[Dict[str, Any]],
+    frozen_scenarios: Optional[Dict[str, Any]],
+    *,
+    state_events: Any = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Derive a generic Godot release-entry case from project state contract + scenarios.
+
+    No game-specific state literal is hard-coded: the before/after states come
+    from the project's ``contracts/state_events.json`` phase enum and approved
+    scenario states.  ``se_drive("finish")`` is the real-entry/v1 completion
+    alias (mandatory for Godot INTEG products) that drives a real transition
+    sequence to the project's terminal state.  Projects without any derivable
+    terminal state remain fail-closed (``None`` -> explicit contract required).
+    """
+    scenario_tokens, scenario_plans = _scenario_entry_plans(frozen_scenarios)
+    tokens = _unique_tokens(
+        _phase_tokens_from_state_events(state_events) + scenario_tokens
+    )
+    if not tokens:
+        return None
+    initial_token: Optional[str] = None
+    for token in tokens:
+        if token.strip().lower() == ENTRY_INITIAL_STATE:
+            initial_token = token
+            break
+    if initial_token is None:
+        for token in tokens:
+            if not _is_terminal_state_token(token):
+                initial_token = token
+                break
+    if initial_token is None:
+        return None
+    terminal_token: Optional[str] = None
+    outcome: Optional[str] = None
+    for pattern, candidate_outcome in (
+        (_WIN_STATE_RE, "win"),
+        (_LOSS_STATE_RE, "loss"),
+        (_END_STATE_RE, "win"),
+    ):
+        for token in tokens:
+            if pattern.match(token.strip()):
+                terminal_token = token
+                outcome = candidate_outcome
+                break
+        if terminal_token is not None:
+            break
+    if terminal_token is None or outcome is None:
+        return None
+    before = _godot_state_value(initial_token)
+    after = _godot_state_value(terminal_token)
+    if not before or not after or before == after:
+        return None
+    # Prefer a real scenario action only when that scenario starts from a
+    # pure phase initial state and reaches the derived terminal phase in one
+    # simple input action; otherwise use the real-entry/v1 ``finish`` alias
+    # (mandatory for Godot INTEG products, which drives the real transition
+    # sequence internally).
+    action = "finish"
+    for plan_item in scenario_plans:
+        if (
+            plan_item.get("initial", "").casefold() != initial_token.casefold()
+            or plan_item.get("final", "").casefold() != terminal_token.casefold()
+            or not plan_item.get("initial_pure_phase")
+            or plan_item.get("complex_actions")
+        ):
+            continue
+        actions = plan_item.get("actions") or []
+        if len(actions) != 1:
+            continue
+        input_id, mode = actions[0]
+        candidate = f"{input_id}:{mode}" if mode else input_id
+        if input_id and 1 <= len(candidate) <= 128:
+            action = candidate
+            break
+    return [{
+        "id": "auto-derived-outcome",
+        "steps": [{
+            "id": "auto-drive-finish",
+            "action": action,
+            "before": before,
+            "after": after,
+            "outcome": outcome,
+        }],
+    }]
+
+
+def derive_auto_release_contract(
+    project_id: str,
+    spec_version: str,
+    plan: Optional[Dict[str, Any]],
+    *,
+    state_events: Any = None,
+) -> Optional[ReleaseContract]:
+    """Deterministically derive a ReleaseContract from an approved frozen plan.
+
+    Only an authoritative, non-revoked ``published_plan`` with human-approved
+    G2 frozen scenarios is eligible.  Explicit startup ``total_release_contracts``
+    remain the highest-priority authority and are validated separately; this
+    helper never reads HTTP request bodies or file contents outside the plan's
+    approved scenario manifest and the project state event contract.
+    """
+    if not project_id or not spec_version or not isinstance(plan, dict):
+        return None
+    if plan.get("revoked"):
+        return None
+    published = plan.get("published_plan")
+    if not isinstance(published, dict):
+        return None
+    frozen = approved_scenario_files(published)
+    if frozen is None:
+        return None
+    base = synthesize_default_release_contract(project_id, spec_version, published)
+    if not isinstance(base, dict):
+        return None
+    plan_sha256 = str(published.get("plan_sha256") or "").strip()
+    if not plan_sha256:
+        return None
+    if plan.get("graph_sha256") and plan.get("graph_sha256") != plan_sha256:
+        return None
+    plan_groups = plan.get("groups")
+    expected_group_set = set(base.get("required_groups") or []) | set(base.get("optional_groups") or [])
+    if isinstance(plan_groups, dict) and plan_groups and set(plan_groups) != expected_group_set:
+        return None
+    scenario_files: Dict[str, str] = {}
+    for rel, entry in frozen.items():
+        if isinstance(entry, dict) and isinstance(entry.get("sha256"), str):
+            scenario_files[str(rel)] = entry["sha256"]
+        elif isinstance(entry, str):
+            scenario_files[str(rel)] = entry
+        else:
+            return None
+    base["scenario_files"] = scenario_files
+    base["scenario_sha256"] = stable_json_sha256(scenario_files)
+    base["approval_id"] = f"auto-g2-{plan_sha256[:12]}"[:128]
+    base["contract_source"] = _AUTO_RELEASE_CONTRACT_SOURCE
+    engine = str(base.get("engine") or "").strip().lower()
+    if engine == GODOT_ENTRY_ENGINE:
+        cases = derive_godot_entry_cases(published, frozen, state_events=state_events)
+        if not cases:
+            return None
+        base["html_cases"] = []
+        base["godot_cases"] = cases
+    elif engine in HTML_ENTRY_ENGINES:
+        base["html_cases"] = default_html_cases()
+        base["godot_cases"] = []
+    else:
+        return None
+    try:
+        contract = ReleaseContract.model_validate(base)
+    except ValueError:
+        return None
+    if contract.plan_sha256 != plan_sha256:
+        return None
+    if plan.get("graph_sha256") and plan.get("graph_sha256") != contract.plan_sha256:
+        return None
+    if isinstance(plan_groups, dict) and plan_groups and set(plan_groups) != set(
+        contract.required_groups + contract.optional_groups
+    ):
+        return None
+    return contract
 
 
 class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaFinalMixin):
@@ -336,14 +706,66 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
         return {path: _blob_digest(git, head, path) for path in paths.split("\x00")
                 if path and is_path_allowed(path, scope)}
 
+    def _project_state_events(self, project_id, spec_version, plan=None):
+        """Read the project's state_events contract for auto contract derivation."""
+        for container in (
+            plan if isinstance(plan, dict) else None,
+            (plan or {}).get("published_plan") if isinstance(plan, dict) else None,
+        ):
+            if isinstance(container, dict) and container.get("state_events") is not None:
+                return container.get("state_events")
+        try:
+            path = self.repo_path(project_id, spec_version) / "contracts" / "state_events.json"
+        except Exception:
+            return None
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        # 旧工程/尚未落盘 contracts 文件时，回退到已提交包 payload 中的真实会话契约。
+        try:
+            for row in reversed(self.store.list_packages(project_id, spec_version)):
+                payload = row.get("payload") if isinstance(row, dict) else None
+                if not isinstance(payload, dict):
+                    continue
+                session = payload.get("session")
+                if isinstance(session, dict) and session.get("state_events"):
+                    return session["state_events"]
+        except Exception:
+            pass
+        return None
+
+    def _auto_derive_release_contract(self, project_id, spec_version, *, plan=None):
+        """Derive a generic contract only from an approved frozen published plan."""
+        if plan is None:
+            plan = self._current_plan(project_id, spec_version)
+        try:
+            state_events = self._project_state_events(project_id, spec_version, plan)
+            return derive_auto_release_contract(
+                project_id, spec_version, plan, state_events=state_events
+            )
+        except Exception as exc:
+            logger.warning(
+                "auto release-contract derivation failed [project=%s spec=%s]: %s",
+                project_id, spec_version, exc,
+            )
+            return None
+
     def _release_contract(self, project_id, spec_version, *, required=True, plan=None):
         if not isinstance(self.release_contracts, list):
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "发布审批配置必须为列表。")
         options = [item for item in self.release_contracts if isinstance(item, dict)
                    and (item.get("project_id"), item.get("spec_version")) == (project_id, spec_version)]
-        if not options and not required:
-            return None
-        if len(options) != 1:
+        if len(options) > 1:
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "必须有唯一的运营审批发布配置。",
+                                   {"reason": "release_contract_missing_or_ambiguous"})
+        if not options:
+            auto = self._auto_derive_release_contract(project_id, spec_version, plan=plan)
+            if auto is not None:
+                return auto
+            if not required:
+                return None
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "必须有唯一的运营审批发布配置。",
                                    {"reason": "release_contract_missing_or_ambiguous"})
         try:

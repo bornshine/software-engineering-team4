@@ -1039,6 +1039,113 @@ const ERROR_CATALOG_FALLBACK = {
   },
 };
 
+const TOTAL_BLOCKER_LABELS_ZH = {
+  RELEASE_CONTRACT_REQUIRED: "缺少终检发布合同（需确认发布契约与批准场景）",
+  SCENARIO_APPROVAL_REQUIRED: "尚有验收场景未获 G2 审批",
+  SEAM_RECEIPTS_MISSING_OR_FAILED: "跨模块接缝验证未通过",
+  DIRTY_PACKAGES: "存在待重新合流的脏任务包",
+  MISSING_EXPECTED_GROUPS: "尚有必需组未合流",
+  REJECTED_PACKAGES: "存在被退回的任务包",
+  SUSPENDED_REQ_DEFECT_PACKAGES: "存在需求缺陷挂起的任务包（需先回流修改策划）",
+  IN_FLIGHT_PACKAGES: "仍有任务包正在合流/核验中",
+  NO_MERGED_PACKAGES: "尚未有任何已合流任务包",
+  COMPLETION_NOT_DECLARED: "尚未宣布全部交完（declare_complete）",
+};
+
+const INTEGRATION_CODE_TITLES_ZH = {
+  // se_contracts/integration.py 真实 wire 值（无 ERR_ 前缀）
+  TOTAL_NOT_COMPLETE: "总工程尚未满足完成/终检条件",
+  TOTAL_STATE_CONFLICT: "总工程前置条件未满足",
+  TOTAL_MOCK_NOT_RELEASABLE: "Mock 证据不可直接发布",
+  TOTAL_DIRTY_PACKAGES: "存在待重新合流的脏任务包",
+  TOTAL_QA_FINAL_STALE: "终检报告已过期（需重跑 QA-FINAL）",
+  TOTAL_QA_FINAL_NOT_PASSED: "终检（QA-FINAL）尚未通过",
+  TOTAL_QA_CONFIG_UNAVAILABLE: "终检 QA 模型配置不可用",
+  TOTAL_PACKAGE_NOT_FOUND: "总工程中未找到对应任务包",
+  INTEGRATION_OWNER_DISABLED: "当前集成所有权未启用该操作",
+  REQUIREMENT_DEFECT: "检测到需求缺陷（需回流策划修改）",
+  // se_contracts/seam_governance.py & _merger_helpers.py 真实 wire 值（带 ERR_ 前缀）
+  ERR_SEAM_RECEIPTS_MISSING_OR_FAILED: "跨模块接缝验证未通过",
+  ERR_SEAM_RUNNER_DIGEST_UNTRUSTED: "接缝检验器校验摘要不受信任",
+  ERR_SEAM_RECEIPT_INCOMPLETE: "接缝验证回执不完整",
+  ERR_SEAM_SCENARIO_DIGEST_MISMATCH: "接缝场景摘要与冻结计划不一致",
+  ERR_L2_SEAM_RERUN_DISAGREEMENT: "L2 独立复跑接缝结果与执行层不一致",
+  ERR_SEAM_REWORK_LIMIT_REACHED: "接缝返工已达上限",
+  ERR_TOTAL_QA_PREREQUISITES: "终检前置条件未满足",
+};
+
+function lookupIntegrationCodeTitle(code) {
+  const raw = String(code || "").trim();
+  if (!raw) return "";
+  if (INTEGRATION_CODE_TITLES_ZH[raw]) return INTEGRATION_CODE_TITLES_ZH[raw];
+  const stripped = raw.replace(/^ERR_/, "");
+  if (stripped && INTEGRATION_CODE_TITLES_ZH[stripped]) return INTEGRATION_CODE_TITLES_ZH[stripped];
+  const prefixed = raw.startsWith("ERR_") ? raw : `ERR_${raw}`;
+  if (INTEGRATION_CODE_TITLES_ZH[prefixed]) return INTEGRATION_CODE_TITLES_ZH[prefixed];
+  return "";
+}
+
+function formatTotalBlockerText(code, items = []) {
+  const key = String(code || "").trim();
+  if (!key) return "";
+  const zh = TOTAL_BLOCKER_LABELS_ZH[key] || "";
+  const list = Array.isArray(items) ? items.map((x) => String(x || "").trim()).filter(Boolean) : [];
+  const base = zh ? `${zh}（${key}）` : key;
+  return list.length ? `${base}：${list.join("、")}` : base;
+}
+
+function extractStructuredBlockersFromDetails(details) {
+  if (!details || typeof details !== "object") return [];
+  const sources = [details.blockers, details.evidence?.blockers];
+  const out = [];
+  const seen = new Set();
+  for (const src of sources) {
+    if (!src) continue;
+    if (Array.isArray(src)) {
+      for (const item of src) {
+        const txt = formatTotalBlockerText(item);
+        if (txt && !seen.has(txt)) {
+          seen.add(txt);
+          out.push(txt);
+        }
+      }
+    } else if (typeof src === "object") {
+      for (const [k, v] of Object.entries(src)) {
+        const arr = Array.isArray(v) ? v : v && v !== true ? [v] : [];
+        const txt = formatTotalBlockerText(k, arr);
+        if (txt && !seen.has(txt)) {
+          seen.add(txt);
+          out.push(txt);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function _isGenericExecConflictText(msg) {
+  const s = String(msg || "").trim();
+  if (!s) return true;
+  if (/^(?:请求失败|操作请求失败|HTTP\s*\d+(?:\s*操作请求失败)?|执行层状态冲突)$/i.test(s)) return true;
+  if (s.includes("L2 与 L3 的项目、计划摘要或消息状态不一致")) return true;
+  return false;
+}
+
+function _annotateKnownBlockerCodes(text) {
+  let out = String(text || "").trim();
+  if (!out) return "";
+  const matched = [];
+  for (const [code, zh] of Object.entries(TOTAL_BLOCKER_LABELS_ZH)) {
+    if (out.includes(code) && !out.includes(zh)) {
+      matched.push(`${zh}（${code}）`);
+    }
+  }
+  if (matched.length) {
+    return `${matched.join("；")} — ${out}`;
+  }
+  return out;
+}
+
 function extractErrorCode(text) {
   const m = String(text || "").match(/ERR_[A-Z0-9_]+/);
   return m ? m[0] : "";
@@ -1049,20 +1156,67 @@ function errorEntry(code) {
   return ERROR_CATALOG[code] || ERROR_CATALOG_FALLBACK[code] || null;
 }
 
-function humanizeErrorText(raw) {
+function humanizeErrorText(raw, details = null) {
   const text = String(raw || "").trim();
   const code = extractErrorCode(text);
+  const cleaned = text
+    .replace(/^\[?(?:ERR_[A-Z0-9_]+|\d{3})\]?\s*:?\s*/i, "")
+    .replace(/Traceback[\s\S]*$/i, "")
+    .trim();
+
+  // 优先透出后端结构化阻断原因（integration_code / blockers），绝不覆盖成笼统“状态不一致”
+  if (details && typeof details === "object") {
+    const integCode = String(details.integration_code || details.code || "").trim();
+    const integTitle = lookupIntegrationCodeTitle(integCode);
+    const blockerTexts = extractStructuredBlockersFromDetails(details);
+    if (blockerTexts.length || integTitle) {
+      const title = integTitle || "前置条件未满足";
+      const parts = [];
+      if (blockerTexts.length) parts.push(blockerTexts.join("；"));
+      if (cleaned && !_isGenericExecConflictText(cleaned)) {
+        const alreadyCovered = blockerTexts.some((b) => cleaned.includes(b));
+        if (!alreadyCovered) parts.push(cleaned);
+      }
+      return parts.length ? `${title}：${parts.join(" · ")}` : `${title}（${integCode}）`;
+    }
+  }
+
+  // ERR_EXEC_CONFLICT 携带具体业务原因时，必须原样保留并补充阻断码中文解释，仅无具体原因时回退通用兜底
+  if (code === "ERR_EXEC_CONFLICT" && cleaned && !_isGenericExecConflictText(cleaned)) {
+    return _annotateKnownBlockerCodes(cleaned);
+  }
+
   const entry = errorEntry(code);
   if (!entry) {
-    const cleaned = text
-      .replace(/^\[?ERR_[A-Z0-9_]+\]?\s*:?\s*/i, "")
-      .replace(/Traceback[\s\S]*$/i, "")
-      .trim();
-    return cleaned || text || "操作没有完成，请稍后重试。";
+    return _annotateKnownBlockerCodes(cleaned) || text || "操作没有完成，请稍后重试。";
   }
   let out = `${entry.title}：${entry.meaning}`;
   if (entry.action) out += ` 你可以：${entry.action}`;
   return out;
+}
+
+function formatApiError(data, fallbackStatus = 0) {
+  const obj = data && typeof data === "object" ? data : {};
+  const details = obj.details && typeof obj.details === "object" ? obj.details : null;
+  const fields = Array.isArray(details?.fields)
+    ? details.fields.map(({ loc, msg }) => `${Array.isArray(loc) ? loc.join(".") : loc} ${msg}`).join(" · ")
+    : "";
+  const code = String(obj.error_code || extractErrorCode(obj.message || "") || "").trim();
+  const rawMsg = String(obj.message || "").trim();
+  const raw = `[${code || fallbackStatus || "ERR"}] ${rawMsg || "请求失败"}${fields ? ` ${fields}` : ""}`;
+
+  // 结构化阻断详情优先于后端通用 error_catalog 模板（防止 user_message 用笼统状态冲突盖掉真实阻断）
+  const integCode = String(details?.integration_code || details?.code || "").trim();
+  const structuredBlockers = extractStructuredBlockersFromDetails(details);
+  if (structuredBlockers.length || lookupIntegrationCodeTitle(integCode)) {
+    return humanizeErrorText(raw, details);
+  }
+  if (code === "ERR_EXEC_CONFLICT" && rawMsg && !_isGenericExecConflictText(rawMsg)) {
+    return humanizeErrorText(raw, details);
+  }
+  const userMsg = String(obj.user_message || "").trim();
+  if (userMsg) return userMsg;
+  return humanizeErrorText(raw, details);
 }
 
 async function loadErrorCatalog() {
@@ -1346,10 +1500,8 @@ async function apiGet(url) {
   const resp = await fetch(withApiBase(url));
   const data = await resp.json();
   if (!resp.ok) {
-    const fields = data.details?.fields?.map(({ loc, msg }) => `${loc.join(".")} ${msg}`).join(" · ");
     const code = data.error_code || extractErrorCode(data.message || "");
-    const raw = `[${code || resp.status}] ${data.message || "请求失败"}${fields ? ` ${fields}` : ""}`;
-    const err = new Error(data.user_message || humanizeErrorText(raw));
+    const err = new Error(formatApiError(data, resp.status));
     err.errorCode = code;
     err.rawMessage = data.message || "";
     err.status = resp.status;
@@ -1367,10 +1519,8 @@ async function apiPost(url, payload = {}) {
   });
   const data = await resp.json();
   if (!resp.ok) {
-    const fields = data.details?.fields?.map(({ loc, msg }) => `${loc.join(".")} ${msg}`).join(" · ");
     const code = data.error_code || extractErrorCode(data.message || "");
-    const raw = `[${code || resp.status}] ${data.message || "请求失败"}${fields ? ` ${fields}` : ""}`;
-    const err = new Error(data.user_message || humanizeErrorText(raw));
+    const err = new Error(formatApiError(data, resp.status));
     err.errorCode = code;
     err.rawMessage = data.message || "";
     err.status = resp.status;
@@ -1392,7 +1542,7 @@ async function waitControlJob(projectId, jobOrId, { timeoutMs = 10 * 60 * 1000, 
     if (job.status === "SUCCEEDED") return job.result || {};
     if (job.status === "FAILED") {
       const err = job.error || {};
-      throw new Error(humanizeErrorText(`[${err.error_code || "ERR_JOB_FAILED"}] ${err.message || "后台任务执行失败"}`));
+      throw new Error(formatApiError(err, "ERR_JOB_FAILED"));
     }
     if (job.status !== lastStatus) {
       lastStatus = job.status;
@@ -1470,7 +1620,7 @@ async function studioPost(url, payload = {}) {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(humanizeErrorText(`[${data.error_code || resp.status}] ${data.message || `HTTP ${resp.status} 操作请求失败`}`));
+    throw new Error(formatApiError(data, resp.status));
   }
   return data;
 }
@@ -9581,11 +9731,17 @@ if (typeof module !== "undefined" && module.exports) {
     renderTopology,
     refreshSession,
     refreshModeAndEvidence,
-    // 前后端单一契约纯函数（Batch D）
+    // 前后端单一契约纯函数（Batch D & 错误透出对齐）
     getCcrUiPermissions,
     buildDescopingPayload,
     formatBuildSmokeResult,
     canRewriteScenarioInG2,
+    humanizeErrorText,
+    formatApiError,
+    formatTotalBlockerText,
+    lookupIntegrationCodeTitle,
+    TOTAL_BLOCKER_LABELS_ZH,
+    INTEGRATION_CODE_TITLES_ZH,
   };
 } else if (typeof document !== "undefined") {
   bootstrap();
@@ -9596,5 +9752,11 @@ if (typeof globalThis !== "undefined") {
     buildDescopingPayload,
     formatBuildSmokeResult,
     canRewriteScenarioInG2,
+    humanizeErrorText,
+    formatApiError,
+    formatTotalBlockerText,
+    lookupIntegrationCodeTitle,
+    TOTAL_BLOCKER_LABELS_ZH,
+    INTEGRATION_CODE_TITLES_ZH,
   };
 }

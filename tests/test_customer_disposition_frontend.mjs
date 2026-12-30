@@ -604,8 +604,8 @@ function loadStudio() {
   };
   const verGe = (a, b) => Boolean(a && (a[0] !== b[0] ? a[0] > b[0] : a[1] !== b[1] ? a[1] > b[1] : a[2] >= b[2]));
   const l2Html = fs.readFileSync(path.join(REPO_ROOT, "frontend", "index.html"), "utf8");
-  assert.ok(verGe(parseAssetVer(l2Html, "execution.js"), [7, 6, 12]), "frontend/index.html 应递增 execution.js 版本号 (>= 7.6.12)");
-  assert.ok(verGe(parseAssetVer(l2Html, "app.js"), [7, 6, 17]), "frontend/index.html 应递增 app.js 版本号 (>= 7.6.17)");
+  assert.ok(verGe(parseAssetVer(l2Html, "execution.js"), [7, 6, 13]), "frontend/index.html 应递增 execution.js 版本号 (>= 7.6.13)");
+  assert.ok(verGe(parseAssetVer(l2Html, "app.js"), [7, 6, 19]), "frontend/index.html 应递增 app.js 版本号 (>= 7.6.19)");
   const studioHtml = fs.readFileSync(path.join(REPO_ROOT, "studio_frontend", "index.html"), "utf8");
   assert.ok(verGe(parseAssetVer(studioHtml, "app.js"), [7, 6, 19]), "studio_frontend/index.html 应递增 app.js 版本号 (>= 7.6.19)");
 
@@ -946,6 +946,89 @@ function loadStudio() {
     [],
     `空 currentProjectId 时 refreshModeAndEvidence 不得发起 /evidence 请求，实际请求: ${JSON.stringify(emptyEvidenceCalls)}`
   );
+
+  // 6f. 轨道 2 回归：ERR_EXEC_CONFLICT 透出真实阻断原因，绝不被笼统“L2 与 L3 状态不一致”覆盖
+  const l2Api = l2Sandbox.module.exports;
+  const formattedConflict = l2Api.formatApiError(
+    {
+      error_code: "ERR_EXEC_CONFLICT",
+      message: "run_qa_final 前置不满足：缺少终检发布合同",
+      user_message: "执行层状态冲突：L2 与 L3 的项目、计划摘要或消息状态不一致，当前操作被拒绝。",
+      details: {
+        integration_code: "ERR_TOTAL_NOT_COMPLETE",
+        blockers: { RELEASE_CONTRACT_REQUIRED: ["v1.0.0"] },
+      },
+    },
+    409
+  );
+  assert.ok(formattedConflict.includes("缺少终检发布合同"), `应透出 RELEASE_CONTRACT_REQUIRED 中文阻断：${formattedConflict}`);
+  assert.ok(formattedConflict.includes("RELEASE_CONTRACT_REQUIRED"), formattedConflict);
+  assert.ok(!formattedConflict.includes("L2 与 L3 的项目、计划摘要或消息状态不一致"), `不得被笼统状态冲突覆盖：${formattedConflict}`);
+
+  const humanizedSpecific = l2Api.humanizeErrorText("[ERR_EXEC_CONFLICT] declare_complete 前置不满足：SEAM_RECEIPTS_MISSING_OR_FAILED");
+  assert.ok(humanizedSpecific.includes("跨模块接缝验证未通过"), humanizedSpecific);
+  assert.ok(!humanizedSpecific.includes("L2 与 L3 的项目、计划摘要或消息状态不一致"), humanizedSpecific);
+
+  const humanizedGeneric = l2Api.humanizeErrorText("[ERR_EXEC_CONFLICT] 请求失败");
+  assert.ok(humanizedGeneric.includes("执行层状态冲突"), `无具体原因时仍应回退通用兜底：${humanizedGeneric}`);
+
+  // 6f-2. V2 收口：真实无 ERR_ 前缀 wire 值（含不带 blockers 场景）与带 ERR_ 前缀均命中专属中文标题
+  for (const [wireCode, expectedZh] of [
+    ["TOTAL_NOT_COMPLETE", "总工程尚未满足完成/终检条件"],
+    ["TOTAL_STATE_CONFLICT", "总工程前置条件未满足"],
+    ["TOTAL_MOCK_NOT_RELEASABLE", "Mock 证据不可直接发布"],
+    ["ERR_SEAM_RECEIPTS_MISSING_OR_FAILED", "跨模块接缝验证未通过"],
+    ["ERR_TOTAL_NOT_COMPLETE", "总工程尚未满足完成/终检条件"],
+  ]) {
+    const resNoBlockers = l2Api.formatApiError(
+      {
+        error_code: "ERR_EXEC_CONFLICT",
+        message: "请求失败",
+        user_message: "执行层状态冲突：L2 与 L3 的项目、计划摘要或消息状态不一致，当前操作被拒绝。",
+        details: { integration_code: wireCode },
+      },
+      409
+    );
+    assert.ok(resNoBlockers.includes(expectedZh), `[${wireCode}] 应命中中文专属标题 ${expectedZh}，实际：${resNoBlockers}`);
+    assert.ok(
+      !resNoBlockers.includes("L2 与 L3 的项目、计划摘要或消息状态不一致"),
+      `[${wireCode}] 不得回落笼统状态冲突文案：${resNoBlockers}`
+    );
+  }
+
+  // 6g. 总工程面板 completion_blockers 白话翻译 + 已全合流时不误导“未合流必需组”
+  const htmlBlockersMerged = exec.renderTotalIntegration({
+    remote_role: "execution",
+    groups: {},
+    integration: {
+      state: "COLLECTING",
+      expected_total: 8,
+      expected_merged: 8,
+      counts: { merged: 8 },
+      packages: [{ group_id: "TG-M01", status: "MERGED" }],
+      completion_blockers: { RELEASE_CONTRACT_REQUIRED: [], SCENARIO_APPROVAL_REQUIRED: ["SCN-01"] },
+      missing_expected_groups: ["TG-M01"],
+    },
+  });
+  assert.ok(htmlBlockersMerged.includes("缺少终检发布合同（需确认发布契约与批准场景）"), htmlBlockersMerged);
+  assert.ok(htmlBlockersMerged.includes("尚有验收场景未获 G2 审批"), htmlBlockersMerged);
+  assert.ok(!htmlBlockersMerged.includes("未合流必需组"), "已全合流（merged>=expected_total）时绝不可误导展示 未合流必需组");
+
+  const htmlBlockersEmptyMissing = exec.renderTotalIntegration({
+    remote_role: "execution",
+    groups: {},
+    integration: {
+      state: "COLLECTING",
+      expected_total: 8,
+      expected_merged: 6,
+      counts: { merged: 6 },
+      packages: [],
+      completion_blockers: { SEAM_RECEIPTS_MISSING_OR_FAILED: ["XINTEG-STATIC-01"] },
+      missing_expected_groups: [],
+    },
+  });
+  assert.ok(htmlBlockersEmptyMissing.includes("跨模块接缝验证未通过"), htmlBlockersEmptyMissing);
+  assert.ok(!htmlBlockersEmptyMissing.includes("未合流必需组"), "missing_expected_groups 为空时不得展示 未合流必需组");
 }
 
 console.log("customer_disposition_frontend_ok");

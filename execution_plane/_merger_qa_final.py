@@ -58,29 +58,135 @@ class _TotalMergerQaFinalMixin:
         return [event["payload"] for event in self.store.list_events(
             project_id, spec_version, event_type="total_optional_withdrawal", limit=None)]
 
+    @staticmethod
+    def _allows_legacy_unbound_backfill(contract: Any) -> bool:
+        """Whether ``contract`` allows audited reverification backfill for legacy unbound real packages."""
+        if contract is None:
+            return False
+        for attr in ("allow_auto_backfill", "allow_legacy_backfill", "allow_legacy_unbound_backfill"):
+            if getattr(contract, attr, None) is False:
+                return False
+        for attr in ("forbid_auto_backfill", "disable_auto_backfill", "forbid_legacy_backfill"):
+            if getattr(contract, attr, None) is True:
+                return False
+        return True
+
+    @staticmethod
+    def _is_solo_only_package(row: Dict[str, Any]) -> bool:
+        original = row.get("receipt") or {}
+        entry = ((row.get("payload") or {}).get("group_entry") or {})
+        return bool(
+            original.get("solo_only") is True
+            or original.get("verification_scope") == "solo_only"
+            or original.get("synthetic_context") is True
+            or entry.get("solo_only") is True
+        )
+
+    def _collect_legacy_unbound_backfill(
+        self,
+        contract: Any,
+        on_main: List[str],
+        packages: List[Dict[str, Any]],
+    ) -> Dict[str, str]:
+        """Scan active real MERGED packages whose release_receipt has release_binding=None.
+
+        Only packages that were genuinely merged in real mode with a valid candidate
+        receipt and NEVER bound to any ReleaseContract (``release_binding is None``)
+        qualify for audited reverification backfill. Packages already bound to a
+        different/older contract (``release_binding is not None``), mock packages,
+        solo_only packages, or packages with missing/tampered receipts are strictly
+        excluded so the release gate rejects them.
+        """
+        if not self._allows_legacy_unbound_backfill(contract):
+            return {}
+        approved_groups = set(contract.required_groups + contract.optional_groups)
+        latest = self._latest_by_group(packages)
+        by_commit = {
+            row.get("candidate_commit"): row
+            for row in packages
+            if row.get("candidate_commit")
+        }
+        auto_backfill: Dict[str, str] = {}
+        for commit in on_main[1:]:
+            row = by_commit.get(commit)
+            if row is None or row.get("status") != TotalPackageStatus.MERGED.value:
+                continue
+            gid = row.get("group_id")
+            if gid not in approved_groups:
+                continue
+            active = latest.get(gid)
+            if not active or active.get("package_sha256") != row.get("package_sha256"):
+                continue
+            if not row.get("candidate_tree") or not row.get("integration_base"):
+                continue
+            original = row.get("receipt")
+            if not isinstance(original, dict) or original.get("verification_mode") != "real":
+                continue
+            if self._is_solo_only_package(row):
+                continue
+            independent = original.get("release_receipt")
+            if not isinstance(independent, dict) or not independent:
+                continue
+            # Strictly require release_binding is None (never auto-overwrite a
+            # package already bound to another/mismatched contract).
+            if independent.get("release_binding") is not None:
+                continue
+            expected_sha = stable_json_sha256(
+                {k: v for k, v in independent.items() if k != "receipt_sha256"}
+            )
+            if independent.get("receipt_sha256") != expected_sha:
+                continue
+            auto_backfill[commit] = f"AUTO-LEGACY-UNBOUND:{gid}:{commit[:12]}"
+        return auto_backfill
+
+    def _has_legacy_unbound_candidates(self, contract: Any, packages: List[Dict[str, Any]]) -> bool:
+        if not self._allows_legacy_unbound_backfill(contract):
+            return False
+        approved_groups = set(contract.required_groups + contract.optional_groups)
+        for row in self._latest_by_group(packages).values():
+            if row.get("status") != TotalPackageStatus.MERGED.value:
+                continue
+            if row.get("group_id") not in approved_groups or not row.get("candidate_commit"):
+                continue
+            original = row.get("receipt")
+            if not isinstance(original, dict) or original.get("verification_mode") != "real":
+                continue
+            if self._is_solo_only_package(row):
+                continue
+            independent = original.get("release_receipt")
+            if isinstance(independent, dict) and independent and independent.get("release_binding") is None:
+                return True
+        return False
+
     def _backfill_release_receipts(self, project_id, spec_version, contract, session, bundle, config):
         plan = self.release_plan_provider(project_id, spec_version)
         revisions = {item["from_plan_sha256"]: item["change_id"]
                      for item in (plan or {}).get("acceptance_revisions", [])}
-        if not contract.audit_backfill and not revisions:
+        packages = self.store.list_packages(project_id, spec_version)
+        if (not contract.audit_backfill and not revisions
+                and not self._has_legacy_unbound_candidates(contract, packages)):
             return
         git = self._git(project_id, spec_version)
         head = _tm().clean_head(git)
         acceptance = self._acceptance_evidence(project_id, spec_version) or {}
-        packages = self.store.list_packages(project_id, spec_version)
         on_main = _tm().run_git(git, ["rev-list", "--first-parent", "--reverse", head]).splitlines()
         by_commit = {row.get("candidate_commit"): row for row in packages}
         if set(contract.audit_backfill) - set(on_main[1:]):
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审批的回填提交不在当前合流履历。",
                                    {"reason": "backfill_candidate_unverifiable"})
+        legacy_unbound_backfill = self._collect_legacy_unbound_backfill(contract, on_main, packages)
         for commit in on_main[1:]:
             row = by_commit.get(commit)
             entry = ((row or {}).get("payload") or {}).get("group_entry") or {}
             grant_graph = (entry.get("release_authorization") or {}).get("graph_sha256")
             change_id = revisions.get(grant_graph) if grant_graph in contract.superseded_plan_sha256s else None
-            audit_id = contract.audit_backfill.get(commit) or (f"CCR-{change_id}" if change_id else None)
+            explicit_audit_id = contract.audit_backfill.get(commit)
+            ccr_audit_id = f"CCR-{change_id}" if change_id else None
+            legacy_audit_id = legacy_unbound_backfill.get(commit)
+            audit_id = explicit_audit_id or ccr_audit_id or legacy_audit_id
             if not audit_id:
                 continue
+            is_legacy_unbound = bool(not explicit_audit_id and not ccr_audit_id and legacy_audit_id)
             if row is None or row["status"] not in {"MERGED", "SUPERSEDED"}:
                 raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审计回填找不到原合流候选。",
                                        {"reason": "backfill_candidate_unverifiable", "candidate_commit": commit})
@@ -90,10 +196,21 @@ class _TotalMergerQaFinalMixin:
                     and independent.get("acceptance_basis_sha256") == acceptance.get("acceptance_basis_sha256")
                     and independent.get("task_evidence_sha256")):
                 continue
+            if is_legacy_unbound and (
+                independent.get("release_binding") is not None
+                or original.get("verification_mode") != "real"
+                or self._is_solo_only_package(row)
+            ):
+                raise IntegrationError(
+                    ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                    "历史未绑定包不符合自动受审计复验条件。",
+                    {"reason": "legacy_unbound_backfill_ineligible", "candidate_commit": commit,
+                     "group_id": row["group_id"]},
+                )
             gid = row["group_id"]
             group_entry, artifacts, original_session, original_bundle, synthetic, _ = self._package_context(
                 project_id, spec_version, row)
-            current_manifest = ((plan.get("dispatched") or {}).get(gid) or {}).get("manifest") or {}
+            current_manifest = (((plan or {}).get("dispatched") or {}).get(gid) or {}).get("manifest") or {}
             authorization = group_entry.get("release_authorization")
             if not authorization:
                 v6 = group_entry.get("v6") or {}
@@ -129,7 +246,7 @@ class _TotalMergerQaFinalMixin:
             original_chain = False
             if authorization and authorization.get("authorization_id") and not matches_current:
                 v6 = group_entry.get("v6") or {}
-                published_group = (((plan.get("published_plan") or {}).get("groups") or {})
+                published_group = ((((plan or {}).get("published_plan") or {}).get("groups") or {})
                                    .get(gid) or {})
                 graph_ok = authorization.get("graph_sha256") in {
                     contract.plan_sha256, *contract.superseded_plan_sha256s}
@@ -260,15 +377,38 @@ class _TotalMergerQaFinalMixin:
             proof.pop("receipt_sha256")
             proof.update(origin="audit_backfill", audit_id=audit_id,
                          reverified_against=head, original_receipt_sha256=stable_json_sha256(original))
+            if is_legacy_unbound:
+                proof["backfill_reason"] = "legacy_unbound_merged_package"
             proof["receipt_sha256"] = stable_json_sha256(proof)
+            updated_receipt = {
+                **original,
+                "release_receipt": proof,
+                "backfill_previous_receipt": original,
+                "l1_reports": outcome.l1_reports,
+                "l2_reports": outcome.l2_reports,
+                "backfill_original_authorization": authorization,
+                "backfill_verification": outcome.verification,
+            }
+            if is_legacy_unbound:
+                updated_receipt["backfill_reason"] = "legacy_unbound_merged_package"
             row = self.store.update_package(
                 project_id, spec_version, gid, row["package_sha256"],
-                receipt={**original, "release_receipt": proof,
-                         "backfill_previous_receipt": original,
-                         "l1_reports": outcome.l1_reports, "l2_reports": outcome.l2_reports,
-                         "backfill_original_authorization": authorization,
-                         "backfill_verification": outcome.verification},
+                receipt=updated_receipt,
             )
+            if is_legacy_unbound:
+                self._emit(
+                    project_id, spec_version, "total_legacy_receipt_backfilled",
+                    {
+                        "group_id": gid,
+                        "package_sha256": row["package_sha256"],
+                        "candidate_commit": commit,
+                        "audit_id": audit_id,
+                        "backfill_reason": "legacy_unbound_merged_package",
+                        "release_binding": proof.get("release_binding"),
+                        "receipt_sha256": proof.get("receipt_sha256"),
+                        "reverified_against": head,
+                    },
+                )
             packages = [row if item.get("candidate_commit") == commit else item for item in packages]
 
     def _withdraw_failed_optionals(self, project_id, spec_version, contract):

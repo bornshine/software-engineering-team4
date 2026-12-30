@@ -1317,6 +1317,15 @@
     state.groupTitleMap = new Map();
     state.liveStatus = null;
     state.autoOpenedForPid = "";
+    const feedEl = document.getElementById("agent-chat-feed");
+    if (feedEl?.dataset) {
+      feedEl.dataset.hasRendered = "";
+      feedEl.dataset.feedSig = "";
+    }
+    const rosterEl = document.getElementById("agent-chat-roster");
+    if (rosterEl?.dataset) {
+      rosterEl.dataset.rosterSig = "";
+    }
   }
 
   function ensureShellMarkup() {
@@ -1397,6 +1406,377 @@
     return `${hh}:${mm}`;
   }
 
+  function setTextIfChanged(el, nextText) {
+    if (!el) return false;
+    const text = String(nextText ?? "");
+    if (el.textContent === text) return false;
+    el.textContent = text;
+    return true;
+  }
+
+  function setAttrIfChanged(el, name, nextVal) {
+    if (!el || typeof el.setAttribute !== "function") return false;
+    const val = String(nextVal ?? "");
+    const cur = typeof el.getAttribute === "function" ? el.getAttribute(name) : null;
+    if (cur === val) return false;
+    el.setAttribute(name, val);
+    return true;
+  }
+
+  function applyRoleVars(el, role) {
+    if (!el || !el.style || !role) return;
+    if (typeof el.style.setProperty === "function") {
+      el.style.setProperty("--role-accent", role.accent || "");
+      el.style.setProperty("--role-soft", role.soft || "");
+      el.style.setProperty("--role-border", role.border || "");
+    } else {
+      el.style["--role-accent"] = role.accent || "";
+      el.style["--role-soft"] = role.soft || "";
+      el.style["--role-border"] = role.border || "";
+    }
+  }
+
+  function createRosterItemElement(entry) {
+    const span = document.createElement("span");
+    span.dataset.roleKey = entry.key;
+    updateRosterItemElement(span, entry);
+    return span;
+  }
+
+  function updateRosterItemElement(el, entry) {
+    if (el.dataset.rosterItemSig === entry.sig) return false;
+    el.className = entry.cls;
+    if (entry.isEmpty) {
+      if (el.title) el.title = "";
+      el.textContent = entry.label;
+    } else {
+      el.title = entry.title;
+      applyRoleVars(el, entry.role);
+      el.textContent = entry.label;
+    }
+    el.dataset.rosterItemSig = entry.sig;
+    return true;
+  }
+
+  function reconcileRoster(rosterEl, roster) {
+    if (!rosterEl) return false;
+    const entries =
+      roster.length === 0
+        ? [
+            {
+              key: "__empty__",
+              isEmpty: true,
+              cls: "chat-avatar",
+              title: "",
+              label: "暂无活跃成员",
+              sig: "empty|暂无活跃成员",
+            },
+          ]
+        : roster.map((r) => {
+            const cls = `chat-avatar${r.isTyping ? " typing" : ""}${r.hasSpoken ? " spoken" : ""} agent-role-chip`;
+            const title = r.isTyping
+              ? `${r.name}（工作中 · ${r.activeCount} 项）`
+              : `${r.name}（已发言 ${r.count} 次）`;
+            const label = `${r.suit} ${r.name}`;
+            const sig = [cls, title, label, r.accent, r.soft, r.border].join("|");
+            return { key: r.key, isEmpty: false, cls, title, label, role: r, sig };
+          });
+
+    const wholeSig = entries.map((e) => `${e.key}=${e.sig}`).join("\n");
+    const existingChildren = Array.from(rosterEl.children || []);
+    if (rosterEl.dataset.rosterSig === wholeSig && existingChildren.length === entries.length) {
+      return false;
+    }
+
+    const existingByKey = new Map();
+    for (const child of existingChildren) {
+      const k = child?.dataset?.roleKey;
+      if (k) existingByKey.set(k, child);
+      else if (typeof child.remove === "function") child.remove();
+    }
+
+    const nextKeys = new Set(entries.map((e) => e.key));
+    for (const [k, node] of existingByKey.entries()) {
+      if (!nextKeys.has(k)) {
+        if (typeof node.remove === "function") node.remove();
+        else if (typeof rosterEl.removeChild === "function") rosterEl.removeChild(node);
+        existingByKey.delete(k);
+      }
+    }
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      let node = existingByKey.get(entry.key);
+      if (node) {
+        updateRosterItemElement(node, entry);
+      } else {
+        node = createRosterItemElement(entry);
+      }
+      const curAtIdx = rosterEl.children[i];
+      if (curAtIdx !== node) {
+        if (curAtIdx && typeof rosterEl.insertBefore === "function") {
+          rosterEl.insertBefore(node, curAtIdx);
+        } else {
+          rosterEl.appendChild(node);
+        }
+      }
+    }
+
+    rosterEl.dataset.rosterSig = wholeSig;
+    return true;
+  }
+
+  function buildFeedEntries(messages, executing, filter, taskTitleMap) {
+    const filtered = filterMessages(messages, filter);
+    const entries = [];
+    let lastLayer = "";
+    for (const m of filtered) {
+      if (m.layer && m.layer !== lastLayer) {
+        const label = m.layer === "L2" ? "02 制作排程 · 编排动态" : "03 执行产出 · 团队实况";
+        entries.push({
+          key: `divider:${m.layer}:${m.id}`,
+          kind: "divider",
+          label,
+          sig: `divider|${label}`,
+        });
+        lastLayer = m.layer;
+      }
+      if (m.kind === "phase") {
+        const text = `${m.suit} ${m.text}`;
+        entries.push({
+          key: `msg:${m.id}`,
+          kind: "phase",
+          text,
+          sig: `phase|${text}`,
+        });
+      } else {
+        const hhmm = renderBubbleTime(m.at);
+        entries.push({
+          key: `msg:${m.id}`,
+          kind: "bubble",
+          data: m,
+          hhmm,
+          sig: [
+            "bubble",
+            m.speaker_name,
+            m.suit,
+            m.model || "",
+            m.tag || "",
+            hhmm,
+            m.text,
+            m.accent,
+            m.soft,
+            m.border,
+          ].join("|"),
+        });
+      }
+    }
+
+    const typingList = filter === "review" ? [] : buildTypingBubbles(executing, taskTitleMap);
+    for (const t of typingList) {
+      entries.push({
+        key: `typing:${t.id}`,
+        kind: "typing",
+        data: t,
+        sig: ["typing", t.speaker_name, t.suit, t.text, t.accent, t.soft, t.border].join("|"),
+      });
+    }
+
+    if (entries.length === 0) {
+      const emptyText =
+        filter === "all"
+          ? "暂无可展示的团队协作动态。派发任务组或启动制作后，各 AI 角色会在这里实时汇报进度。"
+          : "当前筛选条件下暂无动态，可切回「全部」查看。";
+      entries.push({
+        key: `empty:${filter}`,
+        kind: "empty",
+        text: emptyText,
+        sig: `empty|${emptyText}`,
+      });
+    }
+    return entries;
+  }
+
+  function createFeedEntryElement(entry) {
+    const el = document.createElement("div");
+    el.dataset.chatKey = entry.key;
+    el.dataset.chatKind = entry.kind;
+    if (entry.kind === "divider") {
+      el.className = "chat-step-divider";
+      const span = document.createElement("span");
+      el.appendChild(span);
+    } else if (entry.kind === "phase") {
+      el.className = "chat-phase";
+      const span = document.createElement("span");
+      el.appendChild(span);
+    } else if (entry.kind === "empty") {
+      el.className = "agent-chat-empty";
+    } else if (entry.kind === "bubble") {
+      el.className = "chat-bubble-row";
+      const avatar = document.createElement("div");
+      avatar.className = "chat-bubble-avatar agent-role-avatar";
+      const bubble = document.createElement("div");
+      bubble.className = "chat-bubble";
+      const meta = document.createElement("div");
+      meta.className = "chat-bubble-meta";
+      const strong = document.createElement("strong");
+      const modelChip = document.createElement("span");
+      modelChip.className = "chat-model-chip";
+      const tagChip = document.createElement("span");
+      tagChip.className = "chat-tag-chip";
+      const timeSpan = document.createElement("span");
+      timeSpan.className = "agent-chat-time";
+      meta.appendChild(strong);
+      meta.appendChild(modelChip);
+      meta.appendChild(tagChip);
+      meta.appendChild(timeSpan);
+      const body = document.createElement("div");
+      body.className = "chat-bubble-text";
+      bubble.appendChild(meta);
+      bubble.appendChild(body);
+      el.appendChild(avatar);
+      el.appendChild(bubble);
+    } else if (entry.kind === "typing") {
+      el.className = "chat-bubble-row is-typing";
+      const avatar = document.createElement("div");
+      avatar.className = "chat-bubble-avatar agent-role-avatar typing";
+      const bubble = document.createElement("div");
+      bubble.className = "chat-bubble typing";
+      const meta = document.createElement("div");
+      meta.className = "chat-bubble-meta";
+      const strong = document.createElement("strong");
+      const workingChip = document.createElement("span");
+      workingChip.className = "chat-tag-chip agent-working-chip";
+      workingChip.textContent = "制作中";
+      const dots = document.createElement("span");
+      dots.className = "chat-typing-dots";
+      dots.setAttribute("aria-label", "正在制作");
+      for (let i = 0; i < 3; i++) dots.appendChild(document.createElement("i"));
+      meta.appendChild(strong);
+      meta.appendChild(workingChip);
+      meta.appendChild(dots);
+      const body = document.createElement("div");
+      body.className = "chat-bubble-text";
+      bubble.appendChild(meta);
+      bubble.appendChild(body);
+      el.appendChild(avatar);
+      el.appendChild(bubble);
+    }
+    updateFeedEntryElement(el, entry);
+    return el;
+  }
+
+  function updateFeedEntryElement(el, entry) {
+    if (el.dataset.chatSig === entry.sig) return false;
+    if (entry.kind === "divider") {
+      const span = el.children[0];
+      if (span) span.textContent = entry.label;
+    } else if (entry.kind === "phase") {
+      const span = el.children[0];
+      if (span) span.textContent = entry.text;
+    } else if (entry.kind === "empty") {
+      el.textContent = entry.text;
+    } else if (entry.kind === "bubble") {
+      const m = entry.data;
+      applyRoleVars(el, m);
+      const avatar = el.children[0];
+      const bubble = el.children[1];
+      const meta = bubble?.children?.[0];
+      const body = bubble?.children?.[1];
+      if (avatar) avatar.textContent = m.suit;
+      if (meta) {
+        const strong = meta.children[0];
+        const modelChip = meta.children[1];
+        const tagChip = meta.children[2];
+        const timeSpan = meta.children[3];
+        if (strong) strong.textContent = m.speaker_name;
+        if (modelChip) {
+          modelChip.textContent = m.model || "";
+          modelChip.classList.toggle("hidden", !m.model);
+        }
+        if (tagChip) {
+          tagChip.textContent = m.tag || "";
+          tagChip.classList.toggle("hidden", !m.tag);
+        }
+        if (timeSpan) {
+          timeSpan.textContent = entry.hhmm || "";
+          timeSpan.classList.toggle("hidden", !entry.hhmm);
+        }
+      }
+      if (body) body.textContent = m.text;
+    } else if (entry.kind === "typing") {
+      const t = entry.data;
+      applyRoleVars(el, t);
+      const avatar = el.children[0];
+      const bubble = el.children[1];
+      const meta = bubble?.children?.[0];
+      const body = bubble?.children?.[1];
+      if (avatar) avatar.textContent = t.suit;
+      if (meta?.children?.[0]) meta.children[0].textContent = t.speaker_name;
+      if (body) body.textContent = t.text;
+    }
+    el.dataset.chatSig = entry.sig;
+    return true;
+  }
+
+  function reconcileFeed(feedEl, entries) {
+    if (!feedEl) return { addedCount: 0, changed: false };
+    const wholeSig = entries.map((e) => `${e.key}=${e.sig}`).join("\n");
+    const existingChildren = Array.from(feedEl.children || []);
+    if (feedEl.dataset.feedSig === wholeSig && existingChildren.length === entries.length) {
+      return { addedCount: 0, changed: false };
+    }
+
+    const existingByKey = new Map();
+    for (const child of existingChildren) {
+      const k = child?.dataset?.chatKey;
+      if (k) existingByKey.set(k, child);
+      else if (typeof child.remove === "function") child.remove();
+    }
+
+    const nextKeys = new Set(entries.map((e) => e.key));
+    let changed = false;
+    for (const [k, node] of existingByKey.entries()) {
+      if (!nextKeys.has(k)) {
+        if (typeof node.remove === "function") node.remove();
+        else if (typeof feedEl.removeChild === "function") feedEl.removeChild(node);
+        existingByKey.delete(k);
+        changed = true;
+      }
+    }
+
+    let addedCount = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      let node = existingByKey.get(entry.key);
+      if (node && node.dataset.chatKind === entry.kind) {
+        if (updateFeedEntryElement(node, entry)) changed = true;
+      } else {
+        if (node) {
+          if (typeof node.remove === "function") node.remove();
+          else if (typeof feedEl.removeChild === "function") feedEl.removeChild(node);
+        }
+        node = createFeedEntryElement(entry);
+        if (entry.kind === "bubble" || entry.kind === "phase" || entry.kind === "typing") {
+          addedCount += 1;
+        }
+        changed = true;
+      }
+      const curAtIdx = feedEl.children[i];
+      if (curAtIdx !== node) {
+        if (curAtIdx && typeof feedEl.insertBefore === "function") {
+          feedEl.insertBefore(node, curAtIdx);
+        } else {
+          feedEl.appendChild(node);
+        }
+        changed = true;
+      }
+    }
+
+    feedEl.dataset.feedSig = wholeSig;
+    return { addedCount, changed };
+  }
+
   function render(forceScroll = false) {
     const ctx = readStudioContext();
     const visible = shouldShowChatShell(ctx);
@@ -1425,118 +1805,43 @@
     if (pill) {
       pill.classList.toggle("hidden", state.open);
       pill.classList.toggle("is-live", isLive);
-      pill.setAttribute("aria-expanded", state.open ? "true" : "false");
+      setAttrIfChanged(pill, "aria-expanded", state.open ? "true" : "false");
     }
-    if (countEl) countEl.textContent = badgeText;
+    setTextIfChanged(countEl, badgeText);
     if (win) win.classList.toggle("hidden", !state.open);
 
-    if (subEl) {
-      subEl.textContent = isLive
-        ? `正在并行推进 · ${badgeText}`
-        : state.messages.length > 0
-          ? "实时查看编排与执行团队动态"
-          : "等待编排与执行团队开工";
-    }
+    const nextSub = isLive
+      ? `正在并行推进 · ${badgeText}`
+      : state.messages.length > 0
+        ? "实时查看编排与执行团队动态"
+        : "等待编排与执行团队开工";
+    setTextIfChanged(subEl, nextSub);
 
-    if (progEl) {
-      const merged = Number(state.liveStatus?.merged_groups || 0);
-      const total = Number(state.liveStatus?.total_groups || 0);
-      progEl.textContent = total > 0 ? `已合流 ${merged}/${total}` : "";
-    }
+    const merged = Number(state.liveStatus?.merged_groups || 0);
+    const total = Number(state.liveStatus?.total_groups || 0);
+    setTextIfChanged(progEl, total > 0 ? `已合流 ${merged}/${total}` : "");
 
     root.querySelectorAll("[data-ac-filter]").forEach((btn) => {
       const active = btn.dataset.acFilter === state.filter;
       btn.classList.toggle("active", active);
-      btn.setAttribute("aria-selected", active ? "true" : "false");
+      setAttrIfChanged(btn, "aria-selected", active ? "true" : "false");
     });
 
     if (!state.open) return;
 
     const roster = buildRoster(state.messages, executing);
-    if (rosterEl) {
-      if (roster.length === 0) {
-        rosterEl.innerHTML = `<span class="chat-avatar">暂无活跃成员</span>`;
-      } else {
-        rosterEl.innerHTML = roster
-          .map((r) => {
-            const cls = `chat-avatar${r.isTyping ? " typing" : ""}${r.hasSpoken ? " spoken" : ""}`;
-            const title = r.isTyping
-              ? `${r.name}（工作中 · ${r.activeCount} 项）`
-              : `${r.name}（已发言 ${r.count} 次）`;
-            const dotStyle = `style="--role-accent:${r.accent};--role-soft:${r.soft};--role-border:${r.border};"`;
-            return `<span class="${cls} agent-role-chip" ${dotStyle} title="${esc(title)}">${esc(r.suit)} ${esc(r.name)}</span>`;
-          })
-          .join("");
-      }
-    }
+    reconcileRoster(rosterEl, roster);
 
     if (feedEl) {
+      const firstRender = !feedEl.dataset.hasRendered;
       const wasNearBottom =
-        feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 64 || !feedEl.dataset.hasRendered;
+        firstRender || feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 64;
 
-      const filtered = filterMessages(state.messages, state.filter);
-      let lastLayer = "";
-      const historyHtml = filtered
-        .map((m) => {
-          let divider = "";
-          if (m.layer && m.layer !== lastLayer) {
-            const label = m.layer === "L2" ? "02 制作排程 · 编排动态" : "03 执行产出 · 团队实况";
-            divider = `<div class="chat-step-divider"><span>${esc(label)}</span></div>`;
-            lastLayer = m.layer;
-          }
-          if (m.kind === "phase") {
-            return `${divider}<div class="chat-phase"><span>${esc(m.suit)} ${esc(m.text)}</span></div>`;
-          }
-          const hhmm = renderBubbleTime(m.at);
-          const roleStyle = `style="--role-accent:${m.accent};--role-soft:${m.soft};--role-border:${m.border};"`;
-          return `${divider}
-            <div class="chat-bubble-row" ${roleStyle}>
-              <div class="chat-bubble-avatar agent-role-avatar">${esc(m.suit)}</div>
-              <div class="chat-bubble">
-                <div class="chat-bubble-meta">
-                  <strong>${esc(m.speaker_name)}</strong>
-                  ${m.model ? `<span class="chat-model-chip">${esc(m.model)}</span>` : ""}
-                  ${m.tag ? `<span class="chat-tag-chip">${esc(m.tag)}</span>` : ""}
-                  ${hhmm ? `<span class="agent-chat-time">${esc(hhmm)}</span>` : ""}
-                </div>
-                <div class="chat-bubble-text">${esc(m.text)}</div>
-              </div>
-            </div>`;
-        })
-        .join("");
-
-      const typingList =
-        state.filter === "review" ? [] : buildTypingBubbles(executing, state.taskTitleMap);
-      const typingHtml = typingList
-        .map((t) => {
-          const roleStyle = `style="--role-accent:${t.accent};--role-soft:${t.soft};--role-border:${t.border};"`;
-          return `
-            <div class="chat-bubble-row is-typing" ${roleStyle}>
-              <div class="chat-bubble-avatar agent-role-avatar typing">${esc(t.suit)}</div>
-              <div class="chat-bubble typing">
-                <div class="chat-bubble-meta">
-                  <strong>${esc(t.speaker_name)}</strong>
-                  <span class="chat-tag-chip agent-working-chip">制作中</span>
-                  <span class="chat-typing-dots" aria-label="正在制作"><i></i><i></i><i></i></span>
-                </div>
-                <div class="chat-bubble-text">${esc(t.text)}</div>
-              </div>
-            </div>`;
-        })
-        .join("");
-
-      if (!historyHtml && !typingHtml) {
-        const emptyText =
-          state.filter === "all"
-            ? "暂无可展示的团队协作动态。派发任务组或启动制作后，各 AI 角色会在这里实时汇报进度。"
-            : "当前筛选条件下暂无动态，可切回「全部」查看。";
-        feedEl.innerHTML = `<div class="agent-chat-empty">${esc(emptyText)}</div>`;
-      } else {
-        feedEl.innerHTML = historyHtml + typingHtml;
-      }
+      const entries = buildFeedEntries(state.messages, executing, state.filter, state.taskTitleMap);
+      const { addedCount } = reconcileFeed(feedEl, entries);
 
       feedEl.dataset.hasRendered = "1";
-      if (forceScroll || wasNearBottom) {
+      if (forceScroll || firstRender || (wasNearBottom && addedCount > 0)) {
         feedEl.scrollTop = feedEl.scrollHeight;
       }
     }
@@ -1695,6 +2000,20 @@
     state.pollTimer = setInterval(() => {
       void pollOnce();
     }, POLL_INTERVAL_MS);
+  }
+
+  if (typeof globalThis !== "undefined" && globalThis.__studioAgentChat__) {
+    globalThis.__studioAgentChat__._runtime = {
+      state,
+      render,
+      pollOnce,
+      pushTranslated,
+      resetForProject,
+      buildFeedEntries,
+      reconcileFeed,
+      reconcileRoster,
+      ensureShellMarkup,
+    };
   }
 
   boot();
