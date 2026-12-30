@@ -67,6 +67,24 @@ _TOTAL_REJECTION_FEEDBACK_MAX_CHARS = 3500
 QA_FINAL_REWORK_CHECKLIST_TITLE = (
     "【终检 QA-FINAL 必须同时满足的整改清单（严禁在单组返修中漏改）】"
 )
+#: INTEG-RUNTIME 联调参考摘录总字符预算与优先级单文件上限（通用 2D，无项目特判）。
+INTEG_REF_TOTAL_CHAR_BUDGET = 36000
+INTEG_REF_NAMED_FILE_CHAR_CAP = 24000
+INTEG_REF_AUX_FILE_CHAR_CAP = 3200
+INTEG_REF_PRIORITY_FLOOR_CHARS = 2400
+INTEG_REF_MAIN_ENTRY_BASENAMES = frozenset({
+    "main.gd", "main.tscn", "main.js", "index.html",
+})
+INTEG_REF_AUX_TRUNCATION_MARKER = (
+    "\n...[为控制上下文体积已截断，此文件未被本轮反馈点名，可保持原样不重写]...\n"
+)
+INTEG_REF_NAMED_TRUNCATION_MARKER = (
+    "\n...[为控制上下文体积已截断，请结合 previous_feedback 聚焦本轮需修改部分]...\n"
+)
+_INTEG_REF_PATH_RE = re.compile(
+    r"(?:game/[A-Za-z0-9_./-]+"
+    r"|[A-Za-z0-9_./-]+\.(?:gd|tscn|tres|js|mjs|cjs|ts|tsx|jsx|json|html|css|yaml|yml|godot|cfg|ini|txt|md))"
+)
 
 
 class _FeedbackTextList(list):
@@ -465,6 +483,178 @@ def _compose_previous_feedback(item, group, *, is_integ_runtime: bool = False):
             ):
                 prev_fb.append(msg)
     return prev_fb, rejection
+
+
+def _integ_reference_mentioned_paths(prev_fb, available_paths):
+    """Extract file paths/basenames mentioned by previous_feedback generically."""
+    parts = []
+    for entry in prev_fb or []:
+        if isinstance(entry, dict):
+            parts.append(str(entry.get("reason") or entry.get("detail") or entry))
+        elif entry is not None:
+            parts.append(str(entry))
+    blob = "\n".join(parts).replace("\\", "/")
+    if not blob.strip():
+        return set()
+    tokens = set()
+    for match in _INTEG_REF_PATH_RE.findall(blob):
+        token = match.replace("\\", "/").lstrip("./")
+        if token:
+            tokens.add(token)
+    mentioned = set()
+    for raw_path in available_paths:
+        norm = str(raw_path or "").replace("\\", "/").lstrip("./")
+        if not norm:
+            continue
+        basename = norm.rsplit("/", 1)[-1]
+        if norm in blob:
+            mentioned.add(norm)
+            continue
+        if basename and re.search(
+            rf"(?<![A-Za-z0-9_./-]){re.escape(basename)}(?![A-Za-z0-9_./-])",
+            blob,
+        ):
+            mentioned.add(norm)
+            continue
+        for token in tokens:
+            if "/" in token and (norm == token or norm.endswith("/" + token)):
+                mentioned.add(norm)
+                break
+    return mentioned
+
+
+def _apply_integ_reference_budget(
+    entries,
+    *,
+    prev_fb,
+    total_budget=None,
+    named_cap=None,
+    aux_cap=None,
+):
+    """Clamp ``integ_reference.files`` under a strict total char budget.
+
+    Files named in previous feedback (and common main entry files) keep a high
+    per-file budget so the producer sees complete context for the files it must
+    edit; all other auxiliary files are trimmed to a short head summary with an
+    explicit truncation marker. Pure function; no project-specific hardcoding.
+    """
+    budget = int(total_budget if total_budget is not None else INTEG_REF_TOTAL_CHAR_BUDGET)
+    named_limit = int(named_cap if named_cap is not None else INTEG_REF_NAMED_FILE_CHAR_CAP)
+    aux_limit = int(aux_cap if aux_cap is not None else INTEG_REF_AUX_FILE_CHAR_CAP)
+    normalized = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("path") or "").replace("\\", "/").lstrip("./")
+        if not path:
+            continue
+        raw = entry.get("_full_text")
+        if not isinstance(raw, str):
+            raw = str(entry.get("text_excerpt") or "")
+        base = {key: value for key, value in entry.items() if key != "_full_text"}
+        base["path"] = path
+        normalized.append({"entry": base, "text": raw, "path": path})
+    mentioned = _integ_reference_mentioned_paths(
+        prev_fb, [entry["path"] for entry in normalized]
+    )
+    for entry in normalized:
+        basename = entry["path"].rsplit("/", 1)[-1].lower()
+        entry["explicit"] = entry["path"] in mentioned
+        entry["priority"] = bool(
+            entry["explicit"] or basename in INTEG_REF_MAIN_ENTRY_BASENAMES
+        )
+    ordered = (
+        [entry for entry in normalized if entry["explicit"]]
+        + [entry for entry in normalized if not entry["explicit"] and entry["priority"]]
+        + [entry for entry in normalized if not entry["priority"]]
+    )
+
+    def _floor(entry):
+        length = len(entry["text"])
+        if entry["priority"]:
+            return min(length, INTEG_REF_PRIORITY_FLOOR_CHARS)
+        return min(length, 2400)
+
+    result = []
+    remaining = budget
+    for index, entry in enumerate(ordered):
+        later_floor = sum(_floor(later) for later in ordered[index + 1:])
+        desired = named_limit if entry["priority"] else aux_limit
+        available = max(0, remaining - later_floor)
+        cap = min(desired, available)
+        text = entry["text"]
+        base = dict(entry["entry"])
+        if len(text) <= cap:
+            excerpt = text
+            base.pop("truncated", None)
+        else:
+            marker = (
+                INTEG_REF_NAMED_TRUNCATION_MARKER
+                if entry["explicit"]
+                else INTEG_REF_AUX_TRUNCATION_MARKER
+            )
+            if cap > len(marker):
+                excerpt = text[: cap - len(marker)] + marker
+            else:
+                excerpt = text[:cap]
+            base["truncated"] = True
+            base["text_chars"] = len(text)
+        base["text_excerpt"] = excerpt
+        remaining = max(0, remaining - len(excerpt))
+        result.append(base)
+    return result
+
+
+def _filter_compile_warnings_for_task(ctx, task_id) -> None:
+    """Drop compile warnings explicitly attributed to a different task id."""
+    if not isinstance(ctx, dict):
+        return
+    warnings = ctx.get("acceptance_contract_compile_warnings")
+    if not isinstance(warnings, list) or not warnings:
+        return
+    tid = str(task_id or "").strip()
+    filtered = []
+    for warning in warnings:
+        if isinstance(warning, dict):
+            other = str(warning.get("task_id") or "").strip()
+            if tid and other and other != tid:
+                continue
+        filtered.append(warning)
+    ctx["acceptance_contract_compile_warnings"] = filtered
+
+
+def _integ_acceptance_brief(ctx) -> str:
+    """Short acceptance-contract pointer for INTEG without duplicating AC text.
+
+    The full criteria already travel in the user payload
+    (``context["acceptance_criteria"]`` / ``context["acceptance_items"]``), so
+    the system prompt only references them by id/count.
+    """
+    items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
+    if items:
+        ids = [
+            str(item.get("ac_id"))
+            for item in items
+            if isinstance(item, dict) and item.get("ac_id")
+        ]
+        return (
+            "\n【验收契约】以用户载荷 context.acceptance_items 中的 "
+            f"{len(items)} 条验收条款为准（{', '.join(ids[:8])}）；"
+            "系统提示不重复粘贴条款原文。\n"
+        )
+    acs = ctx.get("acceptance_criteria") if isinstance(ctx.get("acceptance_criteria"), list) else []
+    if acs:
+        ids = [
+            str(item.get("ac_id"))
+            for item in acs
+            if isinstance(item, dict) and item.get("ac_id")
+        ]
+        return (
+            "\n【验收契约】以用户载荷 context.acceptance_criteria 中的 "
+            f"{len(acs)} 条验收条款为准（{', '.join(ids[:8])}）；"
+            "系统提示不重复粘贴条款原文。\n"
+        )
+    return ""
 
 
 def _supports_incremental_rework(task_kind, is_integ_runtime: bool, item: dict) -> bool:
@@ -968,6 +1158,9 @@ class _ServiceProduceMixin:
                 scenarios = [scenario.model_dump(mode="json") for scenario in authored]
                 ctx = _svc().pack_task_context(session, bundle, task, scenario_payloads=scenarios,
                                         published_plan=published)
+                _filter_compile_warnings_for_task(ctx, task.task_id)
+                prev_fb, rejection = _compose_previous_feedback(
+                    item, group, is_integ_runtime=is_integ_runtime)
                 if is_integ_runtime:
                     _enrich_integ_context(ctx, session, bundle)
                     # 联调生产者必须对齐总工程 head 现有接口：注入只读摘录。
@@ -989,7 +1182,7 @@ class _ServiceProduceMixin:
                     if item.get("versions"):
                         prev_ver_files = item["versions"][-1].get("files") or []
                         blob_store = getattr(self.remote, "blob_store", None)
-                        prev_entries = []
+                        overlay_entries = []
                         prev_paths = set()
                         for pf in prev_ver_files:
                             if not isinstance(pf, dict) or not pf.get("path"):
@@ -1000,32 +1193,39 @@ class _ServiceProduceMixin:
                                 text_val = raw_b.decode("utf-8")
                             except Exception:
                                 continue
-                            cap = 24000
-                            entry = {
+                            overlay_entries.append({
                                 "path": norm_p,
-                                "text_excerpt": text_val[:cap],
                                 "write_domain": True,
                                 "source": "previous_rejected_version",
-                            }
-                            if len(text_val) > cap:
-                                entry["truncated"] = True
-                                entry["text_chars"] = len(text_val)
-                            prev_entries.append(entry)
+                                "_full_text": text_val,
+                            })
                             prev_paths.add(norm_p)
-                        if prev_entries:
-                            kept_head = [
-                                e for e in (ctx["integ_reference"].get("files") or [])
-                                if not (
-                                    isinstance(e, dict)
-                                    and str(e.get("path") or "").replace("\\", "/").lstrip("./") in prev_paths
-                                )
-                            ]
-                            ctx["integ_reference"]["files"] = prev_entries + kept_head
+                        kept_head = [
+                            dict(e) for e in (ctx["integ_reference"].get("files") or [])
+                            if isinstance(e, dict)
+                            and not (
+                                str(e.get("path") or "").replace("\\", "/").lstrip("./")
+                                in prev_paths
+                            )
+                        ]
+                        if overlay_entries:
+                            combined = overlay_entries + kept_head
+                        else:
+                            combined = kept_head
+                        if combined:
+                            ctx["integ_reference"]["files"] = _apply_integ_reference_budget(
+                                combined,
+                                prev_fb=prev_fb,
+                            )
+                        if overlay_entries:
                             ctx["integ_reference"]["previous_version_overlaid"] = True
+                    elif isinstance(ctx.get("integ_reference"), dict):
+                        ctx["integ_reference"]["files"] = _apply_integ_reference_budget(
+                            ctx["integ_reference"].get("files") or [],
+                            prev_fb=prev_fb,
+                        )
                 is_godot_sys = (task.kind == TaskKind.SYS and not is_integ_runtime
                                 and getattr(session.tech_profile, "engine_plugin_id", None) == "godot4-2d")
-                prev_fb, rejection = _compose_previous_feedback(
-                    item, group, is_integ_runtime=is_integ_runtime)
                 if task.kind == TaskKind.SYS and not is_integ_runtime:
                     sys_inputs = _svc()._sys_input_ids(ctx)
                     sys_prompt = _svc()._sys_input_prompt(ctx)
@@ -1200,7 +1400,15 @@ class _ServiceProduceMixin:
                             '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
                             '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
                             '不要写场景验收文件或以模拟证明替代实际产物。'
-                            + ("" if is_bootstrap_tech else _svc().contract_acceptance_prompt(ctx))
+                            + (
+                                ""
+                                if is_bootstrap_tech
+                                else (
+                                    _integ_acceptance_brief(ctx)
+                                    if is_integ_runtime
+                                    else _svc().contract_acceptance_prompt(ctx)
+                                )
+                            )
                             + replay_rules
                             + rework_patch_prompt
                             # 有验收回放场景时把场景原文显式写进提示并要求逐条自检
@@ -1912,17 +2120,24 @@ class _ServiceProduceMixin:
                 "error_class": "internal",
                 "retryable": False,
             }
+        circuit_open_no_alternate = (
+            str(details.get("reason") or "") == "circuit_open_no_alternate"
+            or (
+                details.get("circuit_open") is True
+                and details.get("retryable") is False
+            )
+        )
         calls_error = getattr(calls, "last_error", None)
         if isinstance(calls_error, dict):
             calls_error = self.guard.redact_obj(calls_error)
         now = _svc().utc_now_iso()
         # NO_VERDICT：传输/限流/超时/5xx/检查器崩溃/本地工种锁临时忙没有产生验收结论，
         # 与语义打回（REJECT）分离——不判失败、不打回生产者、不计返工。
-        machine = None if internal_error else _svc().classify_machine_failure(
+        machine = None if (internal_error or circuit_open_no_alternate) else _svc().classify_machine_failure(
             error_code, details, calls_error, message)
         # 内部确定性检查错误（如 L1 检查器自身抛 TypeError）不属于模型输出错误：
         # 记录清楚并允许重试，避免把「检查器崩了」误报成不可重试的产物缺陷。
-        retryable = False if internal_error else (
+        retryable = False if (internal_error or circuit_open_no_alternate) else (
             error_code in {
                 "ERR_EXEC_AI_PROVIDER",
                 "ERR_EXEC_AI_RESPONSE",
@@ -1931,7 +2146,15 @@ class _ServiceProduceMixin:
             or bool(details.get("retryable"))
             or (isinstance(machine, dict) and machine.get("kind") == "transient_lock_conflict")
         )
-        verdict = "INTERNAL_ERROR" if internal_error else (VERDICT_NO_VERDICT if machine else VERDICT_REJECT)
+        verdict = (
+            "INTERNAL_ERROR"
+            if internal_error
+            else (
+                VERDICT_NO_VERDICT
+                if (machine or circuit_open_no_alternate)
+                else VERDICT_REJECT
+            )
+        )
         error_entry = {
             "at": now,
             "action": action,
@@ -1944,6 +2167,7 @@ class _ServiceProduceMixin:
             "calls_error": calls_error,
             "verdict": verdict,
             **({"machine_failure": machine} if machine else {}),
+            **({"circuit_open": True} if circuit_open_no_alternate else {}),
             **({"error_class": "internal", "error_type": type(exc).__name__}
                if internal_error else {}),
         }
@@ -2011,7 +2235,31 @@ class _ServiceProduceMixin:
                 if item is not None:
                     item["last_ai_error"] = error_entry
                     item["claim"] = None
-                    if internal_error:
+                    if circuit_open_no_alternate:
+                        model_name = str(
+                            details.get("model")
+                            or getattr(calls, "last_requested_model", "")
+                            or getattr(calls, "last_model_used", "")
+                            or ""
+                        ).strip()
+                        if not model_name:
+                            matched = re.search(r"模型\s*([^\s，。]+)", message)
+                            model_name = matched.group(1) if matched else "当前模型"
+                        item["machine_failure_streak"] = 0
+                        self._park_item_for_human(
+                            db, key, group, item, kind="circuit_open",
+                            verdict=VERDICT_NO_VERDICT,
+                            reason=(
+                                f"模型 {model_name} 连续超时/故障已触发熔断且模型池无可用异构替代，"
+                                "请在模型中心测通其他异构模型或切换模型后点击开启新一轮"
+                            ),
+                            extra={
+                                "circuit_open": True,
+                                "reason_code": "circuit_open_no_alternate",
+                                "model": model_name,
+                            },
+                        )
+                    elif internal_error:
                         # 执行层代码缺陷：不写生产者 feedback、不自动重试，挂起待人工。
                         item["machine_failure_streak"] = 0
                         self._park_item_for_human(

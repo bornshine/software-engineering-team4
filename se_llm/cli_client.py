@@ -235,6 +235,24 @@ def build_cli_env(
     return env
 
 
+CLI_COMPACT_JSON_THRESHOLD_BYTES = 12 * 1024
+
+
+def serialize_cli_payload(
+    user_payload: Any,
+    *,
+    compact_threshold_bytes: int = CLI_COMPACT_JSON_THRESHOLD_BYTES,
+) -> str:
+    """Serialize CLI input payload to JSON; switch to compact encoding above threshold."""
+    compact = json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))
+    if len(compact.encode("utf-8")) > compact_threshold_bytes:
+        return compact
+    pretty = json.dumps(user_payload, ensure_ascii=False, indent=2)
+    if len(pretty.encode("utf-8")) > compact_threshold_bytes:
+        return compact
+    return pretty
+
+
 @dataclass
 class CliCallResult:
     ok: bool
@@ -360,10 +378,11 @@ class CliLlmClient:
             os.close(fd)
             codex_out = Path(tmp_name)
 
+        payload_json = serialize_cli_payload(user_payload)
         prompt = (
             f"{system_prompt}\n\n"
             "请严格只输出一个合法 JSON 对象，不要输出额外解释文字或 Markdown 围栏。\n"
-            f"输入载荷:\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n"
+            f"输入载荷:\n{payload_json}\n"
         )
         agy_prompt_arg: Optional[str] = None
         stdin_payload: Optional[str] = prompt

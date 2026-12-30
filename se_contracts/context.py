@@ -1137,6 +1137,57 @@ def _dedupe_requirement(requirement_obj: Dict[str, Any], task: TaskRecord, accep
         requirement_obj.pop("gdd_module", None)
 
 
+MAX_COMPILE_WARNINGS_PER_TASK = 8
+_AC_OWNER_PREFIX_RE = re.compile(r"^(.+)-AC\d+$")
+
+
+def filter_compile_warnings_for_task(
+    warnings: Any,
+    *,
+    task_id: Optional[str] = None,
+    req_id: Optional[str] = None,
+    max_warnings: int = MAX_COMPILE_WARNINGS_PER_TASK,
+) -> List[Any]:
+    """Filter ``acceptance_contract_compile_warnings`` to current-task + global warnings.
+
+    Drops warnings explicitly attributed to other tasks/requirements (via ``task_id``,
+    ``req_id``/``source_req_id``, or ``<owner>-AC<n>`` prefix in ``ac_id`` when explicit
+    owner fields are absent). Keeps warnings matching the current ``task_id`` or
+    ``req_id`` and global warnings with no task ownership, capped at ``max_warnings``
+    (default 8) with task-specific warnings prioritized ahead of global warnings.
+    """
+    if not isinstance(warnings, (list, tuple)):
+        return []
+    limit = max(0, int(max_warnings))
+    if limit == 0:
+        return []
+    target_ids = {
+        ident
+        for ident in (str(task_id or "").strip(), str(req_id or "").strip())
+        if ident
+    }
+    task_specific: List[Any] = []
+    global_level: List[Any] = []
+    for entry in warnings:
+        if isinstance(entry, dict):
+            w_task = str(entry.get("task_id") or "").strip()
+            w_req = str(entry.get("req_id") or entry.get("source_req_id") or "").strip()
+            if w_task or w_req:
+                if (w_task and w_task in target_ids) or (w_req and w_req in target_ids):
+                    task_specific.append(copy.deepcopy(entry))
+                continue
+            w_ac = str(entry.get("ac_id") or "").strip()
+            ac_match = _AC_OWNER_PREFIX_RE.match(w_ac) if w_ac else None
+            if ac_match is not None:
+                if ac_match.group(1) in target_ids:
+                    task_specific.append(copy.deepcopy(entry))
+                continue
+            global_level.append(copy.deepcopy(entry))
+        else:
+            global_level.append(copy.deepcopy(entry))
+    return (task_specific + global_level)[:limit]
+
+
 def pack_task_context(
     session: SessionState,
     bundle: HandoffBundle,
@@ -1552,6 +1603,12 @@ def pack_task_context(
         from .acceptance_contract import contract_context
 
         compiled = contract_context(published_plan, task.task_id)
+        if "acceptance_contract_compile_warnings" in compiled:
+            compiled["acceptance_contract_compile_warnings"] = filter_compile_warnings_for_task(
+                compiled.get("acceptance_contract_compile_warnings"),
+                task_id=task.task_id,
+                req_id=task.req_id,
+            )
         if compiled.get("acceptance_items"):
             payload["requirement"].pop("acceptance_criteria", None)
         payload.update(compiled)

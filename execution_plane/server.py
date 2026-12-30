@@ -3795,6 +3795,367 @@ class StandaloneExecutionRuntime:
                 self._gate_bypass_exit()
                 self._autorun_exit(project_id, token)
 
+    def _try_pool_model_failover(
+        self,
+        project_id: str,
+        exc: BaseException,
+        *,
+        task_id: str = "",
+        discipline: str = "system",
+        allow_live: bool = True,
+        group_id: Optional[str] = None,
+        steps: Optional[List[Dict[str, Any]]] = None,
+    ) -> bool:
+        """Fail over a project's failing producer discipline slot to a verified heterogeneous pool model.
+
+        Never mutates ``_default_ai_roster.json`` or claims success without re-reading the project's
+        persisted SQLite ``execution_ai_settings`` to verify the target slot actually switched.
+        Refuses any candidate colliding (same normalized provider+model or same model family) with
+        the same-discipline reviewer or ``total_qa``, or matching the failed/current model.
+        """
+        service = getattr(self, "service", None)
+        if not allow_live or service is None or getattr(service, "force_mock", False):
+            return False
+        err_code = str(getattr(exc, "code", "") or "")
+        if err_code not in ("ERR_EXEC_AI_PROVIDER", "ERR_EXEC_AI_RESPONSE"):
+            return False
+
+        from datetime import datetime, timezone
+        from .ai import Roster
+        from .escalation import _model_family, effective_discipline
+        from ._service_review import (
+            _model_pool_store_path,
+            _normalize_provider_name,
+            _override_model_rejection_reason,
+        )
+        from se_contracts.model_pool import find_model_pool_path, normalize_model_bare_name
+
+        # Honor explicit SE_MODEL_POOL_PATH / isolated state_root pool while keeping
+        # random TemporaryDirectory unit tests isolated from repo's live pool.
+        env_pool = str(os.environ.get("SE_MODEL_POOL_PATH") or "").strip()
+        pool_path: Optional[Path] = _model_pool_store_path(
+            state_root=self.state_root, base_dir=self.base_dir
+        )
+        if pool_path is None or not pool_path.is_file():
+            pool_path = None
+            if not env_pool:
+                try:
+                    if Path(service.state_root).resolve().is_relative_to(Path(self.base_dir).resolve()):
+                        pool_path = find_model_pool_path(self.base_dir, self.state_root)
+                except Exception:
+                    pool_path = None
+        if pool_path is None or not pool_path.is_file():
+            return False
+        if not env_pool:
+            try:
+                sr_res = Path(service.state_root).resolve()
+                base_res = Path(self.base_dir).resolve()
+                pp_res = pool_path.resolve()
+                if not sr_res.is_relative_to(base_res):
+                    allowed_root = (
+                        sr_res.parent.parent
+                        if (sr_res.name == "state" and sr_res.parent.name == "execution")
+                        else sr_res
+                    )
+                    if not pp_res.is_relative_to(allowed_root):
+                        return False
+            except Exception:
+                return False
+
+        disc = effective_discipline(discipline or "system")
+        details = getattr(exc, "details", None) if isinstance(getattr(exc, "details", None), dict) else {}
+
+        try:
+            from model_library import ModelPoolStore, _to_execution_model_spec, resolve_all_layer_routing
+
+            pool_store = ModelPoolStore(pool_path, auto_discover=False)
+            pool_snap = pool_store.get_snapshot(refresh=False)
+            pool_entries = [dict(m) for m in (pool_snap.get("models") or []) if isinstance(m, dict)]
+        except Exception as fo_exc:
+            logger.warning(
+                "L3 auto model failover skipped (failed to load model pool) [project=%s task=%s disc=%s]: %s",
+                project_id, task_id, disc, fo_exc,
+            )
+            return False
+
+        with self._lock:
+            try:
+                cur_settings = self.ai_settings(project_id)
+            except Exception as fo_exc:
+                logger.warning(
+                    "L3 auto model failover skipped (failed to read ai_settings) [project=%s task=%s disc=%s]: %s",
+                    project_id, task_id, disc, fo_exc,
+                )
+                return False
+
+            cur_rev = cur_settings.get("revision")
+            cur_ro = copy.deepcopy(cur_settings.get("roster") or {})
+            if (
+                str(cur_settings.get("effective_mode") or "").strip().lower() == "mock"
+                or str(cur_ro.get("mode") or cur_ro.get("pool_mode") or "").strip().lower() == "mock"
+            ):
+                return False
+
+            producers = cur_ro.get("producers") if isinstance(cur_ro.get("producers"), list) else []
+            target_indices = [
+                idx for idx, prod in enumerate(producers)
+                if isinstance(prod, dict) and str(prod.get("discipline") or "").strip() == disc
+            ]
+            if not target_indices:
+                return False
+
+            cur_prod = producers[target_indices[0]]
+            cur_prod_model = str(cur_prod.get("model") or "").strip()
+            cur_prod_provider = _normalize_provider_name(cur_prod.get("provider") or "")
+            failed_model = str(details.get("model") or cur_prod_model).strip()
+            failed_provider = _normalize_provider_name(details.get("provider") or cur_prod_provider)
+            if not failed_model:
+                return False
+
+            failed_bare = normalize_model_bare_name(failed_model)
+            cur_prod_bare = normalize_model_bare_name(cur_prod_model)
+
+            try:
+                roster_obj = Roster.model_validate(cur_ro)
+            except Exception as fo_exc:
+                logger.warning(
+                    "L3 auto model failover skipped (invalid current project roster) [project=%s task=%s disc=%s]: %s",
+                    project_id, task_id, disc, fo_exc,
+                )
+                return False
+
+            # Explicit avoidance sets: same-discipline reviewer + total_qa (normalized provider+model & family).
+            avoid_identities: set[Tuple[str, str]] = set()
+            avoid_families: set[str] = set()
+            for other in (roster_obj.reviewer_for(disc), getattr(roster_obj, "total_qa", None)):
+                if other is None or str(getattr(other, "adapter", "") or "").strip().lower() == "mock":
+                    continue
+                other_model = str(getattr(other, "model", "") or "").strip()
+                if not other_model:
+                    continue
+                other_prov = _normalize_provider_name(getattr(other, "provider", ""))
+                other_bare = normalize_model_bare_name(other_model)
+                if other_prov and other_bare:
+                    avoid_identities.add((other_prov, other_bare))
+                other_fam = _model_family(other_model)
+                if other_fam:
+                    avoid_families.add(other_fam)
+
+            # Filter pool entries: must be healthy, provider-compatible, strictly heterogeneous, and != failed/current.
+            eligible: List[Dict[str, Any]] = []
+            for entry in pool_entries:
+                eid = str(entry.get("id") or "").strip()
+                if not eid:
+                    continue
+                cand_model = str(entry.get("model") or "").strip()
+                cand_bare = normalize_model_bare_name(cand_model)
+                cand_prov = _normalize_provider_name(entry.get("provider") or "")
+                if not cand_bare:
+                    continue
+                if failed_bare and cand_bare == failed_bare:
+                    continue
+                if cur_prod_bare and cand_bare == cur_prod_bare and (
+                    not cur_prod_provider or cand_prov == cur_prod_provider
+                ):
+                    continue
+                if _override_model_rejection_reason(roster_obj, disc, eid, entry) is not None:
+                    continue
+                try:
+                    spec = _to_execution_model_spec(entry)
+                except Exception:
+                    continue
+                spec_prov = _normalize_provider_name(spec.get("provider") or "")
+                spec_bare = normalize_model_bare_name(spec.get("model") or "")
+                spec_fam = _model_family(spec.get("model") or "")
+                if not spec_prov or not spec_bare:
+                    continue
+                if (spec_prov, spec_bare) in avoid_identities:
+                    continue
+                if spec_fam and spec_fam in avoid_families:
+                    continue
+                if failed_bare and spec_bare == failed_bare:
+                    continue
+                eligible.append(entry)
+
+            if not eligible:
+                logger.warning(
+                    "L3 auto model failover unavailable: no healthy heterogeneous substitute "
+                    "[project=%s group=%s task=%s disc=%s failed=%s/%s]",
+                    project_id, group_id, task_id, disc, failed_provider or cur_prod_provider, failed_model,
+                )
+                return False
+
+            winner: Optional[Dict[str, Any]] = None
+            eligible_by_id = {str(e.get("id") or ""): e for e in eligible}
+            try:
+                routing, _diag = resolve_all_layer_routing(
+                    eligible,
+                    strategy=getattr(pool_store, "strategy", "free_diverse"),
+                    single_model_id="",
+                    overrides={},
+                )
+                target_role_key = f"exec::producer:{disc}"
+                picked_row = next(
+                    (
+                        r for r in routing
+                        if r.get("key") == target_role_key
+                        or r.get("role_id") == f"producer:{disc}"
+                    ),
+                    None,
+                )
+                picked_id = str((picked_row or {}).get("model_id") or "")
+                if picked_id and picked_id in eligible_by_id:
+                    winner = eligible_by_id[picked_id]
+            except Exception:
+                winner = None
+            if winner is None:
+                eligible.sort(
+                    key=lambda m: (
+                        1 if str(m.get("adapter") or "").strip().lower() == "api" else 0,
+                        1 if "code" in (m.get("tags") or []) else 0,
+                        1 if m.get("free_priority") else 0,
+                        str(m.get("id") or ""),
+                    ),
+                    reverse=True,
+                )
+                winner = eligible[0]
+
+            winner_id = str(winner.get("id") or "").strip()
+            new_spec = _to_execution_model_spec(winner)
+            target_adapter = str(new_spec.get("adapter") or "").strip().lower()
+            target_provider = _normalize_provider_name(new_spec.get("provider") or "")
+            target_model = str(new_spec.get("model") or "").strip()
+            target_bare = normalize_model_bare_name(target_model)
+
+            updated_roster = copy.deepcopy(cur_ro)
+            updated_producers = list(updated_roster.get("producers") or [])
+            for idx in target_indices:
+                old_slot = dict(updated_producers[idx])
+                new_slot: Dict[str, Any] = {
+                    "id": str(old_slot.get("id") or disc),
+                    "discipline": disc,
+                    "adapter": new_spec["adapter"],
+                    "provider": new_spec["provider"],
+                    "model": new_spec["model"],
+                    "api_base": new_spec.get("api_base", ""),
+                    "api_key_env": new_spec.get("api_key_env", "OPENAI_API_KEY"),
+                    "fallback_model": "",
+                    "reasoning_effort": "",
+                }
+                if new_spec.get("api_key"):
+                    new_slot["api_key"] = new_spec["api_key"]
+                for keep_key in (
+                    "timeout_sec",
+                    "max_attempts",
+                    "retry_backoff_sec",
+                    "retry_max_backoff_sec",
+                    "max_tokens",
+                ):
+                    if keep_key in old_slot and old_slot[keep_key] is not None:
+                        new_slot[keep_key] = old_slot[keep_key]
+                updated_producers[idx] = new_slot
+            updated_roster["producers"] = updated_producers
+
+            try:
+                self.ai_settings(
+                    project_id,
+                    {
+                        "revision": cur_rev,
+                        "roster": updated_roster,
+                        "force": True,
+                        "actor": "auto_model_failover",
+                        "reason": f"auto_model_failover:{disc}:{failed_model}->{target_model}",
+                    },
+                )
+            except Exception as write_exc:
+                logger.warning(
+                    "L3 auto model failover failed to persist project ai_settings "
+                    "[project=%s group=%s task=%s disc=%s %s -> %s]: %s",
+                    project_id, group_id, task_id, disc, failed_model, target_model, write_exc,
+                )
+                return False
+
+            # Mandatory post-write verification: re-read project ai_settings to confirm the slot actually switched.
+            try:
+                verified = self.ai_settings(project_id)
+            except Exception as read_exc:
+                logger.warning(
+                    "L3 auto model failover verification read failed [project=%s task=%s disc=%s]: %s",
+                    project_id, task_id, disc, read_exc,
+                )
+                return False
+
+            v_roster = verified.get("roster") if isinstance(verified, dict) else {}
+            v_producers = v_roster.get("producers") if isinstance(v_roster, dict) else []
+            v_slot = next(
+                (
+                    p for p in (v_producers or [])
+                    if isinstance(p, dict) and str(p.get("discipline") or "").strip() == disc
+                ),
+                None,
+            )
+            if not isinstance(v_slot, dict):
+                logger.warning(
+                    "L3 auto model failover verification failed: producer slot missing [project=%s disc=%s]",
+                    project_id, disc,
+                )
+                return False
+
+            v_adapter = str(v_slot.get("adapter") or "").strip().lower()
+            v_provider = _normalize_provider_name(v_slot.get("provider") or "")
+            v_model = str(v_slot.get("model") or "").strip()
+            v_bare = normalize_model_bare_name(v_model)
+            if v_adapter != target_adapter or v_provider != target_provider or v_bare != target_bare:
+                logger.warning(
+                    "L3 auto model failover verification mismatch "
+                    "[project=%s group=%s task=%s disc=%s expected=%s/%s/%s actual=%s/%s/%s]",
+                    project_id, group_id, task_id, disc,
+                    target_adapter, target_provider, target_model,
+                    v_adapter, v_provider, v_model,
+                )
+                return False
+
+        # Best-effort: mark the failed model in the pool store as fail (never touch _default_ai_roster.json).
+        try:
+            with pool_store._lock:
+                changed_pool = False
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                for m in pool_store.models:
+                    mid = str(m.get("id") or "")
+                    m_bare = normalize_model_bare_name(m.get("model") or "")
+                    m_prov = _normalize_provider_name(m.get("provider") or "")
+                    if (
+                        (failed_bare and m_bare == failed_bare and (not failed_provider or m_prov == failed_provider))
+                        or (failed_model and mid.endswith(f"::{failed_model}"))
+                    ):
+                        m["probe_status"] = "fail"
+                        m["probe_error"] = str(getattr(exc, "message", None) or exc)[:240]
+                        m["probed_at"] = now_iso
+                        changed_pool = True
+                if changed_pool:
+                    pool_store._save()
+        except Exception as pool_exc:
+            logger.debug("L3 auto model failover failed to mark pool entry fail: %s", pool_exc)
+
+        if steps is not None:
+            steps.append({
+                "action": "auto_model_failover",
+                "task_id": task_id,
+                "discipline": disc,
+                "from_provider": failed_provider or cur_prod_provider,
+                "from_model": failed_model,
+                "to_provider": v_slot.get("provider"),
+                "to_model": v_model,
+                "to_model_id": winner_id,
+            })
+        logger.warning(
+            "L3 auto model failover [project=%s group=%s task=%s disc=%s %s/%s -> %s/%s]",
+            project_id, group_id, task_id, disc,
+            failed_provider or cur_prod_provider, failed_model,
+            v_slot.get("provider"), v_model,
+        )
+        return True
+
     def _autorun_group_impl(
         self,
         project_id: str,
@@ -3832,70 +4193,21 @@ class StandaloneExecutionRuntime:
 
         def _try_pool_model_failover(exc: BaseException, task_id: str, discipline: str) -> bool:
             nonlocal pool_failovers_used
-            service = getattr(self, "service", None)
-            if not allow_live or service is None or getattr(service, "force_mock", False):
-                return False
-            # Isolated TemporaryDirectory unit tests must never read/mutate repo's live .deliberation/_model_pool.json
-            try:
-                if not Path(service.state_root).resolve().is_relative_to(Path(self.base_dir).resolve()):
-                    return False
-            except Exception:
-                return False
-            err_code = str(getattr(exc, "code", "") or "")
-            if err_code not in ("ERR_EXEC_AI_PROVIDER", "ERR_EXEC_AI_RESPONSE"):
-                return False
-            details = getattr(exc, "details", None) if isinstance(getattr(exc, "details", None), dict) else {}
-            failed_model = str(details.get("model") or "").strip()
             with state_lock:
                 if pool_failovers_used >= max_pool_failovers:
                     return False
-                from se_contracts.model_pool import find_model_pool_path
-
-                pool_path = find_model_pool_path(self.base_dir, self.state_root)
-                if pool_path is None or not pool_path.is_file():
-                    return False
-                try:
-                    from model_library import ModelPoolStore
-
-                    pool_store = ModelPoolStore(pool_path, auto_discover=False)
-                    if not failed_model:
-                        cur_ro = self.ai_settings(project_id).get("roster") or {}
-                        for prod in cur_ro.get("producers") or []:
-                            if isinstance(prod, dict) and prod.get("discipline") == discipline:
-                                failed_model = str(prod.get("model") or "").strip()
-                                break
-                    if not failed_model:
-                        return False
-                    res_fo = pool_store.failover_failed_model(
-                        failed_model=failed_model,
-                        role_key=f"exec::producer:{discipline}",
-                        error_message=str(getattr(exc, "message", None) or exc)[:220],
-                    )
-                    if not res_fo.get("switched"):
-                        return False
-                    cur_ro = self.ai_settings(project_id).get("roster") or self._default_roster
-                    new_roster = pool_store.expand_execution_roster(cur_ro, mode="api")
-                    self.set_default_roster(
-                        new_roster,
-                        actor="auto_model_failover",
-                        reason=f"auto_model_failover:{failed_model}",
-                    )
+                switched = self._try_pool_model_failover(
+                    project_id,
+                    exc,
+                    task_id=task_id,
+                    discipline=discipline,
+                    allow_live=allow_live,
+                    group_id=target_gid,
+                    steps=steps,
+                )
+                if switched:
                     pool_failovers_used += 1
-                    steps.append({
-                        "action": "auto_model_failover",
-                        "task_id": task_id,
-                        "discipline": discipline,
-                        "from_model": failed_model,
-                        "to_model": res_fo.get("new_model") or res_fo.get("new_model_id"),
-                    })
-                    logger.warning(
-                        "L3 auto model failover [project=%s group=%s task=%s disc=%s %s -> %s]",
-                        project_id, target_gid, task_id, discipline, failed_model, res_fo.get("new_model"),
-                    )
-                    return True
-                except Exception as fo_exc:
-                    logger.debug("L3 auto model failover skipped: %s", fo_exc)
-                    return False
+                return switched
 
         def _rebuild_sys(item, retries_used):
             return _item_eligible_for_rebuild_sys(item, retries_used, max_item_retries)

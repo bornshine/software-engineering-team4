@@ -22,6 +22,7 @@ import os
 import re
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from typing import Literal
@@ -365,6 +366,67 @@ def _stop_nonstream_heartbeat(handle) -> None:
     stop_event, thread = handle
     stop_event.set()
     thread.join(timeout=1.0)
+
+
+def _is_integ_runtime_cli_context(context: dict) -> bool:
+    """Whether ``context`` belongs to the multi-file INTEG-RUNTIME task."""
+    if not isinstance(context, dict):
+        return False
+    return (
+        str(context.get("task_id") or "") == "INTEG-RUNTIME"
+        or isinstance(context.get("integ_params"), dict)
+    )
+
+
+def _cli_failure_is_timeout(message: str, reason: str = "") -> bool:
+    text = str(message or "")
+    lowered = text.lower()
+    return (
+        str(reason or "").lower() == "timeout"
+        or "超时" in text
+        or "timeout" in lowered
+        or "timed out" in lowered
+    )
+
+
+def _dedupe_integ_acceptance_instructions(instructions: str, context: dict) -> str:
+    """Drop duplicated full INTEG acceptance criteria from the system prompt.
+
+    The complete criteria already travel in the user payload
+    (``context["acceptance_criteria"]``); keeping a short reference in the
+    system prompt avoids ~4KB of duplicate prompt text.
+    """
+    if not isinstance(instructions, str) or not isinstance(context, dict):
+        return instructions
+    if not _is_integ_runtime_cli_context(context):
+        return instructions
+    acs = context.get("acceptance_criteria")
+    if not isinstance(acs, list) or not acs:
+        return instructions
+    texts = []
+    for item in acs:
+        if isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if len(text) >= 80:
+                texts.append(text)
+    if not texts or not any(text in instructions for text in texts):
+        return instructions
+    kept_lines = []
+    removed = 0
+    for line in instructions.splitlines():
+        if any(text in line for text in texts):
+            removed += 1
+            continue
+        kept_lines.append(line)
+    if not removed:
+        return instructions
+    brief = (
+        "【验收契约】以用户载荷 context.acceptance_criteria 中的 "
+        f"{len(acs)} 条验收条款为准（系统提示不重复粘贴条款原文）。"
+    )
+    if brief not in "\n".join(kept_lines):
+        kept_lines.append(brief)
+    return "\n".join(kept_lines)
 
 
 def default_call_timeout() -> int:
@@ -1051,6 +1113,23 @@ CIRCUIT_PEER_MODELS = {
     "qwen4-max": "qwen3.8-max",
     "glm-5.4": "qwen3.8-max",
 }
+#: 模型输出质量/格式类失败（非服务可用性故障）不计入任务级熔断，
+#: 由同任务重试、切模或审校链路处理，避免单一任务内容错误污染共享熔断状态。
+_CIRCUIT_NON_TRIPPING_REASONS = frozenset({
+    "invalid_model_json",
+    "invalid_gateway_json",
+    "output_truncated",
+    "reasoning_only",
+    "empty_content",
+    "reasoning_runaway",
+})
+
+
+def _circuit_failure_counts(exc: "OrchestratorError") -> bool:
+    if exc.code == "ERR_EXEC_AI_RESPONSE":
+        return False
+    reason = str((exc.details or {}).get("reason") or "")
+    return reason not in _CIRCUIT_NON_TRIPPING_REASONS
 
 
 def normalize_model_identity(value) -> str:
@@ -1230,6 +1309,7 @@ class Calls:
 
     def call(self, spec: Model, instructions: str, context: dict) -> dict:
         spec.check_ready()
+        instructions = _dedupe_integ_acceptance_instructions(instructions, context)
         if isinstance(context, dict):
             # pack_task_context 写入 tech_profile_excerpt；兼容旧键 tech_profile。
             tp_raw = context.get("tech_profile") or context.get("tech_profile_excerpt")
@@ -1284,16 +1364,33 @@ class Calls:
                     circuit_key = _circuit_key_for(alternate, context)
                 else:
                     self._record_circuit_event("circuit_open_no_alternate", circuit_key, spec)
-                    logger.warning(
-                        "任务级熔断生效但无可用同档替代 [task=%s model=%s]，仍用原模型。",
+                    logger.error(
+                        "任务级熔断生效但无可用同档替代 [task=%s model=%s]，快速停机等待人工处置。",
                         circuit_key[0], spec.model,
+                    )
+                    raise OrchestratorError(
+                        "ERR_EXEC_AI_PROVIDER",
+                        f"模型 {spec.model} 连续失败已触发任务级熔断，且当前无可用异构替代模型，"
+                        "已停止自动重试等待人工处置。",
+                        {
+                            "reason": "circuit_open_no_alternate",
+                            "model": spec.model,
+                            "retryable": False,
+                            "circuit_open": True,
+                        },
                     )
             elif circuit_mode == "half_open":
                 self._record_circuit_event("circuit_half_open_probe", circuit_key, spec)
         try:
             result = self._call_with_configured_fallback(spec, instructions, context)
         except OrchestratorError as exc:
-            if breaker is not None and circuit_key is not None:
+            # 响应格式/截断类错误属于模型输出质量问题，由同任务重试与审校处理；
+            # 不计入服务可用性熔断，避免把单个任务的内容错误污染共享熔断状态。
+            if (
+                breaker is not None
+                and circuit_key is not None
+                and _circuit_failure_counts(exc)
+            ):
                 reason = str((exc.details or {}).get("reason") or exc.code or "")
                 event = breaker.record_failure(circuit_key, reason=reason)
                 if event:
@@ -1320,7 +1417,7 @@ class Calls:
                 try:
                     result = self._call_with_configured_fallback(orig_spec, instructions, context)
                 except OrchestratorError as orig_exc:
-                    if breaker is not None:
+                    if breaker is not None and _circuit_failure_counts(orig_exc):
                         orig_reason = str((orig_exc.details or {}).get("reason") or orig_exc.code or "")
                         orig_event = breaker.record_failure(orig_circuit_key, reason=orig_reason)
                         if orig_event:
@@ -2474,22 +2571,69 @@ class Calls:
         timeout = clamp_http_timeout(
             spec.timeout_sec, default=CALL_TIMEOUT, minimum=1.0, maximum=MAX_CALL_TIMEOUT
         )
+        # 多文件大联调任务允许一次充分的 CLI 超时窗口（仅当原配置已是长超时门槛，
+        # 避免影响显式小超时测试/调用）；超时不再连重试，总时长受控。
+        if (
+            timeout >= 180
+            and timeout < MAX_CALL_TIMEOUT
+            and _is_integ_runtime_cli_context(context)
+        ):
+            timeout = float(MAX_CALL_TIMEOUT)
         total_attempts = max(1, min(int(attempts), MAX_CALL_ATTEMPTS))
         last_message = ""
         for attempt in range(1, total_attempts + 1):
-            with TemporaryDirectory(prefix="se-exec-cli-") as folder:
-                result = worker.invoke(
-                    "execution",
-                    f"{instructions}\n仅返回结果数据，不执行命令，除读取提示文件外不修改工作区文件。",
-                    context,
-                    timeout_sec=int(timeout),
-                    cwd=folder,
+            hb_handle = None
+            result = None
+            timed_out_exc = False
+            try:
+                hb_handle = _start_nonstream_heartbeat(self.heartbeat)
+                with TemporaryDirectory(prefix="se-exec-cli-") as folder:
+                    try:
+                        result = worker.invoke(
+                            "execution",
+                            f"{instructions}\n仅返回结果数据，不执行命令，除读取提示文件外不修改工作区文件。",
+                            context,
+                            timeout_sec=int(timeout),
+                            cwd=folder,
+                        )
+                    except TimeoutExpired:
+                        timed_out_exc = True
+            finally:
+                _stop_nonstream_heartbeat(hb_handle)
+            if timed_out_exc or result is None:
+                self.count += 1
+                self.cost += 0.1
+                last_message = f"CLI ({spec.provider}) 调用超时 ({int(timeout)}s)。"
+                timeout_reason = True
+            else:
+                self.count += result.calls_used
+                self.cost += 0.1 * result.calls_used
+                if result.ok and isinstance(result.payload, dict):
+                    return result.payload
+                last_message = result.error_message or f"{spec.provider} 调用失败或未返回 JSON 对象。"
+                timeout_reason = _cli_failure_is_timeout(last_message)
+            if timeout_reason:
+                logger.warning(
+                    "CLI 模型请求超时 [%s attempt=%s/%s timeout=%ss]: %s，"
+                    "按快速停机策略不再盲目重试。",
+                    spec.provider,
+                    attempt,
+                    total_attempts,
+                    timeout,
+                    last_message[:200],
                 )
-            self.count += result.calls_used
-            self.cost += 0.1 * result.calls_used
-            if result.ok and isinstance(result.payload, dict):
-                return result.payload
-            last_message = result.error_message or f"{spec.provider} 调用失败或未返回 JSON 对象。"
+                raise OrchestratorError(
+                    "ERR_EXEC_AI_PROVIDER",
+                    f"{spec.provider} 调用超时（{timeout:g}s）："
+                    f"{self.guard.redact_text(last_message)[:200]}",
+                    {
+                        "reason": "timeout",
+                        "attempts": attempt,
+                        "timeout_seconds": timeout,
+                        "model": spec.model,
+                        "retry_suppressed": True,
+                    },
+                )
             if attempt < total_attempts:
                 logger.warning(
                     "CLI 模型请求第 %s/%s 次失败 [%s]: %s，将重试。",
@@ -2499,7 +2643,7 @@ class Calls:
                     last_message[:200],
                 )
                 continue
-            reason = "timeout" if "超时" in last_message else "cli_error"
+            reason = "cli_error"
             raise OrchestratorError(
                 "ERR_EXEC_AI_PROVIDER",
                 f"{spec.provider} 调用失败或未返回 JSON 对象：{self.guard.redact_text(last_message)[:200]}",
