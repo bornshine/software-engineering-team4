@@ -627,17 +627,20 @@ class ModelPoolManager:
         strategy: RoutingStrategy,
         *,
         avoid_families: set[str] | None = None,
+        avoid_model_ids: set[str] | None = None,
     ) -> ModelEntry | None:
         enabled = [e for e in entries if e.enabled]
         if not enabled:
             return None
         avoid = {f.lower() for f in (avoid_families or set()) if f}
+        avoid_ids = avoid_model_ids or set()
 
-        def score(entry: ModelEntry) -> tuple[int, int, int, int, int, int, int]:
+        def score(entry: ModelEntry) -> tuple[int, int, int, int, int, int, int, int]:
             capable = 1 if (slot in entry.capabilities or not entry.capabilities) else 0
             ready = 1 if entry.key_present else 0
             not_failed = 1 if entry.last_probe_ok is not False else 0
             not_avoided = 1 if entry.family.lower() not in avoid else 0
+            not_used = 0 if entry.model_id in avoid_ids else 1
             vision = 1 if (slot == "independent_qa" and entry.supports_vision) else 0
             if strategy == "quality_first":
                 primary, secondary = entry.quality_tier, entry.speed_tier
@@ -646,7 +649,7 @@ class ModelPoolManager:
             else:
                 primary = entry.quality_tier + entry.speed_tier
                 secondary = entry.quality_tier
-            return (ready, not_failed, capable, not_avoided, vision, primary, secondary)
+            return (ready, not_failed, capable, not_avoided, not_used, vision, primary, secondary)
 
         ranked = sorted(enabled, key=score, reverse=True)
         return ranked[0] if ranked else None
@@ -662,7 +665,15 @@ class ModelPoolManager:
                 target = emap.get(single_model_id) if single_model_id else None
                 if target is None:
                     enabled = [e for e in cfg.entries if e.enabled]
-                    target = enabled[0] if enabled else None
+                    if enabled:
+                        target = max(
+                            enabled,
+                            key=lambda e: (
+                                1 if e.key_present else 0,
+                                1 if e.last_probe_ok is not False else 0,
+                                e.quality_tier + e.speed_tier,
+                            ),
+                        )
                 if target is None:
                     raise WorkbenchError(
                         "MODEL_UNAVAILABLE",
@@ -672,11 +683,17 @@ class ModelPoolManager:
                     setattr(cfg.slots, slot, target.model_id)
                 cfg.slots.image_gen = ""
             else:
-                # Assign production & planning slots first.
+                # Assign production & planning slots first, distributing across distinct
+                # usable models before reusing one (old UI showed distinct recommendations
+                # per role instead of binding every slot to the same first model).
+                used_ids: set[str] = set()
                 for slot in ("architect", "system_code", "content_design", "creative_review", "fast_utility"):
-                    picked = self._pick_best_for_slot(cfg.entries, slot, strategy)
+                    picked = self._pick_best_for_slot(
+                        cfg.entries, slot, strategy, avoid_model_ids=used_ids
+                    )
                     if picked is not None:
                         setattr(cfg.slots, slot, picked.model_id)
+                        used_ids.add(picked.model_id)
                 # Assign independent_qa avoiding system_code & content_design families.
                 emap = self._entry_map(cfg)
                 avoid: set[str] = set()
@@ -689,6 +706,7 @@ class ModelPoolManager:
                     "independent_qa",
                     strategy,
                     avoid_families=avoid,
+                    avoid_model_ids=used_ids,
                 )
                 if qa_pick is not None:
                     cfg.slots.independent_qa = qa_pick.model_id

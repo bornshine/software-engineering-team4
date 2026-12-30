@@ -70,6 +70,47 @@ function sourceLabelOf(entry: ModelEntry): string {
   return entry.source_name || entry.provider;
 }
 
+/** 可用于真实调用/自动推荐的模型：已入池、具备凭据或本地 CLI、且最近一次实测未失败。 */
+function isEntryUsable(entry: ModelEntry): boolean {
+  if (!entry.enabled) return false;
+  if (entry.key_present === false) return false;
+  if (entry.last_probe_ok === false) return false;
+  return true;
+}
+
+function bindingStateText(entry: ModelEntry | undefined): string {
+  if (!entry) return "尚未绑定模型";
+  if (!entry.enabled) return "当前绑定未入池";
+  if (entry.key_present === false) return "当前绑定缺少密钥/不可用";
+  if (entry.last_probe_ok === false) return "当前绑定实测失败";
+  if (entry.last_probe_ok === true) return "当前绑定已实测通过";
+  return "当前绑定尚未实测";
+}
+
+function hasUnusableSlotBinding(cfg: ModelPoolConfig): boolean {
+  return (CAPABILITY_SLOTS as readonly CapabilitySlot[]).some((slot) => {
+    const id = cfg.slots[slot];
+    const entry = cfg.entries.find((e) => e.model_id === id);
+    return !entry || !isEntryUsable(entry);
+  });
+}
+
+function bestUsableEntryId(cfg: ModelPoolConfig): string {
+  const usable = cfg.entries.filter(isEntryUsable);
+  if (!usable.length) return "";
+  return [...usable].sort((a, b) => {
+    const score = (e: ModelEntry) =>
+      (e.last_probe_ok === true ? 40 : 0) + e.quality_tier * 5 + e.speed_tier * 3;
+    return score(b) - score(a);
+  })[0].model_id;
+}
+
+function compactModelName(entry: ModelEntry): string {
+  const raw = entry.display_name || entry.model_id;
+  const part = raw.includes(" · ") ? raw.split(" · ").pop() || raw : raw;
+  return part.replace(/^auto\//, "");
+}
+
 function makeNewEntry(): ModelEntry {
   return {
     model_id: "",
@@ -366,6 +407,7 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
   const [loading, setLoading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [batchProbing, setBatchProbing] = useState(false);
+  const [autoConfigBusy, setAutoConfigBusy] = useState(false);
   const [probingIds, setProbingIds] = useState<Set<string>>(new Set());
   const [probeResults, setProbeResults] = useState<Record<string, ModelProbeItem>>({});
   const [filterTab, setFilterTab] = useState<FilterTab>("enabled");
@@ -463,17 +505,23 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
   if (!pool) return null;
 
   const enabledEntries = pool.entries.filter((e) => e.enabled);
+  const usableEntries = pool.entries.filter(isEntryUsable);
   const cliEntries = pool.entries.filter(isCliEntry);
   const manualEntries = pool.entries.filter((e) => e.origin === "manual");
   const failingEnabled = pool.entries.filter(
     (e) => e.enabled && (probeResults[e.model_id]?.ok === false || (probeResults[e.model_id] === undefined && e.last_probe_ok === false))
   );
+  const unusableSlotCount = (CAPABILITY_SLOTS as readonly CapabilitySlot[]).filter((slot) => {
+    const entry = pool.entries.find((e) => e.model_id === pool.slots[slot]);
+    return !entry || !isEntryUsable(entry);
+  }).length;
+  const needsAutoConfig = unusableSlotCount > 0;
   const activeSingleId =
     pool.strategy === "single_model"
-      ? pool.slots.architect || singleId || enabledEntries[0]?.model_id || pool.entries[0]?.model_id || ""
-      : singleId || enabledEntries[0]?.model_id || pool.entries[0]?.model_id || "";
+      ? pool.slots.architect || singleId || usableEntries[0]?.model_id || enabledEntries[0]?.model_id || pool.entries[0]?.model_id || ""
+      : singleId || usableEntries[0]?.model_id || enabledEntries[0]?.model_id || pool.entries[0]?.model_id || "";
   const sourceList: ModelSourceStatus[] = pool.sources || [];
-  const anyBusy = scanning || batchProbing;
+  const anyBusy = scanning || batchProbing || autoConfigBusy;
 
   const handleRefreshPool = async () => {
     setLoading(true);
@@ -500,12 +548,39 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
         allow_cli: cli,
         allow_local_gateways: local,
       });
-      applyPool(res.pool);
-      setPendingEndpoints(res.pool.custom_endpoints || endpoints);
+      let finalPool = res.pool;
+      let autoConfigured = false;
+      // 刷新扫描后若原岗位绑定不可用（例如默认云端模型缺少密钥），立即按当前策略自动完成三层岗位配置。
+      if (hasUnusableSlotBinding(finalPool) && finalPool.entries.some(isEntryUsable)) {
+        try {
+          if (finalPool.strategy === "single_model") {
+            const bestId = bestUsableEntryId(finalPool);
+            if (bestId) {
+              finalPool = await apiClient.applyRoutingStrategy({
+                strategy: "single_model",
+                single_model_id: bestId,
+              });
+              autoConfigured = true;
+            }
+          } else {
+            finalPool = await apiClient.applyRoutingStrategy({ strategy: finalPool.strategy });
+            autoConfigured = true;
+          }
+        } catch (err) {
+          reportError(err, "扫描后自动配置岗位模型失败");
+        }
+      }
+      applyPool(finalPool);
+      setPendingEndpoints(finalPool.custom_endpoints || endpoints);
       setScanNotes(res.notes || []);
-      const cliFound = res.pool.entries.filter((e) => e.origin === "discovered" && isCliEntry(e)).length;
+      const cliFound = finalPool.entries.filter((e) => e.origin === "discovered" && isCliEntry(e)).length;
       const localOnline = (res.sources || []).filter((s) => s.online && (s.kind === "local_http" || s.kind === "custom_http")).length;
-      pushToast(`扫描完成：发现 ${res.discovered_count} 个模型（含 ${cliFound} 个本地 CLI，${localOnline} 个在线网关/服务）`, "ok");
+      pushToast(
+        `扫描完成：发现 ${res.discovered_count} 个模型（含 ${cliFound} 个本地 CLI，${localOnline} 个在线网关/服务）${
+          autoConfigured ? "；已按当前策略自动配置三层岗位模型" : ""
+        }`,
+        "ok"
+      );
     } catch (err) {
       reportError(err, "扫描本机模型失败");
     } finally {
@@ -652,6 +727,37 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
     }
   };
 
+  const handleAutoConfig = async () => {
+    if (!usableEntries.length) {
+      pushToast("当前没有可用模型：请先点击「↻ 刷新扫描」，并对需要的模型执行「测通」", "err");
+      return;
+    }
+    const strategy: RoutingStrategy =
+      pool.strategy === "single_model" ? "balanced_cross_family" : pool.strategy;
+    setAutoConfigBusy(true);
+    try {
+      const next = await runAction(
+        () => apiClient.applyRoutingStrategy({ strategy }),
+        "一键自动配置三层岗位失败"
+      );
+      if (!next) return;
+      applyPool(next);
+      setSingleId(next.slots.architect || "");
+      const summary = (CAPABILITY_SLOTS as readonly CapabilitySlot[])
+        .map((slot) => {
+          const bound = next.entries.find((e) => e.model_id === next.slots[slot]);
+          return bound ? compactModelName(bound) : "未绑定";
+        })
+        .join(" / ");
+      pushToast(
+        `已按「${STRATEGY_LABELS[strategy]}」一键自动配置三层岗位：${summary}`,
+        next.cross_family_isolated ? "ok" : "warn"
+      );
+    } finally {
+      setAutoConfigBusy(false);
+    }
+  };
+
   const handleSaveEntry = async (entry: ModelEntry) => {
     const next = await runAction(() => apiClient.upsertModelEntry({ entry }), "保存模型条目失败");
     if (!next) return false;
@@ -760,13 +866,20 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
   };
 
   const candidatesForSlot = (slot: CapabilitySlot): ModelEntry[] => {
-    const capable = enabledEntries.filter((e) => e.capabilities.length === 0 || e.capabilities.includes(slot));
-    const source = capable.length ? capable : enabledEntries;
+    const capable = usableEntries.filter((e) => e.capabilities.length === 0 || e.capabilities.includes(slot));
+    const source = capable.length ? capable : usableEntries;
+    const usedElsewhere = new Set(
+      (CAPABILITY_SLOTS as readonly CapabilitySlot[])
+        .filter((other) => other !== slot)
+        .map((other) => pool.slots[other])
+        .filter(Boolean)
+    );
     return [...source]
       .sort((a, b) => {
         const score = (e: ModelEntry) =>
-          (e.key_present ? 100 : 0) +
-          (e.last_probe_ok === true ? 40 : e.last_probe_ok === false ? -20 : 0) +
+          (e.model_id === pool.slots[slot] ? 1000 : 0) +
+          (usedElsewhere.has(e.model_id) ? -25 : 0) +
+          (e.last_probe_ok === true ? 40 : 0) +
           e.quality_tier * 5 +
           e.speed_tier * 3;
         return score(b) - score(a);
@@ -822,10 +935,20 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
             <div>
               <span className="sp-card-title">① 选择调度策略 &amp; 直接配置三层岗位模型</span>
               <div className="panel-sub">
-                {STRATEGY_HINTS[pool.strategy]}。点击策略按钮即时重算三层推荐；点击任意岗位胶囊或下拉即可单独指定并立即保存。
+                {STRATEGY_HINTS[pool.strategy]}。点「⚡ 一键自动配置」或任意策略按钮，系统会按可用性、实测结果与跨家族隔离自动为 6 个岗位分配模型并保存；也可点击岗位胶囊或下拉单独指定。
               </div>
             </div>
             <div className="panel-actions">
+              <button
+                id="mp-auto-config"
+                type="button"
+                className={`studio-btn${needsAutoConfig ? " primary" : " gold-outline"}`}
+                title="按当前策略自动为三层 6 个岗位挑选可用模型（优先已实测通过、跨家族隔离、岗位不重复）并立即保存"
+                disabled={anyBusy || !usableEntries.length}
+                onClick={() => void handleAutoConfig()}
+              >
+                {autoConfigBusy ? "自动配置中…" : "⚡ 一键自动配置"}
+              </button>
               {(Object.keys(STRATEGY_LABELS) as RoutingStrategy[]).map((st) => (
                 <button
                   key={st}
@@ -841,6 +964,20 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
             </div>
           </div>
 
+          {needsAutoConfig && (
+            <div className="warn-banner">
+              ⚠ 当前有 {unusableSlotCount} 个岗位绑定了不可用、未入池或实测失败的模型（例如默认云端模型缺少环境变量密钥）。
+              {usableEntries.length > 0
+                ? "点击「⚡ 一键自动配置」即可按当前策略立即分配可用模型并保存。"
+                : "请先点击右上角「↻ 刷新扫描」发现本机可用模型，再点「⚡ 一键自动配置」。"}
+            </div>
+          )}
+          {!needsAutoConfig && usableEntries.length === 0 && (
+            <div className="warn-banner">
+              当前没有可用模型（已入池且具备密钥/本地可用、最近实测未失败）。请先点击「↻ 刷新扫描」或对模型执行「测通」。
+            </div>
+          )}
+
           {pool.strategy === "single_model" && (
             <div className="single-model-bar is-active">
               <span className="single-model-label">🎯 指定单模型一键全托管：</span>
@@ -851,21 +988,30 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
                 value={activeSingleId}
                 onChange={(e) => setSingleId(e.target.value)}
               >
-                {pool.entries.length ? (
-                  pool.entries.map((m) => (
-                    <option key={m.model_id} value={m.model_id}>
-                      {m.display_name || m.model_id} · {isCliEntry(m) ? "本地 CLI" : sourceLabelOf(m)}
-                      {m.enabled ? "" : "（未勾选，点击将自动启用）"}
-                    </option>
-                  ))
+                {usableEntries.length || activeSingleId ? (
+                  <>
+                    {activeSingleId && !usableEntries.some((e) => e.model_id === activeSingleId) && (
+                      <option value={activeSingleId}>
+                        {pool.entries.find((e) => e.model_id === activeSingleId)?.display_name || activeSingleId}
+                        （当前绑定 · 不可用）
+                      </option>
+                    )}
+                    {[...usableEntries]
+                      .sort((a, b) => b.quality_tier + b.speed_tier - (a.quality_tier + a.speed_tier))
+                      .map((m) => (
+                        <option key={m.model_id} value={m.model_id}>
+                          {m.display_name || m.model_id} · {isCliEntry(m) ? "本地 CLI" : sourceLabelOf(m)}
+                        </option>
+                      ))}
+                  </>
                 ) : (
-                  <option value="">暂无可用模型，请先刷新扫描</option>
+                  <option value="">暂无可用模型，请先刷新扫描 / 测通</option>
                 )}
               </select>
               <button
                 type="button"
                 className="studio-btn primary btn-xs"
-                disabled={!pool.entries.length || anyBusy}
+                disabled={!activeSingleId || anyBusy}
                 onClick={() => void applySingleModel(activeSingleId)}
               >
                 ⚡ 一键全员使用此模型（同步三层）
@@ -906,13 +1052,21 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
                   const boundId = pool.slots[slot] || "";
                   const boundEntry = pool.entries.find((e) => e.model_id === boundId);
                   const cands = candidatesForSlot(slot);
+                  const selectable = [...usableEntries].sort(
+                    (a, b) =>
+                      b.quality_tier + b.speed_tier - (a.quality_tier + a.speed_tier) ||
+                      b.speed_tier - a.speed_tier
+                  );
+                  const boundUsable = Boolean(boundEntry && isEntryUsable(boundEntry));
                   return (
                     <div key={slot} className="rec-row">
                       <div>
                         <div className="rec-role-name">{SLOT_LABELS[slot]}</div>
                         <div className="rec-reason">
                           {SLOT_DESCRIPTIONS[slot]}
-                          {boundEntry ? ` · 当前绑定：${boundEntry.display_name || boundEntry.model_id}` : " · 尚未绑定模型"}
+                          {boundEntry
+                            ? ` · 当前绑定：${boundEntry.display_name || boundEntry.model_id}（${bindingStateText(boundEntry)}）`
+                            : " · 尚未绑定模型（请点击一键自动配置）"}
                         </div>
                       </div>
                       <div className="rec-candidates">
@@ -939,14 +1093,25 @@ export function ModelCenterPanel({ topOffset = "var(--bar-height)" }: { topOffse
                         value={boundId}
                         onChange={(e) => void handleChangeSlot(slot, e.target.value)}
                       >
-                        {!boundId && <option value="">未绑定（请选择模型）</option>}
-                        {pool.entries.map((m) => (
+                        {!boundId && <option value="">未绑定（请点击「⚡ 一键自动配置」）</option>}
+                        {boundId && !boundEntry && (
+                          <option value={boundId}>当前绑定：{boundId}（模型已不存在，不可用）</option>
+                        )}
+                        {boundEntry && !boundUsable && (
+                          <option value={boundEntry.model_id}>
+                            当前绑定：{boundEntry.display_name || boundEntry.model_id}（{bindingStateText(boundEntry)}）
+                          </option>
+                        )}
+                        {selectable.map((m) => (
                           <option key={m.model_id} value={m.model_id}>
                             指定：{m.display_name || m.model_id}
                             {isCliEntry(m) ? " [CLI]" : ""} ({sourceLabelOf(m)})
-                            {m.enabled ? "" : "（未入池）"}
+                            {m.last_probe_ok === true ? " · 已实测" : ""}
                           </option>
                         ))}
+                        {selectable.length === 0 && (
+                          <option value="" disabled>暂无可用模型，请先刷新扫描或测通</option>
+                        )}
                       </select>
                     </div>
                   );

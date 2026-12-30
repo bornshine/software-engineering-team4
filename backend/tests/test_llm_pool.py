@@ -872,3 +872,41 @@ def test_probe_reasoning_length_truncation_counts_as_reachable(
     ok, _, message = asyncio.run(transport.probe_entry(entry, deep_probe=True))
     assert ok is True
     assert "连通" in message or "可达" in message
+
+
+def test_auto_strategy_distributes_distinct_usable_models_across_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_provider_keys(monkeypatch)
+    monkeypatch.setattr("app.llm.pool.shutil.which", lambda name: None)
+    model_ids = [
+        "auto/deepseek-v4.1-flash",
+        "auto/mimo-v2.6-flash",
+        "auto/kimi-k3",
+        "auto/minimax-m4",
+        "auto/mimo-v2.6-pro",
+        "auto/qwen3.8-max",
+        "auto/qwen3.8-flash",
+        "auto/step-5",
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "http://127.0.0.1:3425/v1/models":
+            return httpx.Response(200, json={"data": [{"id": mid} for mid in model_ids]})
+        raise httpx.ConnectError("refused", request=request)
+
+    settings, db, _ = _make_env(tmp_path)
+    pool = ModelPoolManager(settings, db, scan_http_transport=httpx.MockTransport(handler))
+    res = asyncio.run(pool.scan_available())
+    assert sum(1 for e in res.pool.entries if e.model_id.startswith("magpie_") and e.enabled) == 8
+
+    cfg = pool.apply_strategy("balanced_cross_family")
+    bound = [cfg.slots.architect, cfg.slots.creative_review, cfg.slots.system_code, cfg.slots.content_design, cfg.slots.independent_qa, cfg.slots.fast_utility]
+    assert all(bound), "所有岗位都应绑定可用模型"
+    assert len(set(bound)) == 6, f"六个岗位应尽量分配不同模型，实际: {bound}"
+    assert all(b.startswith("magpie_") for b in bound)
+    assert cfg.cross_family_isolated is True
+    emap = {e.model_id: e for e in cfg.entries}
+    prod_families = {emap[cfg.slots.system_code].family.lower(), emap[cfg.slots.content_design].family.lower()}
+    assert emap[cfg.slots.independent_qa].family.lower() not in prod_families
