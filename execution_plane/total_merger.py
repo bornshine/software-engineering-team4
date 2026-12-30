@@ -655,16 +655,21 @@ def _projection_text(value: Any) -> str:
 
 def _projection_norm_rel(value: Any) -> str:
     text = _projection_text(value).strip().replace("\\", "/")
-    if text.lower().startswith("res://"):
+    had_res = text.lower().startswith("res://")
+    if had_res:
         text = text[6:]
     while text.startswith("./"):
         text = text[2:]
+    text = text.lstrip("/")
     # Strip GDScript/JS symbol and line suffixes: `path.gd::_render_hud`,
     # `path.gd:12`, `path.gd:12:4`.
     if "::" in text:
         text = text.split("::", 1)[0]
     text = re.sub(r":\d+(?::\d+)?$", "", text)
-    return text.strip()
+    text = text.strip()
+    if had_res and text and not text.startswith("game/"):
+        text = "game/" + text
+    return text
 
 
 def _projection_notes(value: Any) -> List[str]:
@@ -1151,6 +1156,8 @@ def _normalize_projection_l2_findings(
         if len(findings) >= _L2_FINDINGS_MAX:
             break
         if not isinstance(entry, dict):
+            continue
+        if str(entry.get("result") or "").strip().upper() in {"PASS", "PASSED", "OK"}:
             continue
         path = _projection_norm_rel(
             entry.get("path")

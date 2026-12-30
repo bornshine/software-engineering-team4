@@ -11,9 +11,10 @@ Implements ``docs/12_21_l2_acceptance_governance_and_integration_escalation.md``
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Sequence, Set
 
-from .schemas import HandoffBundle, SessionState, TaskStatus
+from .schemas import HandoffBundle, SessionState, TaskKind, TaskStatus
 
 SCHEMA_VERSION = "fault_diagnosis/v1"
 
@@ -36,6 +37,28 @@ _INFRA_MARKERS = (
 
 def _norm_path(value: str) -> str:
     return str(value or "").replace("\\", "/").lstrip("./").strip()
+
+
+_FAULT_PATH_LINE_RE = re.compile(r"(?::\d+){1,2}$")
+
+
+def _norm_owner_path(value: str) -> str:
+    """Normalize a failing path/symbol before write-scope ownership lookup."""
+    text = str(value or "").strip().strip("`'\"")
+    text = text.replace("\\", "/")
+    had_res = text.lower().startswith("res://")
+    if had_res:
+        text = text[6:]
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    if "::" in text:
+        text = text.split("::", 1)[0]
+    text = _FAULT_PATH_LINE_RE.sub("", text)
+    text = text.strip()
+    if had_res and text and not text.startswith("game/"):
+        text = "game/" + text
+    return text
 
 
 def _path_matches_writable(path: str, writable_paths: Sequence[str]) -> bool:
@@ -88,7 +111,7 @@ def _owners_of_symbol(symbol: str, session: SessionState, bundle: Optional[Hando
 
 
 def _owners_of_path(path: str, session: SessionState) -> List[str]:
-    norm_path = str(path or "").replace("\\", "/").lstrip("./")
+    norm_path = _norm_owner_path(path)
     best_len = -1
     best_owners: List[str] = []
     for tid, task in sorted((session.tasks or {}).items()):
@@ -108,6 +131,14 @@ def _owners_of_path(path: str, session: SessionState) -> List[str]:
                 best_owners = [tid]
             elif plen == best_len and tid not in best_owners:
                 best_owners.append(tid)
+    if len(best_owners) > 1:
+        tasks = getattr(session, "tasks", None) or {}
+        non_tech = [
+            tid for tid in best_owners
+            if getattr(tasks.get(tid), "kind", None) != TaskKind.TECH
+        ]
+        if non_tech:
+            best_owners = non_tech
     return sorted(best_owners)
 
 

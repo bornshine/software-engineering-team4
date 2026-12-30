@@ -236,6 +236,16 @@ def build_group_entry(
             task_ids=normalized["task_ids"],
             configured_target_branch=configured_target_branch,
         )
+    items = group.get("items") if isinstance(group.get("items"), dict) else {}
+    qa_final_checklists = {
+        str(tid): copy.deepcopy(item.get("qa_final_rework_checklist"))
+        for tid, item in items.items()
+        if isinstance(item, dict) and item.get("qa_final_rework_checklist")
+    }
+    if qa_final_checklists:
+        # Optional field: only present for QA-FINAL rework items so ordinary
+        # first-round group_entry stays byte-identical (hash compatible).
+        normalized["qa_final_rework_checklists"] = qa_final_checklists
     return normalized
 
 

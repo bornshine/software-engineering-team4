@@ -862,6 +862,25 @@ def _lean_verify_enabled() -> bool:
     )
 
 
+def _is_tier1_lean_item(
+    item: dict,
+    task: Any,
+    *,
+    is_integ_runtime: bool,
+    is_bootstrap_tech: bool,
+) -> bool:
+    """Lean physical-only review skip; never skips items holding a checklist."""
+    return (
+        _lean_verify_enabled()
+        and task is not None
+        and not item.get("derived")
+        and not item.get("qa_final_rework_checklist")
+        and task.kind in (TaskKind.ART, TaskKind.AUD, TaskKind.NAR)
+        and not is_integ_runtime
+        and not is_bootstrap_tech
+    )
+
+
 def _deterministic_scaffold_rework_context(item: dict) -> bool:
     """True when TECH-001 is being re-produced after a prior attempt or rejection.
 
@@ -1795,13 +1814,11 @@ class _ServiceProduceMixin:
                                       if reviewer_fallback_used else {}),
                                }})
 
-        is_tier1_lean = (
-            _lean_verify_enabled()
-            and task is not None
-            and not item.get("derived")
-            and task.kind in (TaskKind.ART, TaskKind.AUD, TaskKind.NAR)
-            and not is_integ_runtime
-            and not is_bootstrap_tech
+        is_tier1_lean = _is_tier1_lean_item(
+            item,
+            task,
+            is_integ_runtime=is_integ_runtime,
+            is_bootstrap_tech=is_bootstrap_tech,
         )
         if reviewer:
             if use_deterministic_web_tech:

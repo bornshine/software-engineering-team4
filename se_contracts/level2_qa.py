@@ -1206,6 +1206,21 @@ def _l2_published_groups(published_plan: Any) -> Dict[str, Any]:
     return {}
 
 
+_L2_SKELETON_GROUP_KINDS = ("bootstrap", "tech", "scaffold", "foundation")
+
+
+def _l2_is_skeleton_group(group_id: str, entry: Any) -> bool:
+    """True for bootstrap/tech skeleton groups that carry broad ``game/`` scope."""
+    if isinstance(entry, dict):
+        kind = str(entry.get("group_kind") or "").strip().lower()
+        if kind in _L2_SKELETON_GROUP_KINDS:
+            return True
+    gid = str(group_id or "").strip().upper()
+    if not gid:
+        return False
+    return gid == "TG-BOOTSTRAP-TECH" or "BOOTSTRAP" in gid
+
+
 def _l2_owner_group_for_finding(
     failing_path: str,
     suspect_upstream_task_id: Optional[str],
@@ -1232,13 +1247,40 @@ def _l2_owner_group_for_finding(
             }
             if suspect in task_ids or suspect in policy_ids:
                 return group_id
-    matches = set()
+    normalized_path = (
+        normalize_l2_failing_path(failing_path)
+        or _norm_rel_path(failing_path)
+    )
+    if not normalized_path:
+        return None
+    group_scores: Dict[str, int] = {}
+    skeleton_flags: Dict[str, bool] = {}
+
+    def _scope_score(scope: str) -> int:
+        scope_text = str(scope or "").strip()
+        if not scope_text:
+            return 0
+        if not _l2_path_in_scope(normalized_path, [scope_text], []):
+            return 0
+        norm_scope = scope_text.replace("\\", "/").strip()
+        while norm_scope.startswith("./"):
+            norm_scope = norm_scope[2:]
+        norm_scope = norm_scope.lstrip("/")
+        body = norm_scope.rstrip("/")
+        if not body:
+            return 0
+        if normalized_path == body and not norm_scope.endswith("/"):
+            # Exact file match outranks any directory prefix.
+            return 1_000_000 + len(body)
+        return len(body)
+
     for gid, entry in groups.items():
         if not isinstance(entry, dict):
             continue
         group_id = str(entry.get("group_id") or gid)
         if current and group_id == current:
             continue
+        skeleton_flags[group_id] = _l2_is_skeleton_group(group_id, entry)
         scopes: List[str] = []
         raw_entry_scope = entry.get("write_scope") or entry.get("writable_paths")
         if isinstance(raw_entry_scope, (list, tuple)):
@@ -1251,10 +1293,22 @@ def _l2_owner_group_for_finding(
                 raw_scope = policy.get("write_scope") or policy.get("writable_paths")
                 if isinstance(raw_scope, (list, tuple)):
                     scopes.extend(str(item) for item in raw_scope if str(item or "").strip())
-        if scopes and _l2_path_in_scope(failing_path, scopes, []):
-            matches.add(group_id)
-    if len(matches) == 1:
-        return next(iter(matches))
+        best = max((_scope_score(scope) for scope in scopes), default=0)
+        if best > 0:
+            group_scores[group_id] = max(best, group_scores.get(group_id, 0))
+    if not group_scores:
+        return None
+    non_skeleton = {
+        gid: score for gid, score in group_scores.items()
+        if not skeleton_flags.get(gid)
+    }
+    # Skeleton/bootstrap groups hold broad scopes (e.g. ``game/``): when a
+    # real business group also matches, always attribute to the business group.
+    candidates = non_skeleton or group_scores
+    top_score = max(candidates.values())
+    winners = [gid for gid, score in candidates.items() if score == top_score]
+    if len(winners) == 1:
+        return winners[0]
     return None
 
 
@@ -2412,6 +2466,16 @@ def build_l2_review_messages(
         **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE} if is_bootstrap_tech else {}),
         **({"single_package_scope": review_scope} if review_scope else {}),
     }
+    qa_final_checklist = ctx.get("qa_final_rework_checklist")
+    qa_final_checklist_guidance = ""
+    if qa_final_checklist:
+        payload_obj["qa_final_rework_checklist"] = qa_final_checklist
+        qa_final_checklist_guidance = (
+            "本包携带 QA-FINAL 打回返工整改清单（payload 字段 qa_final_rework_checklist）："
+            "必须逐条核验清单中的每一项终检问题是否已彻底修复，"
+            "任意一条未彻底修复必须判 decision='FAIL'，并在 findings/notes 中明确指出未修复的清单项及证据；"
+            "严禁放行仍有清单遗留缺陷的候选包。"
+        )
     items = payload_obj.get("acceptance_items")
     if isinstance(items, list) and items:
         evaluation = evaluate_contract_items(items, collect_contract_evidence(ctx, l1_report.details))
@@ -2502,6 +2566,7 @@ def build_l2_review_messages(
         + tech_guidance
         + art_aud_guidance
         + contract_guidance
+        + qa_final_checklist_guidance
         + L2_PLACEHOLDER_SEMANTICS_GUIDANCE
         + L2_SINGLE_PACKAGE_SCOPE_GUIDANCE
         + "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"

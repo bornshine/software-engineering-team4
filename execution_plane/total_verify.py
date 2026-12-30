@@ -169,6 +169,51 @@ def _lean_verify_enabled() -> bool:
     )
 
 
+def _group_qa_final_rework_checklists(
+    group_entry: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    raw = (group_entry or {}).get("qa_final_rework_checklists")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(tid): checklist
+        for tid, checklist in raw.items()
+        if checklist
+    }
+
+
+def _qa_final_rework_checklist_text(checklist: Any) -> str:
+    if not checklist:
+        return ""
+    if isinstance(checklist, str):
+        return checklist.strip()
+    if isinstance(checklist, dict):
+        text = checklist.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        try:
+            return json.dumps(checklist, ensure_ascii=False)
+        except Exception:
+            return str(checklist)
+    return str(checklist).strip()
+
+
+def _lean_verify_allowed(
+    group_entry: Optional[Dict[str, Any]],
+    *,
+    has_integ_task: bool,
+    is_mock: bool,
+) -> bool:
+    """Lean fast-track is forbidden for groups holding a QA-FINAL checklist."""
+    if not _lean_verify_enabled():
+        return False
+    if has_integ_task or is_mock:
+        return False
+    if _group_qa_final_rework_checklists(group_entry):
+        return False
+    return True
+
+
 def is_mock_qa_config(qa_config: Optional[Dict[str, Any]]) -> bool:
     """True when qa_config is absent or any field marks it as mock.
 
@@ -1015,6 +1060,7 @@ def run_l2_group_reviews(
         "changed_paths": list(package_changed_paths),
         "readonly_managed_paths": sorted(extra_review_set - set(package_changed_paths)),
     }
+    qa_final_checklists = _group_qa_final_rework_checklists(group_entry)
     for tid in sorted(str(t) for t in (group_entry.get("task_ids") or [])):
         task = session.tasks.get(tid)
         if task is None or tid not in artifacts:
@@ -1029,6 +1075,11 @@ def run_l2_group_reviews(
             continue
         try:
             t_ctx = _pack_context_safe(session, bundle, task, published_plan=published_plan)
+            qa_final_checklist_text = _qa_final_rework_checklist_text(
+                qa_final_checklists.get(tid)
+            )
+            if qa_final_checklist_text:
+                t_ctx["qa_final_rework_checklist"] = qa_final_checklist_text
             l2_rep = run_level2_qa(
                 task,
                 t_ctx,
@@ -1756,7 +1807,7 @@ def _verify_in_worktree(
     # gates skip redundant per-package text-LLM QA; heavy independent QA and
     # real playable browser/engine checks stay enforced on TG-INTEG-RUNTIME & QA-FINAL.
     has_integ_task = any(is_integ_task(str(tid)) for tid in (group_entry.get("task_ids") or []))
-    if _lean_verify_enabled() and not has_integ_task and not is_mock:
+    if _lean_verify_allowed(group_entry, has_integ_task=has_integ_task, is_mock=is_mock):
         lean_reports: Dict[str, Dict[str, Any]] = {}
         for tid in sorted(str(t) for t in (group_entry.get("task_ids") or [])):
             if tid.startswith("SYS-LND-"):

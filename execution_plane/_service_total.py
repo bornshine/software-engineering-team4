@@ -194,6 +194,35 @@ def build_qa_final_rework_checklist(
     return checklist
 
 
+_TOTAL_REWORK_REF_LINE_RE = re.compile(r"(?::\d+){1,2}$")
+
+
+def _normalize_total_rework_ref(value):
+    """Normalize a rework evidence path before ``evidence_catalog`` lookup.
+
+    Generic repo-relative normalization shared with the other layers: strips
+    ``res://`` (re-adding ``game/`` for Godot paths), ``./``, ``::symbol`` and
+    ``:line[:col]`` suffixes and normalizes backslashes.
+    """
+    text = str(value or "").strip().strip("`'\"")
+    if not text:
+        return ""
+    had_res = text.lower().startswith("res://")
+    if had_res:
+        text = text[6:]
+    text = text.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    if "::" in text:
+        text = text.split("::", 1)[0]
+    text = _TOTAL_REWORK_REF_LINE_RE.sub("", text)
+    text = text.strip()
+    if had_res and text and not text.startswith("game/"):
+        text = "game/" + text
+    return text
+
+
 class _ServiceTotalMixin:
     """Total-merger integration, lock-free two-phase commands, and v6 delegated delivery."""
 
@@ -1515,8 +1544,9 @@ class _ServiceTotalMixin:
                                 "upstream_observations"}:
                         continue  # nested reports / cross-scope upstream audit are not current-group rework targets
                     if name in {"path", "file", "check_id", "evidence_ref", "ref",
-                                "task_id", "item_id", "suspect_upstream_task_id"} \
-                            and isinstance(item, str) and item:
+                                "task_id", "item_id", "suspect_upstream_task_id",
+                                "failing_symbol_or_path"} \
+                        and isinstance(item, str) and item:
                         refs.append(item)
                     elif name in {"paths", "files", "check_ids", "evidence_refs", "failed_checks",
                                   "failed_task_ids", "failed_items"} \
@@ -1544,8 +1574,14 @@ class _ServiceTotalMixin:
                 collect(check)
         mapped = []
         for ref in dict.fromkeys(refs):
-            if ref in catalog:
-                mapped.append((ref, catalog[ref]))
+            norm_ref = _normalize_total_rework_ref(ref)
+            lookup_keys = [key for key in (norm_ref, ref) if key]
+            catalog_hit = next(
+                (key for key in dict.fromkeys(lookup_keys) if key in catalog),
+                None,
+            )
+            if catalog_hit is not None:
+                mapped.append((ref, catalog[catalog_hit]))
             elif ref in candidate_items:
                 mapped.append((ref, ("item", ref)))
             elif "/generated/" in ref or ref.endswith("module_binding.json") or ref == ".se-total.json":
