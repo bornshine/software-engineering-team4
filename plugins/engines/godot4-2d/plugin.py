@@ -719,7 +719,19 @@ func _init() -> void:
 	})'''
 
 UNIT_TEST_TEMPLATE = r'''extends SceneTree
-## Minimal deterministic smoke test for the Godot project skeleton.
+## Generic Godot 4 unit/integration test runner for the project.
+## 1) Validates the base project files and system declaration JSON.
+## 2) Recursively discovers and runs every test script under
+##    res://tests/systems/ and res://tests/integration/.
+##    - SceneTree scripts run in an isolated headless child process (exit code).
+##    - RefCounted/Node scripts are instantiated and executed via run() or all
+##      test_*() methods; bool/Dictionary/Array results and error properties are
+##      checked, and nodes are freed to avoid leaks.
+## Exits 0 only when structure checks and all discovered tests pass.
+
+const TEST_ROOTS := ["res://tests/systems", "res://tests/integration"]
+const SELF_PATH := "res://tools/run_unit_tests.gd"
+
 
 func _init() -> void:
 	var errors: Array = []
@@ -729,21 +741,278 @@ func _init() -> void:
 	var systems_dir := "res://src/systems"
 	var checked := 0
 	if DirAccess.dir_exists_absolute(systems_dir):
-		var da := DirAccess.open(systems_dir)
-		if da != null:
-			da.list_dir_begin()
-			var name := da.get_next()
-			while name != "":
-				if da.current_is_dir() and not name.begins_with("."):
-					var file_rel := "%s/%s/%s_system.json" % [systems_dir, name, name]
-					if FileAccess.file_exists(file_rel):
-						checked += 1
-						var parsed = JSON.parse_string(FileAccess.get_file_as_string(file_rel))
-						if typeof(parsed) != TYPE_DICTIONARY:
-							errors.append("系统实现 JSON 无效: %s" % file_rel)
-				name = da.get_next()
-	print(JSON.stringify({"passed": errors.is_empty(), "checked_systems": checked, "errors": errors}))
-	quit(0 if errors.is_empty() else 1)
+		for dir_name in _list_dirs(systems_dir):
+			var file_rel := "%s/%s/%s_system.json" % [systems_dir, dir_name, dir_name]
+			if FileAccess.file_exists(file_rel):
+				checked += 1
+				var parsed = JSON.parse_string(FileAccess.get_file_as_string(file_rel))
+				if typeof(parsed) != TYPE_DICTIONARY:
+					errors.append("系统实现 JSON 无效: %s" % file_rel)
+	var test_files: Array[String] = []
+	for root in TEST_ROOTS:
+		_collect_gd_files(root, test_files)
+	test_files.sort()
+	var discovered := test_files.size()
+	var passed := 0
+	var failed := 0
+	var skipped := 0
+	var results: Array = []
+	for res_path in test_files:
+		var outcome: Dictionary = _run_test_file(res_path)
+		var status := str(outcome.get("status", "failed"))
+		if status == "passed":
+			passed += 1
+			results.append({"path": res_path, "status": "passed"})
+		elif status == "skipped":
+			skipped += 1
+			results.append({"path": res_path, "status": "skipped", "reason": str(outcome.get("reason", ""))})
+		else:
+			failed += 1
+			var reason := str(outcome.get("reason", "failed"))
+			errors.append("%s: %s" % [res_path, reason])
+			results.append({
+				"path": res_path,
+				"status": "failed",
+				"reason": reason,
+				"output": str(outcome.get("output", "")),
+			})
+	print("UNIT TESTS: discovered=%d executed=%d passed=%d failed=%d skipped=%d" % [
+		discovered, passed + failed, passed, failed, skipped
+	])
+	for result_item in results:
+		var line := "  [%s] %s" % [str(result_item.get("status", "")), str(result_item.get("path", ""))]
+		if str(result_item.get("reason", "")) != "":
+			line += " :: " + str(result_item.get("reason", ""))
+		print(line)
+	print(JSON.stringify({
+		"passed": errors.is_empty() and failed == 0,
+		"checked_systems": checked,
+		"discovered": discovered,
+		"executed": passed + failed,
+		"passed_count": passed,
+		"failed_count": failed,
+		"skipped_count": skipped,
+		"errors": errors,
+		"results": results,
+	}))
+	quit(0 if (errors.is_empty() and failed == 0) else 1)
+
+
+func _list_dirs(dir_path: String) -> Array[String]:
+	var out: Array[String] = []
+	if not DirAccess.dir_exists_absolute(dir_path):
+		return out
+	var da := DirAccess.open(dir_path)
+	if da == null:
+		return out
+	da.list_dir_begin()
+	var name := da.get_next()
+	while name != "":
+		if da.current_is_dir() and not name.begins_with("."):
+			out.append(name)
+		name = da.get_next()
+	da.list_dir_end()
+	return out
+
+
+func _collect_gd_files(dir_path: String, out: Array[String]) -> void:
+	if not DirAccess.dir_exists_absolute(dir_path):
+		return
+	var da := DirAccess.open(dir_path)
+	if da == null:
+		return
+	da.list_dir_begin()
+	var name := da.get_next()
+	while name != "":
+		if not name.begins_with("."):
+			var full := dir_path.path_join(name)
+			if da.current_is_dir():
+				_collect_gd_files(full, out)
+			elif name.ends_with(".gd"):
+				if name.to_lower() != "run_unit_tests.gd" and full != SELF_PATH and not out.has(full):
+					out.append(full)
+		name = da.get_next()
+	da.list_dir_end()
+
+
+func _script_source(res_path: String) -> String:
+	var file := FileAccess.open(res_path, FileAccess.READ)
+	if file == null:
+		return ""
+	var text := file.get_as_text()
+	file.close()
+	return text
+
+
+func _has_scene_tree_base(src: String) -> bool:
+	var rx := RegEx.new()
+	if rx.compile("(?m)^\\s*extends\\s+SceneTree\\b") == OK:
+		if rx.search(src) != null:
+			return true
+	return false
+
+
+func _tail_text(text: String, limit: int) -> String:
+	var trimmed := text.strip_edges()
+	if trimmed.length() <= limit:
+		return trimmed
+	return "..." + trimmed.substr(trimmed.length() - limit + 3)
+
+
+func _run_scenetree_script(res_path: String) -> Dictionary:
+	var project_root := ProjectSettings.globalize_path("res://")
+	if project_root.ends_with("/"):
+		project_root = project_root.substr(0, project_root.length() - 1)
+	var args := PackedStringArray()
+	args.append("--headless")
+	args.append("--no-header")
+	args.append("--path")
+	args.append(project_root)
+	args.append("--script")
+	args.append(res_path)
+	var output: Array = []
+	var exit_code := OS.execute(OS.get_executable_path(), args, output, true)
+	var text := ""
+	for line in output:
+		text += str(line) + "\n"
+	if exit_code != 0:
+		return {
+			"status": "failed",
+			"reason": "exit_code=%d" % exit_code,
+			"output": _tail_text(text, 2000),
+		}
+	return {"status": "passed", "output": _tail_text(text, 400)}
+
+
+func _collect_test_methods(instance: Object) -> Array[String]:
+	var names: Array[String] = []
+	for info in instance.get_method_list():
+		var mname := str(info.get("name", ""))
+		if not mname.begins_with("test_"):
+			continue
+		var args_list = info.get("args", [])
+		if args_list is Array and not (args_list as Array).is_empty():
+			continue
+		if not names.has(mname):
+			names.append(mname)
+	names.sort()
+	return names
+
+
+func _interpret_result(outcome: Variant) -> Dictionary:
+	if outcome == null:
+		return {"passed": true}
+	var kind := typeof(outcome)
+	if kind == TYPE_BOOL:
+		var ok := bool(outcome)
+		return {"passed": ok, "reason": "" if ok else "返回 false"}
+	if kind == TYPE_INT:
+		var code := int(outcome)
+		return {"passed": code == 0, "reason": "" if code == 0 else "返回非零整数 %d" % code}
+	if kind == TYPE_STRING:
+		var text := str(outcome).strip_edges()
+		if text == "":
+			return {"passed": true}
+		var upper := text.to_upper()
+		if upper.begins_with("FAIL") or upper.find("FAIL:") >= 0 or upper.find("ERROR:") >= 0:
+			return {"passed": false, "reason": text}
+		return {"passed": true}
+	if kind == TYPE_ARRAY:
+		var items: Array = outcome
+		if items.is_empty():
+			return {"passed": true}
+		var parts: Array[String] = []
+		for entry in items:
+			parts.append(str(entry))
+		return {"passed": false, "reason": " | ".join(parts)}
+	if kind == TYPE_DICTIONARY:
+		var d: Dictionary = outcome
+		var failed := false
+		var reasons: Array[String] = []
+		for flag_key in ["passed", "ok", "success"]:
+			if d.has(flag_key) and typeof(d[flag_key]) == TYPE_BOOL and not bool(d[flag_key]):
+				failed = true
+		for list_key in ["errors", "failures"]:
+			if d.has(list_key) and d[list_key] is Array and not (d[list_key] as Array).is_empty():
+				failed = true
+				for item in (d[list_key] as Array):
+					reasons.append(str(item))
+		if d.has("failed") and (typeof(d["failed"]) == TYPE_INT or typeof(d["failed"]) == TYPE_FLOAT) and int(d["failed"]) > 0:
+			failed = true
+		if failed:
+			if reasons.is_empty():
+				reasons.append(str(d.get("reason", d.get("message", "返回 passed=false"))))
+			return {"passed": false, "reason": " | ".join(reasons)}
+		return {"passed": true}
+	return {"passed": true}
+
+
+func _instance_error_reason(instance: Variant) -> String:
+	if instance == null:
+		return ""
+	for prop in ["errors", "failures"]:
+		var value = instance.get(prop)
+		if value is Array and not (value as Array).is_empty():
+			var parts: Array[String] = []
+			for entry in (value as Array):
+				parts.append(str(entry))
+			return " | ".join(parts)
+	if instance.get("failed") is bool and bool(instance.get("failed")):
+		return "failed=true"
+	return ""
+
+
+func _free_instance(instance: Variant) -> void:
+	if instance == null:
+		return
+	if instance is Node:
+		var node: Node = instance
+		if node.get_parent() != null:
+			node.get_parent().remove_child(node)
+		node.free()
+
+
+func _run_obj_script(res_path: String) -> Dictionary:
+	var script_res = load(res_path)
+	if script_res == null or not (script_res is Script):
+		return {"status": "failed", "reason": "无法加载测试脚本"}
+	var instance: Variant = script_res.new()
+	if instance == null:
+		return {"status": "failed", "reason": "无法实例化测试脚本（需要无参构造）"}
+	var methods: Array[String] = []
+	if instance.has_method("run"):
+		methods.append("run")
+	else:
+		methods = _collect_test_methods(instance)
+	if methods.is_empty():
+		_free_instance(instance)
+		return {"status": "skipped", "reason": "未发现 run() 或 test_*() 入口"}
+	var failures: Array[String] = []
+	for method_name in methods:
+		var outcome = instance.call(method_name)
+		var verdict := _interpret_result(outcome)
+		if not verdict.get("passed", false):
+			failures.append("%s: %s" % [method_name, str(verdict.get("reason", "失败"))])
+			continue
+		var prop_error := _instance_error_reason(instance)
+		if prop_error != "":
+			failures.append("%s: %s" % [method_name, prop_error])
+	_free_instance(instance)
+	if failures.is_empty():
+		return {"status": "passed"}
+	return {"status": "failed", "reason": "; ".join(failures), "output": "; ".join(failures)}
+
+
+func _run_test_file(res_path: String) -> Dictionary:
+	var src := _script_source(res_path)
+	if src.strip_edges() == "":
+		return {"status": "failed", "reason": "测试脚本为空或无法读取"}
+	if _has_scene_tree_base(src):
+		return _run_scenetree_script(res_path)
+	var script_res = load(res_path)
+	if script_res is Script and str(script_res.get_instance_base_type()) == "SceneTree":
+		return _run_scenetree_script(res_path)
+	return _run_obj_script(res_path)
 '''
 
 PERF_PROBE_TEMPLATE = r'''extends SceneTree

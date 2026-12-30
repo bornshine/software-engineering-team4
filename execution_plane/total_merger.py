@@ -655,9 +655,16 @@ def _projection_text(value: Any) -> str:
 
 def _projection_norm_rel(value: Any) -> str:
     text = _projection_text(value).strip().replace("\\", "/")
+    if text.lower().startswith("res://"):
+        text = text[6:]
     while text.startswith("./"):
         text = text[2:]
-    return text
+    # Strip GDScript/JS symbol and line suffixes: `path.gd::_render_hud`,
+    # `path.gd:12`, `path.gd:12:4`.
+    if "::" in text:
+        text = text.split("::", 1)[0]
+    text = re.sub(r":\d+(?::\d+)?$", "", text)
+    return text.strip()
 
 
 def _projection_notes(value: Any) -> List[str]:
@@ -972,6 +979,10 @@ def _build_projection_context(
     order_index = {gid: idx for idx, gid in enumerate(known_order)}
     valid_groups = set(known_order)
 
+    def is_skeleton_group(gid: str) -> bool:
+        kind = str(group_kind.get(gid) or "").strip().lower()
+        return kind in {"bootstrap", "tech", "scaffold", "foundation"}
+
     def sort_groups(values: Any) -> List[str]:
         out: List[str] = []
         for gid in values or []:
@@ -979,6 +990,16 @@ def _build_projection_context(
             if value in valid_groups and value not in out:
                 out.append(value)
         out.sort(key=lambda g: (order_index.get(g, 10 ** 9), g))
+        return out
+
+    def rank_groups(values: Any) -> List[str]:
+        """Stable ranking: non-skeleton implementation owners first."""
+        out = sort_groups(values)
+        out.sort(key=lambda g: (
+            1 if is_skeleton_group(g) else 0,
+            order_index.get(g, 10 ** 9),
+            g,
+        ))
         return out
 
     return {
@@ -993,14 +1014,39 @@ def _build_projection_context(
         "gdd_ci_to_groups": gdd_ci_to_groups,
         "package_file_owners": package_file_owners,
         "sort_groups": sort_groups,
+        "rank_groups": rank_groups,
+        "is_skeleton_group": is_skeleton_group,
     }
+
+
+def _projection_group_owns_path(gid: str, path: str, ctx: Dict[str, Any]) -> bool:
+    """True when ``gid`` has the normalized ``path`` inside its write domain."""
+    if not gid or not path:
+        return False
+    for scope, owner in ctx["scope_entries"]:
+        if owner != gid:
+            continue
+        if "*" in scope or "?" in scope:
+            if fnmatchcase(path, scope):
+                return True
+            continue
+        if path == scope:
+            return True
+        base = scope.rstrip("/")
+        if base and path.startswith(base + "/"):
+            return True
+    for _idx, owner in ctx["package_file_owners"].get(path) or []:
+        if owner == gid:
+            return True
+    return False
 
 
 def _match_projection_path_groups(path: str, ctx: Dict[str, Any]) -> List[str]:
     if not path:
         return []
     scope_entries = ctx["scope_entries"]
-    sort_groups = ctx["sort_groups"]
+    rank_groups = ctx["rank_groups"]
+    is_skeleton_group = ctx["is_skeleton_group"]
     exact_groups: Set[str] = set()
     best_exact = -1
     prefix_groups: Set[str] = set()
@@ -1028,23 +1074,36 @@ def _match_projection_path_groups(path: str, ctx: Dict[str, Any]) -> List[str]:
                 best_prefix, prefix_groups = score, {gid}
             elif score == best_prefix:
                 prefix_groups.add(gid)
-    if exact_groups:
-        return sort_groups(exact_groups)
+    candidates: Set[str] = set(exact_groups) if exact_groups else set()
     owners = ctx["package_file_owners"].get(path) or []
+    latest_by_group: Dict[str, int] = {}
+    for idx, gid in owners:
+        if gid not in latest_by_group or idx > latest_by_group[gid]:
+            latest_by_group[gid] = idx
     if owners:
         max_idx = max(idx for idx, _gid in owners)
-        return sort_groups({gid for idx, gid in owners if idx == max_idx})
-    if prefix_groups:
-        return sort_groups(prefix_groups)
+        candidates.update(gid for idx, gid in owners if idx == max_idx)
+    if not candidates and prefix_groups:
+        candidates.update(prefix_groups)
     # Generic integration entry fallback (never hardcodes a project/group name).
-    if _ENTRY_FILE_RE.match(path):
+    if not candidates and _ENTRY_FILE_RE.match(path):
         integration = [
             gid for gid in ctx["known_order"]
             if ctx["group_kind"].get(gid) == "integration"
         ]
         if integration:
-            return sort_groups(integration)
-    return []
+            candidates.update(integration)
+    if not candidates:
+        return []
+    return sorted(
+        (gid for gid in candidates if gid in ctx["valid_groups"]),
+        key=lambda gid: (
+            1 if is_skeleton_group(gid) else 0,
+            -(latest_by_group.get(gid, -1)),
+            ctx["order_index"].get(gid, 10 ** 9),
+            gid,
+        ),
+    )
 
 
 def _match_projection_suspect_groups(suspect: Any, ctx: Dict[str, Any]) -> List[str]:
@@ -1085,7 +1144,7 @@ def _normalize_projection_l2_findings(
             break
     if not isinstance(raw_findings, list):
         return [], []
-    sort_groups = ctx["sort_groups"]
+    rank_groups = ctx["rank_groups"]
     findings: List[Dict[str, Any]] = []
     suggested: Set[str] = set()
     for entry in raw_findings:
@@ -1105,14 +1164,37 @@ def _normalize_projection_l2_findings(
             or entry.get("task_id")
             or ""
         ).strip()
-        matched = _match_projection_path_groups(path, ctx)
-        if not matched and suspect:
-            matched = _match_projection_suspect_groups(suspect, ctx)
+        suspect_groups = (
+            _match_projection_suspect_groups(suspect, ctx) if suspect else []
+        )
+        path_groups = _match_projection_path_groups(path, ctx)
+        matched: List[str] = []
+        if suspect_groups:
+            if not path:
+                # No path evidence: trust the explicit suspect task mapping.
+                matched = list(suspect_groups)
+            else:
+                owning = [
+                    gid for gid in suspect_groups
+                    if _projection_group_owns_path(gid, path, ctx)
+                ]
+                if owning:
+                    # Priority 1: suspect task + its own write domain.
+                    matched = owning
+                elif path_groups:
+                    # Suspect has no write authority over this path: follow the
+                    # path to the group that really owns it.
+                    matched = list(path_groups)
+                else:
+                    # Unknown/unmapped path with a valid suspect mapping.
+                    matched = list(suspect_groups)
+        else:
+            matched = list(path_groups)
         if not matched:
             existing_gid = str(entry.get("group_id") or "").strip()
             if existing_gid in ctx["valid_groups"]:
                 matched = [existing_gid]
-        matched = sort_groups(matched)
+        matched = rank_groups(matched)
         group_id = matched[0] if matched else ""
         suggested.update(matched)
         detail_raw = (
@@ -1154,7 +1236,7 @@ def _normalize_projection_l2_findings(
             "suspect_upstream_task_id": suspect,
             "group_id": group_id,
         })
-    return findings, sort_groups(suggested)
+    return findings, rank_groups(suggested)
 
 
 class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaFinalMixin):

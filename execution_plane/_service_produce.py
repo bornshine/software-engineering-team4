@@ -1687,12 +1687,16 @@ class _ServiceProduceMixin:
             # Mock reviewers never assign this below; keep it bound so the
             # evidence dict reads an empty string instead of UnboundLocalError.
             reviewer_served_model = ""
+            checklist_text = _qa_final_checklist_text(item)
             excerpts = _svc().review_text_excerpts(
                 cur_files,
                 per_file_limit=self.review_excerpt_limit,
                 total_budget=self.review_total_budget,
             )
             review_task = {k: v for k, v in ctx.items() if k != "previous_feedback"}
+            if checklist_text:
+                # QA-FINAL 返工整改清单必须完整进入单组审校上下文，不得裁掉后半段。
+                review_task["qa_final_rework_checklist"] = checklist_text
             if is_integ_runtime and isinstance(review_task.get("integ_reference"), dict):
                 # 联调审校只核产物与 AC：总工程参考摘录是给生产者对齐接口
                 # 用的，整份再注入审校纯属重复上下文（曾与生产侧同为数万
@@ -1743,7 +1747,12 @@ class _ServiceProduceMixin:
                             review_task.get("scenarios_readonly"), audience="review"
                         )
                         + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech, review=True)
-                        + _svc()._audio_prompt(review_task, review=True),
+                        + _svc()._audio_prompt(review_task, review=True)
+                        + (
+                            "\n【单组审校必须逐条核对的 QA-FINAL 返工整改清单】\n"
+                            + checklist_text
+                            if checklist_text else ""
+                        ),
                         review_input,
                     )
                     live_review_calls += 1

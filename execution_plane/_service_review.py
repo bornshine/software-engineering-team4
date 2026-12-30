@@ -81,6 +81,33 @@ def _overwrite_item_feedback(item, feedback) -> None:
         item["qa_final_rework_checklist"] = checklist
 
 
+def _item_previous_feedback_with_checklist(item) -> list:
+    """Return item feedback with the full QA-FINAL checklist intact.
+
+    Shared by single-group review/authorization paths so reviewers see every
+    persisted QA-FINAL finding (not just the first one or a clipped tail).
+    """
+    feedback = _feedback_list(item.get("feedback")) if isinstance(item, dict) else []
+    if not isinstance(item, dict) or not item.get("qa_final_rework_checklist"):
+        return feedback
+    try:
+        from ._service_produce import _prepend_qa_final_checklist
+
+        return _prepend_qa_final_checklist(feedback, item)
+    except Exception:
+        raw = item.get("qa_final_rework_checklist")
+        text = ""
+        if isinstance(raw, dict):
+            text = str(raw.get("text") or "").strip()
+        elif raw is not None:
+            text = str(raw).strip()
+        if text:
+            existing = "\n".join(str(x) for x in feedback)
+            if text not in existing:
+                feedback.insert(0, text)
+    return feedback
+
+
 def _validate_disposition_guidance(body) -> str:
     """Optional ``guidance`` for retryround/reset: str, stripped, <= 2000 chars."""
     if not isinstance(body, dict) or "guidance" not in body:
@@ -952,6 +979,12 @@ def build_item_diagnostic_payload(
                 if isinstance(check.get("evidence"), (dict, list)):
                     repair = check["evidence"]
                     break
+    checklist_raw = (item or {}).get("qa_final_rework_checklist")
+    checklist_text = ""
+    if isinstance(checklist_raw, dict):
+        checklist_text = str(checklist_raw.get("text") or "").strip()
+    elif checklist_raw is not None:
+        checklist_text = str(checklist_raw).strip()
     return {
         "ok": True,
         "project_id": str(project_id or ""),
@@ -969,6 +1002,7 @@ def build_item_diagnostic_payload(
         "per_scenario_results": copy.deepcopy(per_results),
         "run_log": run_log,
         "repair": copy.deepcopy(repair) if repair is not None else None,
+        "qa_final_rework_checklist": checklist_text,
         "files": files_out,
         "recent_events": copy.deepcopy(list(recent_events or [])),
         "exported_at": str(exported_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
@@ -1077,7 +1111,7 @@ class _ServiceReviewMixin:
             self._emit(db, key, group, "item_authorized", {
                 "task_id": task_id, "write_scope": item["write_scope"],
                 "source_task_id": item["source_task_id"], "generation": item["generation"],
-                "previous_feedback": _feedback_list(item.get("feedback")),
+                "previous_feedback": _item_previous_feedback_with_checklist(item),
                 **({"strategy": "rebuild_sys"} if item["claim"].get("strategy") else {}),
             }, "orchestrator", "orchestrator")
             self._transition(db, key, group, item, "EXECUTING", "deterministic_mock", generation=item["generation"])

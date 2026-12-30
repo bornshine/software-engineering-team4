@@ -50,7 +50,13 @@ logger = logging.getLogger("execution_plane.service")
 QA_FINAL_REWORK_CHECKLIST_TITLE = (
     "【终检 QA-FINAL 必须同时满足的整改清单（严禁在单组返修中漏改）】"
 )
-QA_FINAL_REWORK_CHECKLIST_LIMIT = 2400
+QA_FINAL_REWORK_CHECKLIST_LIMIT = 64000
+QA_FINAL_REWORK_CHECKLIST_FINDINGS_MAX = 12
+QA_FINAL_REWORK_CHECKLIST_REASON_LIMIT = 600
+QA_FINAL_REWORK_CHECKLIST_DETAIL_LIMIT = 1000
+QA_FINAL_REWORK_CHECKLIST_FIX_LIMIT = 700
+QA_FINAL_REWORK_CHECKLIST_PATH_LIMIT = 240
+QA_FINAL_REWORK_CHECKLIST_CATEGORY_LIMIT = 80
 
 
 def _clip_checklist_text(value, limit):
@@ -69,26 +75,26 @@ def _compact_checklist_finding(finding):
             finding.get("category")
             or finding.get("failure_category")
             or finding.get("defect_type"),
-            80,
+            QA_FINAL_REWORK_CHECKLIST_CATEGORY_LIMIT,
         ),
         "path": _clip_checklist_text(
             finding.get("path")
             or finding.get("failing_symbol_or_path")
             or finding.get("file"),
-            160,
+            QA_FINAL_REWORK_CHECKLIST_PATH_LIMIT,
         ),
         "detail": _clip_checklist_text(
             finding.get("detail")
             or finding.get("evidence")
             or finding.get("reason")
             or finding.get("message"),
-            260,
+            QA_FINAL_REWORK_CHECKLIST_DETAIL_LIMIT,
         ),
         "suggested_fix": _clip_checklist_text(
             finding.get("suggested_fix")
             or finding.get("fix_hint")
             or finding.get("suggestion"),
-            180,
+            QA_FINAL_REWORK_CHECKLIST_FIX_LIMIT,
         ),
     }
 
@@ -136,13 +142,15 @@ def build_qa_final_rework_checklist(
     """
     checklist = {
         "rework_generation": generation if type(generation) is int else None,
-        "reason": _clip_checklist_text(reason, 500),
+        "reason": _clip_checklist_text(
+            reason, QA_FINAL_REWORK_CHECKLIST_REASON_LIMIT
+        ),
         "group_id": str(group_id or ""),
         "l2_findings": [
             _compact_checklist_finding(finding)
             for finding in (findings or [])
             if isinstance(finding, dict)
-        ][:8],
+        ][:QA_FINAL_REWORK_CHECKLIST_FINDINGS_MAX],
     }
     checklist["text"] = _render_qa_final_rework_checklist(checklist)
     while len(json.dumps(checklist, ensure_ascii=False)) > limit:
