@@ -914,6 +914,51 @@ const MOCK_QA_REPORT = {
   assert.ok(modal.innerHTML.includes("前往 03 执行产出处理"), modal.innerHTML);
   ui.closeBlockerDetailsModal();
   assert.equal(modal.classList.contains("hidden"), true, "关闭后应隐藏阻塞详情弹窗");
+
+  // 12c. Item 27 回归：Studio 阻塞弹窗展示 qa_final.l2_findings 审出明细与涉事组 + E8_BUILD_OVERWROTE_CANDIDATE 中文翻译
+  assert.equal(ui.formatBlockingReasonZh("E8_BUILD_OVERWROTE_CANDIDATE"), "构建脚本覆写了候选产物文件");
+  const findingsView = ui.buildProjectTruthView(
+    "proj-qa-findings",
+    "RUNNING",
+    { qa_final_report: null },
+    { project_id: "proj-qa-findings", project_name: "终检明细项目", project_state: "RUNNING" },
+    { project_id: "proj-qa-findings", project_name: "终检明细项目", l2_state: "RUNNING", l3_state: "COLLECTING" },
+    {
+      integration: {
+        state: "COLLECTING",
+        qa_final: {
+          passed: false,
+          verification_mode: "real",
+          release_eligible: false,
+          reviewer_model: "glm-5.4",
+          l2_summary: "独立总 QA 发现 2 处核心问题",
+          blocking_reasons: ["l2_qa_not_passed", "E8_BUILD_OVERWROTE_CANDIDATE"],
+          suggested_reject_groups: ["TG-M01", "TG-INTEG-RUNTIME"],
+          l2_findings: [
+            {
+              ac_id: "SYS-001-AC1",
+              category: "gameplay",
+              severity: "CRITICAL",
+              path: "game/src/main.js",
+              detail: "主循环未绑定键盘泄压事件",
+              suggested_fix: "在 main.js 绑定 Space 键到 IN_RELEASE",
+              group_id: "TG-INTEG-RUNTIME",
+            },
+          ],
+        },
+      },
+    }
+  );
+  assert.equal(findingsView.l2_findings.length, 1);
+  assert.deepEqual(Array.from(findingsView.suggested_reject_groups), ["TG-M01", "TG-INTEG-RUNTIME"]);
+  const findingsModal = ui.openBlockerDetailsModal(findingsView);
+  assert.ok(findingsModal.innerHTML.includes("独立总 QA 审出问题明细（1 条）"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes("主循环未绑定键盘泄压事件"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes("在 main.js 绑定 Space 键到 IN_RELEASE"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes("TG-INTEG-RUNTIME"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes("构建脚本覆写了候选产物文件"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes('data-blocker-act="goto-exec-total"'), findingsModal.innerHTML);
+  ui.closeBlockerDetailsModal();
 }
 
 console.log("ui_truth_frontend_ok");

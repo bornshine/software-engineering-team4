@@ -1136,6 +1136,255 @@ function loadStudio() {
     htmlQaRunning.includes('class="quiet-btn btn-xs" data-exec-action="run_qa_final"'),
     `运行中 run_qa_final 应保持次要样式：${htmlQaRunning}`
   );
+
+  // 6i. Item 27 回归：QA-FINAL 审出 l2_findings 明细 + COLLECTING 态开放 reject_total 预填返工 + E8_BUILD_OVERWROTE_CANDIDATE + 异步 202 阶段进度联动
+  const qaFailedWithFindings = {
+    passed: false,
+    verdict: "REJECT",
+    verification_mode: "real",
+    release_eligible: false,
+    reviewer_model: "glm-5.4",
+    l2_decision: "FAIL",
+    l2_summary: "主界面入口与联调逻辑存在 2 项阻断缺陷",
+    l2_notes: ["真实入口点击未推进至 won"],
+    blocking_reasons: ["l2_qa_not_passed"],
+    suggested_reject_groups: ["TG-M01", "TG-INTEG-RUNTIME"],
+    l2_findings: [
+      {
+        ac_id: "SYS-001-AC1",
+        category: "gameplay",
+        severity: "CRITICAL",
+        path: "game/src/main.js",
+        detail: "点击主按钮未推进核心压力阀状态机",
+        evidence: "handleStart 未调用 runtime.step",
+        suggested_fix: "在按钮点击回调中调用 runtime.step('IN_PRESS') 并同步 DOM",
+        suspect_upstream_task_id: "INTEG-RUNTIME",
+        group_id: "TG-INTEG-RUNTIME",
+      },
+      {
+        ac_id: "ART-001-AC2",
+        category: "visual",
+        severity: "MAJOR",
+        path: "game/assets/valve.svg",
+        detail: "表盘指针偏移未居中",
+        suggested_fix: "修正 SVG transform-origin 至中心点",
+        suspect_upstream_task_id: "ART-001",
+        group_id: "TG-M01",
+      },
+    ],
+  };
+  const htmlCollectingQaFail = exec.renderTotalIntegration({
+    remote_role: "execution",
+    busy: false,
+    active_autoruns: [],
+    groups: { "TG-M01": { items: {} }, "TG-INTEG-RUNTIME": { items: {} } },
+    integration: {
+      state: "COLLECTING",
+      expected_total: 8,
+      expected_merged: 8,
+      counts: { merged: 8 },
+      packages: [],
+      qa_final: qaFailedWithFindings,
+    },
+  });
+  assert.ok(htmlCollectingQaFail.includes("独立总 QA 审出问题明细（2 条）"), htmlCollectingQaFail);
+  assert.ok(htmlCollectingQaFail.includes("glm-5.4"), htmlCollectingQaFail);
+  assert.ok(htmlCollectingQaFail.includes("主界面入口与联调逻辑存在 2 项阻断缺陷"), htmlCollectingQaFail);
+  assert.ok(htmlCollectingQaFail.includes("点击主按钮未推进核心压力阀状态机"), htmlCollectingQaFail);
+  assert.ok(htmlCollectingQaFail.includes("game/src/main.js"), htmlCollectingQaFail);
+  assert.ok(htmlCollectingQaFail.includes("修复建议："), htmlCollectingQaFail);
+  assert.ok(htmlCollectingQaFail.includes('data-total-reject-panel="1"'), "COLLECTING + qa_final.passed=false 必须展示 reject_total 打回面板");
+  assert.ok(htmlCollectingQaFail.includes('data-exec-action="reject_total"'), htmlCollectingQaFail);
+  assert.ok(htmlCollectingQaFail.includes('value="TG-M01, TG-INTEG-RUNTIME"'), "应自动预填 suggested_reject_groups");
+  assert.ok(htmlCollectingQaFail.includes("终检未通过（共 2 项问题）"), "应自动预填中文打回理由摘要");
+
+  // E8_BUILD_OVERWROTE_CANDIDATE 中文标题 + last_total_rejection 结构化高亮
+  const formattedOverwriteErr = l2Api.formatApiError(
+    {
+      error_code: "ERR_EXEC_CONFLICT",
+      message: "请求失败",
+      details: { integration_code: "E8_BUILD_OVERWROTE_CANDIDATE" },
+    },
+    409
+  );
+  assert.ok(formattedOverwriteErr.includes("构建脚本覆写了候选产物文件"), formattedOverwriteErr);
+  assert.ok(!formattedOverwriteErr.includes("L2 与 L3 的项目、计划摘要或消息状态不一致"), formattedOverwriteErr);
+
+  const rejHtml = exec.renderLastTotalRejectionHtml({
+    failure: {
+      code: "E8_BUILD_OVERWROTE_CANDIDATE",
+      detail: "tools/build.mjs 覆写了候选提交文件",
+      evidence: {
+        overwritten_files: [
+          { path: "game/src/main.js", expected_sha256: "aaaaaaaa11111111", actual_sha256: "bbbbbbbb22222222" },
+        ],
+        build_smoke: { evidence: { error: "build.mjs overwrote src/main.js from stale src/main.ts" } },
+      },
+    },
+  });
+  assert.ok(rejHtml.includes("构建脚本覆写了候选产物文件"), rejHtml);
+  assert.ok(rejHtml.includes("被构建脚本覆写的文件（1 个）"), rejHtml);
+  assert.ok(rejHtml.includes("game/src/main.js"), rejHtml);
+  assert.ok(rejHtml.includes("aaaaaaaa"), rejHtml);
+  assert.ok(rejHtml.includes("build.mjs overwrote src/main.js"), rejHtml);
+
+  // 异步 202 run_qa_final 阶段进度：03 卡片 + _detectBackendWork + Studio 顶部实时条联动
+  assert.equal(
+    exec.normalizeQaFinalJobUrl("/execution/api/projects/p1/execution/jobs/j1", "/api/projects/p1/execution", "j1"),
+    "/api/projects/p1/execution/jobs/j1"
+  );
+  assert.equal(
+    exec.normalizeQaFinalJobUrl("/api/projects/p1/execution/jobs/j2", "/api/projects/p1/execution", "j2"),
+    "/api/projects/p1/execution/jobs/j2"
+  );
+
+  const qaStageRun = {
+    action: "run_qa_final",
+    group_id: "__total__",
+    label: "正在运行终检（QA-FINAL）",
+    stage: "backfill",
+    stage_label: "正在复验回填历史合流包 (3/8: TG-M04)",
+    current: 3,
+    total: 8,
+  };
+  const backendWorkQa = exec.detectBackendWorkForSnapshot({
+    busy: true,
+    groups: {},
+    active_autoruns: [qaStageRun],
+  });
+  assert.equal(backendWorkQa.active, true);
+  assert.ok(backendWorkQa.label.includes("正在运行终检"), backendWorkQa.label);
+  assert.ok(backendWorkQa.detail.includes("正在复验回填历史合流包 (3/8: TG-M04)"), backendWorkQa.detail);
+
+  const htmlQaStageCard = exec.renderTotalIntegration({
+    remote_role: "execution",
+    busy: true,
+    active_autoruns: [qaStageRun],
+    groups: {},
+    integration: {
+      state: "QA_FINAL_RUNNING",
+      expected_total: 8,
+      expected_merged: 8,
+      counts: { merged: 8 },
+      packages: [],
+      qa_final: null,
+    },
+  });
+  assert.ok(htmlQaStageCard.includes("总工程进度 · 终检中"), htmlQaStageCard);
+  assert.ok(htmlQaStageCard.includes("正在复验回填历史合流包 (3/8: TG-M04)"), htmlQaStageCard);
+  assert.ok(!htmlQaStageCard.includes("待运行终检"), htmlQaStageCard);
+
+  studioUi.setLiveStatusForTest({
+    project_id: "proj-qa-ready",
+    busy: true,
+    active_autoruns: [qaStageRun],
+    total_groups: 8,
+    merged_groups: 8,
+    total_tasks: 14,
+    approved_tasks: 14,
+    executing: [],
+    pending_reviews: [],
+    waiting_dispositions: [],
+    rejected_packages: [],
+    ai_errors: [],
+    runnable_groups: [],
+    next_runnable: null,
+    integration: { state: "QA_FINAL_RUNNING", qa_final: null },
+  });
+  studioUi.renderStudioLiveStrip();
+  assert.ok(stripEl.innerHTML.includes("正在运行终检（QA-FINAL）"), stripEl.innerHTML);
+  assert.ok(stripEl.innerHTML.includes("正在复验回填历史合流包 (3/8: TG-M04)"), stripEl.innerHTML);
+  assert.ok(!stripEl.innerHTML.includes("__total__"), "不得暴露内部哨兵 __total__");
+  assert.ok(!stripEl.innerHTML.includes("当前空闲"), stripEl.innerHTML);
+
+  // 6j. Item 27 F2 回归：BUG-2 异步 run_qa_final 对象型 error 不拼 [object Object] 且不被历史 blocking_reasons 覆盖
+  const asyncObjErrOutcome = exec.resolveAsyncQaFinalOutcome(
+    {
+      status: "failed",
+      error: {
+        error_code: "ERR_EXEC_CONFLICT",
+        message: "未完成全部必需组",
+        details: { code: "TOTAL_NOT_COMPLETE" },
+      },
+      result: null,
+    },
+    {
+      integration: {
+        qa_final: {
+          passed: false,
+          blocking_reasons: ["old_stale_blocker_should_not_override"],
+        },
+      },
+    }
+  );
+  assert.equal(asyncObjErrOutcome.ok, false);
+  assert.ok(!asyncObjErrOutcome.error.includes("[object Object]"), `绝不可拼出 [object Object]：${asyncObjErrOutcome.error}`);
+  assert.ok(asyncObjErrOutcome.error.includes("未完成全部必需组"), `必须保留真实失败原因：${asyncObjErrOutcome.error}`);
+  assert.ok(
+    !asyncObjErrOutcome.error.includes("old_stale_blocker_should_not_override"),
+    `异步 job failed 时不得被快照历史 blocking_reasons 覆盖：${asyncObjErrOutcome.error}`
+  );
+
+  // 6k. Item 27 F2 回归：BUG-1 前端纵深防御（QA_FINAL_RUNNING + busy=false + 未过期失败 qa -> 展示打回返工面板而不误报运行中）
+  const htmlQaRunningFailedDefense = exec.renderTotalIntegration({
+    remote_role: "execution",
+    busy: false,
+    active_autoruns: [],
+    groups: { "TG-M01": { items: {} }, "TG-INTEG-RUNTIME": { items: {} } },
+    integration: {
+      state: "QA_FINAL_RUNNING",
+      expected_total: 8,
+      expected_merged: 8,
+      counts: { merged: 8 },
+      packages: [],
+      qa_final: { ...qaFailedWithFindings, stale: false },
+    },
+  });
+  assert.ok(htmlQaRunningFailedDefense.includes("总工程进度 · 终检未通过（待打回返工）"), htmlQaRunningFailedDefense);
+  assert.ok(!htmlQaRunningFailedDefense.includes("终检正在运行中"), "未运行且存在未过期失败终检时绝不可误报 终检正在运行中");
+  assert.ok(htmlQaRunningFailedDefense.includes('data-total-reject-panel="1"'), "必须展示 reject_total 打回返工面板");
+  assert.ok(htmlQaRunningFailedDefense.includes('value="TG-M01, TG-INTEG-RUNTIME"'), "应预填涉事执行组");
+
+  // 6l. Item 27 F2 回归：Studio attention-modal 首屏弹窗在 QA_FAILED 时同步展示 l2_findings 摘要与涉事组
+  studioUi.setStudioStatusForTest({
+    links: [
+      {
+        project_id: "proj-qa-attn",
+        project_name: "首屏弹窗终检项目",
+        l2_state: "QA_FAILED",
+        l3_state: "COLLECTING",
+      },
+    ],
+  });
+  studioUi.setActiveProject("proj-qa-attn", { broadcast: false, persist: false });
+  studioUi.setLiveStatusForTest({
+    project_id: "proj-qa-attn",
+    busy: false,
+    active_autoruns: [],
+    total_groups: 8,
+    merged_groups: 8,
+    executing: [],
+    pending_reviews: [],
+    waiting_dispositions: [],
+    rejected_packages: [],
+    ai_errors: [],
+    integration: {
+      state: "COLLECTING",
+      qa_final: qaFailedWithFindings,
+    },
+  });
+  const attnBundle = studioUi.buildAttentionBundle();
+  const qaAttnItem = attnBundle.items.find((it) => it.kind === "qa_failed");
+  assert.ok(qaAttnItem, "QA_FAILED 应产出 qa_failed 待处理项");
+  assert.equal(qaAttnItem.data.l2_findings.length, 2);
+  assert.deepEqual(Array.from(qaAttnItem.data.suggested_reject_groups), ["TG-M01", "TG-INTEG-RUNTIME"]);
+  await studioUi.handleStudioLiveAction("open-modal", "", "");
+  const attnModalEl = studioDoc.getElementById("studio-attention-modal");
+  assert.ok(attnModalEl && !attnModalEl.classList.contains("hidden"), "首屏 attention-modal 应打开");
+  assert.ok(attnModalEl.innerHTML.includes("独立总 QA 审出问题（共 2 条）"), attnModalEl.innerHTML);
+  assert.ok(attnModalEl.innerHTML.includes("点击主按钮未推进核心压力阀状态机"), attnModalEl.innerHTML);
+  assert.ok(attnModalEl.innerHTML.includes("TG-M01") && attnModalEl.innerHTML.includes("TG-INTEG-RUNTIME"), attnModalEl.innerHTML);
+  assert.ok(attnModalEl.innerHTML.includes('data-attn-act="goto-exec-total"'), attnModalEl.innerHTML);
 }
 
 console.log("customer_disposition_frontend_ok");

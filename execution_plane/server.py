@@ -17,8 +17,8 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 import uuid
 import yaml
 
@@ -48,6 +48,10 @@ from se_contracts.schemas import (
 )
 from se_contracts.write_scope import get_scenario_dir
 
+from ._merger_qa_final import (
+    reset_qa_final_progress_callback,
+    set_qa_final_progress_callback,
+)
 from .config import load_templates
 from .integ_runtime import build_task as _build_integ_runtime_task
 from se_contracts.release_plan import runtime_task
@@ -2450,7 +2454,56 @@ class StandaloneExecutionRuntime:
         "accept_total",
     })
 
-    def apply_command(self, project_id: str, action: str, body: Dict[str, Any], *, allow_live: bool = True) -> Dict[str, Any]:
+    _TRACKED_BUSY_COMMAND_LABELS: Dict[str, str] = {
+        "run_qa_final": "正在运行终检（QA-FINAL）",
+        "declare_complete": "正在宣布全部交完",
+        "accept_total": "正在执行总验收与正式发布",
+        "reject_total": "正在按组打回返工",
+        "receive": "正在执行总合流验证与合入",
+        "activate": "正在激活合流里程碑",
+        "submit": "正在提交任务产出",
+    }
+
+    _TOTAL_LEVEL_BUSY_ACTIONS = frozenset({
+        "run_qa_final",
+        "declare_complete",
+        "accept_total",
+        "reject_total",
+    })
+
+    def _emit_execution_stage_event(
+        self,
+        session: SessionState,
+        event_type: str,
+        payload: Dict[str, Any],
+    ) -> None:
+        """Persist a lightweight progress event into execution_events immediately."""
+        key = (session.project_id, session.spec_version)
+        try:
+            with closing(self.service._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                self.service._emit(
+                    db,
+                    key,
+                    None,
+                    event_type,
+                    dict(payload),
+                    source="execution",
+                    actor="execution",
+                )
+        except Exception as exc:
+            logger.debug("emit execution stage event failed (%s/%s): %s", session.project_id, event_type, exc)
+        self.invalidate_snapshot_cache(session.project_id)
+
+    def apply_command(
+        self,
+        project_id: str,
+        action: str,
+        body: Dict[str, Any],
+        *,
+        allow_live: bool = True,
+        _qa_progress_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
         with self._lock:
             session, bundle = self._require_project(project_id)
         if action in self._LIVE_TOTAL_QA_GATED_ACTIONS and self._gate_bypass_depth() == 0:
@@ -2464,10 +2517,257 @@ class StandaloneExecutionRuntime:
                 )
             self.invalidate_snapshot_cache(project_id)
 
+        busy_token: Optional[str] = None
+        cb_token = None
+        tracked_label = self._TRACKED_BUSY_COMMAND_LABELS.get(action)
+        if tracked_label is not None:
+            raw_gid = str(body.get("group_id") or "").strip() if isinstance(body, dict) else ""
+            busy_gid = raw_gid or ("__total__" if action in self._TOTAL_LEVEL_BUSY_ACTIONS else None)
+            busy_token = self._autorun_enter(
+                project_id,
+                group_id=busy_gid,
+                label=tracked_label,
+                action=action,
+            )
+            if action == "run_qa_final":
+                def _on_qa_progress(ev: Dict[str, Any]) -> None:
+                    stage = str(ev.get("stage") or "").strip()
+                    stage_label = str(ev.get("label") or "").strip()
+                    status_val = str(ev.get("status") or "running").strip()
+                    current_val = ev.get("current")
+                    total_val = ev.get("total")
+                    stage_gid = str(ev.get("group_id") or "").strip()
+                    combined_label = (
+                        f"{tracked_label}：{stage_label}" if stage_label else tracked_label
+                    )
+                    if busy_token is not None:
+                        self._autorun_update(
+                            project_id,
+                            busy_token,
+                            label=combined_label,
+                            stage=stage or None,
+                            stage_label=stage_label or None,
+                            current=current_val,
+                            total=total_val,
+                            stage_group_id=stage_gid or None,
+                        )
+                    self._emit_execution_stage_event(
+                        session,
+                        "qa_final_stage",
+                        {
+                            "stage": stage,
+                            "label": stage_label,
+                            "current": current_val,
+                            "total": total_val,
+                            "group_id": stage_gid,
+                            "status": status_val,
+                        },
+                    )
+                    if callable(_qa_progress_hook):
+                        try:
+                            _qa_progress_hook(dict(ev))
+                        except Exception as hook_exc:
+                            logger.debug("qa_final job progress hook failed: %s", hook_exc)
+
+                cb_token = set_qa_final_progress_callback(_on_qa_progress)
+
         try:
             return self.service.execute_command(session, bundle, action, body, allow_live=allow_live, on_usage=_on_usage)
         finally:
+            if cb_token is not None:
+                reset_qa_final_progress_callback(cb_token)
+            if busy_token is not None:
+                self._autorun_exit(project_id, busy_token)
             self.invalidate_snapshot_cache(project_id)
+
+    def submit_qa_final_job(
+        self,
+        project_id: str,
+        body: Dict[str, Any],
+        *,
+        allow_live: bool = True,
+        jobs_reg: Any = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        """Submit ``run_qa_final`` as a deduplicated background job returning HTTP 202."""
+        with self._lock:
+            self._require_project(project_id)
+        reg = jobs_reg if jobs_reg is not None else getattr(self, "autorun_jobs", None)
+        if reg is None:
+            from .autorun_jobs import AutorunJobs
+
+            reg = AutorunJobs()
+            self.autorun_jobs = reg
+
+        clean_body = {k: v for k, v in (body or {}).items() if k != "async"}
+        quoted_pid = quote(project_id, safe="")
+
+        with reg.lock:
+            for existing in reg.jobs.values():
+                if (
+                    existing.get("project_id") == project_id
+                    and existing.get("action") == "run_qa_final"
+                    and existing.get("status") in ("queued", "running")
+                ):
+                    exist_id = str(existing["job_id"])
+                    return 202, {
+                        "ok": True,
+                        "accepted": True,
+                        "deduped": True,
+                        "action": "run_qa_final",
+                        "project_id": project_id,
+                        "job_id": exist_id,
+                        "status": str(existing.get("status") or "running"),
+                        "stage": existing.get("stage"),
+                        "stage_label": existing.get("stage_label"),
+                        "job_url": str(
+                            existing.get("job_url")
+                            or f"/api/projects/{quoted_pid}/execution/jobs/{exist_id}"
+                        ),
+                    }
+            if len(reg.jobs) >= 64:
+                oldest = next(
+                    (
+                        k for k, j in reg.jobs.items()
+                        if j.get("status") not in ("queued", "running")
+                    ),
+                    None,
+                )
+                if oldest is not None:
+                    del reg.jobs[oldest]
+            job_id = uuid.uuid4().hex
+            started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            started_mono = time.monotonic()
+            job_url = f"/api/projects/{quoted_pid}/execution/jobs/{job_id}"
+            base_ticket: Dict[str, Any] = {
+                "project_id": project_id,
+                "job_id": job_id,
+                "action": "run_qa_final",
+                "job_kind": "qa_final",
+                "group_id": "__total__",
+                "status": "queued",
+                "stage": "queued",
+                "stage_label": "正在运行终检（QA-FINAL）：已排队，即将启动",
+                "current": None,
+                "total": None,
+                "stage_group_id": "",
+                "progress": None,
+                "started_at": started_at,
+                "started_monotonic": started_mono,
+                "job_url": job_url,
+                "result": None,
+                "error": None,
+            }
+            reg.jobs[job_id] = dict(base_ticket)
+
+        def _update_job(**fields: Any) -> None:
+            with reg.lock:
+                cur = reg.jobs.get(job_id)
+                if cur is None:
+                    return
+                updated = dict(cur)
+                updated.update(fields)
+                reg.jobs[job_id] = updated
+
+        def _on_job_progress(ev: Dict[str, Any]) -> None:
+            stage = str(ev.get("stage") or "").strip()
+            stage_label = str(ev.get("label") or "").strip()
+            _update_job(
+                status="running",
+                stage=stage or "running",
+                stage_label=stage_label or "正在运行终检（QA-FINAL）",
+                current=ev.get("current"),
+                total=ev.get("total"),
+                stage_group_id=str(ev.get("group_id") or "").strip(),
+                progress={
+                    "stage": stage,
+                    "status": str(ev.get("status") or "running").strip(),
+                    "label": stage_label,
+                    "current": ev.get("current"),
+                    "total": ev.get("total"),
+                    "group_id": str(ev.get("group_id") or "").strip(),
+                },
+            )
+
+        def _worker() -> None:
+            _update_job(
+                status="running",
+                stage="starting",
+                stage_label="正在运行终检（QA-FINAL）",
+            )
+            try:
+                res = self.apply_command(
+                    project_id,
+                    "run_qa_final",
+                    clean_body,
+                    allow_live=allow_live,
+                    _qa_progress_hook=_on_job_progress,
+                )
+                is_qa_failed = (
+                    isinstance(res, dict)
+                    and (
+                        res.get("status") == "FAILED"
+                        or (
+                            isinstance(res.get("integration_action"), dict)
+                            and res["integration_action"].get("status") == "FAILED"
+                        )
+                    )
+                )
+                _update_job(
+                    status="succeeded",
+                    stage="completed",
+                    stage_label="终检已完成" if not is_qa_failed else "终检已完成（未通过）",
+                    http_status=422 if is_qa_failed else 200,
+                    qa_passed=not is_qa_failed,
+                    finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    result=res,
+                    error=None,
+                )
+            except Exception as exc:
+                err_code = (
+                    exc.code if isinstance(exc, OrchestratorError)
+                    else getattr(exc, "code", None) or "ERR_QA_FINAL_FAILED"
+                )
+                err_msg = (
+                    exc.message if isinstance(exc, OrchestratorError)
+                    else str(exc)
+                )
+                err_details = (
+                    dict(exc.details) if isinstance(exc, OrchestratorError) and isinstance(exc.details, dict)
+                    else (dict(exc.evidence) if isinstance(getattr(exc, "evidence", None), dict) else {})
+                )
+                _update_job(
+                    status="failed",
+                    stage="failed",
+                    stage_label=f"终检执行出错：{err_msg[:120]}",
+                    error_code=err_code,
+                    finished_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    error={
+                        "error_code": err_code,
+                        "message": err_msg,
+                        "details": err_details,
+                    },
+                )
+            finally:
+                self.invalidate_snapshot_cache(project_id)
+
+        try:
+            threading.Thread(target=_worker, daemon=True, name="l3-qa-final-job").start()
+        except RuntimeError:
+            with reg.lock:
+                reg.jobs.pop(job_id, None)
+            raise
+        self.invalidate_snapshot_cache(project_id)
+        return 202, {
+            "ok": True,
+            "accepted": True,
+            "action": "run_qa_final",
+            "project_id": project_id,
+            "job_id": job_id,
+            "status": "queued",
+            "stage": "queued",
+            "stage_label": "终检已入队，正在启动…",
+            "job_url": job_url,
+        }
 
     def _autorun_project_lock(self, project_id: str) -> threading.Lock:
         """同一项目同一时刻只允许一个 autorun 驱动，避免并发 claim/重复提交。"""
@@ -2548,6 +2848,9 @@ class StandaloneExecutionRuntime:
         project_id: str,
         group_id: Optional[str] = None,
         label: Optional[str] = None,
+        *,
+        action: Optional[str] = None,
+        job_id: Optional[str] = None,
     ) -> str:
         from uuid import uuid4
 
@@ -2556,17 +2859,41 @@ class StandaloneExecutionRuntime:
         gid = str(group_id).strip() if group_id else ""
         lbl = str(label).strip() if label else (f"正在执行 {gid}" if gid else "正在执行任务组")
         started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        entry: Dict[str, Any] = {
+            "group_id": gid or None,
+            "label": lbl,
+            "started_at": started_at,
+            "started_monotonic": time.monotonic(),
+        }
+        if action:
+            entry["action"] = str(action).strip()
+        if job_id:
+            entry["job_id"] = str(job_id).strip()
         with self._snapshot_cache_lock:
             self._active_autoruns[project_id] = self._active_autoruns.get(project_id, 0) + 1
             runs = self._active_autorun_meta.setdefault(project_id, {})
-            runs[token] = {
-                "group_id": gid or None,
-                "label": lbl,
-                "started_at": started_at,
-                "started_monotonic": time.monotonic(),
-            }
+            runs[token] = entry
         self.invalidate_snapshot_cache(project_id)
         return token
+
+    def _autorun_update(
+        self,
+        project_id: str,
+        token: str,
+        **fields: Any,
+    ) -> None:
+        self._ensure_snapshot_cache_state()
+        with self._snapshot_cache_lock:
+            runs = self._active_autorun_meta.get(project_id)
+            if not runs or token not in runs:
+                return
+            entry = runs[token]
+            for k, v in fields.items():
+                if v is None:
+                    entry.pop(k, None)
+                else:
+                    entry[k] = v
+        self.invalidate_snapshot_cache(project_id)
 
     def _autorun_exit(self, project_id: str, token: Optional[str] = None) -> None:
         self._ensure_snapshot_cache_state()
@@ -2602,12 +2929,16 @@ class StandaloneExecutionRuntime:
                     seen_group_ids.add(str(gid))
                 else:
                     has_project_level_run = True
-                out.append({
+                item: Dict[str, Any] = {
                     "group_id": gid,
                     "label": entry.get("label") or "正在执行任务组",
                     "started_at": entry.get("started_at"),
                     "elapsed_sec": round(max(0.0, now_mono - started_mono), 1),
-                })
+                }
+                for extra_key in ("action", "job_id", "stage", "stage_label", "current", "total", "stage_group_id"):
+                    if extra_key in entry and entry.get(extra_key) is not None:
+                        item[extra_key] = entry[extra_key]
+                out.append(item)
         jobs_reg = getattr(self, "autorun_jobs", None)
         if jobs_reg is not None and hasattr(jobs_reg, "active_jobs_for"):
             seen_job_ids: set[str] = set()
@@ -2622,6 +2953,17 @@ class StandaloneExecutionRuntime:
                     continue
                 if not gid and has_project_level_run:
                     continue
+                if j.get("job_kind") == "qa_final":
+                    raw_job = jobs_reg.get(project_id, jid) if jid else None
+                    j = dict(j)
+                    j["action"] = "run_qa_final"
+                    if isinstance(raw_job, dict):
+                        j["label"] = str(raw_job.get("stage_label") or "正在运行终检（QA-FINAL）")
+                        for extra_key in ("stage", "stage_label", "current", "total", "stage_group_id"):
+                            if raw_job.get(extra_key) is not None:
+                                j[extra_key] = raw_job[extra_key]
+                    else:
+                        j["label"] = "正在运行终检（QA-FINAL）"
                 out.append(j)
         return out
 
@@ -5841,8 +6183,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 gid_ar = str(ar.get("group_id") or "")
                 executing.append({
                     "group_id": gid_ar,
-                    "task_id": gid_ar or "autorun",
-                    "title": str(ar.get("label") or (f"正在执行 {gid_ar}" if gid_ar else "正在执行任务组")),
+                    "task_id": str(ar.get("action") or gid_ar or "autorun"),
+                    "title": str(ar.get("label") or ar.get("stage_label") or (f"正在执行 {gid_ar}" if gid_ar else "正在执行任务组")),
                     "discipline": _infer_group_discipline(groups_map.get(gid_ar), plan_by_gid.get(gid_ar)) if gid_ar else "",
                     "status": "RUNNING",
                 })
@@ -5918,6 +6260,28 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     qa_compact["release_blockers"] = _compact_reason_list(qa_raw.get("release_blockers"))
                     qa_compact["l2_error"] = _compact_error_text(qa_raw.get("l2_error"))
                     qa_compact["release_gate_error"] = _compact_error_text(qa_raw.get("release_gate_error"))
+                    qa_compact["reviewer_model"] = qa_raw.get("reviewer_model")
+                    qa_compact["l2_decision"] = qa_raw.get("l2_decision")
+                    l2_summary_val = qa_raw.get("l2_summary")
+                    qa_compact["l2_summary"] = str(l2_summary_val)[:600] if l2_summary_val is not None else ""
+                    l2_notes_raw = qa_raw.get("l2_notes")
+                    qa_compact["l2_notes"] = (
+                        [str(x)[:300] for x in l2_notes_raw[:10] if str(x or "").strip()]
+                        if isinstance(l2_notes_raw, list)
+                        else []
+                    )
+                    l2_findings_raw = qa_raw.get("l2_findings")
+                    qa_compact["l2_findings"] = (
+                        [dict(f) for f in l2_findings_raw[:25] if isinstance(f, dict)]
+                        if isinstance(l2_findings_raw, list)
+                        else []
+                    )
+                    suggested_raw = qa_raw.get("suggested_reject_groups")
+                    qa_compact["suggested_reject_groups"] = (
+                        [str(g).strip() for g in suggested_raw if str(g or "").strip()]
+                        if isinstance(suggested_raw, list)
+                        else []
+                    )
                 fd_raw = integ.get("final_delivery") if isinstance(integ.get("final_delivery"), dict) else None
                 fd_compact: Optional[Dict[str, Any]] = None
                 if fd_raw is not None:
@@ -6094,7 +6458,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 if job is None:
                     self._send_error_json(404, "ERR_JOB_NOT_FOUND", "任务不存在或已过期。")
                 else:
-                    self._send_json(200, job)
+                    job_payload = {k: v for k, v in job.items() if k != "started_monotonic"}
+                    self._send_json(200, job_payload)
                 return
             if raw_path == "/api/health":
                 remote = rt.service.remote
@@ -6543,6 +6908,15 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
                 if action_name in {"dead_letters", "replay_dead_letter"} and not allow_live:
                     self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求。")
+                    return
+                if action_name == "run_qa_final" and isinstance(body, dict) and bool(body.get("async")):
+                    status, res = rt.submit_qa_final_job(
+                        m.group(1),
+                        body,
+                        allow_live=allow_live,
+                        jobs_reg=self.server.autorun_jobs,
+                    )
+                    self._send_json(status, res)
                     return
                 if action_name == "dispatch":
                     with rt._dispatch_lock(m.group(1)):

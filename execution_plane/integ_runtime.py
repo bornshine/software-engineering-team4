@@ -34,6 +34,27 @@ from se_contracts.entry_contract import (
 from se_contracts.schemas import TaskKind, TaskRecord
 from se_contracts.state_owner import atomic_write_text
 from se_contracts.write_scope import is_path_allowed
+from se_contracts.integ_runtime_contract import (
+    CHECKPOINT,
+    FORBIDDEN_PATHS,
+    GODOT_FORBIDDEN_PATHS,
+    GODOT_REQUIRED_FILES,
+    GODOT_REQUIRED_TEST_FILES,
+    GODOT_WRITE_SCOPE,
+    GROUP_ID,
+    REQUIRED_FILES,
+    REQUIRED_TEST_FILES,
+    TASK_ID,
+    TITLE,
+    WRITE_SCOPE,
+    engine_family,
+    forbidden_paths_for,
+    is_runtime_managed_forbidden,
+    required_files_for,
+    required_test_files_for,
+    runtime_write_scope,
+    write_scope_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -117,50 +138,6 @@ def provision_html5_platform_runtime(workspace: Path) -> List[str]:
         atomic_write_text(target, src.read_text(encoding="utf-8"))
         written.append(rel)
     return written
-
-GROUP_ID = "TG-INTEG-RUNTIME"
-TASK_ID = "INTEG-RUNTIME"
-CHECKPOINT = f"{GROUP_ID}-M1"
-TITLE = "运行时联调：系统声明与生成索引接入入口"
-
-#: 精确到文件的写域（目录项以 / 结尾，文件项只允许该文件本身）。
-WRITE_SCOPE: List[str] = [
-    "game/src/main.js",
-    "game/index.html",
-    "game/src/modules/input_handler.js",
-    "game/src/modules/contract_registry.js",
-    "game/src/modules/game_state.js",
-    "game/src/modules/renderer.js",
-    "game/src/modules/",
-    "game/tests/integration/",
-]
-
-#: 禁写面（写域护栏之外的显式声明，提示与静态检查共用）。
-#: game/src/platform/ 是平台受管只读面（共享规则运行时由平台注入），联调只能 import 消费。
-FORBIDDEN_PATHS: List[str] = [
-    "game/src/systems/",
-    "game/src/generated/",
-    "game/src/platform/",
-    "game/tools/",
-    "game/contracts/",
-    "contracts/",
-    "game/package.json",
-    "game/data/",
-    "game/assets/",
-]
-
-#: 必备集成测试（精确文件名）：改版是整包替换，漏交即删除上一版测试
-#: （2026-12-17 改版包未含 tests/integration/ 任何文件，旧测试被删光、
-#: node 门失败）。生产侧与总合流侧静态门共用本清单，缺失整包拒绝，
-#: 不靠审校模型自觉（审校曾指出缺测试、第二轮仍放行）。
-REQUIRED_TEST_FILES: List[str] = [
-    "game/tests/integration/runtime_integration.test.mjs",
-    "game/tests/integration/main_dom_smoke.test.mjs",
-]
-
-REQUIRED_FILES: List[str] = [
-    "game/src/main.js", "game/index.html", *REQUIRED_TEST_FILES,
-]
 
 #: 真实系统声明（集成测试唯一合法声明来源）：runtime_integration 必须
 #: 加载这两个原文件注入纯核心，禁止在测试里内嵌自造 transitions/
@@ -353,37 +330,6 @@ RESIDUE_MARKERS = ("SKELETON", "placeholder", "占位", "TODO", "未实现")
 # 按引擎区分（html 原样，godot 给 project.godot/scenes/scripts/src/main.gd）。
 # ---------------------------------------------------------------------------
 
-GODOT_WRITE_SCOPE: List[str] = [
-    "game/project.godot",
-    "game/scenes/",
-    "game/scripts/",
-    "game/src/main.gd",
-    "game/tests/integration/",
-]
-
-GODOT_REQUIRED_TEST_FILES: List[str] = [
-    "game/tests/integration/runtime_integration.gd",
-]
-
-GODOT_REQUIRED_FILES: List[str] = [
-    "game/project.godot",
-    "game/scenes/main.tscn",
-    "game/src/main.gd",
-    *GODOT_REQUIRED_TEST_FILES,
-]
-
-GODOT_FORBIDDEN_PATHS: List[str] = [
-    "game/src/systems/",
-    "game/src/generated/",
-    "game/src/platform/",
-    "game/tools/",
-    "game/contracts/",
-    "contracts/",
-    "game/data/",
-    "game/assets/",
-    "game/addons/",
-]
-
 #: 真实入口 finish 别名（2026-12-22 batch2 实证）：发布门 godot_cases 固定
 #: step action="finish" 期望 playing->won，但 SYS 声明的真实输入可能是
 #: IN_BTN_PRESS/IN_BTN_RELEASE 这类玩法输入、根本没有 finish/mode=finish
@@ -404,65 +350,6 @@ GODOT_FINISH_RULE = (
     "won 仍由真实入口运行门拒绝。集成测试须断言 se_drive(\"finish\") 后 "
     "se_state==\"won\"（经上述真实序列，非测试内直写状态）。"
 )
-
-
-def engine_family(engine: Any = None) -> str:
-    """引擎族：id 含 godot 为 godot，其余（html5-web/web-canvas-ts/未知）为 html。"""
-    return "godot" if "godot" in str(engine or "").lower() else "html"
-
-
-def _project_module_dirs(bundle: Any = None, session: Any = None) -> List[str]:
-    """Derive ``game/src/modules/<gdd_id>/`` write dirs from the real project (no xiyou fallback)."""
-    ids: List[str] = []
-    gdd_index = getattr(bundle, "gdd_index", None) if bundle is not None else None
-    for mod in (getattr(gdd_index, "modules", None) or []):
-        gid = str(getattr(mod, "gdd_id", "") or "").strip().lower()
-        if gid and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", gid) and ".." not in gid:
-            path = f"game/src/modules/{gid}/"
-            if path not in ids:
-                ids.append(path)
-    if not ids and session is not None:
-        tasks = getattr(session, "tasks", None) or {}
-        for task in tasks.values():
-            gid = str(getattr(task, "gdd_ref", "") or "").strip().lower()
-            if gid and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", gid) and ".." not in gid:
-                path = f"game/src/modules/{gid}/"
-                if path not in ids:
-                    ids.append(path)
-    return sorted(ids)
-
-
-def write_scope_for(
-    engine: Any = None,
-    *,
-    bundle: Any = None,
-    session: Any = None,
-) -> List[str]:
-    if engine_family(engine) == "godot":
-        return list(GODOT_WRITE_SCOPE)
-    base = list(WRITE_SCOPE)
-    if bundle is not None or session is not None:
-        module_dirs = _project_module_dirs(bundle=bundle, session=session)
-        if module_dirs:
-            idx = base.index("game/src/modules/") if "game/src/modules/" in base else len(base) - 1
-            base = [p for p in base if p != "game/src/modules/"]
-            for off, mdir in enumerate(module_dirs):
-                if mdir not in base:
-                    base.insert(idx + off, mdir)
-    return base
-
-
-def required_files_for(engine: Any = None) -> List[str]:
-    return list(GODOT_REQUIRED_FILES if engine_family(engine) == "godot" else REQUIRED_FILES)
-
-
-def required_test_files_for(engine: Any = None) -> List[str]:
-    return list(
-        GODOT_REQUIRED_TEST_FILES if engine_family(engine) == "godot" else REQUIRED_TEST_FILES)
-
-
-def forbidden_paths_for(engine: Any = None) -> List[str]:
-    return list(GODOT_FORBIDDEN_PATHS if engine_family(engine) == "godot" else FORBIDDEN_PATHS)
 
 
 def _req_ids_from_bundle(bundle: Any, attr: str) -> List[str]:
@@ -1485,8 +1372,7 @@ def static_violations(
             violations.append(f"联调产物超出写域: {path}")
         # 写域目录（game/src/modules/）内仍禁写受管文件：module_binding 由合流器
         # 确定性再生，系统声明/generated 只消费不改写。
-        if path.endswith("/module_binding.json") or path.endswith("_system.json") \
-                or "/generated/" in path:
+        if is_runtime_managed_forbidden(path):
             violations.append(f"联调产物禁写受管文件: {path}")
         text = entry.get("text")
         if not isinstance(text, str):

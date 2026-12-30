@@ -19,6 +19,7 @@ import hashlib
 import logging
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
@@ -50,6 +51,47 @@ logger = logging.getLogger("orchestrator.e8_receiver")
 # E8 冒烟作用域：执行组只负责本组 SYS 任务的场景，其余模块场景属于尚未生产的组。
 SYS_TASK_ID_RE = re.compile(r"^SYS-\d{3}$")
 MANAGED_SMOKE_TOOL_RELS = ("game/tools/run_smoke_tests.mjs", "game/tools/build_check.mjs")
+BUILD_CACHE_RELS = (
+    "game/.godot",
+    ".godot",
+    "game/node_modules",
+    "node_modules",
+    "game/package-lock.json",
+)
+
+
+def _cleanup_build_caches(workdir: Path) -> List[str]:
+    """Remove transient engine/dependency caches before staging the candidate tree.
+
+    L2 build/smoke may generate Godot editor caches or npm install artifacts; they
+    must never be committed as producer files or leak into downstream receipts.
+    """
+    removed: List[str] = []
+    root = Path(workdir)
+    for rel in BUILD_CACHE_RELS:
+        target = root / rel
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+                removed.append(rel)
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+                removed.append(rel)
+        except OSError as exc:
+            logger.warning("清理构建缓存失败 [%s]: %s", rel, exc)
+    return removed
+
+
+def _inject_bootstrap_harness(manager, session: SessionState, workdir: Path) -> List[str]:
+    """Bootstrap injection order: plugin harness first, then authoritative contracts.
+
+    ``inject_authoritative_replay_harness`` may upgrade runtime_harness (e.g. Godot
+    CLI path or engine replay command); writing contracts first would persist the
+    stale pre-injection profile into contracts/tech_profile.yaml.
+    """
+    harness_files = inject_authoritative_replay_harness(session, workdir)
+    manager.write_contracts_to_main(session, workspace=workdir)
+    return list(harness_files or [])
 
 
 def _git(git, args, *, cwd=None) -> str:
@@ -927,8 +969,8 @@ def receive_e8_package(
 
             # 3. For BOOTSTRAP (TECH-001): ensure contracts/ and inject authoritative scenario_replay.mjs (Option 4A)
             if group_kind == "bootstrap":
-                manager.write_contracts_to_main(session, workspace=workdir)
-                harness_files = inject_authoritative_replay_harness(session, workdir)
+                # 先注入插件 harness（可能升级 tech_profile.runtime_harness），再写 contracts。
+                harness_files = _inject_bootstrap_harness(manager, session, workdir)
                 for rel in (*CONTRACT_PATHS, *harness_files):
                     fp = workdir / rel
                     if fp.is_file():
@@ -1146,6 +1188,7 @@ def receive_e8_package(
             # 8. Commit isolated candidate tree & pin git ref (main remains untouched!)
             if _clean_main(git) != base:
                 raise IntegrationError("BASE_CHANGED", "技术接收期间工程 HEAD 已变化，请重新接收。")
+            _cleanup_build_caches(workdir)
             git._run_git(["config", "core.autocrlf", "false"])
             stage_paths = ["game", *CONTRACT_PATHS] if group_kind == "bootstrap" else ["game"]
             _git(git, ["add", "-A", "--", *stage_paths], cwd=workdir)

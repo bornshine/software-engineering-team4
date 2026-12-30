@@ -60,6 +60,25 @@ class UiActionContractSchemaTest(unittest.TestCase):
         l1_change = self.contract["ccr_status_rules"]["AWAITING_DECISION"]["when_change_type_L1_CHANGE"]
         self.assertIn("adjudicate_approve", l1_change["forbidden_actions"])
 
+        # Item 27 contract entries: COLLECTING reject_total, async run_qa_final 202, qa_final findings, overwrite error code
+        collecting_cond = self.contract["total_integration_state"]["COLLECTING"]["conditional_actions"]
+        self.assertIn("reject_total", collecting_cond)
+        run_qa_contract = self.contract["payload_contracts"]["run_qa_final"]
+        self.assertEqual(run_qa_contract["async_response_status"], 202)
+        self.assertIn("async", run_qa_contract["optional_fields"])
+        self.assertIn("stage_label", run_qa_contract["job_poll_fields"])
+        qa_fields = self.contract["payload_contracts"]["live_status_response"]["qa_final_fields"]
+        for req_field in ("reviewer_model", "l2_decision", "l2_summary", "l2_notes", "l2_findings", "suggested_reject_groups"):
+            self.assertIn(req_field, qa_fields)
+        self.assertEqual(
+            self.contract["payload_contracts"]["live_status_response"]["qa_final_stage_event"]["event_type"],
+            "qa_final_stage",
+        )
+        self.assertIn(
+            "E8_BUILD_OVERWROTE_CANDIDATE",
+            self.contract["payload_contracts"]["known_integration_error_codes"],
+        )
+
 
 class StaticRouteAndDualModeAlignmentTest(unittest.TestCase):
     def test_frontend_api_routes_exist_on_backend_servers(self) -> None:
@@ -764,6 +783,61 @@ console.log(JSON.stringify(results));
                 entry["formattedNoBlockers"],
                 f"wire code {code} 被笼统文案覆盖: {entry['formattedNoBlockers']}",
             )
+
+    def test_item27_qa_final_findings_collecting_reject_async_and_overwrite_code(self) -> None:
+        exec_js = (ROOT / "frontend" / "execution.js").read_text(encoding="utf-8")
+        self.assertIn("body.async = true;", exec_js, "run_qa_final must send async: true for 202 mode")
+        self.assertIn("E8_BUILD_OVERWROTE_CANDIDATE", exec_js)
+        self.assertIn("renderLastTotalRejectionHtml", exec_js)
+
+        studio_js = (ROOT / "studio_frontend" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("E8_BUILD_OVERWROTE_CANDIDATE", studio_js)
+        self.assertIn("l2_findings", studio_js)
+        self.assertIn("stage_label", studio_js)
+
+        chat_js = (ROOT / "studio_frontend" / "agent_chat.js").read_text(encoding="utf-8")
+        self.assertIn('type === "qa_final_stage"', chat_js)
+
+        app_script = """
+global.window = { location: { pathname: "/", search: "", hash: "", origin: "http://127.0.0.1" }, addEventListener: () => {}, parent: null };
+global.window.parent = global.window;
+const l2 = require("./frontend/app.js");
+console.log(JSON.stringify({
+  title: l2.lookupIntegrationCodeTitle("E8_BUILD_OVERWROTE_CANDIDATE"),
+  formatted: l2.formatApiError({ error_code: "ERR_EXEC_CONFLICT", message: "请求失败", details: { integration_code: "E8_BUILD_OVERWROTE_CANDIDATE" } }, 409),
+}));
+"""
+        app_out = json.loads(_run_node(app_script))
+        self.assertEqual(app_out["title"], "构建脚本覆写了候选产物文件")
+        self.assertIn("构建脚本覆写了候选产物文件", app_out["formatted"])
+
+    def test_live_status_qa_compact_covers_all_contract_qa_final_fields(self) -> None:
+        contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+        required_new_fields = (
+            "reviewer_model",
+            "l2_decision",
+            "l2_summary",
+            "l2_notes",
+            "l2_findings",
+            "suggested_reject_groups",
+        )
+        qa_fields = contract["payload_contracts"]["live_status_response"]["qa_final_fields"]
+        for field in required_new_fields:
+            self.assertIn(field, qa_fields)
+
+        exec_srv = (ROOT / "execution_plane" / "server.py").read_text(encoding="utf-8")
+        marker = "qa_compact = {}"
+        idx = exec_srv.find(marker)
+        self.assertNotEqual(idx, -1, "execution_plane/server.py must construct qa_compact in /live-status")
+        end_idx = exec_srv.find("integration_summary = {", idx)
+        self.assertNotEqual(end_idx, -1, "execution_plane/server.py must assemble integration_summary after qa_compact")
+        qa_compact_block = exec_srv[idx:end_idx]
+        missing = [f for f in required_new_fields if f'"{f}"' not in qa_compact_block]
+        self.assertEqual(
+            missing,
+            [],
+            f"execution_plane/server.py /live-status qa_compact is missing contract qa_final_fields: {missing}",
+        )
 
 
 if __name__ == "__main__":

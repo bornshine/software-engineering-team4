@@ -66,6 +66,7 @@ const executionBoard = (() => {
   let busy = false;
   let loadingInitial = false;
   let busyAction = null; // { key, action, taskId, label, startedAt }
+  let qaFinalStageLabel = "";
   let backendBusySince = 0;
   let elapsedTimer = null;
   let topLoadingBar = null;
@@ -102,6 +103,7 @@ const executionBoard = (() => {
     IN_FLIGHT_PACKAGES: "仍有任务包正在合流/核验中",
     NO_MERGED_PACKAGES: "尚未有任何已合流任务包",
     COMPLETION_NOT_DECLARED: "尚未宣布全部交完（declare_complete）",
+    E8_BUILD_OVERWROTE_CANDIDATE: "构建脚本覆写了候选产物文件",
   };
 
   function formatCompletionBlockerHtml(code, items = []) {
@@ -142,6 +144,192 @@ const executionBoard = (() => {
     return firstTitle || gid || "";
   }
 
+  function extractActiveQaFinalRun(activeAutoruns) {
+    const arList = Array.isArray(activeAutoruns) ? activeAutoruns : [];
+    const found = arList.find(
+      (r) =>
+        r &&
+        typeof r === "object" &&
+        (r.action === "run_qa_final" ||
+          r.group_id === "__total__" ||
+          /终检|qa[_-]?final/i.test(String(r.label || "")))
+    );
+    if (!found) return null;
+    const label = String(found.label || "正在运行终检（QA-FINAL）").trim();
+    const rawStageLabel = String(found.stage_label || "").trim();
+    const current = Number(found.current || 0);
+    const total = Number(found.total || 0);
+    const suffix = current > 0 && total > 0 && rawStageLabel && !rawStageLabel.includes(`${current}/${total}`)
+      ? ` (${current}/${total})`
+      : "";
+    return {
+      entry: found,
+      action: String(found.action || "run_qa_final"),
+      stage: String(found.stage || "").trim(),
+      label,
+      stageLabel: rawStageLabel ? `${rawStageLabel}${suffix}` : "",
+      current,
+      total,
+    };
+  }
+
+  function formatAsyncQaFinalError(errVal) {
+    if (!errVal) return "";
+    if (typeof errVal === "string") return plainError(errVal.trim());
+    if (typeof errVal === "object") {
+      if (typeof formatApiError === "function") {
+        const formatted = String(formatApiError(errVal) || "").trim();
+        if (formatted && formatted !== "[object Object]") return formatted;
+      }
+      const code = String(errVal.error_code || errVal.code || errVal.reason || "").trim();
+      const msg = String(errVal.message || errVal.detail || errVal.error || "").trim();
+      const combined = `${code ? `[${code}] ` : ""}${msg}`.trim();
+      if (combined) return plainError(combined, errVal.details || null);
+      try {
+        return JSON.stringify(errVal);
+      } catch {
+        return "后台终检作业执行失败";
+      }
+    }
+    return String(errVal).trim();
+  }
+
+  function resolveAsyncQaFinalOutcome(finalJob, currentSnapshot = null) {
+    const job = finalJob && typeof finalJob === "object" ? finalJob : {};
+    const jStatus = String(job.status || "").toLowerCase();
+    const resPayload = job.result && typeof job.result === "object" ? job.result : null;
+    const qaAct = resPayload?.integration_action || {};
+    const qaRep = qaAct.qa_final || resPayload?.integration?.qa_final || currentSnapshot?.integration?.qa_final || {};
+    const isJobFailed = jStatus === "failed" || jStatus === "error";
+    const formattedJobErr = formatAsyncQaFinalError(job.error);
+    if (isJobFailed) {
+      if (formattedJobErr) {
+        return { ok: false, error: `运行终检失败：${formattedJobErr}`, notice: "" };
+      }
+      const actErr = formatAsyncQaFinalError(qaAct.message || qaAct.error);
+      if (actErr) {
+        return { ok: false, error: `运行终检失败：${actErr}`, notice: "" };
+      }
+      const blockers = Array.isArray(qaRep.blocking_reasons) && qaRep.blocking_reasons.length
+        ? qaRep.blocking_reasons.join("、")
+        : "终检后台作业失败，请查看日志或稍后重试";
+      return { ok: false, error: `运行终检失败：${blockers}`, notice: "" };
+    }
+    if (qaAct.status === "FAILED" || qaRep.passed === false) {
+      const findingsCnt = Array.isArray(qaRep.l2_findings) ? qaRep.l2_findings.length : 0;
+      const reasons = Array.isArray(qaRep.blocking_reasons) && qaRep.blocking_reasons.length
+        ? qaRep.blocking_reasons.join("、")
+        : (formatAsyncQaFinalError(qaAct.message) || "终检未通过，请查看下方问题明细并按组打回返工");
+      return {
+        ok: false,
+        error: `运行终检未通过${findingsCnt ? `（审出 ${findingsCnt} 条问题）` : ""}：${reasons}`,
+        notice: "",
+      };
+    }
+    return { ok: true, error: "", notice: "终检（QA-FINAL）已完成，请查看验收结论。" };
+  }
+
+  function normalizeQaFinalJobUrl(jobUrl, currentUrl, jobId) {
+    const raw = String(jobUrl || "").trim();
+    if (raw) {
+      if (raw.startsWith("/execution/api/")) return raw.slice("/execution".length);
+      return raw;
+    }
+    return `${currentUrl}/jobs/${encodeURIComponent(String(jobId || ""))}`;
+  }
+
+  function renderLastTotalRejectionHtml(rej) {
+    if (!rej || typeof rej !== "object") return "";
+    const failure = rej.failure && typeof rej.failure === "object" ? rej.failure : {};
+    const evidence = failure.evidence && typeof failure.evidence === "object" ? failure.evidence : {};
+    const rawCode = String(failure.code || rej.code || "").trim();
+    const codeZh = rawCode ? (EXEC_BLOCKER_LABELS_ZH[rawCode] || plainError(rawCode)) : "";
+    const headlineCode = rawCode
+      ? (codeZh && codeZh !== rawCode ? `${esc(codeZh)}（<code>${esc(rawCode)}</code>）` : `<code>${esc(rawCode)}</code>`)
+      : "";
+    const rawDetail = String(rej.reason || failure.detail || "").trim();
+    const overwritten = Array.isArray(evidence.overwritten_files) ? evidence.overwritten_files.filter(Boolean) : [];
+    const overwrittenHtml = overwritten.length
+      ? `<div style="margin-top:5px;font-size:12px;"><strong>被构建脚本覆写的文件（${overwritten.length} 个）：</strong><ul style="margin:3px 0 0 18px;padding:0;">${overwritten
+          .slice(0, 6)
+          .map((item) => {
+            const p = typeof item === "string" ? item : String(item.path || "");
+            const exp = typeof item === "object" && item.expected_sha256 ? String(item.expected_sha256).slice(0, 8) : "";
+            const act = typeof item === "object" && item.actual_sha256 ? String(item.actual_sha256).slice(0, 8) : "";
+            const diffTxt = exp && act ? `（期望 <code>${esc(exp)}</code> → 实际 <code>${esc(act)}</code>）` : "";
+            return `<li><code>${esc(p)}</code>${diffTxt}</li>`;
+          })
+          .join("")}</ul></div>`
+      : "";
+    const bsErr = String(
+      evidence.build_smoke?.evidence?.error ||
+        evidence.build_smoke?.detail ||
+        evidence.build_smoke?.error ||
+        ""
+    ).trim();
+    const bsHtml = bsErr
+      ? `<div style="margin-top:5px;font-size:12px;"><strong>构建冒烟报错：</strong>${esc(bsErr.slice(0, 360))}</div>`
+      : "";
+    const collectedFindings = [];
+    if (Array.isArray(evidence.findings)) {
+      for (const f of evidence.findings) {
+        if (f && typeof f === "object") collectedFindings.push(f);
+      }
+    }
+    if (evidence.l2_reports && typeof evidence.l2_reports === "object") {
+      for (const [tid, rep] of Object.entries(evidence.l2_reports)) {
+        const flist = Array.isArray(rep?.findings) ? rep.findings : [];
+        for (const f of flist) {
+          if (f && typeof f === "object") collectedFindings.push({ ...f, _task_id: f.task_id || tid });
+        }
+      }
+    }
+    const findingsHtml = collectedFindings.length
+      ? `<div style="margin-top:5px;font-size:12px;"><strong>退回审出要点（前 ${Math.min(4, collectedFindings.length)}/${collectedFindings.length} 条）：</strong><ul style="margin:3px 0 0 18px;padding:0;">${collectedFindings
+          .slice(0, 4)
+          .map((f) => {
+            const loc = [f.ac_id, f.group_id || f._task_id, f.path].filter(Boolean).map((x) => `<code>${esc(x)}</code>`).join(" · ");
+            const msg = String(f.detail || f.message || f.evidence || f.category || "").trim();
+            return `<li>${loc ? `${loc}：` : ""}${esc(msg.slice(0, 220))}</li>`;
+          })
+          .join("")}</ul></div>`
+      : "";
+    const summaryText = rawDetail ? esc(rawDetail.slice(0, 600)) : (headlineCode ? "" : "上一版总合流校验未通过，请查看明细并返工。");
+    return `<div class="exec-banner-warn" data-total-rejection-code="${esc(rawCode)}">
+        <strong>最近一次总合流未通过${headlineCode ? ` · ${headlineCode}` : ""}：</strong>${summaryText}${rej.rejected_by ? `（${esc(rej.rejected_by)}）` : ""}
+        ${overwrittenHtml}${bsHtml}${findingsHtml}
+        <details style="margin-top:6px;"><summary style="cursor:pointer;font-size:11.5px;">展开原始排查记录</summary><pre style="white-space:pre-wrap;font-size:11px;max-height:180px;overflow:auto;margin-top:4px;">${esc(JSON.stringify(rej, null, 2))}</pre></details>
+      </div>`;
+  }
+
+  function deriveSuggestedRejectGroups(qa) {
+    if (!qa || typeof qa !== "object") return [];
+    if (Array.isArray(qa.suggested_reject_groups) && qa.suggested_reject_groups.length) {
+      return Array.from(new Set(qa.suggested_reject_groups.map((g) => String(g || "").trim()).filter(Boolean)));
+    }
+    const findings = Array.isArray(qa.l2_findings) ? qa.l2_findings : [];
+    return Array.from(new Set(findings.map((f) => String(f?.group_id || "").trim()).filter(Boolean)));
+  }
+
+  function buildSuggestedRejectReason(qa) {
+    if (!qa || typeof qa !== "object") return "";
+    const findings = Array.isArray(qa.l2_findings) ? qa.l2_findings.filter((f) => f && typeof f === "object") : [];
+    if (findings.length) {
+      const parts = findings.slice(0, 3).map((f, i) => {
+        const tag = [f.group_id || f.suspect_upstream_task_id, f.path || f.ac_id].filter(Boolean).join("/");
+        const d = String(f.detail || f.evidence || "").trim().slice(0, 120);
+        return `${i + 1}) ${tag ? `[${tag}] ` : ""}${d}`;
+      });
+      return `终检未通过（共 ${findings.length} 项问题）：${parts.join("；")}`.slice(0, 480);
+    }
+    if (qa.l2_summary) return `终检未通过：${String(qa.l2_summary).trim()}`.slice(0, 480);
+    if (qa.verdict_reason) return `终检未通过：${String(qa.verdict_reason).trim()}`.slice(0, 480);
+    if (Array.isArray(qa.blocking_reasons) && qa.blocking_reasons.length) {
+      return `终检未通过（阻断：${qa.blocking_reasons.join("、")}），打回相关组修复。`.slice(0, 480);
+    }
+    return "";
+  }
+
   function _detectBackendWork() {
     if (!snapshot) return { active: false, label: "", detail: "", kind: "backend" };
     const activeItems = [];
@@ -154,10 +342,19 @@ const executionBoard = (() => {
         }
       }
     }
+    const qaRun = extractActiveQaFinalRun(snapshot.active_autoruns);
     const hasAutoruns = _hasActiveAutoruns(snapshot.active_autoruns);
     const isBusyFlag = Boolean(snapshot.busy);
     if (!isBusyFlag && !hasAutoruns && activeItems.length === 0) {
       return { active: false, label: "", detail: "", kind: "backend" };
+    }
+    if (qaRun && activeItems.length === 0) {
+      return {
+        active: true,
+        kind: "backend",
+        label: qaRun.label || "正在运行终检（QA-FINAL）",
+        detail: qaRun.stageLabel || "正在执行构建冒烟、历史合流包复验与独立总 QA 终审…",
+      };
     }
     if (activeItems.length > 0) {
       const first = activeItems[0];
@@ -2241,14 +2438,7 @@ const executionBoard = (() => {
     }
     const groupPassed = group.delivery?.status === "MILESTONE_ACTIVE" || group.delivery?.status === "MERGED";
     if (group.last_total_rejection && !groupPassed) {
-      const rej = group.last_total_rejection;
-      const shortRej = String(
-        rej.reason || rej.failure?.detail || rej.failure?.code || "上一版总合流校验未通过，请查看明细并返工。"
-      ).slice(0, 220);
-      groupBanners.push(`<div class="exec-banner-warn">
-        <strong>最近一次总合流未通过：</strong>${esc(shortRej)}${rej.rejected_by ? `（${esc(rej.rejected_by)}）` : ""}
-        <details style="margin-top:6px;"><summary style="cursor:pointer;font-size:11.5px;">展开原始排查记录</summary><pre style="white-space:pre-wrap;font-size:11px;max-height:180px;overflow:auto;margin-top:4px;">${esc(JSON.stringify(rej, null, 2))}</pre></details>
-      </div>`);
+      groupBanners.push(renderLastTotalRejectionHtml(group.last_total_rejection));
     }
     const baselineMismatch = Boolean(
       group.baseline_mismatch
@@ -3014,6 +3204,7 @@ const executionBoard = (() => {
       ? Math.min(100, Math.round((expectedMerged / expectedTotal) * 100))
       : inFlight ? Math.round((merged / inFlight) * 100) : 0;
     const qa = integ.qa_final;
+    const qaFinalRun = extractActiveQaFinalRun(snap?.active_autoruns);
     const localQaFinalInFlight = Boolean(
       _isBtnBusy("run_qa_final", "") ||
       (busyAction && busyAction.action === "run_qa_final")
@@ -3022,15 +3213,30 @@ const executionBoard = (() => {
       snap?.busy ||
       (Array.isArray(snap?.active_autoruns) && snap.active_autoruns.length > 0)
     );
-    const isQaFinalRunningNow = Boolean(snapBusy || localQaFinalInFlight);
+    const isQaFinalRunningNow = Boolean(snapBusy || localQaFinalInFlight || qaFinalRun);
+    const liveQaStageLabel = String(
+      (localQaFinalInFlight ? qaFinalStageLabel : "") ||
+      qaFinalRun?.stageLabel ||
+      qaFinalStageLabel ||
+      ""
+    ).trim();
     const isQaFinalIdle = Boolean(
       integ.state === "QA_FINAL_RUNNING" &&
       !qa &&
       !isQaFinalRunningNow
     );
+    const isQaFinalFailedIdle = Boolean(
+      integ.state === "QA_FINAL_RUNNING" &&
+      !isQaFinalRunningNow &&
+      qa &&
+      qa.passed === false &&
+      !qa.stale
+    );
     const stateLabel = isQaFinalIdle
       ? "待运行终检"
-      : (TOTAL_STATE_LABELS[integ.state] || integ.state || "—");
+      : isQaFinalFailedIdle
+        ? "终检未通过（待打回返工）"
+        : (TOTAL_STATE_LABELS[integ.state] || integ.state || "—");
     const chips = TOTAL_COUNT_KEYS
       .map(([key, status]) => `<span class="exec-inspect-chip ${key === "merged" ? "is-ok" : ["rejected", "suspended_req_defect", "dirty"].includes(key) && counts[key] ? "is-alert" : ""}">${TOTAL_PACKAGE_LABELS[status]} <strong>${Number(counts[key] || 0)}</strong></span>`)
       .join("");
@@ -3065,17 +3271,54 @@ const executionBoard = (() => {
     };
     const qaReleaseGateErrText = qa?.release_gate_error ? formatQaErrorText(qa.release_gate_error) : "";
     const qaL2ErrText = qa?.l2_error ? formatQaErrorText(qa.l2_error) : "";
+    const qaFindings = Array.isArray(qa?.l2_findings) ? qa.l2_findings.filter((f) => f && typeof f === "object") : [];
+    const qaNotes = Array.isArray(qa?.l2_notes)
+      ? qa.l2_notes.map((n) => String(n || "").trim()).filter(Boolean)
+      : (typeof qa?.l2_notes === "string" && qa.l2_notes.trim() ? [qa.l2_notes.trim()] : []);
+    const qaSuggestedGroups = deriveSuggestedRejectGroups(qa);
+    const qaFindingsHtml = qaFindings.length
+      ? `<div class="exec-qa-findings" data-qa-findings-count="${qaFindings.length}" style="margin-top:8px;padding:10px 12px;border-radius:8px;border:1px solid rgba(224,108,85,0.45);background:rgba(196,90,69,0.1);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong style="font-size:12.5px;color:#ffb4a4;">独立总 QA 审出问题明细（${qaFindings.length} 条）</strong>
+            ${qaSuggestedGroups.length ? `<span style="font-size:11.5px;color:var(--gold-bright,#e0b35c);">建议打回返工组：${qaSuggestedGroups.map((g) => `<code>${esc(g)}</code>`).join(" ")}</span>` : ""}
+          </div>
+          <ul class="exec-evidence" style="margin:0;display:flex;flex-direction:column;gap:6px;list-style:none;padding:0;">
+            ${qaFindings
+              .map((f, idx) => {
+                const sev = String(f.severity || "MAJOR").toUpperCase();
+                const owner = String(f.group_id || f.suspect_upstream_task_id || "").trim();
+                const detailTxt = String(f.detail || f.evidence || f.message || "").trim();
+                const fixTxt = String(f.suggested_fix || "").trim();
+                return `<li style="padding:7px 9px;border-radius:6px;border:1px solid rgba(255,255,255,0.08);background:rgba(12,14,18,0.45);">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;margin-bottom:3px;">
+                    <span class="exec-inspect-chip is-alert" style="padding:0 6px;">#${idx + 1} ${esc(sev)}</span>
+                    ${f.ac_id ? `<code>${esc(f.ac_id)}</code>` : ""}
+                    ${f.category ? `<span class="exec-inspect-chip" style="padding:0 6px;">${esc(f.category)}</span>` : ""}
+                    ${owner ? `<span class="exec-inspect-chip" style="padding:0 6px;">归属：<code>${esc(owner)}</code></span>` : ""}
+                    ${f.path ? `<code>${esc(f.path)}</code>` : ""}
+                  </div>
+                  <div style="font-size:12.5px;line-height:1.45;color:var(--text,#f2efe8);">${esc(detailTxt || "存在待修质量缺陷")}</div>
+                  ${fixTxt ? `<div style="margin-top:3px;font-size:11.5px;color:var(--text-muted,#a8a69e);"><strong>修复建议：</strong>${esc(fixTxt)}</div>` : ""}
+                </li>`;
+              })
+              .join("")}
+          </ul>
+        </div>`
+      : "";
     const qaHtml = qa
       ? `<div class="exec-total-summary-item ${qa.passed && !qa.stale ? "is-ok" : "is-fail"}">
-          终检（QA-FINAL）：${esc(qaVerdictLabel)} · ${esc(qaModeLabel)}${qa.head_commit_short ? ` · 绑定总工程 <code>${esc(qa.head_commit_short)}</code>` : ""}
+          终检（QA-FINAL）：${esc(qaVerdictLabel)} · ${esc(qaModeLabel)}${qa.reviewer_model ? ` · 评审模型 <code>${esc(qa.reviewer_model)}</code>` : ""}${qa.l2_decision ? ` · 裁决 <code>${esc(qa.l2_decision)}</code>` : ""}${qa.head_commit_short ? ` · 绑定总工程 <code>${esc(qa.head_commit_short)}</code>` : ""}
           ${qa.stale ? `<br><strong>⚠ 终检报告已过期（stale）</strong>：报告返工代次 #${esc(qa.rework_generation ?? 0)} ≠ 当前 #${esc(qa.current_rework_generation ?? integ.rework_generation ?? 0)}` : ""}
+          ${qa.l2_summary ? `<br>总 QA 评审摘要：${esc(qa.l2_summary)}` : ""}
           ${qa.verdict_reason ? `<br>判定说明：${esc(qa.verdict_reason)}` : ""}
           ${qaL2ErrText ? `<br>QA 评审报错：${esc(plainError(qaL2ErrText))}` : ""}
           ${qaReleaseGateErrText ? `<br>发布前置阻断：${esc(plainError(qaReleaseGateErrText))}` : ""}
           ${Array.isArray(qa.upstream_mock_groups) && qa.upstream_mock_groups.length ? `<br>含上游 Mock 组：<code>${esc(qa.upstream_mock_groups.join("、"))}</code>` : ""}
           ${qa.blocking_reasons?.length ? `<br>阻断原因：${esc(qa.blocking_reasons.join("、"))}` : ""}
           ${qa.release_blockers?.length ? `<br>发布阻断：${esc(qa.release_blockers.join("、"))}` : ""}
+          ${qaNotes.length ? `<br>补充说明：${esc(qaNotes.join("；"))}` : ""}
           ${realEntryText}
+          ${qaFindingsHtml}
         </div>`
       : "";
     const fin = integ.final_delivery;
@@ -3205,11 +3448,34 @@ const executionBoard = (() => {
       ? `<div class="exec-total-summary-list">${completion}${qaHtml}${finHtml}${blockersHtml}</div>${seamHtml}${pkgTableHtml}`
       : ""}`;
     const field = (name) => `total:${name}`;
-    const input = (name, label, placeholder) =>
-      `<label class="exec-feedback">${label}<input type="text" data-review-field="${field(name)}" value="${esc(drafts.get(field(name)) || "")}" placeholder="${esc(placeholder)}" maxlength="500"></label>`;
+    const input = (name, label, placeholder, defaultVal = "") => {
+      const val = drafts.has(field(name)) ? drafts.get(field(name)) : defaultVal;
+      return `<label class="exec-feedback">${label}<input type="text" data-review-field="${field(name)}" value="${esc(val || "")}" placeholder="${esc(placeholder)}" maxlength="500"></label>`;
+    };
     const dispatchedGroupIds = Object.keys(snap.groups || {});
     const dispatchedTaskIds = Object.values(snap.groups || {}).flatMap((g) => Object.keys(g.items || {}));
     const rejectScope = drafts.get(field("reject_scope")) || "group";
+    const defaultRejectGroupsVal = qaSuggestedGroups.join(", ");
+    const defaultRejectReasonVal = buildSuggestedRejectReason(qa);
+    const renderRejectTotalPanel = ({ primary = false, heading = "" } = {}) => `<div class="exec-total-reject-panel" data-total-reject-panel="1" style="${primary ? "margin-bottom:10px;padding:12px 14px;border-radius:10px;border:1px solid rgba(224,108,85,0.55);background:rgba(196,90,69,0.1);" : ""}">
+        ${heading ? `<div style="margin-bottom:8px;font-size:12.5px;color:#ffd3c9;"><strong>${esc(heading)}</strong><div class="exec-note" style="margin-top:3px;">点击打回后，涉事组将重新进入制作队列，修复合流后再重新终检。</div></div>` : ""}
+        <div class="exec-total-form-row">
+          ${input("rejected_by", "打回人", "human_director")}
+          <label class="exec-feedback">打回范围（v3 必选其一）
+            <select data-review-field="${field("reject_scope")}">
+              <option value="group" ${rejectScope === "group" ? "selected" : ""}>按执行组打回（rejected_group_ids）</option>
+              <option value="task" ${rejectScope === "task" ? "selected" : ""}>按任务打回（rejected_task_ids）</option>
+            </select>
+          </label>
+          ${rejectScope === "task"
+            ? input("rejected_task_ids", "打回任务 ID（逗号/空格分隔）", dispatchedTaskIds.slice(0, 4).join(", "))
+            : input("rejected_group_ids", "打回执行组 ID（逗号/空格分隔）", (qaSuggestedGroups.length ? qaSuggestedGroups : dispatchedGroupIds.slice(0, 3)).join(", "), defaultRejectGroupsVal)}
+          ${input("reject_reason", "打回原因（必填）", "概括终检审出问题及修改要求", defaultRejectReasonVal)}
+          ${input("reject_evidence", "判责证据引用（可选）", "如接缝回执或检查 ID")}
+          ${input("reject_audit_id", "审计编号（可空，自动生成）", "")}
+          <div class="exec-total-btns">${btn("reject_total", "", !primary)}</div>
+        </div>
+      </div>`;
     const qaFinalBlockers = getRunQaFinalBlockers(integ);
     let ops = "";
     if (snap.remote_role === "orchestrator") {
@@ -3218,10 +3484,18 @@ const executionBoard = (() => {
       const qaBtnHtml = qaFinalBlockers.length
         ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="run_qa_final" disabled title="${esc(`终检前置未满足：${qaFinalBlockers.join("；")}`)}">${esc(actionLabels.run_qa_final)}</button>`
         : btn("run_qa_final", "", true);
+      const collectingAfterQaFail = Boolean(integ.state === "COLLECTING" && qa && qa.passed === false);
+      const rejectFromCollectingHtml = collectingAfterQaFail
+        ? renderRejectTotalPanel({
+            primary: true,
+            heading: `终检未通过：按终检意见将问题组打回返工${qaSuggestedGroups.length ? `（已预填 ${qaSuggestedGroups.join("、")}）` : ""}`,
+          })
+        : "";
       ops = `<div class="exec-total-ops">
+        ${rejectFromCollectingHtml}
         <div class="exec-total-form-row">
           ${input("declared_by", "宣布人", "human_director")}
-          <div class="exec-total-btns">${btn("declare_complete")}${qaBtnHtml}</div>
+          <div class="exec-total-btns">${btn("declare_complete", "", collectingAfterQaFail)}${qaBtnHtml}</div>
         </div>
         ${qaFinalBlockers.length ? `<div class="exec-note" style="margin-top:4px;color:var(--text-muted);">运行终检前需先满足：${esc(qaFinalBlockers.join("；"))}</div>` : ""}
         <div class="exec-total-form-row">
@@ -3230,9 +3504,23 @@ const executionBoard = (() => {
         </div>
       </div>`;
     } else if (integ.state === "QA_FINAL_RUNNING") {
-      ops = isQaFinalIdle
-        ? `<div class="exec-total-ops"><p class="exec-note">全部任务组已合流，终检尚未启动；请点击下方「运行终检」开始历史包复验与最终质量验收。</p><div class="exec-actions">${btn("run_qa_final", "", false)}</div></div>`
-        : `<div class="exec-total-ops"><p class="exec-note">终检正在运行中（含历史合流包复验与总 QA 终审），完成后进入总验收，请耐心等待。</p><div class="exec-actions">${btn("run_qa_final", "", true)}</div></div>`;
+      const runningNote = liveQaStageLabel
+        ? `终检正在运行中：${esc(liveQaStageLabel)}（完成后进入总验收，请耐心等待）。`
+        : "终检正在运行中（含历史合流包复验与总 QA 终审），完成后进入总验收，请耐心等待。";
+      if (isQaFinalFailedIdle) {
+        ops = `<div class="exec-total-ops">
+          ${renderRejectTotalPanel({
+            primary: true,
+            heading: `终检未通过：按终检意见将问题组打回返工${qaSuggestedGroups.length ? `（已预填 ${qaSuggestedGroups.join("、")}）` : ""}`,
+          })}
+          <p class="exec-note">上一轮终检未通过（当前无在途终检任务），请将问题组打回返工；若已完成前置修正，也可重新运行终检。</p>
+          <div class="exec-actions">${btn("run_qa_final", "", true)}</div>
+        </div>`;
+      } else {
+        ops = isQaFinalIdle
+          ? `<div class="exec-total-ops"><p class="exec-note">全部任务组已合流，终检尚未启动；请点击下方「运行终检」开始历史包复验与最终质量验收。</p><div class="exec-actions">${btn("run_qa_final", "", false)}</div></div>`
+          : `<div class="exec-total-ops"><p class="exec-note" data-qa-stage-note="1">${runningNote}</p><div class="exec-actions">${btn("run_qa_final", "", true)}</div></div>`;
+      }
     } else if (integ.state === "AWAITING_TOTAL_ACCEPTANCE") {
       // Mock 证据不可发布：只有真 API QA-FINAL（real + release_eligible + non-stale）
       // 才给总验收通过入口；real 但不可发布或 mock 时清晰区分提示。
@@ -3244,23 +3532,8 @@ const executionBoard = (() => {
           ${input("approved_by", "总验收批准人", "human_director")}
           ${input("accept_audit_id", "审计编号（可空，自动生成）", "")}
           <div class="exec-total-btns">${btn("accept_total")}</div>
-        </div>` : `<div class="exec-total-summary-item is-fail">${esc(nonReleaseMsg)}<div class="exec-actions">${btn("run_qa_final", "", true)}</div></div>`) + `
-        <div class="exec-total-form-row">
-          ${input("rejected_by", "打回人", "human_director")}
-          <label class="exec-feedback">打回范围（v3 必选其一）
-            <select data-review-field="${field("reject_scope")}">
-              <option value="group" ${rejectScope === "group" ? "selected" : ""}>按执行组打回（rejected_group_ids）</option>
-              <option value="task" ${rejectScope === "task" ? "selected" : ""}>按任务打回（rejected_task_ids）</option>
-            </select>
-          </label>
-          ${rejectScope === "task"
-            ? input("rejected_task_ids", "打回任务 ID（逗号/空格分隔）", dispatchedTaskIds.slice(0, 4).join(", "))
-            : input("rejected_group_ids", "打回执行组 ID（逗号/空格分隔）", dispatchedGroupIds.slice(0, 3).join(", "))}
-          ${input("reject_reason", "打回原因（必填）", "")}
-          ${input("reject_evidence", "判责证据引用（可选）", "如接缝回执或检查 ID")}
-          ${input("reject_audit_id", "审计编号（可空，自动生成）", "")}
-          <div class="exec-total-btns">${btn("reject_total", "", true)}</div>
-        </div>
+        </div>` : `<div class="exec-total-summary-item is-fail">${esc(nonReleaseMsg)}<div class="exec-actions">${btn("run_qa_final", "", true)}</div></div>`) +
+        renderRejectTotalPanel({ primary: false }) + `
       </div>`;
     } else if (integ.state === "RELEASED") {
       ops = `<div class="exec-total-ops"><div class="exec-total-summary-item is-ok">总验收已通过，完整游戏已发布。</div></div>`;
@@ -3548,12 +3821,15 @@ const executionBoard = (() => {
       const auditId = (name, prefix) => draft(name) || `${prefix}-${new Date().toISOString()}`;
       if (action === "declare_complete") {
         body.declared_by = draft("declared_by") || "human_director";
+      } else if (action === "run_qa_final") {
+        body.async = true;
       } else if (action === "accept_total") {
         body.approved_by = draft("approved_by") || "human_director";
         body.audit_id = auditId("accept_audit_id", "total-accept");
       } else if (action === "reject_total") {
+        const qaObj = snapshot?.integration?.qa_final || null;
         body.rejected_by = draft("rejected_by") || "human_director";
-        body.reason = draft("reject_reason");
+        body.reason = draft("reject_reason") || buildSuggestedRejectReason(qaObj);
         body.audit_id = auditId("reject_audit_id", "total-reject");
         const scopeMode = draft("reject_scope") || "group";
         if (scopeMode === "task") {
@@ -3566,7 +3842,10 @@ const executionBoard = (() => {
           }
           body.rejected_task_ids = tids;
         } else {
-          const gids = draft("rejected_group_ids").split(/[\s,，、]+/).filter(Boolean);
+          const rawGroupStr = drafts.has("total:rejected_group_ids")
+            ? draft("rejected_group_ids")
+            : deriveSuggestedRejectGroups(qaObj).join(", ");
+          const gids = rawGroupStr.split(/[\s,，、]+/).filter(Boolean);
           if (!gids.length) {
             error = "请填写要打回返工的执行组 ID（rejected_group_ids），或切换为按任务打回。";
             render();
@@ -3740,7 +4019,60 @@ const executionBoard = (() => {
     try {
       const data = await apiPost(`${current.url}/${action}`, body);
       if (current !== selection) return;
-      if (action === "dead_letters" && Array.isArray(data.dead_letters)) {
+      if (
+        action === "run_qa_final" &&
+        data &&
+        typeof data === "object" &&
+        data.job_id &&
+        (data.accepted === true || data.status === "queued" || data.status === "running")
+      ) {
+        const pollUrl = normalizeQaFinalJobUrl(data.job_url, current.url, data.job_id);
+        qaFinalStageLabel = String(data.stage_label || "终检任务已入队，正在准备环境…").trim();
+        notice = `终检已转入后台异步运行（${String(data.job_id).slice(0, 8)}）：${qaFinalStageLabel}`;
+        _setBusyAction("run_qa_final", "", `正在运行终检（QA-FINAL）：${qaFinalStageLabel}`);
+        render();
+        const startedAt = Date.now();
+        let finalJob = null;
+        while (Date.now() - startedAt < 30 * 60 * 1000) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (current !== selection) return;
+          const job = await apiGet(pollUrl);
+          if (current !== selection) return;
+          const jStatus = String(job?.status || "").toLowerCase();
+          const stLabel = String(job?.stage_label || job?.label || job?.stage || "").trim();
+          if (stLabel) {
+            qaFinalStageLabel = stLabel;
+            _setBusyAction("run_qa_final", "", `正在运行终检（QA-FINAL）：${stLabel}`);
+          }
+          if (jStatus === "queued" || jStatus === "running") {
+            const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+            notice = `终检运行中（${elapsedSec}s）${qaFinalStageLabel ? ` · ${qaFinalStageLabel}` : "…"}`;
+            void refresh();
+            render();
+            continue;
+          }
+          finalJob = job;
+          break;
+        }
+        qaFinalStageLabel = "";
+        if (!finalJob) {
+          error = "等待终检后台作业超时，请刷新页面查看终检结果。";
+          await refresh(true);
+        } else {
+          const resPayload = finalJob.result && typeof finalJob.result === "object" ? finalJob.result : null;
+          if (resPayload && typeof resPayload.last_event_seq === "number" && resPayload.last_event_seq >= (snapshot?.last_event_seq || 0)) {
+            snapshot = resPayload;
+          } else {
+            await refresh(true);
+          }
+          const outcome = resolveAsyncQaFinalOutcome(finalJob, snapshot);
+          if (!outcome.ok) {
+            error = outcome.error;
+          } else {
+            notice = outcome.notice;
+          }
+        }
+      } else if (action === "dead_letters" && Array.isArray(data.dead_letters)) {
         deadLettersList = data.dead_letters;
         notice = `死信箱检查完成：共 ${deadLettersList.length} 条记录`;
       } else if (action === "replay_dead_letter") {
@@ -3751,6 +4083,11 @@ const executionBoard = (() => {
         if (action === "dispatch" && snapshot.groups[taskId]) selectedGroupId = taskId;
         drafts.delete(taskId);
         drafts.delete(`disposition:${taskId}`);
+        if (action === "reject_total") {
+          drafts.delete("total:rejected_group_ids");
+          drafts.delete("total:rejected_task_ids");
+          drafts.delete("total:reject_reason");
+        }
         selectedOverrideModels.delete(taskId);
         notice = data.replayed ? "操作已记录" : `${actionLabels[action] || action} · 已保存`;
       }
@@ -3787,6 +4124,7 @@ const executionBoard = (() => {
     } finally {
       if (current === selection) {
         busy = false;
+        qaFinalStageLabel = "";
         _clearBusyAction();
         render();
       }
@@ -4466,9 +4804,11 @@ const executionBoard = (() => {
           if (sec && typeof sec.scrollIntoView === "function") {
             sec.scrollIntoView({ behavior: "smooth", block: "center" });
           }
-          const qaBtn = sec?.querySelector?.('[data-exec-action="run_qa_final"]');
-          if (qaBtn && !qaBtn.disabled && typeof qaBtn.focus === "function") {
-            qaBtn.focus();
+          const targetBtn =
+            sec?.querySelector?.('[data-total-reject-panel="1"] [data-exec-action="reject_total"]') ||
+            sec?.querySelector?.('[data-exec-action="run_qa_final"]');
+          if (targetBtn && !targetBtn.disabled && typeof targetBtn.focus === "function") {
+            targetBtn.focus();
           }
         };
         if (visible && selection && !snapshot) {
@@ -4576,6 +4916,22 @@ const executionBoard = (() => {
       formatCompletionBlockerHtml,
       EXEC_BLOCKER_LABELS_ZH,
       VALID_CCR_CHANGE_TYPES,
+      renderLastTotalRejectionHtml,
+      deriveSuggestedRejectGroups,
+      buildSuggestedRejectReason,
+      extractActiveQaFinalRun,
+      normalizeQaFinalJobUrl,
+      formatAsyncQaFinalError,
+      resolveAsyncQaFinalOutcome,
+      detectBackendWorkForSnapshot: (snap) => {
+        const prev = snapshot;
+        snapshot = snap;
+        try {
+          return _detectBackendWork();
+        } finally {
+          snapshot = prev;
+        }
+      },
     };
   }
   return { open, close, sync, refresh: () => refresh(true) };

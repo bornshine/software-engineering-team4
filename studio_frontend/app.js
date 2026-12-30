@@ -159,6 +159,7 @@
     TOTAL_NOT_COMPLETE: "总工程尚未满足完成/终检条件",
     TOTAL_STATE_CONFLICT: "总工程前置条件未满足",
     TOTAL_MOCK_NOT_RELEASABLE: "Mock 证据不可直接发布",
+    E8_BUILD_OVERWROTE_CANDIDATE: "构建脚本覆写了候选产物文件",
   };
 
   function formatBlockingReasonZh(raw) {
@@ -264,6 +265,14 @@
         title,
         source: source || "总合流器",
         action: "请前往 03 执行产出查看被退回的任务包并触发返工修复，合流通过后再运行终检。",
+      };
+    }
+    if (code === "E8_BUILD_OVERWROTE_CANDIDATE") {
+      return {
+        code,
+        title,
+        source: source || "构建冒烟覆写保护",
+        action: "构建脚本覆写了候选包提交的产物文件；请前往 03 查看被覆写路径并同步修复构建脚本或写域。",
       };
     }
     return {
@@ -555,8 +564,27 @@
       firstPresent(r.l2_decision, l2.decision, r.verdict, l3Qa ? l3Qa.verdict : undefined, extra.l2_decision) || ""
     ).toUpperCase();
     const l2_reviewer = String(
-      firstPresent(r.l2_reviewer, l2.reviewer_model, l2.reviewer, l3Qa ? l3Qa.reviewer_model : undefined, extra.l2_reviewer) || ""
+      firstPresent(r.l2_reviewer, r.reviewer_model, l2.reviewer_model, l2.reviewer, l3Qa ? l3Qa.reviewer_model : undefined, extra.l2_reviewer) || ""
     );
+    const l2_summary = String(firstPresent(r.l2_summary, l3Qa ? l3Qa.l2_summary : undefined, l2.summary, extra.l2_summary) || "").trim();
+    const l2NotesRaw = firstPresent(r.l2_notes, l3Qa ? l3Qa.l2_notes : undefined, l2.notes, extra.l2_notes);
+    const l2_notes = Array.isArray(l2NotesRaw)
+      ? l2NotesRaw.map((x) => String(x || "").trim()).filter(Boolean)
+      : typeof l2NotesRaw === "string" && l2NotesRaw.trim()
+        ? [l2NotesRaw.trim()]
+        : [];
+    const l2FindingsRaw = firstPresent(r.l2_findings, l3Qa ? l3Qa.l2_findings : undefined, l2.findings, extra.l2_findings);
+    const l2_findings = Array.isArray(l2FindingsRaw)
+      ? l2FindingsRaw.filter((f) => f && typeof f === "object")
+      : [];
+    const suggestedGroupsRaw = firstPresent(
+      r.suggested_reject_groups,
+      l3Qa ? l3Qa.suggested_reject_groups : undefined,
+      extra.suggested_reject_groups
+    );
+    const suggested_reject_groups = Array.isArray(suggestedGroupsRaw) && suggestedGroupsRaw.length
+      ? Array.from(new Set(suggestedGroupsRaw.map((g) => String(g || "").trim()).filter(Boolean)))
+      : Array.from(new Set(l2_findings.map((f) => String(f.group_id || "").trim()).filter(Boolean)));
     const reviewedRaw = firstPresent(
       r.l2_reviewed_files_count,
       r.reviewed_files_count,
@@ -759,6 +787,11 @@
       build_smoke_reason,
       l2_decision: l2_decision || "",
       l2_reviewer: l2_reviewer || "",
+      reviewer_model: l2_reviewer || "",
+      l2_summary,
+      l2_notes,
+      l2_findings,
+      suggested_reject_groups,
       l2_reviewed_files,
       blocking_reasons,
       release_blockers,
@@ -953,16 +986,52 @@
           <div class="studio-blocker-title">当前验收状态尚未达到正式发布条件。</div>
           <div class="studio-blocker-action"><strong>建议处理：</strong>请前往 03 执行产出「总工程进度」查看终检报告并重新运行真实模式终检。</div>
         </div>`;
+    const l2Findings = Array.isArray(v.l2_findings) ? v.l2_findings.filter((f) => f && typeof f === "object") : [];
+    const suggestedGroups = Array.isArray(v.suggested_reject_groups)
+      ? v.suggested_reject_groups.filter(Boolean)
+      : Array.from(new Set(l2Findings.map((f) => String(f.group_id || "").trim()).filter(Boolean)));
+    const findingsHtml = l2Findings.length
+      ? `<div class="studio-blocker-findings" data-blocker-section="qa-findings" style="margin-top:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <strong style="font-size:13px;color:#ffb4a4;">独立总 QA 审出问题明细（${l2Findings.length} 条）${v.l2_reviewer ? ` · ${esc(v.l2_reviewer)}` : ""}</strong>
+            ${suggestedGroups.length ? `<span style="font-size:11.5px;color:var(--gold-bright, #e0b35c);">建议打回涉事组：${suggestedGroups.map((g) => `<code class="studio-blocker-code">${esc(g)}</code>`).join(" ")}</span>` : ""}
+          </div>
+          ${v.l2_summary ? `<div style="font-size:12px;color:var(--text-sub);margin-bottom:8px;">总评：${esc(v.l2_summary)}</div>` : ""}
+          <div class="studio-blocker-list">
+            ${l2Findings
+              .map((f, idx) => {
+                const sev = String(f.severity || "MAJOR").toUpperCase();
+                const owner = String(f.group_id || f.suspect_upstream_task_id || "").trim();
+                const detailTxt = String(f.detail || f.evidence || f.message || "").trim();
+                const fixTxt = String(f.suggested_fix || "").trim();
+                return `<div class="studio-blocker-row" data-finding-idx="${idx}">
+                  <div class="studio-blocker-meta">
+                    <span class="studio-blocker-idx">${idx + 1}</span>
+                    <span class="studio-blocker-src">${esc(sev)}</span>
+                    ${f.ac_id ? `<code class="studio-blocker-code">${esc(f.ac_id)}</code>` : ""}
+                    ${f.category ? `<span class="studio-blocker-src">${esc(f.category)}</span>` : ""}
+                    ${owner ? `<code class="studio-blocker-code">归属：${esc(owner)}</code>` : ""}
+                    ${f.path ? `<code class="studio-blocker-code">${esc(f.path)}</code>` : ""}
+                  </div>
+                  <div class="studio-blocker-title">${esc(detailTxt || "存在待修质量问题")}</div>
+                  ${fixTxt ? `<div class="studio-blocker-action"><strong>修复建议：</strong>${esc(fixTxt)}</div>` : ""}
+                </div>`;
+              })
+              .join("")}
+          </div>
+        </div>`
+      : "";
     return `<div class="studio-attn-card is-danger">
       <div class="studio-attn-head">
         <div>
-          <h3 id="studio-blocker-title">⚠ ${esc(displayName)} · 发布阻塞与验收详情${items.length ? `（${items.length} 项）` : ""}</h3>
+          <h3 id="studio-blocker-title">⚠ ${esc(displayName)} · 发布阻塞与验收详情${items.length || l2Findings.length ? `（${items.length + l2Findings.length} 项）` : ""}</h3>
           <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">以下为当前未通过或未满足正式发布条件的真实原因与处理指引：</div>
         </div>
         <button type="button" class="studio-btn" data-blocker-act="close" aria-label="关闭弹窗">✕ 关闭</button>
       </div>
       <div class="studio-attn-body">
         <div class="studio-blocker-list">${listHtml}</div>
+        ${findingsHtml}
       </div>
       <div class="studio-attn-foot">
         <span style="font-size:12px;color:var(--text-muted);">处理完成后在 03 执行产出重新运行终检即可清除阻塞项。</span>
@@ -3477,13 +3546,21 @@
     const qaReleaseBlockers = Array.isArray(qaFinalObj?.release_blockers) ? qaFinalObj.release_blockers.filter(Boolean) : [];
     const qaL2Err = qaFinalObj?.l2_error ? String(qaFinalObj.l2_error) : "";
     const qaGateErr = qaFinalObj?.release_gate_error ? String(qaFinalObj.release_gate_error) : "";
+    const qaFindings = Array.isArray(qaFinalObj?.l2_findings)
+      ? qaFinalObj.l2_findings.filter((f) => f && typeof f === "object")
+      : [];
+    const qaSuggestedGroups = Array.isArray(qaFinalObj?.suggested_reject_groups) && qaFinalObj.suggested_reject_groups.length
+      ? Array.from(new Set(qaFinalObj.suggested_reject_groups.map((g) => String(g || "").trim()).filter(Boolean)))
+      : Array.from(new Set(qaFindings.map((f) => String(f.group_id || "").trim()).filter(Boolean)));
+    const qaSummary = String(qaFinalObj?.l2_summary || "").trim();
+    const qaReviewer = String(qaFinalObj?.reviewer_model || "").trim();
     if (
       link?.l2_state === "QA_FAILED" ||
-      (qaFinalObj && qaFinalObj.passed === false && (qaBlockers.length || qaReleaseBlockers.length || qaL2Err || qaGateErr))
+      (qaFinalObj && qaFinalObj.passed === false && (qaBlockers.length || qaReleaseBlockers.length || qaL2Err || qaGateErr || qaFindings.length))
     ) {
       items.push({
         kind: "qa_failed",
-        id: `qafail:${pid}:${qaBlockers.join(",")}:${qaL2Err.slice(0, 24)}:${qaGateErr.slice(0, 24)}`,
+        id: `qafail:${pid}:${qaBlockers.join(",")}:${qaFindings.length}:${qaL2Err.slice(0, 24)}:${qaGateErr.slice(0, 24)}`,
         priority: 2,
         data: {
           blocking_reasons: qaBlockers,
@@ -3491,6 +3568,10 @@
           l2_error: qaL2Err,
           release_gate_error: qaGateErr,
           verdict_reason: String(qaFinalObj?.verdict_reason || ""),
+          l2_findings: qaFindings,
+          l2_summary: qaSummary,
+          suggested_reject_groups: qaSuggestedGroups,
+          reviewer_model: qaReviewer,
         },
       });
     } else if (integObj?.state === "AWAITING_TOTAL_ACCEPTANCE" && link?.l2_state !== "AWAITING_RELEASE") {
@@ -3807,11 +3888,32 @@
       stripCls = "is-working";
       pillCls = "working";
       const activeRuns = Array.isArray(ls?.active_autoruns) ? ls.active_autoruns : [];
-      const firstRun = activeRuns[0];
-      const runHint = typeof firstRun === "string"
-        ? firstRun
-        : (firstRun?.group_id || firstRun?.label || "");
-      pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在后台执行${runHint ? `：${esc(runHint)}` : "任务…"}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
+      const qaRun = activeRuns.find(
+        (r) => r && typeof r === "object" && (
+          r.action === "run_qa_final" ||
+          r.group_id === "__total__" ||
+          Boolean(r.stage_label)
+        )
+      ) || null;
+      if (qaRun) {
+        const baseLbl = String(qaRun.label || "正在运行终检（QA-FINAL）").trim();
+        const stageLbl = String(qaRun.stage_label || "").trim();
+        const curNum = Number(qaRun.current || 0);
+        const totNum = Number(qaRun.total || 0);
+        const progressPart = curNum > 0 && totNum > 0 && !stageLbl.includes(`${curNum}/${totNum}`)
+          ? ` (${curNum}/${totNum})`
+          : "";
+        const combined = stageLbl && !baseLbl.includes(stageLbl)
+          ? `${baseLbl} · ${stageLbl}${progressPart}`
+          : `${baseLbl}${progressPart}`;
+        pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>${esc(combined)}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
+      } else {
+        const firstRun = activeRuns[0];
+        const runHint = typeof firstRun === "string"
+          ? firstRun
+          : (firstRun?.label || (firstRun?.group_id && firstRun.group_id !== "__total__" ? firstRun.group_id : ""));
+        pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在后台执行${runHint ? `：${esc(runHint)}` : "任务…"}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
+      }
     } else if (budgetItem) {
       stripCls = "is-blocked";
       pillCls = "blocked";
@@ -4070,14 +4172,39 @@
           ...(Array.isArray(q.blocking_reasons) ? q.blocking_reasons : []),
           ...(Array.isArray(q.release_blockers) ? q.release_blockers.filter((x) => !(q.blocking_reasons || []).includes(x)) : []),
         ].slice(0, 6);
+        const qaFindings = Array.isArray(q.l2_findings) ? q.l2_findings.filter((f) => f && typeof f === "object") : [];
+        const suggestedGroups = Array.isArray(q.suggested_reject_groups) && q.suggested_reject_groups.length
+          ? q.suggested_reject_groups.filter(Boolean)
+          : Array.from(new Set(qaFindings.map((f) => String(f.group_id || "").trim()).filter(Boolean)));
+        const findingsPreviewHtml = qaFindings.length
+          ? `<div style="margin:6px 0 8px;padding:8px 10px;border-radius:8px;border:1px solid rgba(224,108,85,0.45);background:rgba(196,90,69,0.12);" data-attn-qa-findings="${qaFindings.length}">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;margin-bottom:5px;">
+                <strong style="color:#ffb4a4;">独立总 QA 审出问题（共 ${qaFindings.length} 条）${q.reviewer_model ? ` · ${esc(q.reviewer_model)}` : ""}</strong>
+                ${suggestedGroups.length ? `<span style="color:var(--gold-bright,#e0b35c);">建议打回涉事组：${suggestedGroups.map((g) => `<code>${esc(g)}</code>`).join(" ")}</span>` : ""}
+              </div>
+              ${q.l2_summary ? `<div style="font-size:12px;color:var(--text-sub);margin-bottom:5px;">${esc(q.l2_summary)}</div>` : ""}
+              <ul style="margin:0;padding-left:18px;font-size:12px;color:#ffd3c9;line-height:1.45;">
+                ${qaFindings.slice(0, 3).map((f) => {
+                  const sev = String(f.severity || "MAJOR").toUpperCase();
+                  const owner = String(f.group_id || f.suspect_upstream_task_id || "").trim();
+                  const loc = [owner, f.path].filter(Boolean).map((x) => `<code>${esc(x)}</code>`).join(" · ");
+                  const det = String(f.detail || f.evidence || f.message || "存在待修质量问题").trim();
+                  const fix = String(f.suggested_fix || "").trim();
+                  return `<li><strong>[${esc(sev)}]</strong> ${loc ? `${loc}：` : ""}${esc(det.slice(0, 180))}${fix ? `（建议：${esc(fix.slice(0, 120))}）` : ""}</li>`;
+                }).join("")}
+              </ul>
+              ${qaFindings.length > 3 ? `<div style="margin-top:4px;font-size:11.5px;color:var(--text-muted);">另有 ${qaFindings.length - 3} 条问题，前往 03 执行产出查看完整明细并一键打回返工。</div>` : ""}
+            </div>`
+          : "";
         return `<div class="studio-attn-item">
           <div style="font-size:14px;font-weight:600;color:#ffb4a4;">⚠ 终检未通过（QA-FINAL）</div>
           ${q.verdict_reason ? `<div style="font-size:12.5px;color:var(--text-sub);">${esc(q.verdict_reason)}</div>` : ""}
           ${q.l2_error ? `<div style="font-size:12px;color:#ffd3c9;">QA 评审报错：${esc(q.l2_error)}</div>` : ""}
           ${q.release_gate_error ? `<div style="font-size:12px;color:#ffd3c9;">发布硬门阻断：${esc(q.release_gate_error)}</div>` : ""}
+          ${findingsPreviewHtml}
           ${reasonList.length ? `<ul style="margin:4px 0 6px 18px;padding:0;font-size:12px;color:#ffd3c9;line-height:1.45;">${reasonList.map((r) => `<li>${esc(formatBlockingReasonZh(r))}</li>`).join("")}</ul>` : ""}
           <div class="studio-attn-actions">
-            <button type="button" class="sls-cta-attn is-danger" data-attn-act="goto-exec">前往 03 查看终检详情 →</button>
+            <button type="button" class="sls-cta-attn is-danger" data-attn-act="goto-exec-total">前往 03 查看终检详情并打回返工 →</button>
             <button type="button" class="studio-btn" data-attn-act="goto-l2">前往 02 契约与治理</button>
           </div>
         </div>`;

@@ -117,6 +117,25 @@ def engine_family(engine: Any = None) -> str:
     return "godot" if "godot" in str(engine or "").lower() else "html"
 
 
+def is_runtime_managed_forbidden(path: Any) -> bool:
+    """Return True for platform-managed files that INTEG-RUNTIME may only read.
+
+    These paths may live under an otherwise writable directory (for example
+    ``game/src/modules/<gdd>/module_binding.json`` is under ``game/src/modules/``)
+    but are owned by the merger/orchestrator and must never be producer artifacts.
+    """
+    rel = str(path or "").replace("\\", "/").strip()
+    while rel.startswith("./"):
+        rel = rel[2:]
+    rel = rel.lstrip("/")
+    if not rel:
+        return False
+    name = rel.rsplit("/", 1)[-1]
+    if name == "module_binding.json" or name.endswith("_system.json"):
+        return True
+    return "/generated/" in f"/{rel}"
+
+
 def _project_module_dirs(bundle: Any = None, session: Any = None) -> List[str]:
     """Derive ``game/src/modules/<gdd_id>/`` write dirs from the real project."""
     ids: List[str] = []
@@ -138,12 +157,19 @@ def _project_module_dirs(bundle: Any = None, session: Any = None) -> List[str]:
     return sorted(ids)
 
 
-def write_scope_for(
+def runtime_write_scope(
     engine: Any = None,
     *,
     bundle: Any = None,
     session: Any = None,
 ) -> List[str]:
+    """Single source of truth for the INTEG-RUNTIME write scope.
+
+    HTML-family engines share the explicit file/dir list and may be narrowed to
+    the project's real GDD module dirs when ``bundle``/``session`` are supplied.
+    Godot uses its own engine scope.  Callers in L2/L3/release planning must use
+    this function instead of maintaining private copies of the path lists.
+    """
     if engine_family(engine) == "godot":
         return list(GODOT_WRITE_SCOPE)
     base = list(WRITE_SCOPE)
@@ -156,6 +182,10 @@ def write_scope_for(
                 if mdir not in base:
                     base.insert(idx + off, mdir)
     return base
+
+
+# Backward-compatible alias used by existing callers/tests.
+write_scope_for = runtime_write_scope
 
 
 def required_files_for(engine: Any = None) -> List[str]:
@@ -255,7 +285,7 @@ def integ_params(session: Any = None, bundle: Any = None) -> Dict[str, Any]:
         "audio_req_ids": aud_ids,
         "event_ids": event_ids,
         "input_ids": input_ids,
-        "write_scope": write_scope_for(engine),
+        "write_scope": runtime_write_scope(engine),
         "required_files": required_files_for(engine),
         "required_test_files": required_test_files_for(engine),
         "forbidden_paths": forbidden_paths_for(engine),
@@ -456,8 +486,6 @@ def build_runtime_integration_task(production_ids: Iterable[str], engine=None) -
     Field-by-field parity with ``execution_plane.integ_runtime.build_task`` is
     asserted by tests; changing either side without the other fails CI.
     """
-    from .release_plan import runtime_scope_for
-
     return TaskRecord(
         task_id=TASK_ID,
         title=TITLE,
@@ -468,6 +496,6 @@ def build_runtime_integration_task(production_ids: Iterable[str], engine=None) -
         gdd_ref=None,
         priority="P0",
         depends_on=production_task_ids(production_ids),
-        writable_paths=list(runtime_scope_for(engine)),
+        writable_paths=list(runtime_write_scope(engine)),
         guidance_notes=[GUIDANCE_NOTE],
     )

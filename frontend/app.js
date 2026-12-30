@@ -1037,6 +1037,11 @@ const ERROR_CATALOG_FALLBACK = {
     meaning: "例如 QA-FINAL 还没通过时，不能进行 G4 封版签字。",
     action: "请先完成并等待前置验收/联调通过，再回来做最终确认。",
   },
+  E8_BUILD_OVERWROTE_CANDIDATE: {
+    title: "构建脚本覆写了候选产物文件",
+    meaning: "构建冒烟脚本（如 tools/build.mjs）用旧源码覆盖了当前候选包修改过的目标文件，导致合流内容失效。",
+    action: "请检查构建脚本与联调写域（如 src/main.ts 与 src/main.js）是否一致，修复后重新合流。",
+  },
 };
 
 const TOTAL_BLOCKER_LABELS_ZH = {
@@ -1050,6 +1055,7 @@ const TOTAL_BLOCKER_LABELS_ZH = {
   IN_FLIGHT_PACKAGES: "仍有任务包正在合流/核验中",
   NO_MERGED_PACKAGES: "尚未有任何已合流任务包",
   COMPLETION_NOT_DECLARED: "尚未宣布全部交完（declare_complete）",
+  E8_BUILD_OVERWROTE_CANDIDATE: "构建脚本覆写了候选产物文件",
 };
 
 const INTEGRATION_CODE_TITLES_ZH = {
@@ -1064,6 +1070,7 @@ const INTEGRATION_CODE_TITLES_ZH = {
   TOTAL_PACKAGE_NOT_FOUND: "总工程中未找到对应任务包",
   INTEGRATION_OWNER_DISABLED: "当前集成所有权未启用该操作",
   REQUIREMENT_DEFECT: "检测到需求缺陷（需回流策划修改）",
+  E8_BUILD_OVERWROTE_CANDIDATE: "构建脚本覆写了候选产物文件",
   // se_contracts/seam_governance.py & _merger_helpers.py 真实 wire 值（带 ERR_ 前缀）
   ERR_SEAM_RECEIPTS_MISSING_OR_FAILED: "跨模块接缝验证未通过",
   ERR_SEAM_RUNNER_DIGEST_UNTRUSTED: "接缝检验器校验摘要不受信任",

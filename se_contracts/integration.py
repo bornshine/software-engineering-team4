@@ -379,6 +379,109 @@ class MergeReceipt(BaseModel):
     failure: Optional[PackageFailure] = None
 
 
+def _l2_report_mapping(raw: Any) -> Dict[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    model_dump = getattr(raw, "model_dump", None)
+    if callable(model_dump):
+        try:
+            data = model_dump(mode="json")
+        except TypeError:
+            data = model_dump()
+        return data if isinstance(data, dict) else {}
+    legacy_dump = getattr(raw, "dict", None)
+    if callable(legacy_dump):
+        try:
+            data = legacy_dump()
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def _l2_text(value: Any, limit: int) -> str:
+    if value is None:
+        return ""
+    return str(value)[:limit]
+
+
+def _l2_first_text(item: Dict[str, Any], keys: Sequence[str], limit: int) -> str:
+    for key in keys:
+        value = item.get(key)
+        if value is not None and str(value).strip() != "":
+            return _l2_text(value, limit)
+    return ""
+
+
+def _project_l2_report(raw: Any) -> Dict[str, Any]:
+    """Project structured L2 QA review details into the compact QA-FINAL summary.
+
+    Tolerant to dict or Pydantic ``Level2Report`` inputs and to both the canonical
+    ``category/path/detail/suggested_fix`` keys and the internal ``VerifyFinding``
+    field names (``failure_category/failing_symbol_or_path/fix_hint``).
+    """
+    data = _l2_report_mapping(raw)
+    if not data:
+        return {
+            "reviewer_model": None,
+            "l2_decision": None,
+            "l2_summary": "",
+            "l2_notes": [],
+            "l2_findings": [],
+        }
+    reviewer = _l2_first_text(data, ("reviewer_model", "model"), 200)
+    decision = _l2_first_text(data, ("decision", "l2_decision"), 80)
+    summary_text = _l2_first_text(data, ("summary", "l2_summary"), 600)
+    raw_notes = data.get("notes", data.get("l2_notes"))
+    notes: List[str] = []
+    if isinstance(raw_notes, str):
+        if raw_notes.strip():
+            notes = [_l2_text(raw_notes, 300)]
+    elif isinstance(raw_notes, (list, tuple)):
+        for entry in raw_notes:
+            if entry is None:
+                continue
+            text = _l2_text(entry, 300)
+            if text.strip():
+                notes.append(text)
+            if len(notes) >= 10:
+                break
+    raw_findings = data.get("findings", data.get("l2_findings"))
+    if isinstance(raw_findings, dict):
+        raw_findings = [raw_findings]
+    findings: List[Dict[str, str]] = []
+    if isinstance(raw_findings, (list, tuple)):
+        for raw_item in raw_findings:
+            item = _l2_report_mapping(raw_item)
+            if not item:
+                continue
+            findings.append({
+                "ac_id": _l2_first_text(item, ("ac_id", "acId", "acceptance_criterion_id"), 200),
+                "category": _l2_first_text(item, ("category", "failure_category", "defect_type", "type"), 120),
+                "severity": _l2_first_text(item, ("severity", "level", "result", "defect_type"), 80),
+                "path": _l2_first_text(item, ("path", "failing_symbol_or_path", "file", "file_path"), 300),
+                "detail": _l2_first_text(
+                    item, ("detail", "message", "summary", "description", "evidence"), 500),
+                "evidence": _l2_first_text(
+                    item, ("evidence", "evidence_text", "detail", "message", "summary", "description"), 400),
+                "suggested_fix": _l2_first_text(
+                    item, ("suggested_fix", "fix_hint", "suggestion", "fix", "recommendation"), 400),
+                "suspect_upstream_task_id": _l2_first_text(
+                    item, ("suspect_upstream_task_id", "suspect_upstream", "upstream_task_id"), 200),
+            })
+            if len(findings) >= 25:
+                break
+    return {
+        "reviewer_model": reviewer or None,
+        "l2_decision": decision or None,
+        "l2_summary": summary_text,
+        "l2_notes": notes,
+        "l2_findings": findings,
+    }
+
+
 class QaFinalReport(BaseModel):
     """QA-FINAL report bound to the total-project head (scheme §5.4).
 
@@ -436,6 +539,10 @@ class QaFinalReport(BaseModel):
         if l2_error is None and isinstance(getattr(self, "model_extra", None), dict):
             l2_error = self.model_extra.get("l2_error")
         summary["l2_error"] = l2_error
+        l2_report = getattr(self, "l2_report", None)
+        if l2_report is None and isinstance(getattr(self, "model_extra", None), dict):
+            l2_report = self.model_extra.get("l2_report")
+        summary.update(_project_l2_report(l2_report))
         return summary
 
 

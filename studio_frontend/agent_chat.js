@@ -576,6 +576,46 @@
       });
     }
 
+    if (type === "qa_final_stage") {
+      const stageRaw = String(payload.stage || "").trim().toLowerCase();
+      const statusRaw = String(payload.status || "").trim().toLowerCase();
+      const currentNum = Number(payload.current || 0);
+      const totalNum = Number(payload.total || 0);
+      const stepSuffix = currentNum > 0 && totalNum > 0 ? `（${currentNum}/${totalNum}）` : "";
+      const stageDefaultZh = {
+        build_smoke: "正在执行构建与启动冒烟",
+        backfill: "正在复验回填历史合流包",
+        real_entry: "正在执行真实入口与可玩性验收",
+        l2_qa: "正在运行独立总 QA 模型终审",
+      }[stageRaw] || "正在推进终检流程";
+      const rawLabel = String(payload.label || payload.stage_label || "").trim();
+      const cleanedLabel = rawLabel ? sanitizeHumanText(rawLabel) : "";
+      let bodyText = cleanedLabel || stageDefaultZh;
+      if (stepSuffix && !bodyText.includes(`${currentNum}/${totalNum}`)) {
+        bodyText = `${bodyText}${stepSuffix}`;
+      }
+      const isMeaningfulGroup = Boolean(
+        gid &&
+        gid !== "__total__" &&
+        groupLabel &&
+        groupLabel !== "当前任务组" &&
+        groupLabel !== "「当前任务组」"
+      );
+      if (isMeaningfulGroup && !bodyText.includes(groupLabel)) {
+        bodyText = `${bodyText} · ${groupLabel}`;
+      }
+      const tag = statusRaw === "done" || statusRaw === "passed" || statusRaw === "completed"
+        ? "终检阶段完成"
+        : statusRaw === "failed" || statusRaw === "error"
+          ? "终检阶段受阻"
+          : "终检进度";
+      return makeBubble({
+        id, seq, layer: "L3", roleKey: "total_qa", at, groupId: gid, taskId: tid,
+        tag,
+        text: bodyText,
+      });
+    }
+
     if (type === "qa_final_completed") {
       const passed = payload.passed === true || String(payload.verdict || "").toUpperCase() === "PASS";
       return makeBubble({

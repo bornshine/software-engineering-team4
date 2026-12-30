@@ -3754,6 +3754,88 @@ def _deterministic_contract_check_facts(
     return facts
 
 
+_GATE_VIOLATION_PATH_RE = re.compile(
+    r"(?:game|contracts)/[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*"
+)
+
+
+def _contract_gate_violation_path(gate: Dict[str, Any]) -> str:
+    """Best-effort extraction of the primary affected path from a deterministic gate."""
+    precheck = gate.get("precheck") if isinstance(gate.get("precheck"), dict) else {}
+    for key in ("missing_required_files", "missing_declared_test_files", "truncated_key_files"):
+        values = precheck.get(key) or []
+        if isinstance(values, (list, tuple)):
+            for value in values:
+                if isinstance(value, str) and value.strip():
+                    return value.strip().replace("\\", "/")
+    for violation in gate.get("violations") or []:
+        match = _GATE_VIOLATION_PATH_RE.search(str(violation or ""))
+        if match:
+            return match.group(0)
+    return ""
+
+
+def _dedupe_token(value: Any) -> str:
+    return str(value or "").strip().replace("\\", "/").lower()
+
+
+def _finding_dedupe_key(finding: VerifyFinding) -> tuple:
+    return (
+        _dedupe_token(finding.ac_id),
+        _dedupe_token(finding.failure_category or finding.defect_type),
+        _dedupe_token(finding.failing_symbol_or_path),
+    )
+
+
+def _merge_or_append_gate_finding(
+    findings: List[VerifyFinding],
+    candidate: VerifyFinding,
+) -> List[VerifyFinding]:
+    """Deduplicate deterministic-gate findings by normalized (ac_id, category, path).
+
+    When the LLM already reported a FAIL finding for the same AC/path, append the
+    deterministic evidence/fix hint to that finding instead of adding a second
+    duplicate ``INTEG-RUNTIME-AC1`` entry.
+    """
+    cand_ac, cand_cat, cand_path = _finding_dedupe_key(candidate)
+    if not cand_ac:
+        findings.append(candidate)
+        return findings
+    for idx, existing in enumerate(findings):
+        if existing.result != "FAIL":
+            continue
+        ex_ac, ex_cat, ex_path = _finding_dedupe_key(existing)
+        if ex_ac != cand_ac:
+            continue
+        same_path = bool(cand_path and ex_path and cand_path == ex_path)
+        same_category = bool(cand_cat and ex_cat and cand_cat == ex_cat)
+        if cand_path and ex_path and not same_path:
+            continue
+        if cand_cat and ex_cat and not same_category and not same_path:
+            continue
+        merged_evidence = existing.evidence
+        if candidate.evidence and candidate.evidence not in merged_evidence:
+            merged_evidence = (
+                f"{merged_evidence}\n{candidate.evidence}".strip()
+                if merged_evidence else candidate.evidence
+            )
+        merged_fix = existing.fix_hint
+        if candidate.fix_hint and candidate.fix_hint not in merged_fix:
+            merged_fix = (
+                f"{merged_fix}\n{candidate.fix_hint}".strip()
+                if merged_fix else candidate.fix_hint
+            )
+        update: Dict[str, Any] = {"evidence": merged_evidence, "fix_hint": merged_fix}
+        if not existing.failing_symbol_or_path and candidate.failing_symbol_or_path:
+            update["failing_symbol_or_path"] = candidate.failing_symbol_or_path
+        if not existing.failure_category and candidate.failure_category:
+            update["failure_category"] = candidate.failure_category
+        findings[idx] = existing.model_copy(update=update)
+        return findings
+    findings.append(candidate)
+    return findings
+
+
 def _apply_l2_contract_gate(
     *,
     task: TaskRecord,
@@ -3808,7 +3890,9 @@ def _apply_l2_contract_gate(
         evidence = "L2-4 产物契约确定性门拒绝通过：" + "；".join(deterministic)[:1400]
         if evidence_str:
             evidence += f"（QA 自述证据：{evidence_str}）"
-        new_findings.append(
+        det_path = _contract_gate_violation_path(gate)
+        new_findings = _merge_or_append_gate_finding(
+            new_findings,
             VerifyFinding(
                 ac_id=first_ac,
                 result="FAIL",
@@ -3818,6 +3902,7 @@ def _apply_l2_contract_gate(
                     "补交真实落地产物：必备/声明测试文件进入候选清单并真实落盘，运行时入口真实接线、"
                     "状态迁移覆盖本任务负责的输入/状态/事件，关键文件不得被截断；修复后重新提交 L2 审阅。"
                 ),
+                failing_symbol_or_path=det_path or None,
             )
         )
         notes_parts.append(
@@ -3830,7 +3915,9 @@ def _apply_l2_contract_gate(
             evidence = "L2 QA 结构化产物落地核查不完整或未通过，按未证实处理判 FAIL：" + "；".join(problems)
             if evidence_str:
                 evidence += f"（QA 自述证据：{evidence_str}）"
-            new_findings.append(
+            prob_path = _contract_gate_violation_path(gate)
+            new_findings = _merge_or_append_gate_finding(
+                new_findings,
                 VerifyFinding(
                     ac_id=first_ac,
                     result="FAIL",
@@ -3841,6 +3928,7 @@ def _apply_l2_contract_gate(
                         "（requirement_landed/runtime_entry_wired/declared_tests_present/key_code_visible/evidence）；"
                         "任一未通过或无法证实必须判 FAIL。"
                     ),
+                    failing_symbol_or_path=prob_path or None,
                 )
             )
         notes_parts.append(

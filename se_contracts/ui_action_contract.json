@@ -38,6 +38,10 @@
       "conditional_actions": {
         "run_qa_final": {
           "requires": ["completion_ready_or_all_expected_merged", "no_dirty_packages", "no_missing_seam_receipts", "no_rejected_or_suspended_packages"]
+        },
+        "reject_total": {
+          "requires": ["qa_final != null", "qa_final.passed == false"],
+          "description": "Allow targeted group/task rework rejection directly from COLLECTING after QA-FINAL fails."
         }
       },
       "forbidden_actions": ["accept_total"]
@@ -278,8 +282,45 @@
       "endpoint": "GET /api/projects/{project_id}/live-status",
       "budget_path": "capacity.budget",
       "budget_fields": ["blocked", "reason", "cost_used", "cost_cap", "calls_used", "calls_cap"],
-      "qa_final_fields": ["verdict", "status", "passed", "release_eligible", "verification_mode", "verdict_reason", "stale", "blocking_reasons", "release_blockers", "l2_error", "release_gate_error"],
+      "qa_final_fields": [
+        "verdict",
+        "status",
+        "passed",
+        "release_eligible",
+        "verification_mode",
+        "verdict_reason",
+        "stale",
+        "blocking_reasons",
+        "release_blockers",
+        "l2_error",
+        "release_gate_error",
+        "reviewer_model",
+        "l2_decision",
+        "l2_summary",
+        "l2_notes",
+        "l2_findings",
+        "suggested_reject_groups"
+      ],
+      "active_autorun_qa_final_fields": ["action", "group_id", "label", "stage", "stage_label", "current", "total"],
+      "qa_final_stage_event": {
+        "event_type": "qa_final_stage",
+        "payload_fields": ["stage", "label", "current", "total", "group_id", "status"]
+      },
       "rejected_package_fields": ["group_id", "title", "status", "code", "raw_detail", "finding_count", "requirement_defects"]
+    },
+    "run_qa_final": {
+      "endpoint": "POST /api/projects/{project_id}/execution/run_qa_final",
+      "optional_fields": ["async"],
+      "async_response_status": 202,
+      "async_response_fields": ["ok", "accepted", "action", "project_id", "job_id", "status", "job_url"],
+      "job_poll_fields": ["job_id", "status", "stage", "stage_label", "result", "error"],
+      "sync_compat_statuses": [200, 422]
+    },
+    "known_integration_error_codes": {
+      "E8_BUILD_OVERWROTE_CANDIDATE": {
+        "title_zh": "构建脚本覆写了候选产物文件",
+        "evidence_fields": ["overwritten_files"]
+      }
     },
     "studio_failover_response": {
       "endpoint": "POST /api/studio/model-pool/failover",

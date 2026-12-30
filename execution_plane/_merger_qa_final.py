@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integration import (
@@ -50,9 +51,39 @@ from .total_adapter import is_delegated
 
 logger = logging.getLogger("execution_plane.total_merger")
 
+_QA_FINAL_PROGRESS_CB: contextvars.ContextVar[Optional[Callable[[Dict[str, Any]], None]]] = (
+    contextvars.ContextVar("qa_final_progress_cb", default=None)
+)
+
+
+def set_qa_final_progress_callback(
+    cb: Optional[Callable[[Dict[str, Any]], None]],
+) -> contextvars.Token:
+    """Bind a per-execution-context progress callback for ``run_qa_final``."""
+    return _QA_FINAL_PROGRESS_CB.set(cb)
+
+
+def reset_qa_final_progress_callback(token: contextvars.Token) -> None:
+    """Restore the previous ``run_qa_final`` progress callback."""
+    _QA_FINAL_PROGRESS_CB.reset(token)
+
 
 class _TotalMergerQaFinalMixin:
     """Audit backfill, optional withdrawal, release hard gate, QA-FINAL, and total acceptance."""
+
+    def _emit_qa_final_progress(
+        self,
+        event: Dict[str, Any],
+        *,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        cb = progress_cb or _QA_FINAL_PROGRESS_CB.get() or getattr(self, "_qa_final_progress_cb", None)
+        if not callable(cb):
+            return
+        try:
+            cb(dict(event))
+        except Exception as exc:
+            logger.debug("qa_final progress callback ignored error: %s", exc)
 
     def _release_withdrawals(self, project_id, spec_version):
         return [event["payload"] for event in self.store.list_events(
@@ -158,7 +189,9 @@ class _TotalMergerQaFinalMixin:
                 return True
         return False
 
-    def _backfill_release_receipts(self, project_id, spec_version, contract, session, bundle, config):
+    def _backfill_release_receipts(
+        self, project_id, spec_version, contract, session, bundle, config, *, progress_cb=None
+    ):
         plan = self.release_plan_provider(project_id, spec_version)
         revisions = {item["from_plan_sha256"]: item["change_id"]
                      for item in (plan or {}).get("acceptance_revisions", [])}
@@ -175,6 +208,41 @@ class _TotalMergerQaFinalMixin:
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审批的回填提交不在当前合流履历。",
                                    {"reason": "backfill_candidate_unverifiable"})
         legacy_unbound_backfill = self._collect_legacy_unbound_backfill(contract, on_main, packages)
+        pending_targets: List[Tuple[str, str]] = []
+        for _commit in on_main[1:]:
+            _row = by_commit.get(_commit)
+            _entry = ((_row or {}).get("payload") or {}).get("group_entry") or {}
+            _grant_graph = (_entry.get("release_authorization") or {}).get("graph_sha256")
+            _change_id = revisions.get(_grant_graph) if _grant_graph in contract.superseded_plan_sha256s else None
+            _audit_id = (
+                contract.audit_backfill.get(_commit)
+                or (f"CCR-{_change_id}" if _change_id else None)
+                or legacy_unbound_backfill.get(_commit)
+            )
+            if not _audit_id:
+                continue
+            _orig = (_row.get("receipt") or {}) if isinstance(_row, dict) else {}
+            _ind = _orig.get("release_receipt") or {}
+            if (isinstance(_row, dict) and _row.get("status") in {"MERGED", "SUPERSEDED"}
+                    and contract.binding_matches(_ind.get("release_binding"))
+                    and _ind.get("acceptance_basis_sha256") == acceptance.get("acceptance_basis_sha256")
+                    and _ind.get("task_evidence_sha256")):
+                continue
+            pending_targets.append((_commit, str((_row or {}).get("group_id") or "")))
+        total_backfill = len(pending_targets)
+        backfill_index = 0
+        if total_backfill > 0:
+            self._emit_qa_final_progress(
+                {
+                    "stage": "backfill",
+                    "status": "running",
+                    "current": 0,
+                    "total": total_backfill,
+                    "group_id": "",
+                    "label": f"正在复验回填历史合流包 (0/{total_backfill})",
+                },
+                progress_cb=progress_cb,
+            )
         for commit in on_main[1:]:
             row = by_commit.get(commit)
             entry = ((row or {}).get("payload") or {}).get("group_entry") or {}
@@ -208,6 +276,19 @@ class _TotalMergerQaFinalMixin:
                      "group_id": row["group_id"]},
                 )
             gid = row["group_id"]
+            if total_backfill > 0:
+                backfill_index += 1
+                self._emit_qa_final_progress(
+                    {
+                        "stage": "backfill",
+                        "status": "running",
+                        "current": backfill_index,
+                        "total": total_backfill,
+                        "group_id": gid,
+                        "label": f"正在复验回填历史合流包 ({backfill_index}/{total_backfill}: {gid})",
+                    },
+                    progress_cb=progress_cb,
+                )
             group_entry, artifacts, original_session, original_bundle, synthetic, _ = self._package_context(
                 project_id, spec_version, row)
             current_manifest = (((plan or {}).get("dispatched") or {}).get(gid) or {}).get("manifest") or {}
@@ -604,6 +685,7 @@ class _TotalMergerQaFinalMixin:
         triggered_by: str = TOTAL_EVENT_SOURCE,
         session=None,
         bundle=None,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> QaFinalReport:
         _validate_id(project_id, "project_id")
         _validate_id(spec_version, "spec_version")
@@ -678,7 +760,8 @@ class _TotalMergerQaFinalMixin:
                         pass
                     else:
                         self._backfill_release_receipts(
-                            project_id, spec_version, contract, current_session, current_bundle, config)
+                            project_id, spec_version, contract, current_session, current_bundle, config,
+                            progress_cb=progress_cb)
                         self._withdraw_failed_optionals(project_id, spec_version, contract)
             prev_state = str(row.get("state") or TotalIntegrationState.COLLECTING.value)
             self.store.update_integration(
@@ -688,7 +771,7 @@ class _TotalMergerQaFinalMixin:
             try:
                 return self._run_qa_final_locked(
                     project_id, spec_version, triggered_by=triggered_by,
-                    session=sess_in, bundle=bund_in,
+                    session=sess_in, bundle=bund_in, progress_cb=progress_cb,
                 )
             except Exception:
                 try:
@@ -727,6 +810,7 @@ class _TotalMergerQaFinalMixin:
     def _run_qa_final_locked(
         self, project_id: str, spec_version: str, *,
         triggered_by: str, session: Optional[SessionState], bundle: Optional[HandoffBundle],
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> QaFinalReport:
         git = self._git(project_id, spec_version)
         # Stamp the report with the generation QA started under; a rework
@@ -784,6 +868,14 @@ class _TotalMergerQaFinalMixin:
                     ERR_WORKTREE_CREATE, "无法创建 QA-FINAL 隔离检出。", {"head_commit": head_commit}
                 )
             try:
+                self._emit_qa_final_progress(
+                    {
+                        "stage": "build_smoke",
+                        "status": "running",
+                        "label": "正在运行总工程构建与冒烟检查",
+                    },
+                    progress_cb=progress_cb,
+                )
                 bs_ok, bs_rec, bs_log = self._manager.run_build_and_smoke(
                     sess, target_dir=checkout, stage="QA_FINAL_REPORT",
                     target_id="QA-FINAL", attempt=1, is_mock_mode=is_mock,
@@ -799,6 +891,14 @@ class _TotalMergerQaFinalMixin:
                             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "正式终检缺少引擎选择。",
                                                    {"reason": "release_engine_missing"})
                         contract, gate = self._release_gate(project_id, spec_version, git, head_commit, engine=engine)
+                        self._emit_qa_final_progress(
+                            {
+                                "stage": "real_entry",
+                                "status": "running",
+                                "label": "正在运行真实引擎入口试玩验收",
+                            },
+                            progress_cb=progress_cb,
+                        )
                         entry, steps = _tm().run_release_entry(checkout, contract)
                         from .release_evidence import entry_verification_strength
 
@@ -855,6 +955,14 @@ class _TotalMergerQaFinalMixin:
                                f"{release_gate_error.get('detail', '')}"),
                     )
                 else:
+                    self._emit_qa_final_progress(
+                        {
+                            "stage": "l2_qa",
+                            "status": "running",
+                            "label": "正在运行独立总 QA 模型终审（预计 1~3 分钟）",
+                        },
+                        progress_cb=progress_cb,
+                    )
                     try:
                         l2_rep = _tm().run_level2_qa(
                             qa_task, qa_ctx, l1_rep, bund, checkout,
@@ -893,6 +1001,15 @@ class _TotalMergerQaFinalMixin:
                             )
             finally:
                 git.remove_worktree(checkout)
+
+        self._emit_qa_final_progress(
+            {
+                "stage": "finalizing",
+                "status": "running",
+                "label": "正在汇总终检报告与发布门结论",
+            },
+            progress_cb=progress_cb,
+        )
 
         l2_mock = str(l2_rep.reviewer_model or "").lower().startswith("mock") or "mock" in str(
             l2_rep.reviewer_model or ""

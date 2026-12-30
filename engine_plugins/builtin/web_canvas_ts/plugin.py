@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Optional
 
+from se_contracts.harness_bootstrap import inject_rule_runtime_assets
 from se_contracts.schemas import HandoffBundle, SessionState, TechProfile
 from se_contracts.state_owner import atomic_write_text
 
@@ -145,8 +146,11 @@ class WebCanvasTsPlugin(GameEnginePlugin):
         # TECH bootstrap skeleton may have used uppercase system paths; normalize
         # to the lowercase SYS write domain before commit/verification.
         modified.extend(normalize_system_skeleton_paths(workspace))
+        # All HTML-family engines share the platform rule runtime and HTML5 media
+        # host; keep web-canvas-ts on the same managed-runtime contract as html5-web.
+        modified.extend(inject_rule_runtime_assets(workspace))
         if not REPLAY_TEMPLATE_PATH.is_file():
-            return modified
+            return sorted(set(modified))
 
         target_harness = workspace / HARNESS_REL_PATH
         target_harness.parent.mkdir(parents=True, exist_ok=True)
@@ -176,7 +180,7 @@ class WebCanvasTsPlugin(GameEnginePlugin):
             harness_cfg = dict(session.tech_profile.runtime_harness or {})
             harness_cfg["scenario_replay"] = CANONICAL_REPLAY_CMD
             session.tech_profile.runtime_harness = harness_cfg
-        return modified
+        return sorted(set(modified))
 
     def verify_playable_entry(
         self,

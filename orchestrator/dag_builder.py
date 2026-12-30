@@ -1,9 +1,9 @@
 from __future__ import annotations
-from se_contracts.release_plan import (
-    RUNTIME_TASK_ID as RUNTIME_INTEG_TASK_ID,
-    runtime_scope_for,
-    runtime_task,
+from se_contracts.integ_runtime_contract import (
+    TASK_ID as RUNTIME_INTEG_TASK_ID,
+    runtime_write_scope,
 )
+from se_contracts.release_plan import runtime_task
 
 from collections import deque
 import re
@@ -155,7 +155,7 @@ def refresh_task_writable_paths(
     refreshed: List[str] = []
     for task in tasks:
         if task.task_id == RUNTIME_INTEG_TASK_ID:
-            task.writable_paths = list(runtime_scope_for(resolved))
+            task.writable_paths = list(runtime_write_scope(resolved))
         else:
             task.writable_paths = get_task_writable_paths(
                 task.kind,

@@ -604,6 +604,10 @@ def _check_repair_signal(failed_checks, item) -> bool:
 
 
 _DIAG_SUMMARY_TEXT = {
+    "build_overwrite": (
+        "构建脚本覆写了任务提交的产物文件，导致返修反复被回退",
+        "检查并修正构建脚本中覆写任务提交文件的步骤（或调整构建脚本与源码/构建产物归属），再开启新一轮重做",
+    ),
     "scenario_replay": (
         "场景回放未通过，需核对实现与冻结场景",
         "核对实现与冻结场景；若场景与需求冲突请走 CCR/G2 修正后开启新一轮重做",
@@ -627,14 +631,191 @@ _DIAG_SUMMARY_TEXT = {
 }
 
 
-def build_item_diagnostic_summary(item, *, max_highlights: int = 3) -> dict:
+def _normalize_group_rejection(group_rejection):
+    """Return the inner failure dict from a group's ``last_total_rejection``."""
+    if not isinstance(group_rejection, dict):
+        return {}
+    failure = group_rejection.get("failure")
+    if isinstance(failure, dict):
+        return failure
+    return group_rejection
+
+
+def _add_group_rejection_highlights(
+    highlights: list,
+    group_rejection,
+    limit: int,
+    *,
+    overwrite_only: bool = False,
+) -> None:
+    failure = _normalize_group_rejection(group_rejection)
+    if not failure:
+        return
+    code = str(failure.get("code") or "").strip()
+    detail = str(failure.get("detail") or "").strip()
+    evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+
+    # 1) Build-step overwrite paths (highest priority for build_overwrite).
+    overwritten = evidence.get("overwritten_files") or failure.get("overwritten_files") or []
+    if isinstance(overwritten, dict):
+        overwritten = [overwritten]
+    for entry in overwritten if isinstance(overwritten, list) else []:
+        if len(highlights) >= limit:
+            break
+        if isinstance(entry, dict):
+            path = str(entry.get("path") or entry.get("file") or "").strip()
+            exp = str(entry.get("expected_sha256") or "").strip()
+            act = str(entry.get("actual_sha256") or "").strip()
+            if not path:
+                continue
+            suffix = f"（任务提交 sha256={exp[:12] or '未知'}，构建后={act[:12] or '文件缺失'}）"
+            _diag_add_highlight(
+                highlights,
+                f"被构建脚本覆写的候选文件：{path}{suffix}；建议检查构建脚本与源码/构建产物归属",
+                limit,
+            )
+        else:
+            text = str(entry or "").strip()
+            if text:
+                _diag_add_highlight(
+                    highlights,
+                    f"被构建脚本覆写的候选文件：{text}；建议检查构建脚本与源码/构建产物归属",
+                    limit,
+                )
+    if overwrite_only:
+        if not highlights:
+            _diag_add_highlight(highlights, detail or code, limit)
+        return
+
+    # 2) Build / smoke core failure lines.
+    bs = evidence.get("build_smoke")
+    bs_inner = bs.get("evidence") if isinstance(bs, dict) and isinstance(bs.get("evidence"), dict) else {}
+    for key in ("error", "stderr", "stdout"):
+        if len(highlights) >= limit:
+            break
+        value = bs_inner.get(key) if bs_inner.get(key) not in (None, "") else (
+            bs.get(key) if isinstance(bs, dict) else None
+        )
+        if value in (None, ""):
+            value = evidence.get(key)
+        text = str(value or "").strip()
+        if text:
+            if len(text) > 200:
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                text = "\n".join(lines[-3:]) if lines else text[-200:]
+            _diag_add_highlight(highlights, f"构建冒烟失败（{key}）：{text}", limit)
+
+    # 3) L2 QA findings.
+    findings: list = []
+
+    def _collect(value, depth=0):
+        if depth > 4 or len(findings) >= 6:
+            return
+        if isinstance(value, dict):
+            if isinstance(value.get("finding"), dict):
+                findings.append(value["finding"])
+                return
+            if any(k in value for k in ("ac_id", "failing_symbol_or_path", "fix_hint", "suggested_fix", "detail")):
+                findings.append(value)
+                return
+            for key in ("l2_reports", "l2_report", "l2_findings", "findings"):
+                if key in value:
+                    _collect(value[key], depth + 1)
+            if not findings:
+                for entry in value.values():
+                    if isinstance(entry, dict) and "findings" in entry:
+                        _collect(entry, depth + 1)
+        elif isinstance(value, list):
+            for entry in value:
+                _collect(entry, depth + 1)
+
+    for key in ("l2_reports", "l2_report", "l2_findings", "findings"):
+        if evidence.get(key) is not None:
+            _collect(evidence[key])
+    for finding in findings:
+        if len(highlights) >= limit:
+            break
+        if not isinstance(finding, dict):
+            continue
+        if str(finding.get("result") or "").strip().upper() in {"PASS", "PASSED", "OK"}:
+            continue
+        ac_id = str(finding.get("ac_id") or finding.get("acceptance_id") or "").strip()
+        category = str(
+            finding.get("category") or finding.get("failure_category")
+            or finding.get("defect_type") or ""
+        ).strip()
+        path = str(
+            finding.get("path") or finding.get("failing_symbol_or_path")
+            or finding.get("file") or ""
+        ).strip()
+        detail_raw = (
+            finding.get("detail") or finding.get("evidence")
+            or finding.get("reason") or finding.get("message") or ""
+        )
+        detail_text = str(detail_raw or "").strip()
+        fix = str(
+            finding.get("suggested_fix") or finding.get("fix_hint")
+            or finding.get("suggestion") or ""
+        ).strip()
+        line = f"[{ac_id or 'QA'}][{category or '未分类'}][{path or '未标注路径'}] {detail_text}"
+        if fix:
+            line += f"；建议：{fix}"
+        _diag_add_highlight(highlights, line, limit)
+
+    # 4) Real-entry failed step / reason.
+    if len(highlights) < limit:
+        real_entry = evidence.get("real_entry") or failure.get("real_entry") or evidence.get("release_gate_error")
+        real_step = ""
+        real_reason = ""
+        if isinstance(real_entry, dict):
+            real_step = str(
+                real_entry.get("failed_step") or real_entry.get("step")
+                or real_entry.get("stage") or ""
+            ).strip()
+            real_reason = str(
+                real_entry.get("error") or real_entry.get("reason")
+                or real_entry.get("detail") or real_entry.get("message") or ""
+            ).strip()
+        elif isinstance(real_entry, str):
+            real_reason = real_entry.strip()
+        if not real_step:
+            real_step = str(evidence.get("real_entry_failed_step") or "").strip()
+        if not real_reason:
+            real_reason = str(
+                evidence.get("real_entry_error") or evidence.get("real_entry_reason") or ""
+            ).strip()
+        if real_step or real_reason:
+            _diag_add_highlight(
+                highlights,
+                f"真实入口失败步骤：{real_step or '未标注步骤'}；原因：{real_reason or detail}",
+                limit,
+            )
+
+    # 5) Last-resort failure detail (never leave the disposition card blank).
+    if len(highlights) < limit and (detail or code):
+        _diag_add_highlight(highlights, detail or f"总合流退回：{code}", limit)
+
+
+def build_item_diagnostic_summary(
+    item,
+    *,
+    max_highlights: int = 3,
+    group_rejection=None,
+) -> dict:
     """Pure derived diagnostic summary for a waiting/retry-exhausted item."""
     try:
         limit = max(0, int(max_highlights))
     except (TypeError, ValueError):
         limit = 3
+    rejection = group_rejection
+    if rejection is None and isinstance(item, dict):
+        rejection = item.get("last_total_rejection") or item.get("group_rejection")
+    failure = _normalize_group_rejection(rejection)
+    rejection_code = str(failure.get("code") or "").strip()
     failed_checks = _diagnostic_failed_checks(item)
-    if _check_scenario_signal(failed_checks, item):
+    if rejection_code == "E8_BUILD_OVERWROTE_CANDIDATE":
+        category = "build_overwrite"
+    elif _check_scenario_signal(failed_checks, item):
         category = "scenario_replay"
     elif _check_contract_signal(failed_checks, item):
         category = "contract_or_scope"
@@ -647,6 +828,10 @@ def build_item_diagnostic_summary(item, *, max_highlights: int = 3) -> dict:
 
     highlights = []
     ae = item.get("last_ai_error") if isinstance(item, dict) and isinstance(item.get("last_ai_error"), dict) else {}
+    if category == "build_overwrite":
+        _add_group_rejection_highlights(
+            highlights, rejection, limit, overwrite_only=True
+        )
     if category == "model_or_format" and ae:
         _diag_add_highlight(highlights, ae.get("message") or ae.get("error_code"), limit)
     for check in failed_checks:
@@ -692,6 +877,8 @@ def build_item_diagnostic_summary(item, *, max_highlights: int = 3) -> dict:
         _diag_add_highlight(highlights, check.get("message"), limit)
     if ae and not highlights:
         _diag_add_highlight(highlights, ae.get("message") or ae.get("error_code"), limit)
+    if failure and (not failed_checks or not highlights):
+        _add_group_rejection_highlights(highlights, rejection, limit)
     if not highlights:
         blk = item.get("blocking") if isinstance(item, dict) and isinstance(item.get("blocking"), dict) else {}
         _diag_add_highlight(highlights, blk.get("reason"), limit)
@@ -708,6 +895,7 @@ def build_item_diagnostic_payload(
     item,
     group_id=None,
     *,
+    group_rejection=None,
     project_id="",
     project_name="",
     spec_version="",
@@ -749,7 +937,9 @@ def build_item_diagnostic_payload(
         "state": str((item or {}).get("state") or ""),
         "discipline": str((item or {}).get("discipline") or ""),
         "model_settings": copy.deepcopy(model_settings) if isinstance(model_settings, dict) else {},
-        "diagnostic_summary": build_item_diagnostic_summary(item, max_highlights=3),
+        "diagnostic_summary": build_item_diagnostic_summary(
+            item, max_highlights=3, group_rejection=group_rejection
+        ),
         "failed_checks": failed_checks,
         "per_scenario_results": copy.deepcopy(per_results),
         "run_log": run_log,

@@ -50,6 +50,8 @@ _EXECUTION_LONG_ACTION_SUFFIXES = (
     "/execution/activate",
     "/execution/declare_complete",
     "/execution/run_qa_final",
+    "/execution/accept_total",
+    "/execution/reject_total",
     "/execution/ai-settings/test",
 )
 

@@ -182,6 +182,54 @@ assert.equal(bRepair.speaker_name, "自动修复 Agent");
 assert.ok(bRepair.text.includes("2 轮"));
 assertNoRawCodes(bRepair.text, "L3 repair_round");
 
+// 2b. Item 27: qa_final_stage real-time progress bubble (total_qa role, zero raw tokens)
+const bQaStage = api.translateL3Event(
+  {
+    seq: 16,
+    event_type: "qa_final_stage",
+    payload: {
+      stage: "backfill",
+      label: "正在复验回填历史合流包",
+      current: 3,
+      total: 8,
+      group_id: "TG-COIN-CORE",
+      status: "running",
+    },
+  },
+  ctx
+);
+assert.ok(bQaStage, "qa_final_stage must translate to a visible bubble");
+assert.equal(bQaStage.speaker_name, "总合流 QA");
+assert.equal(bQaStage.tag, "终检进度");
+assert.ok(bQaStage.text.includes("正在复验回填历史合流包"), bQaStage.text);
+assert.ok(bQaStage.text.includes("3/8"), bQaStage.text);
+assert.ok(bQaStage.text.includes("铸币核心模块"), bQaStage.text);
+assertNoRawCodes(bQaStage.text, "L3 qa_final_stage");
+
+// 2c. Item 27 F2 (BUG-4): group_id="__total__" or empty group_id must NEVER append "「当前任务组」"
+for (const sentinelGid of ["__total__", ""]) {
+  const bQaSentinel = api.translateL3Event(
+    {
+      seq: 17,
+      event_type: "qa_final_stage",
+      payload: {
+        stage: "l2_qa",
+        label: "正在运行独立总 QA 模型终审",
+        current: 4,
+        total: 4,
+        group_id: sentinelGid,
+        status: "running",
+      },
+    },
+    ctx
+  );
+  assert.ok(bQaSentinel, `qa_final_stage with group_id=${sentinelGid} must translate`);
+  assert.ok(bQaSentinel.text.includes("正在运行独立总 QA 模型终审"), bQaSentinel.text);
+  assert.ok(!bQaSentinel.text.includes("当前任务组"), `group_id=${sentinelGid} 不得追加「当前任务组」尾缀：${bQaSentinel.text}`);
+  assert.ok(!bQaSentinel.text.includes("__total__"), bQaSentinel.text);
+  assertNoRawCodes(bQaSentinel.text, `L3 qa_final_stage sentinel=${sentinelGid}`);
+}
+
 // 3. L2 event translation & noisy event skipping
 assert.equal(api.translateL2Event({ seq: 1, event_type: "L3_PROJECTION_ISSUE_DETECTED", payload: {} }, ctx), null);
 assert.equal(api.translateL2Event({ seq: 2, event_type: "PROJECT_STATE_CHANGED", payload: {} }, ctx), null);
@@ -570,8 +618,19 @@ function loadAgentChatWithDom() {
   rt.state.filter = "all";
   rt.render(true);
   const allKeys = feedEl.children.map((n) => n.dataset.chatKey);
-  assert.ok(allKeys.includes(`msg:${bExec.id}`) && allKeys.includes(`msg:${bPendingGod.id}`) && allKeys.includes(typingKey));
+  assert.equal(allKeys.includes(`msg:${bExec.id}`) && allKeys.includes(`msg:${bPendingGod.id}`) && allKeys.includes(typingKey), true);
   assert.equal(feedEl._metrics.innerHtmlWrites, 0, "Filter switches must also never rewrite feed innerHTML");
+
+  // Appending qa_final_stage preserves 100% existing DOM node identity (zero flicker)
+  const beforeQaStageNodes = new Map(feedEl.children.map((n) => [n.dataset.chatKey, n]));
+  rt.pushTranslated([bQaStage]);
+  rt.render(false);
+  assert.equal(feedEl._metrics.innerHtmlWrites, 0, "qa_final_stage must never rewrite feed innerHTML");
+  for (const [k, oldNode] of beforeQaStageNodes.entries()) {
+    const curNode = feedEl.children.find((n) => n.dataset.chatKey === k);
+    assert.strictEqual(curNode, oldNode, `Existing node ${k} must remain identical when qa_final_stage arrives`);
+  }
+  assert.ok(feedEl.children.some((n) => n.dataset.chatKey === `msg:${bQaStage.id}`), "qa_final_stage bubble must be appended");
 }
 
 console.log("test_agent_chat_frontend.mjs: ALL PASS");

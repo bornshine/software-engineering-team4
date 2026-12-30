@@ -344,6 +344,8 @@ def run_level1_checks(
             required_entry = list(tech_info.get("required_entry_files") or [])
             # ours（总合流器线）：SSOT 在 strict_audit=False 时不查 index.html
             # 是否引用 ./src/main.js，保留骨架入口接线检查，避免入口未接线也过 L1。
+            # web-canvas-ts 的浏览器 <script> 不得引用 .ts 由 SSOT
+            # validate_tech_substantive_outputs 统一拒绝（mock 产物带显式标记除外）。
             if engine_id == "html5-web" and (workdir / "game/index.html").is_file():
                 index_txt = (workdir / "game/index.html").read_text(encoding="utf-8", errors="replace")
                 if "./src/main.js" not in index_txt:

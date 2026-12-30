@@ -1073,6 +1073,7 @@ _PLATFORM_MANAGED_RUNTIME_RELS = (
     "game/src/platform/rule_runtime.mjs",
     "game/src/platform/html5_media_runtime.mjs",
 )
+_PLATFORM_MANAGED_PATH_PREFIXES = ("game/src/platform/",)
 
 
 def _register_managed_file(
@@ -1086,6 +1087,82 @@ def _register_managed_file(
         sha = compute_file_sha256(fp)
         expected_files[rel] = sha
         managed_outputs[rel] = sha
+
+
+def _normalize_rel_path(rel: Any) -> str:
+    return str(rel or "").replace("\\", "/").lstrip("./")
+
+
+def _is_platform_managed_path(rel: Any) -> bool:
+    norm = _normalize_rel_path(rel)
+    return norm in {_normalize_rel_path(p) for p in _PLATFORM_MANAGED_RUNTIME_RELS} or any(
+        norm.startswith(prefix) for prefix in _PLATFORM_MANAGED_PATH_PREFIXES
+    )
+
+
+def _guard_candidate_files_after_build(
+    workdir: Path,
+    expected_files: Dict[str, str],
+    managed_outputs: Dict[str, str],
+) -> None:
+    """Fail fast if the build step mutated/removed any non-managed candidate file."""
+    managed_rel = {_normalize_rel_path(rel) for rel in managed_outputs}
+    overwritten: List[Dict[str, Any]] = []
+    for rel, expected_sha in sorted(expected_files.items()):
+        norm = _normalize_rel_path(rel)
+        if norm in managed_rel or _is_platform_managed_path(rel):
+            continue
+        target = workdir / rel
+        actual_sha = (
+            compute_file_sha256(target)
+            if target.is_file() and not target.is_symlink()
+            else None
+        )
+        if actual_sha != expected_sha:
+            overwritten.append({
+                "path": rel,
+                "expected_sha256": expected_sha,
+                "actual_sha256": actual_sha,
+            })
+    if not overwritten:
+        return
+    path_list = "、".join(str(item["path"]) for item in overwritten[:8])
+    diff_lines = "；".join(
+        f"{item['path']} 期望 sha256={item['expected_sha256']}，构建后={item['actual_sha256'] or '文件缺失'}"
+        for item in overwritten[:8]
+    )
+    raise IntegrationError(
+        "E8_BUILD_OVERWROTE_CANDIDATE",
+        "构建步骤覆写了任务提交的候选文件："
+        f"{path_list}。原因：构建脚本覆写了任务提交的候选文件，建议检查构建脚本与源码/构建产物归属。"
+        f"哈希差异：{diff_lines}。",
+        {"stage": "build_smoke", "overwritten_files": overwritten},
+    )
+
+
+def _cleanup_build_artifacts(
+    workdir: Path,
+    expected_files: Dict[str, str],
+    managed_outputs: Dict[str, str],
+) -> None:
+    """Remove unmanaged build/dependency caches before ``git add -A``."""
+    declared = {
+        _normalize_rel_path(rel) for rel in (*expected_files.keys(), *managed_outputs.keys())
+    }
+    for rel_dir in ("game/node_modules", "node_modules"):
+        prefix = rel_dir + "/"
+        if any(path == rel_dir or path.startswith(prefix) for path in declared):
+            continue
+        target = workdir / rel_dir
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+        elif target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+    lock_rel = "game/package-lock.json"
+    if lock_rel not in declared:
+        lock_path = workdir / lock_rel
+        if lock_path.is_file() or lock_path.is_symlink():
+            lock_path.unlink(missing_ok=True)
 
 
 def _verify_in_worktree(
@@ -1367,8 +1444,8 @@ def _verify_in_worktree(
 
     # 4. BOOTSTRAP harness injection / production module binding + generated.
     if group_kind == "bootstrap":
-        manager.write_contracts_to_main(session, workspace=workdir)
         harness_files = inject_authoritative_replay_harness(session, workdir)
+        manager.write_contracts_to_main(session, workspace=workdir)
         for rel in (*CONTRACT_PATHS, *harness_files, *_PLATFORM_MANAGED_RUNTIME_RELS):
             _register_managed_file(workdir, rel, expected_files, managed_outputs)
     elif gdd_ref:
@@ -1487,6 +1564,10 @@ def _verify_in_worktree(
             f"构建冒烟失败: {bs_rec.evidence.get('error', '')}",
             {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
         )
+    # 6b. Build-step overwrite guard: candidate files must not be silently
+    # rewritten/deleted by legacy build scripts before L2 independently
+    # reviews the (otherwise stale) code.
+    _guard_candidate_files_after_build(workdir, expected_files, managed_outputs)
 
     # 7. Independent QA (three-way verdict; requirement defect suspends).
     # In lean fast-track mode (SE_EXEC_LEAN_VERIFY=1), non-INTEG groups that
@@ -1728,16 +1809,17 @@ def _verify_in_worktree(
         expected_files[TOTAL_MANIFEST_FILENAME] = sha
         managed_outputs[TOTAL_MANIFEST_FILENAME] = sha
 
-    if clean_head(git) != base:
-        raise IntegrationError(
-            ERR_BASE_CHANGED, "验证期间总工程 HEAD 已变化，请重新合流。",
-            {"expected": base, "check_id": "PACKAGE.GIT_TREE"},
-        )
     # 清理 Godot 等引擎在 BUILD.SMOKE / 回放期间产生的临时编辑缓存（.godot/），
     # 绝不纳入候选提交树，同时规避 Windows 下 .godot/editor/*.sample-folding-*.cfg 超长路径报错。
     for cache_dir in (workdir / "game" / ".godot", workdir / ".godot"):
         if cache_dir.is_dir():
             shutil.rmtree(cache_dir, ignore_errors=True)
+    _cleanup_build_artifacts(workdir, expected_files, managed_outputs)
+    if clean_head(git) != base:
+        raise IntegrationError(
+            ERR_BASE_CHANGED, "验证期间总工程 HEAD 已变化，请重新合流。",
+            {"expected": base, "check_id": "PACKAGE.GIT_TREE"},
+        )
     git._run_git(["config", "core.autocrlf", "false"])
     git._run_git(["config", "core.longpaths", "true"])
     run_git(git, ["add", "-A"], cwd=workdir)

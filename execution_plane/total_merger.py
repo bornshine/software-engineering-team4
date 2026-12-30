@@ -50,9 +50,11 @@ unchanged (C injects the redacting writer).
 from __future__ import annotations
 
 from copy import deepcopy
+from fnmatch import fnmatchcase
 import json
 import logging
 import re
+import sqlite3
 import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -629,6 +631,532 @@ def derive_auto_release_contract(
     return contract
 
 
+_L2_FINDINGS_MAX = 25
+_L2_NOTES_MAX = 10
+_L2_NOTE_CHARS = 300
+_L2_SUMMARY_CHARS = 600
+_ENTRY_FILE_RE = re.compile(
+    r"^(?:game/)?(?:src/main\.[^/]+|scenes/main\.[^/]+|project\.godot)$"
+)
+
+
+def _projection_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list)):
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except Exception:
+            return str(value)
+    return str(value)
+
+
+def _projection_norm_rel(value: Any) -> str:
+    text = _projection_text(value).strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+def _projection_notes(value: Any) -> List[str]:
+    items: List[str] = []
+    if isinstance(value, (list, tuple)):
+        for entry in value:
+            text = _projection_text(entry).strip()
+            if text:
+                items.append(text)
+    elif isinstance(value, str):
+        text = value.strip()
+        if text:
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if len(lines) > 1:
+                items = lines
+            else:
+                items = [
+                    part.strip()
+                    for part in re.split(r"\s+(?=\d+[\)\.、]\s*)", text)
+                    if part.strip()
+                ]
+    elif value is not None:
+        text = _projection_text(value).strip()
+        if text:
+            items = [text]
+    return [item[:_L2_NOTE_CHARS] for item in items[:_L2_NOTES_MAX]]
+
+
+def _projection_clip(value: Any, limit: int) -> str:
+    return _projection_text(value).strip()[:limit]
+
+
+def _projection_package_paths(source: Any) -> List[str]:
+    paths: List[str] = []
+    if not isinstance(source, dict):
+        return paths
+    for key in ("tree_files", "files"):
+        value = source.get(key)
+        if isinstance(value, dict):
+            paths.extend(str(k) for k in value if str(k).strip())
+        elif isinstance(value, list):
+            for entry in value:
+                if isinstance(entry, str) and entry.strip():
+                    paths.append(entry)
+                elif isinstance(entry, dict):
+                    path = entry.get("path") or entry.get("file")
+                    if isinstance(path, str) and path.strip():
+                        paths.append(path)
+    return paths
+
+
+def _projection_package_scopes(source: Any) -> List[str]:
+    if not isinstance(source, dict):
+        return []
+    raw = source.get("write_scope") or source.get("writable_paths")
+    if isinstance(raw, str):
+        return [raw] if raw.strip() else []
+    if isinstance(raw, dict):
+        return [str(k) for k in raw if str(k).strip()]
+    if isinstance(raw, (list, tuple)):
+        return [str(x) for x in raw if isinstance(x, str) and x.strip()]
+    return []
+
+
+def _projection_db_path(merger: Any) -> Optional[Path]:
+    store = getattr(merger, "store", None)
+    db_path = getattr(store, "db_path", None)
+    if db_path is None:
+        return None
+    try:
+        path = Path(db_path)
+    except Exception:
+        return None
+    return path if path.is_file() else None
+
+
+def _projection_ro_packages(db_path: Path, project_id: str, spec_version: str) -> List[Dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT * FROM total_packages WHERE project_id=? AND spec_version=?"
+                " ORDER BY submitted_at, rowid",
+                (project_id, spec_version),
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return []
+    packages: List[Dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        for column in ("receipt", "failure", "payload"):
+            value = item.get(column)
+            if isinstance(value, str):
+                try:
+                    item[column] = json.loads(value)
+                except Exception:
+                    item[column] = {}
+        packages.append(item)
+    return packages
+
+
+def _projection_ro_plan(db_path: Path, project_id: str, spec_version: str) -> Dict[str, Any]:
+    if not db_path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT state FROM execution_plans WHERE project_id=? AND spec_version=?"
+                " ORDER BY rowid DESC LIMIT 1",
+                (project_id, spec_version),
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return {}
+    if not row:
+        return {}
+    raw = row[0]
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _build_projection_context(
+    merger: Any,
+    row: Dict[str, Any],
+    project_id: str,
+    spec_version: str,
+) -> Dict[str, Any]:
+    """Collect plan scopes and merged-package file ownership without writes."""
+    plan: Dict[str, Any] = {}
+    try:
+        plan = merger._current_plan(project_id, spec_version) or {}
+    except Exception:
+        plan = {}
+    if not isinstance(plan, dict):
+        plan = {}
+    pub = plan.get("published_plan") if isinstance(plan.get("published_plan"), dict) else None
+    db_path = _projection_db_path(merger)
+    if (not isinstance(pub, dict) or not isinstance(pub.get("groups"), dict) or not pub.get("groups")) and db_path:
+        state = _projection_ro_plan(db_path, project_id, spec_version)
+        if isinstance(state.get("published_plan"), dict):
+            pub = state["published_plan"]
+        if not plan:
+            plan = state
+    plan_groups: Dict[str, Any] = {}
+    if isinstance(pub, dict) and isinstance(pub.get("groups"), dict):
+        plan_groups = pub["groups"]
+    elif isinstance(plan.get("groups"), dict):
+        plan_groups = plan["groups"]
+
+    packages: List[Dict[str, Any]] = []
+    store = getattr(merger, "store", None)
+    if store is not None and hasattr(store, "list_packages"):
+        try:
+            listed = store.list_packages(project_id, spec_version)
+            if isinstance(listed, list):
+                packages = [p for p in listed if isinstance(p, dict)]
+        except Exception:
+            packages = []
+    if not packages and db_path:
+        packages = _projection_ro_packages(db_path, project_id, spec_version)
+
+    known_order: List[str] = []
+    seen_groups: Set[str] = set()
+
+    def add_group(gid: Any) -> None:
+        value = str(gid or "").strip()
+        if value and value not in seen_groups:
+            seen_groups.add(value)
+            known_order.append(value)
+
+    for gid in plan_groups:
+        add_group(gid)
+    for pkg in packages:
+        add_group(pkg.get("group_id"))
+    expected = row.get("expected_groups")
+    if isinstance(expected, str):
+        try:
+            expected = json.loads(expected)
+        except Exception:
+            expected = []
+    if isinstance(expected, list):
+        for gid in expected:
+            add_group(gid)
+
+    scope_entries: List[Tuple[str, str]] = []
+    seen_scopes: Set[Tuple[str, str]] = set()
+    group_kind: Dict[str, str] = {}
+    task_to_groups: Dict[str, Set[str]] = {}
+    task_ci_to_groups: Dict[str, Set[str]] = {}
+    gdd_to_groups: Dict[str, Set[str]] = {}
+    gdd_ci_to_groups: Dict[str, Set[str]] = {}
+
+    def add_scope(raw_scope: Any, gid: str) -> None:
+        norm = _projection_norm_rel(raw_scope)
+        if not norm or not gid:
+            return
+        key = (norm, gid)
+        if key not in seen_scopes:
+            seen_scopes.add(key)
+            scope_entries.append(key)
+
+    def add_task_alias(alias: Any, gid: str) -> None:
+        text = str(alias or "").strip()
+        if not text or not gid:
+            return
+        task_to_groups.setdefault(text, set()).add(gid)
+        task_ci_to_groups.setdefault(text.casefold(), set()).add(gid)
+
+    def add_gdd_alias(alias: Any, gid: str) -> None:
+        text = str(alias or "").strip()
+        if not text or not gid:
+            return
+        gdd_to_groups.setdefault(text, set()).add(gid)
+        gdd_ci_to_groups.setdefault(text.casefold(), set()).add(gid)
+
+    def consume_group_meta(entry: Any, fallback_gid: str = "") -> None:
+        if not isinstance(entry, dict):
+            return
+        gid = str(entry.get("group_id") or fallback_gid or "").strip()
+        if not gid:
+            return
+        add_group(gid)
+        kind = str(entry.get("group_kind") or "").strip().lower()
+        if kind:
+            group_kind[gid] = kind
+        add_gdd_alias(entry.get("gdd_ref"), gid)
+        for tid in entry.get("task_ids") or []:
+            add_task_alias(tid, gid)
+        policies = entry.get("item_policies") if isinstance(entry.get("item_policies"), dict) else {}
+        for tid, policy in policies.items():
+            if not isinstance(policy, dict):
+                continue
+            add_task_alias(policy.get("task_id") or tid, gid)
+            scopes = policy.get("write_scope") or policy.get("writable_paths") or []
+            if isinstance(scopes, str):
+                scopes = [scopes]
+            for sc in scopes if isinstance(scopes, list) else []:
+                add_scope(sc, gid)
+        tasks_obj = entry.get("tasks")
+        if isinstance(tasks_obj, dict):
+            for tid, task in tasks_obj.items():
+                if not isinstance(task, dict):
+                    continue
+                add_task_alias(task.get("task_id") or tid, gid)
+                add_task_alias(task.get("req_id"), gid)
+                scopes = task.get("write_scope") or task.get("writable_paths") or []
+                if isinstance(scopes, str):
+                    scopes = [scopes]
+                for sc in scopes if isinstance(scopes, list) else []:
+                    add_scope(sc, gid)
+
+    for key, entry in plan_groups.items():
+        consume_group_meta(entry, fallback_gid=str(key))
+
+    merged_indices = [
+        idx for idx, pkg in enumerate(packages)
+        if str(pkg.get("status") or "").strip().upper() == "MERGED"
+    ]
+    owner_indices = set(merged_indices) if merged_indices else set(range(len(packages)))
+    package_file_owners: Dict[str, List[Tuple[int, str]]] = {}
+
+    for idx, pkg in enumerate(packages):
+        gid = str(pkg.get("group_id") or "").strip()
+        if not gid:
+            continue
+        add_group(gid)
+        receipt = pkg.get("receipt") if isinstance(pkg.get("receipt"), dict) else {}
+        payload = pkg.get("payload") if isinstance(pkg.get("payload"), dict) else {}
+        group_entry = payload.get("group_entry") if isinstance(payload.get("group_entry"), dict) else {}
+        consume_group_meta(group_entry, fallback_gid=gid)
+        session = payload.get("session") if isinstance(payload.get("session"), dict) else {}
+        session_tasks = session.get("tasks") if isinstance(session.get("tasks"), dict) else {}
+        declared_tids = set()
+        for tid in (group_entry.get("task_ids") or []):
+            declared_tids.add(str(tid))
+        if isinstance(group_entry.get("item_policies"), dict):
+            declared_tids.update(str(k) for k in group_entry["item_policies"].keys())
+        for tid in declared_tids:
+            add_task_alias(tid, gid)
+            task = session_tasks.get(tid)
+            if isinstance(task, dict):
+                add_task_alias(task.get("task_id") or tid, gid)
+                add_task_alias(task.get("req_id"), gid)
+                add_gdd_alias(task.get("gdd_ref") or task.get("gdd_id"), gid)
+        for raw in (*_projection_package_scopes(pkg), *_projection_package_scopes(receipt)):
+            add_scope(raw, gid)
+        if idx in owner_indices:
+            paths = [
+                *_projection_package_paths(receipt),
+                *_projection_package_paths(pkg),
+            ]
+            artifacts = payload.get("artifacts") if isinstance(payload.get("artifacts"), dict) else {}
+            for artifact in artifacts.values():
+                if isinstance(artifact, dict):
+                    paths.extend(_projection_package_paths({"files": artifact.get("files")}))
+            for raw in paths:
+                norm = _projection_norm_rel(raw)
+                if norm:
+                    package_file_owners.setdefault(norm, []).append((idx, gid))
+
+    order_index = {gid: idx for idx, gid in enumerate(known_order)}
+    valid_groups = set(known_order)
+
+    def sort_groups(values: Any) -> List[str]:
+        out: List[str] = []
+        for gid in values or []:
+            value = str(gid or "").strip()
+            if value in valid_groups and value not in out:
+                out.append(value)
+        out.sort(key=lambda g: (order_index.get(g, 10 ** 9), g))
+        return out
+
+    return {
+        "known_order": known_order,
+        "order_index": order_index,
+        "valid_groups": valid_groups,
+        "scope_entries": scope_entries,
+        "group_kind": group_kind,
+        "task_to_groups": task_to_groups,
+        "task_ci_to_groups": task_ci_to_groups,
+        "gdd_to_groups": gdd_to_groups,
+        "gdd_ci_to_groups": gdd_ci_to_groups,
+        "package_file_owners": package_file_owners,
+        "sort_groups": sort_groups,
+    }
+
+
+def _match_projection_path_groups(path: str, ctx: Dict[str, Any]) -> List[str]:
+    if not path:
+        return []
+    scope_entries = ctx["scope_entries"]
+    sort_groups = ctx["sort_groups"]
+    exact_groups: Set[str] = set()
+    best_exact = -1
+    prefix_groups: Set[str] = set()
+    best_prefix = -1
+    for scope, gid in scope_entries:
+        if "*" in scope or "?" in scope:
+            if fnmatchcase(path, scope):
+                score = 95
+                if score > best_exact:
+                    best_exact, exact_groups = score, {gid}
+                elif score == best_exact:
+                    exact_groups.add(gid)
+            continue
+        if path == scope:
+            score = 100
+            if score > best_exact:
+                best_exact, exact_groups = score, {gid}
+            elif score == best_exact:
+                exact_groups.add(gid)
+            continue
+        base = scope.rstrip("/")
+        if base and path.startswith(base + "/"):
+            score = 50 + len(scope)
+            if score > best_prefix:
+                best_prefix, prefix_groups = score, {gid}
+            elif score == best_prefix:
+                prefix_groups.add(gid)
+    if exact_groups:
+        return sort_groups(exact_groups)
+    owners = ctx["package_file_owners"].get(path) or []
+    if owners:
+        max_idx = max(idx for idx, _gid in owners)
+        return sort_groups({gid for idx, gid in owners if idx == max_idx})
+    if prefix_groups:
+        return sort_groups(prefix_groups)
+    # Generic integration entry fallback (never hardcodes a project/group name).
+    if _ENTRY_FILE_RE.match(path):
+        integration = [
+            gid for gid in ctx["known_order"]
+            if ctx["group_kind"].get(gid) == "integration"
+        ]
+        if integration:
+            return sort_groups(integration)
+    return []
+
+
+def _match_projection_suspect_groups(suspect: Any, ctx: Dict[str, Any]) -> List[str]:
+    text = str(suspect or "").strip()
+    if not text:
+        return []
+    sort_groups = ctx["sort_groups"]
+    if text in ctx["valid_groups"]:
+        return [text]
+    for mapping, ci_mapping in (
+        (ctx["task_to_groups"], ctx["task_ci_to_groups"]),
+        (ctx["gdd_to_groups"], ctx["gdd_ci_to_groups"]),
+    ):
+        if text in mapping:
+            groups = sort_groups(mapping[text])
+            if groups:
+                return groups
+        groups = sort_groups(ci_mapping.get(text.casefold(), set()))
+        if groups:
+            return groups
+    return []
+
+
+def _normalize_projection_l2_findings(
+    raw_report: Dict[str, Any],
+    raw_l2: Dict[str, Any],
+    qa_summary: Dict[str, Any],
+    ctx: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    raw_findings: Any = None
+    for candidate in (
+        raw_l2.get("findings"),
+        raw_report.get("l2_findings"),
+        qa_summary.get("l2_findings"),
+    ):
+        if isinstance(candidate, list):
+            raw_findings = candidate
+            break
+    if not isinstance(raw_findings, list):
+        return [], []
+    sort_groups = ctx["sort_groups"]
+    findings: List[Dict[str, Any]] = []
+    suggested: Set[str] = set()
+    for entry in raw_findings:
+        if len(findings) >= _L2_FINDINGS_MAX:
+            break
+        if not isinstance(entry, dict):
+            continue
+        path = _projection_norm_rel(
+            entry.get("path")
+            or entry.get("failing_symbol_or_path")
+            or entry.get("file")
+            or entry.get("symbol")
+        )
+        suspect = str(
+            entry.get("suspect_upstream_task_id")
+            or entry.get("upstream_task_id")
+            or entry.get("task_id")
+            or ""
+        ).strip()
+        matched = _match_projection_path_groups(path, ctx)
+        if not matched and suspect:
+            matched = _match_projection_suspect_groups(suspect, ctx)
+        if not matched:
+            existing_gid = str(entry.get("group_id") or "").strip()
+            if existing_gid in ctx["valid_groups"]:
+                matched = [existing_gid]
+        matched = sort_groups(matched)
+        group_id = matched[0] if matched else ""
+        suggested.update(matched)
+        detail_raw = (
+            entry.get("detail")
+            if entry.get("detail") not in (None, "")
+            else (
+                entry.get("evidence")
+                if entry.get("evidence") not in (None, "")
+                else (entry.get("reason") or entry.get("message") or entry.get("summary") or "")
+            )
+        )
+        evidence_raw = entry.get("evidence") if "evidence" in entry else detail_raw
+        suggested_fix = (
+            entry.get("suggested_fix")
+            or entry.get("fix_hint")
+            or entry.get("suggestion")
+            or entry.get("recommended_fix")
+            or ""
+        )
+        findings.append({
+            "ac_id": str(entry.get("ac_id") or entry.get("acceptance_id") or entry.get("ac") or ""),
+            "category": str(
+                entry.get("category")
+                or entry.get("failure_category")
+                or entry.get("defect_type")
+                or entry.get("type")
+                or ""
+            ),
+            "severity": str(
+                entry.get("severity")
+                or entry.get("defect_type")
+                or entry.get("level")
+                or ""
+            ),
+            "path": path,
+            "detail": _projection_text(detail_raw),
+            "evidence": evidence_raw if evidence_raw is not None else "",
+            "suggested_fix": _projection_text(suggested_fix),
+            "suspect_upstream_task_id": suspect,
+            "group_id": group_id,
+        })
+    return findings, sort_groups(suggested)
+
+
 class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaFinalMixin):
     """Single-writer total-project merger; see module docstring."""
 
@@ -1036,6 +1564,61 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
             # 摘要投影带上验收证据引用，L2 完成投影据此与本地计划对齐。
             raw_evidence = raw_report.get("acceptance_evidence") \
                 if isinstance(raw_report.get("acceptance_evidence"), dict) else {}
+            raw_l2 = raw_report.get("l2_report")
+            if not isinstance(raw_l2, dict):
+                raw_l2 = raw_report.get("l2_qa") if isinstance(raw_report.get("l2_qa"), dict) else {}
+            project_id = str(row.get("project_id") or raw_report.get("project_id") or "").strip()
+            spec_version = str(row.get("spec_version") or raw_report.get("spec_version") or "").strip()
+            reviewer_model_raw = (
+                raw_report.get("reviewer_model")
+                or raw_l2.get("reviewer_model")
+                or raw_report.get("l2_reviewer_model")
+            )
+            reviewer_model = (
+                str(reviewer_model_raw).strip() if reviewer_model_raw is not None else None
+            ) or None
+            l2_decision_raw = (
+                raw_report.get("l2_decision")
+                or raw_l2.get("decision")
+                or raw_l2.get("verdict")
+            )
+            l2_decision = (
+                str(l2_decision_raw).strip() if l2_decision_raw is not None else None
+            ) or None
+            l2_summary_src = (
+                raw_report.get("l2_summary")
+                if raw_report.get("l2_summary") not in (None, "")
+                else (
+                    raw_l2.get("summary")
+                    or raw_l2.get("headline")
+                    or raw_report.get("verdict_reason")
+                    or ""
+                )
+            )
+            l2_summary = _projection_clip(l2_summary_src, _L2_SUMMARY_CHARS)
+            notes_src = (
+                raw_report.get("l2_notes")
+                if raw_report.get("l2_notes") is not None
+                else (
+                    raw_l2.get("notes")
+                    if raw_l2.get("notes") is not None
+                    else qa_summary.get("l2_notes")
+                )
+            )
+            l2_notes = _projection_notes(notes_src)
+            try:
+                ctx = _build_projection_context(
+                    self, row, project_id, spec_version
+                )
+                l2_findings, suggested_reject_groups = _normalize_projection_l2_findings(
+                    raw_report, raw_l2, qa_summary, ctx
+                )
+            except Exception as exc:
+                logger.warning(
+                    "qa_final l2 projection attribution failed [project=%s spec=%s]: %s",
+                    project_id, spec_version, exc,
+                )
+                l2_findings, suggested_reject_groups = [], []
             qa_summary.update({
                 # F19/P0-4: three-state verdict + gate detail in the
                 # projection; stale marks a retained pre-rework audit
@@ -1059,6 +1642,12 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
                 "check_config_sha256": raw_report.get("check_config_sha256")
                     or raw_evidence.get("check_config_sha256"),
                 "legacy_plan": raw_evidence.get("legacy_plan"),
+                "reviewer_model": reviewer_model,
+                "l2_decision": l2_decision,
+                "l2_summary": l2_summary,
+                "l2_notes": l2_notes,
+                "l2_findings": l2_findings,
+                "suggested_reject_groups": suggested_reject_groups,
             })
             return qa_summary
         except Exception:

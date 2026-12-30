@@ -1187,7 +1187,12 @@ def pack_task_context(
             "task_id": task.task_id,
             "scope_tier": bundle.manifest.scope_tier,
             "lead_pillars": bundle.manifest.lead_pillars,
-            "runtime_environment_note": "本机 Node.js v24 原生支持可擦除语法 TypeScript，可直接执行 import 路径含 .ts 的模块，无需 ts-node/esbuild 或任何第三方包。",
+            "runtime_environment_note": (
+                "本机 Node.js v24 原生支持可擦除语法 TypeScript，可用于 Node 命令行构建/测试脚本"
+                "（tools/、tests/ 等）直接 import 含 .ts 的模块，无需 ts-node/esbuild 或第三方包；"
+                "但浏览器 game/index.html 的 <script> 标签必须引用构建产物 ./src/main.js，"
+                "严禁在 <script> 中直接引用 .ts 文件。"
+            ),
             "system_inputs": [
                 {"req_id": d.req_id, "inputs": d.inputs}
                 for d in bundle.system_requirements.stage_deliverables

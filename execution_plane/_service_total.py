@@ -1412,7 +1412,19 @@ class _ServiceTotalMixin:
         if len(item_scopes) == 1 and scopes - item_scopes <= {(TOTAL_MERGE_SCOPE, None)}:
             scopes = item_scopes
         code = str(failure.get("code") or "")
-        if len(scopes) == 1:
+        single_item_tid = None
+        if len(candidate_items) == 1:
+            single_item_tid = next(iter(candidate_items))
+        if not scopes and single_item_tid is not None:
+            # A single-task group (e.g. the dedicated INTEG-RUNTIME group) has
+            # only one reworkable target: when the failure evidence carries no
+            # whitelisted path/task attribution (build smoke, real entry, build
+            # overwrite, or L2 QA text-only failures), attribute it to that
+            # sole task instead of stalling at 0.4 / ASK_GOD.
+            scope, task_id = "item", single_item_tid
+            evidence = mapped[0][0] if mapped else (refs[0] if refs else (code or None))
+            confidence = 0.85
+        elif len(scopes) == 1:
             scope, task_id = next(iter(scopes))
             evidence = next(ref for ref, target in mapped if target == (scope, task_id))
             confidence = 0.95

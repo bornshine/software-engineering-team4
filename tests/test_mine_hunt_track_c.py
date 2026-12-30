@@ -430,6 +430,12 @@ groups:
             "release_blockers": [],
             "l2_error": None,
             "release_gate_error": None,
+            "reviewer_model": None,
+            "l2_decision": None,
+            "l2_summary": "",
+            "l2_notes": [],
+            "l2_findings": [],
+            "suggested_reject_groups": [],
         })
         self.assertEqual(
             integ["final_delivery"],

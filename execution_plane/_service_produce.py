@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from se_contracts.context import BOOTSTRAP_SKELETON_REVIEW_SCOPE
 from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
@@ -62,6 +63,23 @@ from ._service_prompts import (
 
 logger = logging.getLogger("execution_plane.service")
 
+_TOTAL_REJECTION_FEEDBACK_MAX_CHARS = 3500
+
+
+class _FeedbackTextList(list):
+    """List of feedback strings that also supports substring ``in`` checks."""
+
+    def __contains__(self, item: object) -> bool:
+        if isinstance(item, str) and not any(
+            isinstance(entry, str) and entry == item for entry in self
+        ):
+            return any(isinstance(entry, str) and item in entry for entry in self)
+        return super().__contains__(item)
+
+    def __str__(self) -> str:
+        return "\n".join(str(entry) for entry in self)
+
+
 # Builtin runtime exceptions raised by our own code (not OrchestratorError and
 # not a model/provider failure). These are code defects: never re-feed them to
 # the producer as product feedback and never auto-retry them unchanged.
@@ -80,6 +98,277 @@ _INTERNAL_RUNTIME_ERROR_TYPES = (
     LookupError,
     ArithmeticError,
 )
+
+
+def _clip_feedback_text(value: Any, *, limit: int = 600, max_lines: int = 8) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        try:
+            text = json.dumps(value, ensure_ascii=False)
+        except Exception:
+            text = str(value)
+    else:
+        text = str(value)
+    text = text.strip()
+    if not text:
+        return ""
+    if len(text) > limit * 2:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if lines:
+            text = "\n".join(lines[-max_lines:])
+    if len(text) > limit:
+        text = "…" + text[-(limit - 1):]
+    return text
+
+
+def _extract_total_rejection_feedback(
+    rejection: Any,
+    *,
+    is_integ_runtime: bool = False,
+) -> list:
+    """Extract structured rework feedback from a group's ``last_total_rejection``.
+
+    Returns a list of prompt-safe strings (combined length <= 3500 chars) so
+    INTEG-RUNTIME producers see the actual total-merger rejection instead of a
+    terse summary, while retry prompts stay bounded.
+    """
+    if not isinstance(rejection, dict):
+        return []
+    failure = rejection.get("failure") if isinstance(rejection.get("failure"), dict) else rejection
+    if not isinstance(failure, dict):
+        return []
+    code = str(failure.get("code") or "").strip()
+    detail = str(failure.get("detail") or "").strip()
+    evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+    if not (code or detail or evidence):
+        return []
+
+    lines: list = []
+    prefix = "总合流退回（联调任务）" if is_integ_runtime else "总合流退回"
+    head = " ".join(part for part in (f"[{code}]" if code else "", detail) if part)
+    if head:
+        lines.append(f"{prefix}：{head}")
+    elif code:
+        lines.append(f"{prefix}：[{code}]")
+
+    # 1) Files silently overwritten/removed by the build step.
+    overwritten = evidence.get("overwritten_files") or failure.get("overwritten_files") or []
+    if isinstance(overwritten, dict):
+        overwritten = [overwritten]
+    if isinstance(overwritten, list) and overwritten:
+        paths: list = []
+        diffs: list = []
+        for entry in overwritten:
+            if isinstance(entry, dict):
+                path = str(entry.get("path") or entry.get("file") or "").strip()
+                if not path:
+                    continue
+                paths.append(path)
+                exp = str(entry.get("expected_sha256") or entry.get("expected") or "").strip()
+                act = str(entry.get("actual_sha256") or entry.get("actual") or "").strip()
+                if exp or act:
+                    diffs.append(f"{path}（任务提交={exp or '未知'}，构建后={act or '文件缺失'}）")
+            elif str(entry or "").strip():
+                paths.append(str(entry).strip())
+        if paths:
+            lines.append(
+                "被构建脚本覆写的候选文件："
+                + "、".join(dict.fromkeys(paths[:10]))
+                + "。修复方向：检查构建脚本是否覆写了任务提交的候选文件，"
+                "调整构建脚本或源码/构建产物归属，禁止构建过程改写候选文件。"
+            )
+        if diffs:
+            lines.append("覆写哈希差异：" + "；".join(diffs[:10]))
+
+    # 2) Build / smoke output (error + stderr/stdout tail).
+    build_parts: list = []
+    bs_candidates: list = []
+    bs = evidence.get("build_smoke")
+    if isinstance(bs, dict):
+        inner = bs.get("evidence") if isinstance(bs.get("evidence"), dict) else {}
+        bs_candidates.append((inner, bs))
+    elif isinstance(bs, str) and bs.strip():
+        bs_candidates.append(({}, {"error": bs}))
+    direct_bs = {
+        key: evidence.get(key)
+        for key in ("error", "stderr", "stdout", "build_smoke_error")
+        if evidence.get(key)
+    }
+    if direct_bs:
+        bs_candidates.append((direct_bs, {}))
+    for inner, outer in bs_candidates:
+        for key in ("error", "stderr", "stdout"):
+            value = inner.get(key) if inner.get(key) not in (None, "") else outer.get(key)
+            text = _clip_feedback_text(value, limit=520, max_lines=8)
+            if text:
+                build_parts.append(f"{key}: {text}")
+    if not build_parts:
+        bs_detail = str((bs or {}).get("detail") or "").strip() if isinstance(bs, dict) else ""
+        if bs_detail:
+            build_parts.append(bs_detail[:520])
+    if build_parts:
+        lines.append("构建冒烟失败输出：" + " | ".join(dict.fromkeys(build_parts)))
+
+    # 3) Independent QA findings from l2_reports / l2_report / l2_findings.
+    raw_findings: list = []
+
+    def _collect_findings(value: Any, depth: int = 0) -> None:
+        if depth > 4 or len(raw_findings) >= 12:
+            return
+        if isinstance(value, dict):
+            if "finding" in value and isinstance(value.get("finding"), dict):
+                raw_findings.append(value["finding"])
+                return
+            if any(k in value for k in ("ac_id", "failing_symbol_or_path", "path", "fix_hint", "suggested_fix", "detail", "evidence")):
+                raw_findings.append(value)
+                return
+            for key in ("findings",):
+                if isinstance(value.get(key), list):
+                    for entry in value[key]:
+                        _collect_findings(entry, depth + 1)
+            for key in ("l2_reports", "l2_report"):
+                if key in value:
+                    _collect_findings(value[key], depth + 1)
+            if not raw_findings:
+                for entry in value.values():
+                    if isinstance(entry, dict) and "findings" in entry:
+                        _collect_findings(entry, depth + 1)
+        elif isinstance(value, list):
+            for entry in value:
+                _collect_findings(entry, depth + 1)
+
+    for key in ("l2_reports", "l2_report", "l2_findings", "findings"):
+        if evidence.get(key) is not None:
+            _collect_findings(evidence[key])
+    seen_findings: set = set()
+    finding_lines: list = []
+    for finding in raw_findings:
+        if not isinstance(finding, dict):
+            continue
+        if str(finding.get("result") or "").strip().upper() in {"PASS", "PASSED", "OK"}:
+            continue
+        ac_id = str(finding.get("ac_id") or finding.get("acceptance_id") or finding.get("ac") or "").strip()
+        category = str(
+            finding.get("category")
+            or finding.get("failure_category")
+            or finding.get("defect_type")
+            or finding.get("type")
+            or ""
+        ).strip()
+        path = str(
+            finding.get("path")
+            or finding.get("failing_symbol_or_path")
+            or finding.get("file")
+            or finding.get("symbol")
+            or ""
+        ).strip()
+        detail_val = (
+            finding.get("detail")
+            or finding.get("evidence")
+            or finding.get("reason")
+            or finding.get("message")
+            or finding.get("summary")
+            or ""
+        )
+        detail_text = _clip_feedback_text(detail_val, limit=700, max_lines=6)
+        fix_val = (
+            finding.get("suggested_fix")
+            or finding.get("fix_hint")
+            or finding.get("suggestion")
+            or finding.get("recommended_fix")
+            or ""
+        )
+        fix_text = _clip_feedback_text(fix_val, limit=400, max_lines=4)
+        marker = (ac_id, category, path, detail_text[:120], fix_text[:120])
+        if marker in seen_findings:
+            continue
+        seen_findings.add(marker)
+        line = f"[{ac_id or '未标注AC'}][{category or '未分类'}][{path or '未标注路径'}] {detail_text}"
+        if fix_text:
+            line += f"；建议：{fix_text}"
+        finding_lines.append(line)
+        if len(finding_lines) >= 8:
+            break
+    if finding_lines:
+        lines.append("QA 失败项：\n" + "\n".join(finding_lines))
+
+    # 4) Real-entry failed step/reason.
+    real_step = ""
+    real_reason = ""
+
+    def _extract_real_entry(obj: Any) -> None:
+        nonlocal real_step, real_reason
+        if isinstance(obj, dict):
+            if obj.get("passed") is True or str(obj.get("result") or "").upper() == "PASS":
+                return
+            step = (
+                obj.get("failed_step")
+                or obj.get("step")
+                or obj.get("stage")
+                or obj.get("step_name")
+                or obj.get("action")
+                or ""
+            )
+            reason = (
+                obj.get("error")
+                or obj.get("reason")
+                or obj.get("detail")
+                or obj.get("message")
+                or obj.get("stderr")
+                or obj.get("output")
+                or obj.get("failed_reason")
+                or ""
+            )
+            if not real_step and isinstance(step, str) and step.strip():
+                real_step = step.strip()
+            if not real_reason and str(reason or "").strip():
+                real_reason = str(reason).strip()
+            # Nested steps list: pull the first failed step.
+            for entry in obj.get("steps") or []:
+                if not isinstance(entry, dict):
+                    continue
+                status = str(entry.get("result") or entry.get("status") or "").upper()
+                if status in {"FAIL", "FAILED", "ERROR"} or entry.get("ok") is False or entry.get("passed") is False:
+                    _extract_real_entry(entry)
+                    break
+        elif isinstance(obj, str) and obj.strip() and not real_reason:
+            real_reason = obj.strip()
+
+    real_entry = (
+        evidence.get("real_entry")
+        or failure.get("real_entry")
+        or evidence.get("release_gate_error")
+    )
+    _extract_real_entry(real_entry)
+    if not real_step:
+        real_step = str(
+            evidence.get("real_entry_failed_step")
+            or evidence.get("real_entry_step")
+            or evidence.get("failed_step")
+            or ""
+        ).strip()
+    if not real_reason:
+        real_reason = str(
+            evidence.get("real_entry_error")
+            or evidence.get("real_entry_reason")
+            or evidence.get("real_entry_detail")
+            or ""
+        ).strip()
+    if real_step or real_reason:
+        lines.append(
+            "真实入口（real_entry）失败步骤："
+            + (real_step or "未标注步骤")
+            + "；原因："
+            + (_clip_feedback_text(real_reason, limit=700, max_lines=6) or "见总合流失败详情")
+        )
+
+    if not lines:
+        return []
+    text = "\n".join(str(x) for x in lines if str(x).strip()).strip()
+    if len(text) > _TOTAL_REJECTION_FEEDBACK_MAX_CHARS:
+        text = text[: _TOTAL_REJECTION_FEEDBACK_MAX_CHARS - 1] + "…"
+    return _FeedbackTextList([text])
 
 
 def _supports_incremental_rework(task_kind, is_integ_runtime: bool, item: dict) -> bool:
@@ -644,11 +933,21 @@ class _ServiceProduceMixin:
                         if chk.get("result") == "FAIL":
                             detail_msg = _check_failure_reason(chk)
                             prev_fb.append({"source": chk.get("check_id", "CHECK"), "reason": detail_msg})
+                rejection = group.get("last_total_rejection") or {}
+                if isinstance(rejection, dict) and rejection:
+                    for msg in _extract_total_rejection_feedback(
+                        rejection, is_integ_runtime=is_integ_runtime
+                    ):
+                        if msg and not any(
+                            isinstance(existing, str)
+                            and (msg in existing or existing in msg)
+                            for existing in prev_fb
+                        ):
+                            prev_fb.append(msg)
                 if task.kind == TaskKind.SYS and not is_integ_runtime:
                     sys_inputs = _svc()._sys_input_ids(ctx)
                     sys_prompt = _svc()._sys_input_prompt(ctx)
                     # 总合流直接退回时，订单 reason 只有摘要，原文保存在拒收回执。
-                    rejection = group.get("last_total_rejection") or {}
                     for tid, finding in _svc()._sys_qa_findings(rejection.get("failure")):
                         if tid in (item["task_id"], item["source_task_id"]) and not any(
                             finding in msg for msg in prev_fb if isinstance(msg, str)

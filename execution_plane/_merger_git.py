@@ -142,6 +142,12 @@ class _TotalMergerGitMixin:
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+        gitignore = repo / ".gitignore"
+        if not gitignore.exists():
+            gitignore.write_text(
+                ".godot/\nnode_modules/\npackage-lock.json\n",
+                encoding="utf-8",
+            )
         _tm().run_git(git, ["add", "-A"])
         _tm().run_git(git, ["commit", "--allow-empty", "-m", f"[{spec_version}] total-integration baseline"])
         head = _tm().main_head(git)
@@ -515,6 +521,25 @@ class _TotalMergerGitMixin:
             # 返工。改版合入的 _after_merge_bookkeeping 先把 REWORK 翻回
             # COLLECTING 再调本函数，故正常改版收尾不受影响。
             return False
+        qa_report = row.get("qa_final_report")
+        if isinstance(qa_report, dict):
+            qa_passed = qa_report.get("passed")
+            qa_verdict = str(qa_report.get("verdict") or "").strip().upper()
+            if qa_passed is False or qa_verdict == "REJECT":
+                cur_gen = self._rework_generation(row)
+                try:
+                    rep_gen = int(qa_report.get("rework_generation") or 0)
+                except (TypeError, ValueError):
+                    rep_gen = 0
+                cur_head = str(row.get("head_commit") or "").strip()
+                rep_head = str(qa_report.get("head_commit") or "").strip()
+                same_head = (bool(cur_head) and cur_head == rep_head) or (not cur_head and not rep_head)
+                if rep_gen == cur_gen and same_head:
+                    # 当前 head 与当前返工代次已有一份未过期的失败终检报告：
+                    # 必须停留在 COLLECTING 等待人工查看问题明细并 reject_total
+                    # 或显式 declare_complete，严禁在 reconcile/启服时静默翻回
+                    # QA_FINAL_RUNNING。
+                    return False
         expected = row.get("expected_groups")
         if not expected:
             return False
