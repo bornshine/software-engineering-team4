@@ -36,7 +36,7 @@ _LINE = "#c9c0ae"
 _STICKY = ["#f7e3a1", "#cfe3f2", "#dbeacb", "#f3d2c4"]
 
 _RAW_CODE_SCRUB_RE = re.compile(
-    r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b|\b(?:GDD|SYS|RGN|SCN)-[A-Za-z0-9_-]+\b"
+    r"(?<![A-Za-z0-9_])(?:ST|EVT|IN)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])|\b(?:GDD|SYS|RGN|SCN)-[A-Za-z0-9_-]+\b"
 )
 
 _SCOPE_ZH: Dict[str, str] = {

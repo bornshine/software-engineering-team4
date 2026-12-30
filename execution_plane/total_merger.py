@@ -624,6 +624,7 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
                 "verdict_reason": raw_report.get("verdict_reason"),
                 "retryable": bool(raw_report.get("retryable")),
                 "l2_qa_executed": raw_report.get("l2_qa_executed"),
+                "l2_error": raw_report.get("l2_error"),
                 "release_gate_error": raw_report.get("release_gate_error"),
                 "stale": int(raw_report.get("rework_generation") or 0)
                     != self._rework_generation(row),

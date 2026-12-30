@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from se_llm.http_limits import MAX_BRIDGE_BYTES, read_body
+import copy
 import json
 import logging
 import mimetypes
@@ -21,7 +22,11 @@ from deliberation.schemas import DeliberationError, DeltaRfcInput
 from deliberation.server import DeliberationRequestHandler
 from engine_plugins.contracts import PluginValidationError
 from engine_plugins.registry import get_engine_plugin_registry
-from execution_plane.server import ExecutionRequestHandler, StandaloneExecutionRuntime
+from execution_plane.server import (
+    ExecutionRequestHandler,
+    StandaloneExecutionRuntime,
+    is_local_operator,
+)
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.schemas import OrchestratorError
 from orchestrator.server import OrchestratorRequestHandler, discover_fixtures
@@ -100,6 +105,65 @@ def _is_event_stream_path(raw_path: Any) -> bool:
     except ValueError:
         return False
     return path_only.rstrip("/").endswith("/events/stream")
+
+
+def _roster_agent_is_mock(agent: Any) -> bool:
+    if not isinstance(agent, dict):
+        return False
+    return (
+        str(agent.get("adapter") or "").strip().lower() == "mock"
+        or str(agent.get("provider") or "").strip().lower() == "mock"
+    )
+
+
+def _merge_roster_preserve_live(incoming: Any, existing: Any) -> Any:
+    """Merge a freshly expanded roster without overwriting live roles with mock.
+
+    Model-pool expansion can legitimately produce mock placeholders (offline /
+    single-model degradation); syncing that over an already-configured live L3
+    project would silently downgrade it. Only mock-over-live is guarded here;
+    explicit live updates still replace existing live roles.
+    """
+    if not isinstance(incoming, dict) or not isinstance(existing, dict):
+        return copy.deepcopy(incoming)
+    merged = copy.deepcopy(incoming)
+
+    def _pick(in_agent: Any, ex_agent: Any) -> Any:
+        if (
+            isinstance(ex_agent, dict)
+            and not _roster_agent_is_mock(ex_agent)
+            and _roster_agent_is_mock(in_agent)
+        ):
+            return copy.deepcopy(ex_agent)
+        return copy.deepcopy(in_agent)
+
+    ex_producers = {
+        str(a.get("id")): a
+        for a in (existing.get("producers") or [])
+        if isinstance(a, dict) and a.get("id")
+    }
+    if isinstance(merged.get("producers"), list):
+        merged["producers"] = [
+            _pick(a, ex_producers.get(str(a.get("id"))))
+            if isinstance(a, dict) else a
+            for a in merged["producers"]
+        ]
+    ex_reviewers = existing.get("reviewers") if isinstance(existing.get("reviewers"), dict) else {}
+    if isinstance(merged.get("reviewers"), dict):
+        merged["reviewers"] = {
+            k: _pick(v, ex_reviewers.get(k))
+            for k, v in merged["reviewers"].items()
+        }
+    for role in ("dispatch", "merge", "total_qa"):
+        if role in merged:
+            merged[role] = _pick(merged.get(role), existing.get(role))
+    # Never flip a live project's mode to mock because incoming roles were mock.
+    ex_mode = str(existing.get("pool_mode") or existing.get("mode") or "").strip().lower()
+    in_mode = str(merged.get("pool_mode") or merged.get("mode") or "").strip().lower()
+    if ex_mode in ("live", "api") and in_mode == "mock":
+        merged["mode"] = "api"
+        merged["pool_mode"] = "live"
+    return merged
 
 
 STUDIO_STATIC = {
@@ -982,9 +1046,19 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         ok, _err = self._load_handoff_in_execution_detailed(target_dir, engine_plugin_id=engine_plugin_id)
         return ok
 
-    def _sync_default_execution_roster_over_http(self, execution_url: str, roster: Dict[str, Any]) -> bool:
+    def _sync_default_execution_roster_over_http(
+        self,
+        execution_url: str,
+        roster: Dict[str, Any],
+        *,
+        actor: str = "system_pool_sync",
+        reason: str = "studio_pool_sync",
+    ) -> Tuple[bool, str]:
         conn, origin = _open_exec_connection(execution_url, timeout=15)
-        payload = json.dumps({"roster": roster}, ensure_ascii=False).encode("utf-8")
+        payload = json.dumps(
+            {"roster": roster, "actor": actor, "reason": reason},
+            ensure_ascii=False,
+        ).encode("utf-8")
         try:
             conn.request(
                 "POST",
@@ -993,10 +1067,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 headers={"Content-Type": "application/json", "Origin": origin},
             )
             resp = conn.getresponse()
-            read_body(resp, 15, MAX_BRIDGE_BYTES)
-            return resp.status == 200
-        except Exception:
-            return False
+            raw = read_body(resp, 15, MAX_BRIDGE_BYTES)
+            if resp.status == 200:
+                return True, ""
+            detail = raw.decode("utf-8", errors="replace").strip()[:300]
+            return False, f"POST /api/ai-settings/default HTTP {resp.status}: {detail}"
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"[:400]
         finally:
             conn.close()
 
@@ -1144,6 +1221,25 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             logger.debug("failover L1 apply skipped: %s", exc)
         sync_res = self._sync_pool_to_l2_and_l3(project_id=project_id)
 
+        # Resolve live-operation permission: explicit caller override wins; otherwise
+        # only a local same-origin JSON request may drive live AI (mirrors L3 handler).
+        raw_allow_live = body.get("allow_live")
+        if isinstance(raw_allow_live, bool):
+            allow_live = raw_allow_live
+        else:
+            has_client = bool(getattr(self, "client_address", None))
+            has_headers = getattr(self, "headers", None) is not None
+            if has_client and has_headers:
+                try:
+                    allow_live = bool(is_local_operator(self)) and (
+                        self.headers.get_content_type() == "application/json"
+                    )
+                except Exception:
+                    allow_live = False
+            else:
+                # Direct handler-invocation tests without HTTP context.
+                allow_live = True
+
         autorun_res: Optional[Dict[str, Any]] = None
         if retry_group_id and project_id and failover_res.get("switched"):
             ar_body = {
@@ -1154,18 +1250,55 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             }
             if srv.execution_runtime is not None:
                 try:
-                    autorun_res = srv.execution_runtime.autorun_group(
+                    jobs = (
+                        getattr(srv.execution_runtime, "autorun_jobs", None)
+                        or getattr(srv, "autorun_jobs", None)
+                    )
+                    if jobs is None:
+                        from execution_plane.autorun_jobs import AutorunJobs
+
+                        jobs = AutorunJobs()
+                        try:
+                            srv.execution_runtime.autorun_jobs = jobs
+                        except Exception:
+                            pass
+                    status_code, ticket = jobs.submit(
+                        srv.execution_runtime.autorun_group,
                         project_id,
                         group_id=retry_group_id,
                         approve_pending=ar_body["approve_pending"],
+                        allow_live=allow_live,
                         max_workers=ar_body["max_workers"],
                         reset_retries=True,
+                        _job_kind="group",
+                        _job_group_id=retry_group_id,
                     )
+                    autorun_res = dict(ticket or {})
+                    autorun_res["accepted"] = status_code == 202
+                    autorun_res["status_code"] = status_code
+                    if status_code == 202:
+                        autorun_res.setdefault("status", "queued")
+                        try:
+                            srv.execution_runtime.invalidate_snapshot_cache(project_id)
+                        except Exception:
+                            pass
+                    else:
+                        autorun_res.setdefault(
+                            "error",
+                            autorun_res.get("error_code") or f"HTTP {status_code}",
+                        )
+                        autorun_res.setdefault("status", "rejected")
                 except Exception as exc:
-                    autorun_res = {"error": str(exc)}
+                    autorun_res = {
+                        "accepted": False,
+                        "status": "rejected",
+                        "error": str(exc),
+                        "error_code": getattr(exc, "code", None) or "ERR_AUTORUN_INTERNAL",
+                    }
             elif srv.execution_url:
                 conn, origin = _open_exec_connection(srv.execution_url, timeout=15)
                 try:
+                    ar_body["allow_live"] = allow_live
                     conn.request(
                         "POST",
                         f"/execution/api/projects/{quote(project_id, safe='')}/execution/autorun",
@@ -1174,9 +1307,32 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     )
                     resp = conn.getresponse()
                     raw = read_body(resp, 15, MAX_BRIDGE_BYTES)
-                    autorun_res = json.loads(raw.decode("utf-8")) if raw else {"status_code": resp.status}
+                    parsed: Any = {}
+                    if raw:
+                        try:
+                            parsed = json.loads(raw.decode("utf-8"))
+                        except ValueError:
+                            parsed = {"raw": raw.decode("utf-8", errors="replace")[:500]}
+                    autorun_res = dict(parsed) if isinstance(parsed, dict) else {"data": parsed}
+                    accepted_http = resp.status in (200, 202) and not autorun_res.get("error_code")
+                    autorun_res["accepted"] = accepted_http
+                    autorun_res["status_code"] = resp.status
+                    if accepted_http:
+                        autorun_res.setdefault("status", "queued")
+                    else:
+                        autorun_res.setdefault(
+                            "error",
+                            autorun_res.get("error_code")
+                            or autorun_res.get("message")
+                            or f"HTTP {resp.status}",
+                        )
+                        autorun_res.setdefault("status", "rejected")
                 except Exception as exc:
-                    autorun_res = {"error": str(exc)}
+                    autorun_res = {
+                        "accepted": False,
+                        "status": "rejected",
+                        "error": str(exc),
+                    }
                 finally:
                     conn.close()
         return {
@@ -1194,32 +1350,107 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         resolved = self._resolve_roster_mode(force_mock, self._layer_mode_snapshot())
         effective_mock = bool(resolved["effective_mock"])
         exec_mode = str(resolved["roster_mode"])
+        explicit_request = resolved.get("requested")
+        preserve_live_roles = not bool(resolved.get("l3_locked_mock"))
+        errors: List[Dict[str, Any]] = []
+        failed_layers: set[str] = set()
 
         orch_agents = d_eng.model_pool.expand_orchestrator_workers()
         # Fan out to both orchestrator model slots (QA verifier + DAG architect).
-        o_eng.orchestrator_registry.apply_settings({"agents": orch_agents, "force_mock": effective_mock})
+        # Only an explicit caller request may persist the pool mode preference;
+        # derived effective_mock must not be written into _qa/_architect/_runtime JSON.
+        orch_payload: Dict[str, Any] = {"agents": orch_agents}
+        if explicit_request is not None:
+            orch_payload["force_mock"] = bool(explicit_request)
+        elif any(_roster_agent_is_mock(a) for a in orch_agents):
+            orch_payload["force_mock"] = True
+            orch_payload["persist_mode"] = False
+        try:
+            o_eng.orchestrator_registry.apply_settings(orch_payload)
+        except Exception as exc:
+            logger.warning("Failed to sync orchestrator models: %s", exc)
+            errors.append({
+                "layer": "orchestrator",
+                "project": "",
+                "reason": f"{type(exc).__name__}: {exc}"[:400],
+            })
+            failed_layers.add("orchestrator")
 
-        default_roster = d_eng.model_pool.expand_execution_roster(mode=exec_mode)
         updated_l3: List[str] = []
-        if srv.execution_runtime is not None:
-            try:
-                res = srv.execution_runtime.set_default_roster(default_roster)
-                updated_l3 = list(res.get("updated_projects") or [])
-            except Exception as exc:
-                logger.warning("Failed to set default L3 roster: %s", exc)
-        elif srv.execution_url:
-            self._sync_default_execution_roster_over_http(srv.execution_url, default_roster)
-            l3_pids = self._list_execution_projects_over_http(srv.execution_url)
-            o_pids = [p["project_id"] for p in o_eng.list_projects()]
-            target_pids = [project_id] if project_id else sorted(set(l3_pids) | set(o_pids))
-            for pid in target_pids:
-                if self._sync_execution_ai_over_http(
+        default_roster: Optional[Dict[str, Any]] = None
+        forbid_mock_fallback = exec_mode != "mock"
+        try:
+            default_roster = d_eng.model_pool.expand_execution_roster(
+                mode=exec_mode,
+                forbid_mock_fallback=forbid_mock_fallback,
+            )
+        except Exception as exc:
+            logger.warning("Failed to expand L3 roster: %s", exc)
+            errors.append({
+                "layer": "execution",
+                "project": "",
+                "reason": f"{type(exc).__name__}: {exc}"[:400],
+            })
+            failed_layers.add("execution")
+
+        if default_roster is not None:
+            if srv.execution_runtime is not None:
+                try:
+                    res = srv.execution_runtime.set_default_roster(
+                        default_roster,
+                        actor="system_pool_sync",
+                        reason="studio_pool_sync",
+                    )
+                    updated_l3 = list(res.get("updated_projects") or [])
+                except Exception as exc:
+                    logger.warning("Failed to set default L3 roster: %s", exc)
+                    errors.append({
+                        "layer": "execution",
+                        "project": "",
+                        "reason": f"{type(exc).__name__}: {exc}"[:400],
+                    })
+                    failed_layers.add("execution")
+            elif srv.execution_url:
+                ok, err = self._sync_default_execution_roster_over_http(
                     srv.execution_url,
-                    pid,
-                    lambda r, _m=exec_mode: d_eng.model_pool.expand_execution_roster(r, mode=_m),
-                ):
-                    updated_l3.append(pid)
+                    default_roster,
+                    actor="system_pool_sync",
+                    reason="studio_pool_sync",
+                )
+                if not ok:
+                    errors.append({
+                        "layer": "execution",
+                        "project": "",
+                        "reason": err[:400],
+                    })
+                    failed_layers.add("execution")
+                l3_pids = self._list_execution_projects_over_http(srv.execution_url)
+                o_pids = [p["project_id"] for p in o_eng.list_projects()]
+                target_pids = [project_id] if project_id else sorted(set(l3_pids) | set(o_pids))
+                for pid in target_pids:
+                    ok, err = self._sync_execution_ai_over_http(
+                        srv.execution_url,
+                        pid,
+                        lambda r, _m=exec_mode, _f=forbid_mock_fallback: d_eng.model_pool.expand_execution_roster(
+                            r, mode=_m, forbid_mock_fallback=_f
+                        ),
+                        actor="system_pool_sync",
+                        reason="studio_pool_sync",
+                        preserve_live=preserve_live_roles,
+                    )
+                    if ok:
+                        updated_l3.append(pid)
+                    else:
+                        errors.append({
+                            "layer": "execution",
+                            "project": pid,
+                            "reason": err[:400],
+                        })
+                        failed_layers.add("execution")
         result = {
+            "ok": not errors,
+            "errors": errors,
+            "failed_layers": sorted(failed_layers),
             "orchestrator": len(orch_agents),
             "execution_mode": exec_mode,
             "execution_effective_mode": "mock" if exec_mode == "mock" else "live",
@@ -1539,9 +1770,51 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 if is_event_stream or close_delimited:
                     self.send_header("Connection", "close")
                 self.end_headers()
-                while chunk := resp.read1(65536):
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+                if is_event_stream:
+                    import queue as _queue
+
+                    chunk_q: "_queue.Queue[Tuple[str, Any]]" = _queue.Queue()
+
+                    def _forward_reader() -> None:
+                        try:
+                            while True:
+                                data = resp.read1(65536)
+                                if not data:
+                                    break
+                                chunk_q.put(("data", data))
+                        except BaseException as exc:  # noqa: BLE001 - forwarded to main thread
+                            chunk_q.put(("error", exc))
+                        finally:
+                            chunk_q.put(("eof", None))
+
+                    threading.Thread(
+                        target=_forward_reader,
+                        daemon=True,
+                        name="studio-sse-proxy",
+                    ).start()
+                    while True:
+                        try:
+                            kind, payload = chunk_q.get(timeout=15.0)
+                        except _queue.Empty:
+                            # Keep long-lived SSE connections alive through proxies
+                            # that idle-timeout silent streams.
+                            try:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                            except _DISCONNECT_ERRORS:
+                                self.close_connection = True
+                                break
+                            continue
+                        if kind == "eof":
+                            break
+                        if kind == "error":
+                            raise payload
+                        self.wfile.write(payload)
+                        self.wfile.flush()
+                else:
+                    while chunk := resp.read1(65536):
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
             except _DISCONNECT_ERRORS as exc:
                 logger.debug("studio proxy client disconnected: %s", exc)
                 self.close_connection = True
@@ -1599,7 +1872,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "第三层执行层已独立部署，请先启动 execution_app.py 并在启动 Studio 时传入 --execution-url。",
         )
 
-    def _sync_execution_ai_over_http(self, execution_url: str, project_id: str, expand_fn: Any) -> bool:
+    def _sync_execution_ai_over_http(
+        self,
+        execution_url: str,
+        project_id: str,
+        expand_fn: Any,
+        *,
+        actor: str = "system_pool_sync",
+        reason: str = "studio_pool_sync",
+        preserve_live: bool = True,
+    ) -> Tuple[bool, str]:
         route = f"/execution/api/projects/{quote(project_id, safe='')}/execution/ai-settings"
         conn, origin = _open_exec_connection(execution_url, timeout=15)
         try:
@@ -1607,10 +1889,27 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
             raw = read_body(resp, 15, MAX_BRIDGE_BYTES)
             if resp.status != 200:
-                return False
-            cur = json.loads(raw.decode("utf-8"))
-            new_roster = expand_fn(cur.get("roster"))
-            payload = json.dumps({"revision": cur["revision"], "roster": new_roster}, ensure_ascii=False).encode("utf-8")
+                detail = raw.decode("utf-8", errors="replace").strip()[:300]
+                return False, f"GET {route} HTTP {resp.status}: {detail}"
+            try:
+                cur = json.loads(raw.decode("utf-8"))
+            except ValueError as exc:
+                return False, f"GET {route} invalid JSON: {exc}"
+            try:
+                new_roster = expand_fn(cur.get("roster"))
+            except Exception as exc:
+                return False, f"expand roster failed: {type(exc).__name__}: {exc}"[:400]
+            if preserve_live:
+                new_roster = _merge_roster_preserve_live(new_roster, cur.get("roster"))
+            payload = json.dumps(
+                {
+                    "revision": cur["revision"],
+                    "roster": new_roster,
+                    "actor": actor,
+                    "reason": reason,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
             conn.request(
                 "POST",
                 route,
@@ -1618,10 +1917,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 headers={"Content-Type": "application/json", "Origin": origin},
             )
             post_resp = conn.getresponse()
-            read_body(post_resp, 15, MAX_BRIDGE_BYTES)
-            return post_resp.status == 200
-        except (HTTPException, OSError, ValueError, KeyError):
-            return False
+            post_raw = read_body(post_resp, 15, MAX_BRIDGE_BYTES)
+            if post_resp.status == 200:
+                return True, ""
+            detail = post_raw.decode("utf-8", errors="replace").strip()[:300]
+            return False, f"POST {route} HTTP {post_resp.status}: {detail}"
+        except (HTTPException, OSError, ValueError, KeyError) as exc:
+            return False, f"{type(exc).__name__}: {exc}"[:400]
         finally:
             conn.close()
 
@@ -1653,27 +1955,60 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             req_pid = str(body.get("project_id") or "").strip()
             target_pids = [req_pid] if req_pid else [p["project_id"] for p in o_eng.list_projects()]
             updated_projects: List[str] = []
+            execution_errors: List[Dict[str, Any]] = []
+            forbid_mock_fallback = exec_mode != "mock"
+            preserve_live_roles = not bool(resolved.get("l3_locked_mock"))
             for pid in target_pids:
+                err_msg = ""
                 if srv.execution_runtime is not None:
                     try:
                         cur = srv.execution_runtime.ai_settings(pid)
                         new_roster = d_eng.model_library.expand_execution_roster(
                             cur.get("roster"),
                             mode=exec_mode,
+                            forbid_mock_fallback=forbid_mock_fallback,
                         )
-                        srv.execution_runtime.ai_settings(pid, {"revision": cur["revision"], "roster": new_roster})
+                        if preserve_live_roles:
+                            new_roster = _merge_roster_preserve_live(new_roster, cur.get("roster"))
+                        srv.execution_runtime.ai_settings(
+                            pid,
+                            {
+                                "revision": cur["revision"],
+                                "roster": new_roster,
+                                "actor": "system_pool_sync",
+                                "reason": "apply_model_library",
+                            },
+                        )
                         updated_projects.append(pid)
                         continue
                     except Exception as exc:
                         logger.warning("Failed to expand L3 roster [project=%s]: %s", pid, exc)
+                        err_msg = f"{type(exc).__name__}: {exc}"[:400]
                 if srv.execution_url:
-                    if self._sync_execution_ai_over_http(
+                    ok, http_err = self._sync_execution_ai_over_http(
                         srv.execution_url,
                         pid,
-                        lambda r, _m=exec_mode: d_eng.model_library.expand_execution_roster(r, mode=_m),
-                    ):
+                        lambda r, _m=exec_mode, _f=forbid_mock_fallback: d_eng.model_library.expand_execution_roster(
+                            r, mode=_m, forbid_mock_fallback=_f
+                        ),
+                        actor="system_pool_sync",
+                        reason="apply_model_library",
+                        preserve_live=preserve_live_roles,
+                    )
+                    if ok:
                         updated_projects.append(pid)
+                        continue
+                    err_msg = f"{err_msg}; http: {http_err}" if err_msg else http_err
+                if err_msg:
+                    execution_errors.append({
+                        "layer": "execution",
+                        "project": pid,
+                        "reason": err_msg[:600],
+                    })
             applied["execution_projects"] = updated_projects
+            applied["execution_errors"] = execution_errors
+            if execution_errors:
+                applied["execution_ok"] = False
             applied["execution_mode"] = exec_mode
             applied["execution_effective_mode"] = "mock" if exec_mode == "mock" else "live"
             applied["mode_locked"] = bool(resolved["layer_override"] or resolved["l3_locked_mock"])
@@ -1854,10 +2189,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         d_eng = srv.deliberation_engine
         snap = d_eng.apply_model_pool(body)
-        effective_mock = bool((snap.get("applied") or {}).get("effective_mock", False))
+        # Pass through the caller's explicit force_mock request only; the derived
+        # effective_mock (e.g. empty pool) must not be persisted as a mock preference.
+        explicit_force_mock = body.get("force_mock")
         l23 = self._sync_pool_to_l2_and_l3(
             project_id=str(body.get("project_id") or "").strip(),
-            force_mock=effective_mock,
+            force_mock=explicit_force_mock,
         )
         snap["applied"] = {**(snap.get("applied") or {}), **l23}
         snap["live_applied"] = self._collect_live_applied_models()

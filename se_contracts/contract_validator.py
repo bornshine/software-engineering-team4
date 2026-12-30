@@ -235,7 +235,7 @@ def verified_symbol_waivers(bundle: HandoffBundle):
             for item in table.stage_deliverables:
                 for symbol in getattr(item, refs, []) or []:
                     if symbol not in known:
-                        if not re.fullmatch(prefix + r"[A-Z0-9_]+", symbol):
+                        if not re.fullmatch(prefix + r"[A-Z0-9][A-Za-z0-9_]*", symbol):
                             return set()
                         expected.add(("UNDECLARED_" + kind + "_REF", symbol))
     try:

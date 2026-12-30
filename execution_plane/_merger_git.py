@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from uuid import uuid4
 
 from se_contracts.contracts_builder import build_asset_schemas_contract, build_state_events_contract
+from se_contracts.hashing import stable_json_sha256
 from se_contracts.integration import (
     CHECK_VERSION,
     ERR_BASE_CHANGED,
@@ -14,6 +18,7 @@ from se_contracts.integration import (
     ERR_TOTAL_NOT_COMPLETE,
     ERR_TOTAL_STATE_CONFLICT,
     EVENT_TOTAL_COMPLETION_DECLARED,
+    EVENT_TOTAL_PACKAGE_MERGED,
     EVENT_TOTAL_PACKAGE_SUPERSEDED,
     EVENT_TOTAL_REJECTED,
     TOTAL_EVENT_SOURCE,
@@ -35,6 +40,7 @@ from se_contracts.seam_governance import (
     ERR_SEAM_REWORK_LIMIT_REACHED,
     SeamReceiptStatus,
 )
+from se_contracts.write_scope import is_path_allowed
 
 from ._merger_helpers import (
     _BLOCKING_STATUSES,
@@ -885,3 +891,480 @@ class _TotalMergerGitMixin:
             self._maybe_auto_complete(project_id, spec_version)
             return self._snapshot(project_id, spec_version)
 
+    def read_parent_verified_blobs(
+        self,
+        project_id: str,
+        parent_version: str,
+        *,
+        source_group_id: str,
+        candidate_commit: Optional[str],
+        file_hashes: Dict[str, str],
+        allowed_scope: Sequence[str],
+        managed_audit_out: Optional[Dict[str, Dict[str, Any]]] = None,
+        managed_outputs_out: Optional[Set[str]] = None,
+    ) -> Tuple[Dict[str, bytes], str, str]:
+        """Read and SHA-256-verify reused task files from a MERGED parent_version repo.
+
+        Returns ``(path_to_bytes, verified_commit, parent_verification_mode)``.
+        Raises ``IntegrationError`` on any unmerged group, non-ancestor commit,
+        write-scope violation, missing file, or SHA-256 mismatch (never fake-greens).
+        """
+        _validate_id(project_id, "project_id")
+        _validate_id(parent_version, "parent_version")
+        _validate_id(source_group_id, "source_group_id")
+        if not isinstance(file_hashes, dict) or not file_hashes:
+            raise IntegrationError(
+                ERR_TOTAL_STATE_CONFLICT,
+                f"复用任务缺少 file_hashes 凭证 (parent={parent_version}, group={source_group_id})。",
+            )
+        scope = [str(p) for p in (allowed_scope or []) if str(p).strip()]
+        if not scope:
+            raise IntegrationError(
+                ERR_TOTAL_STATE_CONFLICT,
+                f"复用任务缺少授权写域 (parent={parent_version}, group={source_group_id})。",
+            )
+        parent_repo = self.repo_path(project_id, parent_version)
+        if not (parent_repo / ".git").exists():
+            raise IntegrationError(
+                ERR_TOTAL_STATE_CONFLICT,
+                f"父版本 {parent_version} 总工程仓库不存在，无法物化复用基线。",
+                {"parent_version": parent_version, "source_group_id": source_group_id},
+            )
+        parent_pkg = self.store.find_package(
+            project_id,
+            parent_version,
+            source_group_id,
+            statuses=[TotalPackageStatus.MERGED.value],
+        )
+        if parent_pkg is None:
+            raise IntegrationError(
+                ERR_TOTAL_STATE_CONFLICT,
+                f"父版本 {parent_version} 未合流来源组 {source_group_id}（禁止复用 solo_only/未合流产物）。",
+                {"parent_version": parent_version, "source_group_id": source_group_id},
+            )
+        parent_git = self._git(project_id, parent_version)
+        parent_head = _tm().main_head(parent_git)
+        commit_ref = str(candidate_commit or parent_pkg.get("candidate_commit") or "").strip()
+        if not commit_ref or not _tm().is_ancestor(parent_git, commit_ref, parent_head):
+            raise IntegrationError(
+                ERR_TOTAL_STATE_CONFLICT,
+                f"父版本 {parent_version} 复用提交 {commit_ref or '<empty>'} 不在主分支历史中。",
+                {"parent_version": parent_version, "candidate_commit": commit_ref, "parent_head": parent_head},
+            )
+        parent_receipt = (
+            parent_pkg.get("receipt") if isinstance(parent_pkg.get("receipt"), dict) else {}
+        )
+        parent_tree_files = parent_pkg.get("tree_files") if isinstance(parent_pkg.get("tree_files"), dict) else (
+            parent_receipt.get("tree_files")
+            if isinstance(parent_receipt.get("tree_files"), dict)
+            else {}
+        )
+        raw_parent_managed = (
+            parent_pkg.get("managed_outputs")
+            if parent_pkg.get("managed_outputs") is not None
+            else parent_receipt.get("managed_outputs")
+        )
+        if isinstance(raw_parent_managed, dict):
+            parent_managed = {
+                str(path) for path in raw_parent_managed.keys() if str(path)
+            }
+        elif isinstance(raw_parent_managed, (list, tuple, set)):
+            parent_managed = {str(path) for path in raw_parent_managed if str(path)}
+        else:
+            parent_managed = set()
+        if managed_outputs_out is not None:
+            managed_outputs_out.update(parent_managed)
+        blobs: Dict[str, bytes] = {}
+        for rel_path, expected_sha in sorted(file_hashes.items()):
+            norm_path = str(rel_path).replace("\\", "/").lstrip("./")
+            if not is_path_allowed(norm_path, scope):
+                raise IntegrationError(
+                    "ERR_CARRIED_SCOPE_VIOLATION",
+                    f"复用文件路径越界: {norm_path} 不在写域 {scope} 内。",
+                    {"path": norm_path, "write_scope": scope},
+                )
+            raw = _tm()._git_bytes(parent_git, ["show", f"{commit_ref}:{norm_path}"])
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != str(expected_sha):
+                # Historical compatibility: an older E8 receipt recorded the
+                # pre-merge artifact hash for a TotalMerger-managed file
+                # (e.g. game/package.json normalized by harness injection).
+                # Accept ONLY when the path is explicitly a parent managed
+                # output AND the actual parent Git blob strictly equals the
+                # parent package's authoritative post-merge tree_files hash
+                # (tampered parent blobs still fail closed).
+                parent_tree_sha = str(parent_tree_files.get(norm_path) or "")
+                if (
+                    norm_path in parent_managed
+                    and parent_tree_sha
+                    and actual_sha == parent_tree_sha
+                ):
+                    if managed_audit_out is not None:
+                        managed_audit_out[norm_path] = {
+                            "path": norm_path,
+                            "declared_expected_sha256": str(expected_sha),
+                            "parent_merged_sha256": actual_sha,
+                            "parent_tree_files_sha256": parent_tree_sha,
+                            "reason": "parent_managed_output_premerge_hash_compat",
+                        }
+                else:
+                    raise IntegrationError(
+                        "ERR_CARRIED_HASH_MISMATCH",
+                        f"复用基线文件哈希不匹配: {norm_path} (expected={expected_sha}, actual={actual_sha})。",
+                        {
+                            "path": norm_path,
+                            "expected": expected_sha,
+                            "actual": actual_sha,
+                            "parent_managed_output": norm_path in parent_managed,
+                            "parent_tree_files_sha256": parent_tree_sha or None,
+                        },
+                    )
+            blobs[norm_path] = raw
+        parent_receipt = parent_pkg.get("receipt") if isinstance(parent_pkg.get("receipt"), dict) else {}
+        vmode = str(parent_receipt.get("verification_mode") or "real")
+        return blobs, commit_ref, vmode
+
+    def materialize_carried_group(
+        self,
+        project_id: str,
+        spec_version: str,
+        *,
+        parent_version: str,
+        group_id: str,
+        group_entry: Dict[str, Any],
+        carried_reused_tasks: Dict[str, Dict[str, Any]],
+        plan_groups: Optional[Dict[str, Any]] = None,
+        session: Optional[SessionState] = None,
+        bundle: Optional[HandoffBundle] = None,
+        authorization_id: Optional[str] = None,
+        revision_seq: int = 1,
+        package_sha256: Optional[str] = None,
+        candidate_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Controlled cross-version baseline materialization for a fully reused group.
+
+        Copies ONLY SHA-256-verified files within each reused task's authorized
+        write scope from ``parent_version``'s merged total-integration Git repo
+        into ``spec_version``'s repo, commits with a genuine ``release_receipt``,
+        records ``MERGED`` in ``total_packages``, and returns a signed-digest
+        ``carried_merge_receipt``.
+        """
+        _validate_id(project_id, "project_id")
+        _validate_id(spec_version, "spec_version")
+        _validate_id(parent_version, "parent_version")
+        _validate_id(group_id, "group_id")
+        if parent_version == spec_version:
+            raise IntegrationError(
+                ERR_TOTAL_STATE_CONFLICT,
+                f"复用基线物化拒绝同版本自引用: {spec_version}",
+            )
+        if not isinstance(carried_reused_tasks, dict) or not carried_reused_tasks:
+            raise IntegrationError(
+                ERR_TOTAL_STATE_CONFLICT,
+                f"复用基线物化缺少 carried_reused_tasks: {group_id}",
+            )
+        sess = _coerce_session(session)
+        bund = _coerce_bundle(bundle)
+        auth_id = str(authorization_id or uuid4())
+
+        with self._lock_for(project_id, spec_version):
+            # Step 1: Verify EVERY parent file BEFORE touching target_repo.
+            verified_blobs: Dict[str, Tuple[str, bytes, str]] = {}
+            verified_file_hashes: Dict[str, str] = {}
+            parent_vmodes: Set[str] = set()
+            managed_audit: Dict[str, Dict[str, Any]] = {}
+            parent_managed_outputs: Set[str] = set()
+            policies = group_entry.get("item_policies") if isinstance(group_entry.get("item_policies"), dict) else {}
+            for tid, cred in sorted(carried_reused_tasks.items()):
+                if not isinstance(cred, dict):
+                    raise IntegrationError(ERR_TOTAL_STATE_CONFLICT, f"无效复用凭证: {tid}")
+                source_gid = str(cred.get("source_group_id") or group_id)
+                pol_scope = (policies.get(tid) or {}).get("write_scope") if isinstance(policies.get(tid), dict) else None
+                cred_scope = cred.get("write_scope")
+                allowed_scope = list(pol_scope or cred_scope or [])
+                blobs, _verified_commit, vmode = self.read_parent_verified_blobs(
+                    project_id,
+                    parent_version,
+                    source_group_id=source_gid,
+                    candidate_commit=cred.get("candidate_commit"),
+                    file_hashes=cred.get("file_hashes") or {},
+                    allowed_scope=allowed_scope,
+                    managed_audit_out=managed_audit,
+                    managed_outputs_out=parent_managed_outputs,
+                )
+                parent_vmodes.add(vmode)
+                for norm_path, raw in blobs.items():
+                    sha = hashlib.sha256(raw).hexdigest()
+                    if norm_path in verified_blobs and verified_blobs[norm_path][2] != sha:
+                        raise IntegrationError(
+                            "ERR_CARRIED_PATH_CONFLICT",
+                            f"复用基线物化存在路径冲突: {norm_path}",
+                        )
+                    verified_blobs[norm_path] = (tid, raw, sha)
+                    verified_file_hashes[norm_path] = sha
+
+            pkg_sha = str(
+                package_sha256
+                or stable_json_sha256({
+                    "carried_from_spec": parent_version,
+                    "group_id": group_id,
+                    "verified_file_hashes": verified_file_hashes,
+                })
+            )
+            existing = self.store.get_package(project_id, spec_version, group_id, pkg_sha)
+            if existing is not None and existing.get("status") == TotalPackageStatus.MERGED.value:
+                stored_carried = (existing.get("receipt") or {}).get("carried_merge_receipt")
+                if isinstance(stored_carried, dict) and stored_carried.get("from_spec_version") == parent_version:
+                    return {
+                        "carried_merge_receipt": stored_carried,
+                        "package_sha256": pkg_sha,
+                        "candidate_id": existing.get("candidate_id"),
+                        "idempotent": True,
+                    }
+
+            # Step 2: Ensure target repo baseline exists & snapshot old_head.
+            self._ensure_integration(project_id, spec_version, session=sess, bundle=bund)
+            repo = self.repo_path(project_id, spec_version)
+            target_git = self._git(project_id, spec_version)
+            old_head = _tm().main_head(target_git)
+            existing_packages = self.store.list_packages(project_id, spec_version)
+            prev_writers = _tm().previous_writers(target_git, old_head, existing_packages)
+
+            # Build declared artifact metadata (recording base_sha256 for any existing baseline file).
+            by_tid_files: Dict[str, List[Dict[str, Any]]] = {tid: [] for tid in sorted(carried_reused_tasks)}
+            for norm_path in sorted(verified_blobs):
+                tid, raw, sha = verified_blobs[norm_path]
+                before_sha = _tm()._blob_digest(target_git, old_head, norm_path)
+                entry_meta: Dict[str, Any] = {
+                    "path": norm_path,
+                    "sha256": sha,
+                    "bytes": len(raw),
+                }
+                if before_sha is not None:
+                    entry_meta["base_sha256"] = before_sha
+                by_tid_files[tid].append(entry_meta)
+            artifacts_payload = {
+                tid: {
+                    "artifact_id": tid,
+                    "version": 1,
+                    "files": files_list,
+                }
+                for tid, files_list in by_tid_files.items()
+            }
+
+            cand_id = str(candidate_id or uuid4())
+            merged_at = _tm().utc_now_iso()
+            vmode = "mock" if "mock" in parent_vmodes else (next(iter(parent_vmodes)) if parent_vmodes else "real")
+            current_plan = self._current_plan(project_id, spec_version)
+            group_entry_copy = dict(group_entry)
+            if not group_entry_copy.get("release_authorization"):
+                group_entry_copy["release_authorization"] = {
+                    "authorization_id": auth_id,
+                    "revision_seq": int(revision_seq),
+                    "graph_sha256": current_plan.get("graph_sha256"),
+                    "carried_from_spec": parent_version,
+                }
+
+            # Step 3: Materialize verified files, regenerate connectors & manifest, commit atomically.
+            try:
+                for norm_path in sorted(verified_blobs):
+                    _tid, raw, _sha = verified_blobs[norm_path]
+                    dest = (repo / norm_path).resolve()
+                    if not dest.is_relative_to(repo.resolve()):
+                        raise IntegrationError("ERR_CARRIED_SCOPE_VIOLATION", f"非法目标路径: {norm_path}")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(raw)
+
+                sess_eff, _synthetic = _tm().ensure_session(project_id, spec_version, sess)
+                self._manager.regenerate_shared_generated_files(sess_eff, workspace=repo)
+                manifest_obj = self._manifest_payload(
+                    project_id,
+                    spec_version,
+                    merging={"group_id": group_id, "package_sha256": pkg_sha, "candidate_id": cand_id},
+                    merging_merged_at=merged_at,
+                    merging_mode=vmode,
+                )
+                (repo / TOTAL_MANIFEST_FILENAME).write_text(
+                    json.dumps(manifest_obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                _tm().run_git(target_git, ["add", "-A"])
+                _tm().run_git(
+                    target_git,
+                    ["commit", "--allow-empty", "-m", f"[{spec_version}] carry reused baseline {group_id} from {parent_version}"],
+                )
+                new_head = _tm().main_head(target_git)
+                new_tree = _tm().head_tree(target_git, new_head)
+                tree_files = _tm().tree_files_of_commit(target_git, new_head)
+
+                managed_outputs = sorted(set(
+                    [p for p in (TOTAL_MANIFEST_FILENAME, *_tm().GENERATED_PATHS)
+                     if p in tree_files]
+                    + [p for p in parent_managed_outputs if p in tree_files]
+                ))
+                verification = [
+                    {
+                        "check_id": "CARRIED.BASELINE.HASH",
+                        "result": "PASS",
+                        "detail": (
+                            f"从 {parent_version} 验真物化 {len(verified_file_hashes)} 个复用文件"
+                            + (
+                                f"；受管文件历史预合流哈希兼容 {len(managed_audit)} 项"
+                                if managed_audit else ""
+                            )
+                        ),
+                        **({"evidence": {
+                            "managed_output_authority_fallbacks": dict(managed_audit)
+                        }} if managed_audit else {}),
+                    }
+                ]
+                outcome = VerifyOutcome(
+                    verdict="TECH_ACCEPTED",
+                    integration_base=old_head,
+                    candidate_commit=new_head,
+                    candidate_tree=new_tree,
+                    tree_files=tree_files,
+                    managed_outputs=managed_outputs,
+                    verification=verification,
+                    verification_mode=vmode,
+                    synthetic_context=False,
+                )
+                row_stub = {
+                    "project_id": project_id,
+                    "spec_version": spec_version,
+                    "group_id": group_id,
+                    "package_sha256": pkg_sha,
+                    "candidate_id": cand_id,
+                    "merge_revision": 1,
+                    "integration_base": old_head,
+                    "candidate_commit": new_head,
+                    "candidate_tree": new_tree,
+                }
+                contract = self._release_contract(project_id, spec_version, required=False, plan=current_plan)
+                release_receipt = _tm().build_candidate_receipt(
+                    target_git,
+                    row_stub,
+                    outcome,
+                    group_entry_copy,
+                    artifacts_payload,
+                    set(),
+                    prev_writers,
+                    contract=contract,
+                )
+            except Exception:
+                # Roll back repo cleanly to old_head on any error before DB persistence.
+                target_git._run_git(["reset", "--hard", old_head])
+                target_git._run_git(["clean", "-fd"])
+                raise
+
+            receipt_body = {
+                "schema_version": "carried_merge_receipt/v1",
+                "project_id": project_id,
+                "spec_version": spec_version,
+                "from_spec_version": parent_version,
+                "group_id": group_id,
+                "authorization_id": auth_id,
+                "revision_seq": int(revision_seq),
+                "candidate_id": cand_id,
+                "package_sha256": pkg_sha,
+                "reused_task_ids": sorted(carried_reused_tasks.keys()),
+                "integration_base": old_head,
+                "candidate_commit": new_head,
+                "candidate_tree": new_tree,
+                "verified_file_hashes": dict(verified_file_hashes),
+                "tree_files": dict(tree_files),
+                "managed_outputs": list(managed_outputs),
+                "managed_output_authority_fallbacks": dict(managed_audit),
+                "merged_at": merged_at,
+                "verification_mode": vmode,
+            }
+            carried_merge_receipt = {
+                **receipt_body,
+                "receipt_sha256": stable_json_sha256(receipt_body),
+            }
+            merge_receipt = self._receipt_from_outcome(
+                row_stub,
+                outcome,
+                status=TotalPackageStatus.MERGED,
+                merged_at=merged_at,
+                promotion_pending=False,
+            )
+            receipt_dict = merge_receipt.model_dump(mode="json")
+            receipt_dict["release_receipt"] = release_receipt
+            receipt_dict["carried_merge_receipt"] = carried_merge_receipt
+            receipt_dict["carried_from_spec"] = parent_version
+
+            payload_obj = self._payload_dict(
+                group_entry=group_entry_copy,
+                artifacts=artifacts_payload,
+                plan_groups=plan_groups,
+                session=sess,
+                bundle=bund,
+                submitted_by="carried_baseline",
+            )
+            pkg_record = {
+                "project_id": project_id,
+                "spec_version": spec_version,
+                "group_id": group_id,
+                "package_sha256": pkg_sha,
+                "candidate_id": cand_id,
+                "merge_revision": 1,
+                "status": TotalPackageStatus.MERGED.value,
+                "integration_base": old_head,
+                "candidate_commit": new_head,
+                "candidate_tree": new_tree,
+                "receipt": receipt_dict,
+                "failure": None,
+                "payload": payload_obj,
+                "promotion_pending": False,
+                "attempt": 1,
+            }
+            row_saved, created = self.store.insert_package(pkg_record)
+            if not created:
+                row_saved = self.store.update_package(
+                    project_id,
+                    spec_version,
+                    group_id,
+                    pkg_sha,
+                    candidate_id=cand_id,
+                    merge_revision=1,
+                    status=TotalPackageStatus.MERGED.value,
+                    integration_base=old_head,
+                    candidate_commit=new_head,
+                    candidate_tree=new_tree,
+                    receipt=receipt_dict,
+                    failure=None,
+                    payload=payload_obj,
+                    promotion_pending=False,
+                )
+            self.store.update_integration(
+                project_id,
+                spec_version,
+                head_commit=new_head,
+                head_tree=new_tree,
+            )
+            self._emit(
+                project_id,
+                spec_version,
+                EVENT_TOTAL_PACKAGE_MERGED,
+                {
+                    "group_id": group_id,
+                    "package_sha256": pkg_sha,
+                    "candidate_id": cand_id,
+                    "candidate_commit": new_head,
+                    "carried_from_spec": parent_version,
+                    "carried_baseline": True,
+                },
+            )
+            self._after_merge_bookkeeping(
+                project_id,
+                spec_version,
+                row_saved,
+                plan_groups=plan_groups,
+            )
+            return {
+                "carried_merge_receipt": carried_merge_receipt,
+                "package_sha256": pkg_sha,
+                "candidate_id": cand_id,
+                "idempotent": False,
+            }

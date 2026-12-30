@@ -114,6 +114,65 @@ def micro_2d_boundary_hint(scope_tier: str) -> str:
     return MICRO_2D_SCOPE_GUARD_RULE if str(scope_tier or "").strip() == "micro_2d" else ""
 
 
+_ZERO_TEXT_EXPLICIT_RE = re.compile(
+    r"(?:"
+    r"玩家可见文字\s*(?:严格)?\s*(?:为\s*[0零]|为零|归零|清零)"
+    r"|(?:严格)?\s*零\s*(?:玩家)?\s*(?:可见)?\s*文字"
+    r"|(?:全屏|画面|游戏|界面|全场)?\s*(?:严格)?\s*(?:无|没有|不要|禁止|杜绝)\s*(?:任何)?\s*(?:玩家)?\s*可见文字"
+    r"|(?:完全|彻底|全程|全屏)?\s*(?:无任何文字|完全无文字|纯无字|零文案)"
+    r"|zero[\s_-]*(?:player[\s_-]*)?(?:visible[\s_-]*)?text"
+    r"|\bno\s+(?:player[\s_-]+)?(?:visible\s+)?(?:ui\s+)?text\b"
+    r")",
+    re.IGNORECASE,
+)
+_ZERO_TEXT_UI_ABSENCE_RE = re.compile(
+    r"(?:无|不要|禁止|没有)\s*(?:标题|按钮标签|按钮文字|提示|HUD|弹层|文字标签)",
+    re.IGNORECASE,
+)
+_SANDBOX_NO_WIN_LOSS_RE = re.compile(
+    r"(?:无胜负|没有胜负|无输赢|没有输赢|无失败态|无通关条件|纯开关|纯玩具|sandbox_no_win_loss)",
+    re.IGNORECASE,
+)
+
+
+def detect_zero_player_text(
+    text: str,
+    negatives: Sequence[str] = (),
+    *,
+    explicit: Optional[bool] = None,
+) -> bool:
+    """精准识别「玩家可见文字严格为零」硬约束，与仅无对白/轻叙事（LORE_LIGHT）严格区分。
+
+    - 显式传入 ``explicit=True/False`` 时以显式值为准；
+    - 仅命中明确零可见文字表述，或同时否定至少 2 类界面文字要素（无标题/无按钮标签/无提示/无HUD/无弹层）时返回 True；
+    - 仅写“无剧情 / 无对白 / 轻叙事”的常规项目返回 False，绝不误伤真实 UI 文案。
+    """
+    if explicit is not None:
+        return bool(explicit)
+    parts = [str(text or "")] + [str(n or "") for n in (negatives or ())]
+    blob = "\n".join(p for p in parts if p.strip())
+    if not blob.strip():
+        return False
+    if _ZERO_TEXT_EXPLICIT_RE.search(blob):
+        return True
+    ui_absence_hits = {m.group(0).lower() for m in _ZERO_TEXT_UI_ABSENCE_RE.finditer(blob)}
+    return len(ui_absence_hits) >= 2
+
+
+def detect_sandbox_no_win_loss(
+    text: str,
+    *,
+    scope_tier: str = "",
+    explicit: bool = False,
+) -> bool:
+    """识别 micro_2d 纯单键无胜负玩具原型，避免强迫编造虚假 fail_exit。"""
+    if explicit:
+        return True
+    if str(scope_tier or "").strip() != "micro_2d":
+        return False
+    return bool(_SANDBOX_NO_WIN_LOSS_RE.search(str(text or "")))
+
+
 def sanitize_project_id(raw: str) -> str:
     slug = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower()).strip("-_")
     if len(slug) < 2:
@@ -550,7 +609,15 @@ def _check_hard_flaws(seed: str, negatives: List[str], raw_paragraph: str) -> No
             )
 
 
-def _infer_lead_pillars_from_text(text: str) -> List[PillarName]:
+_DEFAULT_LEAD_PILLARS: List[PillarName] = ["gameplay", "narrative"]
+
+
+def _infer_lead_pillars_from_text(
+    text: str,
+    *,
+    zero_player_text: bool = False,
+    scope_tier: str = "indie_stylized_2d",
+) -> List[PillarName]:
     """当用户未手选主导支柱时，根据灵感语义动态推断前 1~2 个主导支柱及权重顺序。"""
     scores: dict[PillarName, int] = {"narrative": 0, "gameplay": 0, "art": 0, "audio": 0}
     rules: dict[PillarName, tuple[str, ...]] = {
@@ -562,6 +629,17 @@ def _infer_lead_pillars_from_text(text: str) -> List[PillarName]:
     lower = text.lower()
     for p, kws in rules.items():
         scores[p] = sum(1 for kw in kws if kw in lower)
+    if zero_player_text:
+        eligible: List[PillarName] = ["gameplay", "art", "audio"]
+        ranked_non_nar = sorted(eligible, key=lambda p: (-scores[p], eligible.index(p)))
+        if scores[ranked_non_nar[0]] == 0:
+            return ["gameplay"] if scope_tier == "micro_2d" else ["gameplay", "art"]
+        if scores[ranked_non_nar[1]] > 0:
+            return [ranked_non_nar[0], ranked_non_nar[1]]
+        if scope_tier == "micro_2d":
+            return ["gameplay"] if ranked_non_nar[0] == "gameplay" else ["gameplay", ranked_non_nar[0]]
+        second_non_nar: PillarName = "gameplay" if ranked_non_nar[0] != "gameplay" else "art"
+        return [ranked_non_nar[0], second_non_nar]
     ranked = sorted(ALL_PILLARS, key=lambda p: (-scores[p], ALL_PILLARS.index(p)))
     if scores[ranked[0]] == 0:
         return ["gameplay", "narrative"]
@@ -569,6 +647,35 @@ def _infer_lead_pillars_from_text(text: str) -> List[PillarName]:
         return [ranked[0], ranked[1]]
     second: PillarName = "gameplay" if ranked[0] != "gameplay" else "narrative"
     return [ranked[0], second]
+
+
+def _sanitize_zero_text_lead_pillars(
+    lead_pillars: List[PillarName],
+    *,
+    user_picked_pillars: Sequence[PillarName],
+    zero_player_text: bool,
+    scope_tier: str,
+    combined_source: str,
+) -> List[PillarName]:
+    """零可见文字项目若未由调用方显式强求 narrative，自动将 narrative 从主导支柱移除。"""
+    if not zero_player_text:
+        return list(lead_pillars)
+    picked = list(user_picked_pillars)
+    explicitly_forced_narrative = (
+        bool(picked)
+        and "narrative" in picked
+        and picked != _DEFAULT_LEAD_PILLARS
+    )
+    if explicitly_forced_narrative:
+        return list(lead_pillars)
+    filtered: List[PillarName] = [p for p in lead_pillars if p != "narrative"]
+    if filtered:
+        return filtered
+    return _infer_lead_pillars_from_text(
+        combined_source,
+        zero_player_text=True,
+        scope_tier=scope_tier,
+    )
 
 
 def run_step0_boundary(
@@ -600,6 +707,11 @@ def run_step0_boundary(
 
     lead_pillars: List[PillarName] = list(user_picked_pillars)
     negatives = [n.strip() for n in form.negatives if n.strip()]
+    initial_zero_player_text = detect_zero_player_text(
+        combined_source,
+        negatives,
+        explicit=form.zero_player_text,
+    )
     ideation_mode: str = "diverge" if form.ideation_mode == "auto" else form.ideation_mode
     explicit_anchors: List[ExplicitAnchor] = []
     open_slots: List[str] = []
@@ -626,7 +738,12 @@ def run_step0_boundary(
                 "若原文明确写了单局玩法时长（如“1分钟/60秒/3分钟一局”，区别于开发工期），必须标记 key=\"单局时长\"；"
                 "严禁把对标游戏名称当成模糊名词丢进 open_slots_for_step1（open_slots 应只写需要细化的具体游戏机制与体验范围）。"
                 "自动从 [narrative, gameplay, art, audio] 中判断最适合本作的 1~2 个主导维度（按优先级排序返回 recommended_lead_pillars），"
-                "并自动判断灵感成熟度推荐 diverge 或 refine。"
+                + (
+                    "注意：原文声明玩家可见文字严格为零（zero_player_text=true），严禁将 narrative 放入 recommended_lead_pillars，请从 [gameplay, art, audio] 中选择 1~2 个主导维度；"
+                    if initial_zero_player_text
+                    else ""
+                )
+                + "并自动判断灵感成熟度推荐 diverge 或 refine。"
                 '严格只输出一个合法 JSON 对象：{"seed_idea": str, "suggested_project_name": str, "negatives": [str], '
                 '"reference_games": [{"name": str, "source_quote": str}], '
                 '"explicit_anchors": [{"key": str, "value": str, "source_quote": str}], '
@@ -634,7 +751,12 @@ def run_step0_boundary(
                 '"recommended_lead_pillars": ["gameplay"|"narrative"|"art"|"audio"]}。'
                 "注意：explicit_anchors 与 reference_games 中每条 source_quote 必须是 raw_paragraph 的原封不动逐字子串（若无则传 []）。"
             ),
-            {"raw_paragraph": raw_para, "scope_tier": resolved_scope_tier, "lead_pillars": user_picked_pillars or None},
+            {
+                "raw_paragraph": raw_para,
+                "scope_tier": resolved_scope_tier,
+                "zero_player_text": initial_zero_player_text,
+                "lead_pillars": user_picked_pillars or None,
+            },
         )
         if not resp.ok:
             raise DeliberationError("ERR_ADAPTER_FAILED", resp.error_message)
@@ -646,7 +768,11 @@ def run_step0_boundary(
             for p in parsed.get("recommended_lead_pillars", []):
                 if p in ALL_PILLARS and p not in ai_pillars:
                     ai_pillars.append(p)  # type: ignore[arg-type]
-            lead_pillars = ai_pillars[:2] if ai_pillars else _infer_lead_pillars_from_text(combined_source)
+            lead_pillars = ai_pillars[:2] if ai_pillars else _infer_lead_pillars_from_text(
+                combined_source,
+                zero_player_text=initial_zero_player_text,
+                scope_tier=resolved_scope_tier,
+            )
         _quote_punct_trans = str.maketrans({
             "“": '"',
             "”": '"',
@@ -745,7 +871,11 @@ def run_step0_boundary(
         if not seed:
             raise DeliberationError("ERR_STEP0_EMPTY_INPUT", "种子设想不能为空。")
         if not lead_pillars:
-            lead_pillars = _infer_lead_pillars_from_text(combined_source)
+            lead_pillars = _infer_lead_pillars_from_text(
+                combined_source,
+                zero_player_text=initial_zero_player_text,
+                scope_tier=resolved_scope_tier,
+            )
         _check_hard_flaws(seed, negatives, "")
         explicit_anchors.append(ExplicitAnchor(key="seed_idea", value=seed, source_quote=seed))
         for r_name, r_quote in _extract_reference_game_hints(seed):
@@ -808,9 +938,26 @@ def run_step0_boundary(
                 )
             )
 
+    zero_player_text = detect_zero_player_text(
+        combined_source,
+        negatives,
+        explicit=form.zero_player_text,
+    )
+    lead_pillars = _sanitize_zero_text_lead_pillars(
+        lead_pillars,
+        user_picked_pillars=user_picked_pillars,
+        zero_player_text=zero_player_text,
+        scope_tier=resolved_scope_tier,
+        combined_source=combined_source,
+    )
     derived_pillars: List[PillarName] = [p for p in ALL_PILLARS if p not in lead_pillars]
     narrative_tier: NarrativeWeightTier = (
         "NARRATIVE_HEAVY" if "narrative" in lead_pillars else "LORE_LIGHT_ATMOSPHERE"
+    )
+    sandbox_no_win_loss = detect_sandbox_no_win_loss(
+        combined_source,
+        scope_tier=resolved_scope_tier,
+        explicit=form.sandbox_no_win_loss,
     )
 
     raw_id = form.project_id.strip()
@@ -849,6 +996,8 @@ def run_step0_boundary(
         reference_or_parent_project=form.reference_or_parent_project,
         preferred_engine_plugin=form.preferred_engine_plugin,
         target_dev_hours=target_dev_hours,
+        zero_player_text=zero_player_text,
+        sandbox_no_win_loss=sandbox_no_win_loss,
         explicit_anchors=explicit_anchors,
         open_slots_for_step1=open_slots,
         hard_flaw_passed=True,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from se_contracts.context import is_non_runtime_nar_style_guide
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.schemas import SAFE_IDENTIFIER_RE, OrchestratorError, TaskKind, TaskStatus
@@ -34,6 +35,22 @@ def _validate_wait_graph(waits):
 
     for node in waits:
         visit(node)
+
+
+def _is_non_runtime_nar_style_guide(task, bundle) -> bool:
+    """Delegate to se_contracts.context.is_non_runtime_nar_style_guide (single source of truth)."""
+    nar = getattr(bundle, "narrative_requirements", None)
+    nar_gc = getattr(nar, "global_constraints", None)
+    deliverables = getattr(nar, "stage_deliverables", None) or []
+    req_id = str(getattr(task, "req_id", None) or getattr(task, "task_id", None) or "").strip()
+    deliverable = next(
+        (d for d in deliverables if str(getattr(d, "req_id", "") or "").strip() == req_id),
+        None,
+    )
+    return is_non_runtime_nar_style_guide(
+        deliverable if deliverable is not None else ({"req_id": req_id} if req_id else None),
+        nar_gc if isinstance(nar_gc, dict) else None,
+    )
 
 
 def _auto_full_groups(tasks, bundle, projection=None):
@@ -83,6 +100,8 @@ def _auto_full_groups(tasks, bundle, projection=None):
             if req_tbl is not None:
                 milestones.add(req_tbl.milestone_scope)
         has_sys = TaskKind.SYS in kinds
+        nar_gc = getattr(getattr(bundle, "narrative_requirements", None), "global_constraints", None) or {}
+        is_zero_text_nar = isinstance(nar_gc, dict) and nar_gc.get("zero_player_text") is True
         policies = {}
         # Enforce C-1 reuse_group serialization via intra-group depends_on
         last_in_reuse: dict[str, str] = {}
@@ -92,10 +111,11 @@ def _auto_full_groups(tasks, bundle, projection=None):
                 if child.reuse_group in last_in_reuse:
                     deps.append(last_in_reuse[child.reuse_group])
                 last_in_reuse[child.reuse_group] = child.task_id
+            skip_nar_landing = is_zero_text_nar or _is_non_runtime_nar_style_guide(child, bundle)
             policies[child.task_id] = {
                 "task_id": child.task_id,
                 "rigidity": "RIGID" if child.kind in (TaskKind.ART, TaskKind.AUD) else "AUTO",
-                "landing": "required" if (has_sys and child.kind == TaskKind.NAR) else "none",
+                "landing": "required" if (has_sys and child.kind == TaskKind.NAR and not skip_nar_landing) else "none",
                 "write_scope": None,
                 "depends_on": deps,
             }

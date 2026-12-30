@@ -218,7 +218,7 @@ from ._service_remote import _ServiceRemoteMixin
 from ._service_total import _ServiceTotalMixin
 from ._service_dispatch import _ServiceDispatchMixin
 from ._service_review import _ServiceReviewMixin
-from ._service_produce import _ServiceProduceMixin
+from ._service_produce import _INTERNAL_RUNTIME_ERROR_TYPES, _ServiceProduceMixin
 
 
 class ExecutionService(
@@ -931,6 +931,22 @@ class ExecutionService(
                 checked = self.ai_runner.run_prepared(self._produce, session, bundle, action, prepared, calls)
             except Exception as exc:
                 self._record_ai_failure(session, bundle, action, body, calls, exc)
+                if (
+                    not isinstance(exc, OrchestratorError)
+                    and isinstance(exc, _INTERNAL_RUNTIME_ERROR_TYPES)
+                ):
+                    safe_detail = self.guard.redact_text(str(exc))[:300]
+                    raise OrchestratorError(
+                        "ERR_INTERNAL_RUNTIME",
+                        f"执行层内部运行时异常（{type(exc).__name__}）：{safe_detail}。"
+                        "已挂起当前子项待人工处理；该错误属于代码缺陷，未打回生产者。",
+                        {
+                            "reason": "internal_runtime_error",
+                            "error_type": type(exc).__name__,
+                            "retryable": False,
+                            "error_class": "internal",
+                        },
+                    ) from exc
                 raise
             return self.command(session, bundle, action, body, checked_ai=checked)
         finally:

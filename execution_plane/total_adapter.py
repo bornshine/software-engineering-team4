@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from se_contracts.hashing import stable_json_sha256
+from se_contracts.context import CONTRACT_ID_PATTERN
 
 #: Branches that may never be used as a delegated self-merge target.
 PROTECTED_TARGET_BRANCHES = frozenset({"main", "master"})
@@ -169,7 +170,29 @@ REQUIRED_RECEIPT_FIELDS = (
 )
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_SYMBOL_RE = re.compile(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b")
+
+
+def contract_symbol_regex(pattern: Optional[re.Pattern] = None) -> re.Pattern:
+    """Shared contract-ID matcher with ASCII boundaries and mixed-case suffixes.
+
+    Uses ``se_contracts.context.CONTRACT_ID_PATTERN`` verbatim when it already
+    supports mixed case; older upper-case-only pattern builds are widened here
+    (preserving the shared boundary assertions) so ``ST_Mode`` /
+    ``EVT_WaveStarted`` / ``IN_PrimaryFire`` are never silently missed.
+    """
+    src = pattern or CONTRACT_ID_PATTERN
+    raw = src.pattern
+    if "[A-Za-z" in raw or "[a-zA-Z" in raw:
+        return src
+    widened = raw.replace("[A-Z0-9_]", "[A-Za-z0-9_]")
+    try:
+        return re.compile(widened, src.flags)
+    except re.error:
+        return src
+
+
+CONTRACT_SYMBOL_RE = contract_symbol_regex(CONTRACT_ID_PATTERN)
+_SYMBOL_RE = CONTRACT_SYMBOL_RE
 _PATH_RE = re.compile(r"\b(?:game|contracts)/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,8}\b")
 #: Manifest entry keys added by E1 plan v3; tolerated (stripped before
 #: the legacy manifest-equality check, preserved on the group).
@@ -617,7 +640,14 @@ def xintegr_targets(v6: Dict[str, Any] | None) -> List[Dict[str, Any]]:
 
 def scan_tree_for_symbols(root: Path, symbols: Iterable[str]) -> Dict[str, List[str]]:
     """Text-presence scan of a candidate tree for contract symbols."""
-    wanted = {str(s): re.compile(rf"\b{re.escape(str(s))}\b") for s in symbols}
+    # ASCII word boundaries: Python's ``\b`` treats CJK glyphs as word chars
+    # and misses contract IDs glued to Chinese text (e.g. "状态ST_Mode切换").
+    wanted = {
+        str(s): re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(str(s))}(?![A-Za-z0-9_])"
+        )
+        for s in symbols
+    }
     found: Dict[str, List[str]] = {symbol: [] for symbol in wanted}
     if not wanted:
         return found
@@ -646,6 +676,7 @@ def check_symbol_guard(
     candidate_paths: Dict[str, List[str]],
     base_symbols: Optional[Iterable[str]] = None,
     group_task_ids: Iterable[str] = (),
+    known_contract_symbols: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Guardrail verdict: guarded symbols must survive the merge.
 
@@ -679,7 +710,31 @@ def check_symbol_guard(
         results.append(record)
         if status == "missing":
             failures.append(record)
-    return {"symbols": results, "failures": failures, "passed": not failures}
+    known = (
+        {str(s) for s in known_contract_symbols if s}
+        if known_contract_symbols is not None
+        else None
+    )
+    missing_symbols = [str(f.get("symbol")) for f in failures if f.get("symbol")]
+    undeclared: List[str] = []
+    suspected_prefix_matches: Dict[str, List[str]] = {}
+    if known is not None:
+        undeclared = sorted(s for s in missing_symbols if s not in known)
+        for sym in undeclared:
+            matches = sorted(
+                k for k in known if len(k) > len(sym) and k.startswith(sym)
+            )
+            if matches:
+                suspected_prefix_matches[sym] = matches
+    plan_symbol_defect = bool(undeclared)
+    return {
+        "symbols": results,
+        "failures": failures,
+        "passed": not failures,
+        "plan_symbol_defect": plan_symbol_defect,
+        "undeclared_guarded_symbols": undeclared,
+        "suspected_prefix_matches": suspected_prefix_matches,
+    }
 
 
 def collect_xintegr_checks(v6: Dict[str, Any] | None) -> List[Dict[str, Any]]:
@@ -920,6 +975,8 @@ def build_merge_audit_receipt(
     git_tree_sha: str,
     merged_at: str,
     verification_evidence: Dict[str, Any],
+    tree_files: Optional[Dict[str, str]] = None,
+    managed_outputs: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Mint merge-audit-receipt/v1; raises ValueError if not mintable.
 
@@ -949,7 +1006,7 @@ def build_merge_audit_receipt(
         raise ValueError(f"artifact_manifest_sha256 必须是 64 位 sha256：{manifest_sha!r}")
     if not candidate_id:
         raise ValueError("candidate_id 缺失，不生成回执")
-    return {
+    receipt = {
         "schema_version": MERGE_AUDIT_RECEIPT_SCHEMA,
         "candidate_id": str(candidate_id),
         "group_id": group_id,
@@ -974,6 +1031,17 @@ def build_merge_audit_receipt(
         "verification_mode": "delegated_receipt",
         "self_check_mode": verification_evidence.get("verification_mode"),
     }
+    if tree_files is not None:
+        receipt["tree_files"] = {
+            str(path): str(sha)
+            for path, sha in sorted(tree_files.items())
+            if isinstance(path, str) and path and isinstance(sha, str) and sha
+        }
+    if managed_outputs is not None:
+        receipt["managed_outputs"] = sorted({
+            str(path) for path in managed_outputs if isinstance(path, str) and path
+        })
+    return receipt
 
 
 def validate_merge_audit_receipt(

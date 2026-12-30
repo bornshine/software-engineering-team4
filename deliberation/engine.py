@@ -358,8 +358,9 @@ class DeliberationEngine:
             self._clear_step1_prefetch()
             has_live = self.model_pool.has_enabled_live_models()
             req_force_mock = payload.get("force_mock")
+            explicit_force_mock = bool(req_force_mock) if req_force_mock is not None else None
             effective_force_mock = (
-                bool(req_force_mock) if req_force_mock is not None else (not has_live)
+                explicit_force_mock if explicit_force_mock is not None else (not has_live)
             )
             if not has_live and effective_force_mock is False:
                 effective_force_mock = True
@@ -377,6 +378,9 @@ class DeliberationEngine:
                 delib_payload: Dict[str, Any] = {
                     "agents": delib_agents,
                     "force_mock": effective_force_mock,
+                    # Only an explicit caller request persists the mode preference;
+                    # derived mock (empty pool / hard lock) stays in-memory.
+                    "persist_mode": explicit_force_mock is not None,
                 }
                 self.registry.apply_settings(delib_payload)
                 applied["deliberation"] = len(delib_agents)
@@ -386,6 +390,7 @@ class DeliberationEngine:
                 orch_payload: Dict[str, Any] = {
                     "agents": orch_agents,
                     "force_mock": effective_force_mock,
+                    "persist_mode": explicit_force_mock is not None,
                 }
                 self._orch_registry.apply_settings(orch_payload)
                 applied["orchestrator"] = len(orch_agents)
@@ -515,15 +520,24 @@ class DeliberationEngine:
         with self._lock:
             if "deliberation" in target_layers:
                 self._clear_step1_prefetch()
-                delib_payload: Dict[str, Any] = {"agents": self.model_library.expand_deliberation_agents()}
+                delib_agents = self.model_library.expand_deliberation_agents()
+                delib_payload: Dict[str, Any] = {"agents": delib_agents}
                 if force_mock is not None:
                     delib_payload["force_mock"] = bool(force_mock)
+                elif any(str(a.get("adapter") or "").lower() == "mock" for a in delib_agents):
+                    # Mock slots require mock mode; keep it in-memory only.
+                    delib_payload["force_mock"] = True
+                    delib_payload["persist_mode"] = False
                 self.registry.apply_settings(delib_payload)
                 applied["deliberation"] = len(delib_payload["agents"])
             if "orchestrator" in target_layers and self._orch_registry is not None:
-                orch_payload: Dict[str, Any] = {"agents": self.model_library.expand_orchestrator_workers()}
+                orch_agents = self.model_library.expand_orchestrator_workers()
+                orch_payload: Dict[str, Any] = {"agents": orch_agents}
                 if force_mock is not None:
                     orch_payload["force_mock"] = bool(force_mock)
+                elif any(str(a.get("adapter") or "").lower() == "mock" for a in orch_agents):
+                    orch_payload["force_mock"] = True
+                    orch_payload["persist_mode"] = False
                 self._orch_registry.apply_settings(orch_payload)
                 applied["orchestrator"] = len(orch_payload["agents"])
         return applied
@@ -2796,7 +2810,7 @@ class DeliberationEngine:
         ):
             declared = {x["id"] for sys in systems for x in getattr(sys, field)}
             for symbol in sorted({i.symbol for i in issues if i.code == code} - declared):
-                if not re.fullmatch(prefix + r"[A-Z0-9_]+", symbol):
+                if not re.fullmatch(prefix + r"[A-Z0-9][A-Za-z0-9_]*", symbol):
                     continue
                 ref_field = "linked_state_ids" if prefix == "ST_" else "trigger_event_ids"
                 refs = [item for disc in ("narrative", "art", "audio")
@@ -2847,8 +2861,15 @@ class DeliberationEngine:
                     self._save_session(session)
                     return session, session.step4_reports[-1]
             _semantic_issues = [i for i in _last.issues if self._step4_semantic_fixable(i)] if _last else []
+            _prev_substantive_blocking = [
+                i for i in (_last.issues if _last else [])
+                if i.severity == "BLOCKING"
+                and i.layer == "4B_EXPERIENCE"
+                and not self._is_step4_echo_or_canon_issue(i)
+            ]
             base_token = self._session_token(session)
             candidate = session.model_copy(deep=True)
+            content_fingerprint_before = self._step4_source_content_fingerprint(candidate)
 
         def _clean_text(val: str) -> str:
             s = PLACEHOLDER_RE.sub("按当前体验方案执行", val or "")
@@ -3026,14 +3047,19 @@ class DeliberationEngine:
             if d in candidate.step3.reduced_requirements:
                 candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
 
-        # 4. 语义修复：lead_designer 针对体验类 issue（ECHO_CANON_DRIFT 等）产出 echo/canon 补丁。
-        # 顺序说明：必须放在 generate_whole_table_echoes 之后——该函数会让四工种 specialist
-        # 重新生成全部 understanding_echoes，若语义补丁在此之前应用会被整表复述整盘覆盖；
-        # 在此之后应用，并在补丁内部把改过的 echo 同步回 reduced_requirements[d]["understanding_echo"]，
-        # 保证落盘两处一致、复检看到的是修复后的文本。任何失败都不抛错，仅保留机械修复结果。
+        # 4. 语义修复：lead_designer 针对体验类 issue 产出真实正文（deliverable_patches /
+        # system_slot_patches）或 echo/canon 补丁。若改动了源交付物/系统槽位，立即重跑
+        # tree_reduce 同步更新 MASTER_GDD.md 与 *_requirements.yaml；再同步改写过的 echoes。
         if _semantic_issues:
-            fixes_applied += self._apply_step4_semantic_fix(candidate, _semantic_issues, emit)
+            sem_applied, content_patched = self._apply_step4_semantic_fix(candidate, _semantic_issues, emit)
+            fixes_applied += sem_applied
+            if content_patched:
+                tree_reduce(candidate.boundary, candidate.step2.frozen_skeleton, candidate.step3)
+                for d, echo in candidate.step3.understanding_echoes.items():
+                    if d in candidate.step3.reduced_requirements:
+                        candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
         self._validate_session(candidate)
+        content_fingerprint_after = self._step4_source_content_fingerprint(candidate)
 
         with self._lock:
             fresh = self.get_session(project_id)
@@ -3041,44 +3067,143 @@ class DeliberationEngine:
             self._append_event(
                 candidate,
                 "STEP4_AUTO_FIXED",
-                payload={"patch_round": candidate.step4_patch_rounds, "fixes_applied": fixes_applied},
+                payload={
+                    "patch_round": candidate.step4_patch_rounds,
+                    "fixes_applied": fixes_applied,
+                    "source_content_changed": content_fingerprint_after != content_fingerprint_before,
+                },
             )
             self._save_session(candidate)
         safe_emit(emit, "lead_designer", "", kind="message", step="step4", text=f"已完成 {fixes_applied} 处自动化完善，交由体检员复检！", tag="修补完成")
-        return self.step4_run_audit(project_id, stream_id=stream_id)
+        session_after, new_report = self.step4_run_audit(project_id, stream_id=stream_id)
+
+        # Anti-fake-green guard (F3): if previous report had substantive content BLOCKING
+        # issues (e.g. core setting / deliverable scope drift), auto-fix made ZERO real change
+        # to MASTER_GDD.md / stage_deliverables / gdd_index, and re-audit falsely flipped to
+        # passed=True, refuse the silent pass and retain the unresolved BLOCKING issues.
+        if (
+            _prev_substantive_blocking
+            and content_fingerprint_after == content_fingerprint_before
+            and new_report.passed
+        ):
+            retained_issues: List[AuditIssue] = []
+            for idx_r, prev_iss in enumerate(_prev_substantive_blocking, start=1):
+                note = "（自动修复未实际改动对应需求正文，保留该阻断问题；请人工修订或回退调整 Step 1/2 设定）"
+                msg = prev_iss.message if note in prev_iss.message else f"{prev_iss.message}{note}"
+                retained_issues.append(
+                    prev_iss.model_copy(
+                        update={
+                            "issue_id": f"AUD-R{new_report.round_index}-RET-{idx_r:02d}",
+                            "severity": "BLOCKING",
+                            "message": msg,
+                        }
+                    )
+                )
+            with self._lock:
+                sess_fix = self.get_session(project_id)
+                latest_rep = sess_fix.step4_reports[-1]
+                latest_rep.issues = list(latest_rep.issues) + retained_issues
+                latest_rep.passed = False
+                latest_rep.mechanical_checks["feasibility_cold_reader_audit"] = False
+                latest_rep.auditor_notes = (
+                    f"{latest_rep.auditor_notes} " if latest_rep.auditor_notes else ""
+                ) + "自动修复未改动实际需求正文，已拦下假通过并保留未解决的阻断问题。"
+                if sess_fix.step4_patch_rounds >= max_rounds:
+                    latest_rep.fuse_tripped_for_human = True
+                sess_fix.stage = DeliberationStage.STEP4_AUDITED
+                self._append_event(
+                    sess_fix,
+                    "STEP4_AUTO_FIX_UNRESOLVED_BLOCKING_RETAINED",
+                    payload={
+                        "patch_round": sess_fix.step4_patch_rounds,
+                        "retained_codes": [i.code for i in retained_issues],
+                    },
+                )
+                self._save_session(sess_fix)
+                return sess_fix, latest_rep
+        return session_after, new_report
+
+    @staticmethod
+    def _is_step4_echo_or_canon_issue(issue: AuditIssue) -> bool:
+        """True when a 4B issue exclusively targets understanding_echoes or canon_entries."""
+        code = str(getattr(issue, "code", "") or "").upper()
+        tpath = str(getattr(issue, "target_tree_path", "") or "").strip()
+        tpath_low = tpath.lower()
+        if code.startswith("ECHO_") or code.startswith("CANON_"):
+            return True
+        if (
+            tpath_low.startswith("step3d")
+            or "understanding_echo" in tpath_low
+            or tpath_low.startswith("canon")
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _step4_source_content_fingerprint(sess: DeliberationSession) -> str:
+        """Deterministic hash of substantive GDD/requirements content (excluding echoes)."""
+        req_core: Dict[str, Any] = {}
+        for disc, tbl in sorted((sess.step3.reduced_requirements or {}).items()):
+            if not isinstance(tbl, dict):
+                continue
+            req_core[disc] = {
+                k: v for k, v in tbl.items() if k != "understanding_echo"
+            }
+        payload = {
+            "master_gdd": sess.step3.reduced_master_gdd_md,
+            "gdd_index": sess.step3.reduced_gdd_index,
+            "requirements": req_core,
+        }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
     def _apply_step4_semantic_fix(
         self,
         candidate: DeliberationSession,
         semantic_issues: List[AuditIssue],
         emit: Optional[LiveEmitter],
-    ) -> int:
+    ) -> Tuple[int, bool]:
         """调用 lead_designer 对语义类 issue 产出 JSON 补丁并应用。
 
-        只改 issue 指向的对象（understanding_echoes 的 summary / canon_entries 的 immutable_facts），
-        严格按 suggested_fix 方向、与边界种子对齐。模型失败或补丁解析失败时不抛错，
-        返回已应用补丁数（0 表示仅保留机械修复结果）。
+        支持改写：
+        - ``echo_summaries`` / ``canon_facts``（理解复述与 Canon）；
+        - ``deliverable_patches`` / ``system_slot_patches``（真实需求条目与系统核心规则槽位）。
+        严禁只粉饰理解复述而放任正文越界：返回 ``(applied_count, source_content_changed)``。
         """
         try:
             adp = self.registry.get("lead_designer")
-            safe_emit(emit, "lead_designer", adp, kind="typing", step="step4", text="正在按体检意见改写理解复述与 Canon 表述…")
+            safe_emit(emit, "lead_designer", adp, kind="typing", step="step4", text="正在按体检意见改写需求正文、理解复述与 Canon…")
+            deliverable_index: Dict[str, Any] = {}
+            for sf in candidate.step3.system_fills.values():
+                deliverable_index[sf.system_deliverable.req_id] = sf.system_deliverable
+                for cd in sf.common_deliverables:
+                    deliverable_index[cd.req_id] = cd
+            for wf in candidate.step3.world_fills.values():
+                for item in wf.deliverables:
+                    deliverable_index[item.req_id] = item
+
             resp = adp.invoke(
                 "step4_semantic_fix",
                 (
                     "你是主策划，负责按体检员意见做最小化语义修复。"
-                    "逐条对照 issues 的 suggested_fix 改写方向，只修改 issue 指向的对象："
-                    "understanding_echoes 中对应工种的 summary，或 canon_entries 中对应 canon 的 immutable_facts。"
+                    "逐条对照 issues 的 suggested_fix 改写方向，修改 issue 指向的真实对象："
+                    "若问题出在核心规则/需求正文（如越界设定、多余系统），必须在 system_slot_patches 或 deliverable_patches 中真实修改对应条目，"
+                    "绝不可只改 understanding_echoes 掩盖正文冲突！"
+                    "若问题仅出在复述或 Canon，修改 echo_summaries 或 canon_facts。"
                     "所有改写必须与 seed_idea 严格对齐，不得派生种子中不存在的功能、系统或情绪误导。"
                     "payload.frozen_skeleton 是冻结的设定原文：复述或改写里出现的专名、门禁句、评语、候选词、按钮短词与规则事实，"
                     "必须逐字引用其中已定稿的原句，不得另造同义句、换字或引入冻结骨架中不存在的新说法；"
-                    "若某工种表内文字与冻结骨架冲突，以冻结骨架为准改写该复述。"
-                    "未提及的工种与 canon 一律不要出现在补丁里。"
+                    "若某工种表内文字与冻结骨架冲突，以冻结骨架为准改写。"
+                    "未提及的对象一律不要出现在补丁里；若越界设定涉及核心骨架无法仅靠文字补丁消除，请输出空对象交人工裁决。"
                     '严格只输出一个合法 JSON 对象：{"echo_summaries": {discipline: 新summary}, '
-                    '"canon_facts": {canon_id: [facts]}}；无需修改的键省略，全部无需修改时输出空对象。'
+                    '"canon_facts": {canon_id: [facts]}, '
+                    '"system_slot_patches": {sys_id_or_gdd_id: {"entry_trigger"|"core_rules"|"win_exit"|"fail_exit"|"acceptance_oracle": str}}, '
+                    '"deliverable_patches": {req_id: {"title"?: str, "deliverable_spec"?: str, "business_rules"?: [str], "edge_cases"?: [str], "acceptance_criteria"?: [str]}}}；'
+                    "无需修改的键省略，全部无需修改时输出空对象。"
                 ),
                 {
                     "project_id": candidate.boundary.project_id if candidate.boundary else "",
                     "seed_idea": candidate.boundary.seed_idea if candidate.boundary else "",
+                    "boundary_negatives": list(getattr(candidate.boundary, "negatives", None) or []) if candidate.boundary else [],
                     "issues": [
                         {
                             "code": i.code,
@@ -3093,6 +3218,27 @@ class DeliberationEngine:
                         str(k): v.model_dump(mode="json") for k, v in candidate.step3.understanding_echoes.items()
                     },
                     "canon_entries": [c.model_dump(mode="json") for c in candidate.canon_entries],
+                    "system_slots": {
+                        sf.sys_id: {
+                            "gdd_id": sf.gdd_id,
+                            "entry_trigger": sf.entry_trigger,
+                            "core_rules": sf.core_rules,
+                            "win_exit": sf.win_exit,
+                            "fail_exit": sf.fail_exit,
+                            "acceptance_oracle": sf.acceptance_oracle,
+                        }
+                        for sf in candidate.step3.system_fills.values()
+                    },
+                    "deliverables": {
+                        rid: {
+                            "title": getattr(item, "title", ""),
+                            "tree_path": getattr(item, "tree_path", ""),
+                            "deliverable_spec": getattr(item, "deliverable_spec", ""),
+                            "business_rules": list(getattr(item, "business_rules", []) or []),
+                            "acceptance_criteria": list(getattr(item, "acceptance_criteria", []) or []),
+                        }
+                        for rid, item in deliverable_index.items()
+                    },
                     "frozen_skeleton": (
                         candidate.step2.frozen_skeleton.model_dump(mode="json")
                         if candidate.step2.frozen_skeleton is not None else None
@@ -3100,9 +3246,43 @@ class DeliberationEngine:
                 },
             )
             if not resp.ok:
-                return 0
+                return 0, False
             patch = resp.payload if isinstance(resp.payload, dict) else {}
             applied = 0
+            source_changed = False
+            sys_slot_patches = patch.get("system_slot_patches")
+            if isinstance(sys_slot_patches, dict):
+                by_gdd = {sf.gdd_id: sf for sf in candidate.step3.system_fills.values() if getattr(sf, "gdd_id", None)}
+                for target_key, slots in sys_slot_patches.items():
+                    sf = candidate.step3.system_fills.get(target_key) or by_gdd.get(target_key)
+                    if sf is None or not isinstance(slots, dict):
+                        continue
+                    for slot_name in ("entry_trigger", "core_rules", "win_exit", "fail_exit", "acceptance_oracle"):
+                        new_val = slots.get(slot_name)
+                        if isinstance(new_val, str) and new_val.strip() and new_val.strip() != str(getattr(sf, slot_name, "") or "").strip():
+                            setattr(sf, slot_name, new_val.strip())
+                            applied += 1
+                            source_changed = True
+            deliv_patches = patch.get("deliverable_patches")
+            if isinstance(deliv_patches, dict):
+                for rid, fields in deliv_patches.items():
+                    target_item = deliverable_index.get(rid)
+                    if target_item is None or not isinstance(fields, dict):
+                        continue
+                    for str_field in ("title", "deliverable_spec"):
+                        if hasattr(target_item, str_field) and isinstance(fields.get(str_field), str):
+                            nv = fields[str_field].strip()
+                            if nv and nv != str(getattr(target_item, str_field, "") or "").strip():
+                                setattr(target_item, str_field, nv)
+                                applied += 1
+                                source_changed = True
+                    for list_field in ("business_rules", "edge_cases", "acceptance_criteria"):
+                        if hasattr(target_item, list_field) and isinstance(fields.get(list_field), list):
+                            cleaned_list = [str(x).strip() for x in fields[list_field] if str(x).strip()]
+                            if cleaned_list and cleaned_list != list(getattr(target_item, list_field, []) or []):
+                                setattr(target_item, list_field, cleaned_list)
+                                applied += 1
+                                source_changed = True
             echo_summaries = patch.get("echo_summaries")
             if isinstance(echo_summaries, dict):
                 for disc, new_summary in echo_summaries.items():
@@ -3133,13 +3313,13 @@ class DeliberationEngine:
                     adp,
                     kind="message",
                     step="step4",
-                    text=f"已按体检意见完成 {applied} 处语义改写（理解复述 / Canon 对齐种子）。",
+                    text=f"已按体检意见完成 {applied} 处语义改写（{'含需求正文/' if source_changed else ''}理解复述 / Canon 对齐种子）。",
                     tag="语义修复",
                 )
-            return applied
+            return applied, source_changed
         except Exception:
             # 语义修复是增强手段：任何异常都不阻断主流程，保留机械修复结果
-            return 0
+            return 0, False
 
     # ------------------------------------------------------------------
     # Step 5 · 导演终审首屏 / 采纳 GOLDEN_SPARK / 冻结签发交接包

@@ -131,6 +131,42 @@ def _extract_max_chars(deliverable_spec: str) -> int:
     return int(m.group(1)) if m else 120
 
 
+def _nar_forbidden_lines(ctx: Dict[str, Any]) -> List[str]:
+    """从叙事全局约束提取禁用样张原句（与 se_contracts/level1.py 同口径）。"""
+    constraints = ctx.get("discipline_global_constraints") or {}
+    if not isinstance(constraints, dict):
+        return []
+    tone = constraints.get("tone_samples") or {}
+    examples = tone.get("forbidden_examples") or [] if isinstance(tone, dict) else []
+    lines: List[str] = []
+    for entry in examples:
+        if isinstance(entry, dict):
+            line = str(entry.get("line") or "")
+            if line:
+                lines.append(line)
+    return lines
+
+
+def _nar_safe_text(text: str, limit: int, forbidden_lines: List[str]) -> str:
+    """生成非空、满足字数上限且不含禁用样张子串的叙事台词。"""
+    max_len = max(1, int(limit or 1))
+
+    def _forbidden(value: str) -> bool:
+        return any(ban and ban in value for ban in forbidden_lines)
+
+    candidate = str(text or "")[:max_len]
+    if candidate and not _forbidden(candidate):
+        return candidate
+    for fallback in ("暂无文案", "（无文案）", "文案", "旁白", "无"):
+        cand = fallback[:max_len]
+        if cand and not _forbidden(cand):
+            return cand
+    for ch in "文案旁白无说明":
+        if ch and not _forbidden(ch):
+            return ch[:max_len]
+    return "（无）"[:max_len]
+
+
 MOCK_MARK = "MOCK PRODUCED"
 
 
@@ -978,40 +1014,96 @@ class MockWorker:
         idx_file = workdir / index_rel
         idx_file.parent.mkdir(parents=True, exist_ok=True)
 
-        limit = _extract_max_chars(req.get("deliverable_spec", ""))
+        limit = _extract_max_chars(str(req.get("deliverable_spec") or ""))
+        forbidden_lines = _nar_forbidden_lines(ctx)
         items: List[Dict[str, Any]] = []
         seq = 1
-        for st in ctx.get("state_event_contract", {}).get("states", []):
-            st_id = st["id"]
+        contract = ctx.get("state_event_contract") or {}
+        contract_states = [
+            st for st in (contract.get("states") or [])
+            if isinstance(st, dict) and st.get("id")
+        ]
+        covered_state_ids: set[str] = set()
+        covered_event_ids: set[str] = set()
+        for st in contract_states:
+            st_id = str(st["id"])
+            covered_state_ids.add(st_id)
             if "0..3" in st.get("value_type", ""):
                 vals = [1, 2, 3]
             else:
                 vals = [10, 50, 85]
             for v in vals:
-                txt = f"此间因果印记已至第{v}阶，殿前一言一行皆须谨慎。"[:limit]
+                txt = _nar_safe_text(
+                    f"此间因果印记已至第{v}阶，殿前一言一行皆须谨慎。",
+                    limit,
+                    forbidden_lines,
+                )
                 items.append(
                     {
                         "line_id": f"{req_id}-L{seq:02d}",
                         "req_id": req_id,
-                        "speaker": "女儿国主",
+                        "speaker": "旁白",
                         "text": txt,
                         "when": {"state_condition": {"state_id": st_id, "values": [v]}},
                         "order": seq,
                     }
                 )
                 seq += 1
-        for ev in req.get("trigger_event_ids", []):
+        # requirement 声明但被 payload 过滤遗漏的链接状态也要覆盖，避免 NAR.INDEX.COVERAGE 失败。
+        for raw_st in req.get("linked_state_ids") or []:
+            st_id = str(raw_st or "").strip()
+            if not st_id or st_id in covered_state_ids:
+                continue
+            covered_state_ids.add(st_id)
             items.append(
                 {
                     "line_id": f"{req_id}-L{seq:02d}",
                     "req_id": req_id,
                     "speaker": "旁白",
-                    "text": f"仪轨既定，应象而行（触发 {ev}）。"[:limit],
+                    "text": _nar_safe_text("暂无文案", limit, forbidden_lines),
+                    "when": {"state_condition": {"state_id": st_id, "values": [1]}},
+                    "order": seq,
+                }
+            )
+            seq += 1
+        for raw_ev in req.get("trigger_event_ids") or []:
+            ev = str(raw_ev or "").strip()
+            if not ev or ev in covered_event_ids:
+                continue
+            covered_event_ids.add(ev)
+            items.append(
+                {
+                    "line_id": f"{req_id}-L{seq:02d}",
+                    "req_id": req_id,
+                    "speaker": "旁白",
+                    "text": _nar_safe_text(f"仪轨既定，应象而行（触发 {ev}）。", limit, forbidden_lines),
                     "when": {"event_trigger": {"event_id": ev}},
                     "order": seq,
                 }
             )
             seq += 1
+        if not items:
+            # 纯文案/无状态事件绑定任务（如 NAR-COPY-GUIDE 等）也必须产出一条
+            # 严格满足 NAR.L1.v1 的静态条目：NAR index.yaml 要求非空 items 列表；
+            # 不伪造未登记的 ST_/EVT_ 标识符，无真实契约状态时 when 使用 {}。
+            when: Dict[str, Any] = {}
+            if contract_states:
+                when = {
+                    "state_condition": {
+                        "state_id": str(contract_states[0]["id"]),
+                        "values": [1],
+                    }
+                }
+            items.append(
+                {
+                    "line_id": f"{req_id}-L01",
+                    "req_id": req_id,
+                    "speaker": "旁白",
+                    "text": _nar_safe_text("暂无文案", limit, forbidden_lines),
+                    "when": when,
+                    "order": 1,
+                }
+            )
 
         idx_file.write_text(yaml.safe_dump({"items": items}, allow_unicode=True, sort_keys=False), encoding="utf-8")
         return [idx_file]
@@ -1100,14 +1192,42 @@ class MockWorker:
 
     def _produce_integ(self, workdir: Path, ctx: Dict[str, Any]) -> List[Path]:
         gdd_mod = ctx.get("gdd_module") or {}
-        gdd_id = gdd_mod.get("gdd_id", "GDD-M01")
+        requirement = ctx.get("requirement") or {}
+        raw_candidates = [
+            gdd_mod.get("gdd_id") if isinstance(gdd_mod, dict) else None,
+            ctx.get("gdd_ref"),
+            requirement.get("gdd_ref") if isinstance(requirement, dict) else None,
+            requirement.get("gdd_id") if isinstance(requirement, dict) else None,
+            requirement.get("module_id") if isinstance(requirement, dict) else None,
+            requirement.get("req_id") if isinstance(requirement, dict) else None,
+            ctx.get("module_id"),
+            ctx.get("req_id"),
+            ctx.get("task_id"),
+            requirement.get("task_id") if isinstance(requirement, dict) else None,
+        ]
+        gdd_id = "GDD-M01"
+        for raw_candidate in raw_candidates:
+            text = str(raw_candidate or "").strip()
+            if not text:
+                continue
+            matched = re.search(r"GDD-[A-Za-z0-9][A-Za-z0-9._-]*", text)
+            if matched:
+                gdd_id = matched.group(0)
+                break
+            matched_short = re.search(r"(?:^|[-_])(M\d+)(?:$|[-_])", text)
+            if matched_short:
+                gdd_id = f"GDD-{matched_short.group(1)}"
+                break
         slug = gdd_id.lower()
         mod_dir = workdir / "game" / "src" / "modules" / slug
         tst_dir = workdir / "game" / "tests" / "integration" / slug
         mod_dir.mkdir(parents=True, exist_ok=True)
         tst_dir.mkdir(parents=True, exist_ok=True)
 
-        events = [e["id"] for e in ctx.get("state_event_contract", {}).get("events", [])]
+        events = [
+            e["id"] for e in ((ctx.get("state_event_contract") or {}).get("events") or [])
+            if isinstance(e, dict) and e.get("id")
+        ]
         manifest_path = mod_dir / "module_binding.json"
         manifest_path.write_text(
             json.dumps(

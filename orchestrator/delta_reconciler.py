@@ -251,14 +251,16 @@ def reconcile_delta_upgrade(
             if dep_commit:
                 session.git_commits.append(dep_commit)
 
-    # 只保留新图中存在的种子节点；A1：solo_only 阻断复用的任务也提前加入脏传播闭包
+    # 只保留新图中存在的种子节点；A1 + Batch B (#09)：solo_only 或证据不足（缺合流提交/哈希）
+    # 阻断复用的任务也提前加入脏传播闭包，避免下游错误复用过期产物。
+    _BLOCKED_REUSE_SCOPES = frozenset({"solo_only", "insufficient_evidence"})
     solo_only_blocked: Set[str] = {
         tid
         for tid, old_t in session.tasks.items()
         if tid in new_task_map
         and old_t.state == TaskStatus.SUCCEEDED
         and verified_scopes is not None
-        and verified_scopes.get(tid) == "solo_only"
+        and verified_scopes.get(tid) in _BLOCKED_REUSE_SCOPES
     }
     valid_seeds = {s for s in seeds if s in new_task_map} | solo_only_blocked
 
@@ -327,13 +329,17 @@ def reconcile_delta_upgrade(
             new_t.delta_tag = "DIRTY_RERUN"
             dirty_ids.append(tid)
             if tid in solo_only_blocked:
-                msg = f"DELTA_REUSE_BLOCKED: {tid} 仅具备 solo_only 证据，未合流/未过接缝，禁止直接复用。"
+                _b_scope = verified_scopes.get(tid) if verified_scopes is not None else "solo_only"
+                if _b_scope == "insufficient_evidence":
+                    msg = f"DELTA_REUSE_BLOCKED: {tid} 缺少已合流提交或产物哈希凭证，禁止直接复用，已强制标脏重跑。"
+                else:
+                    msg = f"DELTA_REUSE_BLOCKED: {tid} 仅具备 solo_only 证据，未合流/未过接缝，禁止直接复用。"
                 warnings.append(msg)
                 store.append_event(session, "CONSISTENCY_WARNING", task_id=tid, payload={"message": msg})
         elif old_t.state == TaskStatus.SUCCEEDED:
-            # A1 (v2.4 §7.2): solo_only evidence MUST NOT be reused as merged/seam-verified.
+            # A1 (v2.4 §7.2) + Batch B (#09): solo_only or insufficient evidence MUST NOT be reused.
             scope = verified_scopes.get(tid) if verified_scopes is not None else None
-            if verified_scopes is not None and scope == "solo_only":
+            if verified_scopes is not None and scope in _BLOCKED_REUSE_SCOPES:
                 new_t.state = TaskStatus.PENDING
                 new_t.attempts_failed = 0
                 new_t.delay_hours = 0.0
@@ -342,7 +348,10 @@ def reconcile_delta_upgrade(
                 new_t.history = list(old_t.history)
                 new_t.delta_tag = "DIRTY_RERUN"
                 dirty_ids.append(tid)
-                msg = f"DELTA_REUSE_BLOCKED: {tid} 仅具备 solo_only 证据，未合流/未过接缝，禁止直接复用。"
+                if scope == "insufficient_evidence":
+                    msg = f"DELTA_REUSE_BLOCKED: {tid} 缺少已合流提交或产物哈希凭证，禁止直接复用，已强制标脏重跑。"
+                else:
+                    msg = f"DELTA_REUSE_BLOCKED: {tid} 仅具备 solo_only 证据，未合流/未过接缝，禁止直接复用。"
                 warnings.append(msg)
                 store.append_event(session, "CONSISTENCY_WARNING", task_id=tid, payload={"message": msg})
                 continue
@@ -371,8 +380,15 @@ def reconcile_delta_upgrade(
             new_t.delta_tag = "RETAINED"
             if tid in unchanged_set:
                 msg = f"任务 {tid} 原因变更单阻塞但新版本未修改该条目。"
-                warnings.append(msg)
-                store.append_event(session, "CONSISTENCY_WARNING", task_id=tid, payload={"message": msg})
+            else:
+                msg = f"DELTA_RETAINED_BLOCKED: 任务 {tid} 升级前处于 BLOCKED 且未被本次增量标脏，需人工解除阻塞。"
+            warnings.append(msg)
+            store.append_event(
+                session,
+                "CONSISTENCY_WARNING",
+                task_id=tid,
+                payload={"code": "DELTA_RETAINED_BLOCKED", "message": msg},
+            )
         else:
             new_t.state = old_t.state
             new_t.decision_kind = old_t.decision_kind
@@ -383,6 +399,23 @@ def reconcile_delta_upgrade(
             new_t.guidance_notes = list(old_t.guidance_notes)
             new_t.history = list(old_t.history)
             new_t.delta_tag = "RETAINED"
+            if old_t.state == TaskStatus.WAITING_DECISION:
+                dk_label = getattr(old_t.decision_kind, "value", old_t.decision_kind) or "UNKNOWN"
+                msg = (
+                    f"DELTA_RETAINED_WAITING_DECISION: 任务 {tid} 升级前处于 WAITING_DECISION"
+                    f"（{dk_label}）且未被本次增量标脏，不会自动派发，请人工裁决。"
+                )
+                warnings.append(msg)
+                store.append_event(
+                    session,
+                    "CONSISTENCY_WARNING",
+                    task_id=tid,
+                    payload={
+                        "code": "DELTA_RETAINED_WAITING_DECISION",
+                        "decision_kind": str(dk_label),
+                        "message": msg,
+                    },
+                )
 
     # 更新会话元数据到新版本
     session.parent_version = session.spec_version

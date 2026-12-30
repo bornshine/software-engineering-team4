@@ -77,6 +77,8 @@ class Step0FormInput(BaseModel):
     reference_or_parent_project: Optional[str] = None
     preferred_engine_plugin: Optional[str] = None
     target_dev_hours: Optional[float] = Field(default=None, ge=1.0, le=2000.0)
+    zero_player_text: Optional[bool] = None
+    sandbox_no_win_loss: bool = False
     raw_paragraph: str = ""
 
 
@@ -97,6 +99,8 @@ class Step0Boundary(BaseModel):
     reference_or_parent_project: Optional[str] = None
     preferred_engine_plugin: Optional[str] = None
     target_dev_hours: Optional[float] = Field(default=None, ge=1.0, le=2000.0)
+    zero_player_text: bool = False
+    sandbox_no_win_loss: bool = False
     explicit_anchors: List[ExplicitAnchor] = Field(default_factory=list)
     open_slots_for_step1: List[str] = Field(default_factory=list)
     hard_flaw_passed: bool = True

@@ -846,7 +846,16 @@ class Roster(Policy):
                     and default_stream_enabled()
                 )
             ),
-            "max_tokens": agent.max_tokens or (24576 if agent.provider == "magpie" else 0),
+            # Live providers must never receive an explicit max_tokens=0 (the
+            # L2 QA consumer treats 0 as a tiny budget / clamp-to-1 trap).
+            # Explicit positive roster values win; otherwise fall back to the
+            # safe L2 QA default. Only the explicit mock placeholder keeps the
+            # legacy 0 sentinel (unit tests assert this historical contract).
+            "max_tokens": (
+                int(agent.max_tokens)
+                if int(agent.max_tokens or 0) > 0
+                else (0 if agent.adapter == "mock" else 24576)
+            ),
             # 与共享 L2 QA 的 180 秒硬上限一致，显式截断 roster 超时。
             "timeout_sec": min(int(agent.timeout_sec), 180),
             "max_attempts": max(1, min(int(agent.max_attempts), 4)),

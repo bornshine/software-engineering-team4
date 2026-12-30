@@ -409,6 +409,111 @@ class _EngineProjectionMixin:
         previous = (state.get("l3_projection_receipts") or {}).get(gid)
         return digest != previous, True, digest
 
+    def _activation_settleable_pending(self, gid, grant, snap_group, state) -> bool:
+        """Whether a MILESTONE_ACTIVE L3 delivery is an un-settled E8 pending delivery.
+
+        Only a matching, audited ``merge_audit_receipt`` bound to the current
+        grant/task scope counts as the transient
+        ``activation_pending_e8_settlement`` state. Missing pending data,
+        invalid receipts, package/scope/authorization drift all return False so
+        the caller still raises a real human escalation.
+        """
+        pending_map = state.get("pending_deliveries")
+        pending = pending_map.get(gid) if isinstance(pending_map, dict) else None
+        if not isinstance(pending, dict):
+            return False
+        payload = pending.get("delivery_payload")
+        if not isinstance(payload, dict):
+            return False
+        receipt = payload.get("merge_audit_receipt")
+        if not isinstance(receipt, dict):
+            return False
+        if str(payload.get("group_id") or "") != str(gid):
+            return False
+        expected_auth = str(grant.get("authorization_id") or "")
+        observed_auth = str(payload.get("authorization_id") or receipt.get("authorization_id") or "")
+        if expected_auth and observed_auth and observed_auth != expected_auth:
+            return False
+        delivery = snap_group.get("delivery") if isinstance(snap_group.get("delivery"), dict) else {}
+        snap_pkg = str(delivery.get("package_sha256") or "")
+        pending_pkg = str(payload.get("package_sha256") or receipt.get("package_sha256") or "")
+        if snap_pkg and pending_pkg and snap_pkg != pending_pkg:
+            return False
+        if not snap_pkg and not pending_pkg:
+            return False
+        try:
+            _, task_ids = self._projection_artifacts_digest(snap_group)
+        except Exception:
+            return False
+        expected_tasks = {str(t) for t in (grant.get("task_ids") or receipt.get("task_ids") or [])}
+        if not expected_tasks or set(task_ids) != expected_tasks:
+            return False
+        snap_receipt = delivery.get("merge_audit_receipt")
+        if isinstance(snap_receipt, dict):
+            for field in ("candidate_id", "git_commit_sha", "git_tree_sha", "evidence_sha256"):
+                if snap_receipt.get(field) and receipt.get(field) and snap_receipt[field] != receipt[field]:
+                    return False
+        try:
+            audit = _eng().validate_merge_audit_receipt(
+                receipt,
+                group_id=str(gid),
+                authorization_id=str(payload.get("authorization_id") or receipt.get("authorization_id") or expected_auth),
+                revision_seq=payload.get("revision_seq", receipt.get("revision_seq")),
+                task_ids=sorted(expected_tasks),
+                group_kind=str(grant.get("group_kind") or "production"),
+                baseline=payload.get("integration_base") or payload.get("baseline"),
+                manifest_sha256=payload.get("manifest_sha256"),
+                candidate_id=payload.get("candidate_id"),
+                verification_evidence=payload.get("verification_evidence"),
+                config=self.config,
+            )
+        except Exception:
+            return False
+        return bool(isinstance(audit, dict) and audit.get("valid"))
+
+    def _resolve_projection_escalations_locked(
+        self, session, state, group_id: str, now_iso: str
+    ) -> bool:
+        """Mark projection escalations resolved once a group is truly MILESTONE_ACTIVE."""
+        changed = False
+
+        def _resolve_container(container: Any) -> None:
+            nonlocal changed
+            if not isinstance(container, dict):
+                return
+            for key, rec in list(container.items()):
+                if not isinstance(rec, dict):
+                    continue
+                key_matches = str(key).startswith(f"{group_id}:")
+                rec_matches = str(rec.get("group_id") or "") == group_id
+                if not (key_matches or rec_matches):
+                    continue
+                if rec.get("resolved_at") and rec.get("human_required") is False:
+                    continue
+                rec["human_required"] = False
+                rec["resolved_at"] = now_iso
+                rec["resolved_by"] = "e8_milestone_active"
+                rec["action"] = "resolved"
+                changed = True
+
+        _resolve_container(state.get("projection_escalations"))
+        grant = (state.get("dispatched") or {}).get(group_id)
+        if isinstance(grant, dict):
+            _resolve_container(grant.get("projection_escalations"))
+        attempts = state.get("projection_recovery_attempts")
+        if isinstance(attempts, dict):
+            for key in list(attempts):
+                if str(key).startswith(f"{group_id}:"):
+                    attempts.pop(key, None)
+                    changed = True
+        pending_settlement = state.get("projection_pending_settlement")
+        if isinstance(pending_settlement, dict):
+            for key in list(pending_settlement):
+                if str(key).startswith(f"{group_id}:"):
+                    pending_settlement.pop(key, None)
+                    changed = True
+        return changed
+
     def _recover_l3_projection_issues(self, session, state, issues, snap_groups, snap, now_iso):
         """检测→告警→限次自动恢复→审计；越界或超限升级人工。"""
         result = {"changed": False, "audit": [], "redispatch_groups": []}
@@ -421,6 +526,19 @@ class _EngineProjectionMixin:
         for gid, issue in sorted((issues or {}).items()):
             reason = str(issue.get("reason") or "")
             key = f"{gid}:{reason}"
+            if reason == "activation_pending_e8_settlement":
+                # L3 已完成合流但 L2 尚未 settle 的瞬态：仅登记待结算状态，
+                # 不告警、不升级人工。真正卡死由缺失/非法 pending 或 scope
+                # 越界在 activation_not_projected 分支继续升级。
+                pending_settlement = state.setdefault("projection_pending_settlement", {})
+                marker = issue.get("package_sha256")
+                if (pending_settlement.get(key) or {}).get("package_sha256") != marker:
+                    pending_settlement[key] = {
+                        "group_id": gid, "reason": reason,
+                        "package_sha256": marker, "detected_at": now_iso,
+                    }
+                    result["changed"] = True
+                continue
             alert_marker = _eng().stable_json_sha256(issue)
             if (alerts.get(key) or {}).get("marker") != alert_marker:
                 alerts[key] = {"group_id": gid, "reason": reason, "marker": alert_marker,
@@ -435,7 +553,10 @@ class _EngineProjectionMixin:
             snap_group = snap_groups.get(gid) if isinstance(snap_groups, dict) else None
             if not isinstance(grant, dict) or not isinstance(snap_group, dict):
                 continue
-            if (grant.get("projection_escalations") or {}).get(key):
+            existing_escalation = (grant.get("projection_escalations") or {}).get(key)
+            if (isinstance(existing_escalation, dict)
+                    and existing_escalation.get("human_required")
+                    and not existing_escalation.get("resolved_at")):
                 continue
             count = int(attempts.get(key, 0))
             if count >= self.PROJECTION_RECOVERY_LIMIT:
@@ -482,7 +603,20 @@ class _EngineProjectionMixin:
                         "source": "l3_projection_snapshot",
                     }
                     before = {"status": before_status, **before}
+                    self._resolve_projection_escalations_locked(session, state, gid, now_iso)
                 elif not activation_approved:
+                    if self._activation_settleable_pending(gid, grant, snap_group, state):
+                        # 带合法 merge_audit_receipt 的待结算交付：交给
+                        # _auto_settle_delegated_deliveries 正常 receive+activate，
+                        # 避免正常合流前先打出 human_required 假警报。
+                        state.setdefault("projection_pending_settlement", {})[key] = {
+                            "group_id": gid,
+                            "reason": "activation_pending_e8_settlement",
+                            "package_sha256": issue.get("package_sha256"),
+                            "detected_at": now_iso,
+                        }
+                        result["changed"] = True
+                        continue
                     escalated_reason = "activation_requires_e8_human_activation"
                 else:
                     escalated_reason = "activation_projection_out_of_bounds"
@@ -590,6 +724,14 @@ class _EngineProjectionMixin:
         """
         if self.integration_owner != "execution":
             return None
+        now_iso = _eng().utc_now_iso()
+        _cleanup_changed = False
+        for _gid, _grant in (state.get("dispatched") or {}).items():
+            if isinstance(_grant, dict) and _grant.get("status") == "MILESTONE_ACTIVE":
+                if self._resolve_projection_escalations_locked(session, state, str(_gid), now_iso):
+                    _cleanup_changed = True
+        if _cleanup_changed:
+            self._save_e1_e8_state(project_id, state)
         request = getattr(self.channel, "_request", None)
         if callable(request) and getattr(self.channel, "mode", "") == "http":
             try:
@@ -612,7 +754,6 @@ class _EngineProjectionMixin:
             return None
         qa = integration.get("qa_final") if isinstance(integration.get("qa_final"), dict) else None
         integ_state = str(integration.get("state") or "")
-        now_iso = _eng().utc_now_iso()
         summary: Dict[str, Any] = {
             "owner": owner,
             "state": integ_state,
@@ -647,10 +788,33 @@ class _EngineProjectionMixin:
                                           "expected_authorization_id": expected_auth,
                                           "observed_authorization_id": observed_auth}
             elif delivery.get("status") == "MILESTONE_ACTIVE" and grant.get("status") != "MILESTONE_ACTIVE":
-                projection_issues[gid] = {"reason": "activation_not_projected",
-                                          "package_sha256": delivery.get("package_sha256")}
+                package_sha = delivery.get("package_sha256")
+                if (
+                    str(grant.get("status") or "") not in ("MILESTONE_ACTIVE", "TECH_ACCEPTED")
+                    and self._activation_settleable_pending(gid, grant, group, state)
+                ):
+                    projection_issues[gid] = {
+                        "reason": "activation_pending_e8_settlement",
+                        "package_sha256": package_sha,
+                    }
+                else:
+                    projection_issues[gid] = {"reason": "activation_not_projected",
+                                              "package_sha256": package_sha}
             elif group.get("authorization_blocker"):
                 projection_issues[gid] = {"reason": group["authorization_blocker"]}
+        pending_settlement = state.get("projection_pending_settlement")
+        if isinstance(pending_settlement, dict):
+            active_pending_keys = {
+                f"{gid}:{issue.get('reason')}"
+                for gid, issue in projection_issues.items()
+                if issue.get("reason") == "activation_pending_e8_settlement"
+            }
+            for _key in list(pending_settlement):
+                if _key not in active_pending_keys:
+                    pending_settlement.pop(_key, None)
+                    _cleanup_changed = True
+        if _cleanup_changed:
+            self._save_e1_e8_state(project_id, state)
         state["l3_projection_issues"] = projection_issues
         recovery = self._recover_l3_projection_issues(
             session, state, projection_issues, snap_groups, snap, now_iso)
@@ -709,6 +873,7 @@ class _EngineProjectionMixin:
         )
         if _rework_transitions:
             for _tr in _rework_transitions:
+                self._release_group_budget_reservation(session, state, _tr["group_id"])
                 for _tid in _tr["task_ids"]:
                     if _tid in session.tasks:
                         session.tasks[_tid].state = TaskStatus.FAILED

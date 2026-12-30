@@ -15,7 +15,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from se_contracts.model_pool import BANNED_MODELS, is_banned_model, normalize_model_bare_name
+from se_contracts.model_pool import (
+    BANNED_MODELS,
+    ERR_MOCK_NOT_EXPLICIT,
+    PoolModeError,
+    atomic_write_json,
+    is_banned_model,
+    normalize_model_bare_name,
+)
 from se_llm.cli_client import CliLlmClient, resolve_cli_executable
 from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
@@ -570,9 +577,7 @@ class ModelLibraryStore:
             "active_preset": self.active_preset,
             "slots": self._slots,
         }
-        tmp = self.settings_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.settings_path)
+        atomic_write_json(self.settings_path, payload)
 
     def get_snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -686,6 +691,7 @@ class ModelLibraryStore:
         existing_roster: Optional[Dict[str, Any]] = None,
         *,
         mode: str = "api",
+        forbid_mock_fallback: bool = False,
     ) -> Dict[str, Any]:
         with self._lock:
             self._load()
@@ -729,6 +735,29 @@ class ModelLibraryStore:
                         else:
                             resolved_qa = _mock_execution_spec()
                     total_qa_spec = resolved_qa
+            if forbid_mock_fallback and mode != "mock":
+                mock_roles: List[str] = []
+                for prod in producers:
+                    if prod.get("adapter") == "mock":
+                        mock_roles.append(f"producer:{prod.get('id')}")
+                for disc, rev in reviewers.items():
+                    if rev.get("adapter") == "mock":
+                        mock_roles.append(f"reviewer:{disc}")
+                for role_name, spec in (
+                    ("dispatch", dispatch_spec),
+                    ("merge", merge_spec),
+                    ("total_qa", total_qa_spec),
+                ):
+                    if spec.get("adapter") == "mock":
+                        mock_roles.append(role_name)
+                if mock_roles:
+                    raise PoolModeError(
+                        ERR_MOCK_NOT_EXPLICIT,
+                        "真实模型模式下禁止静默回退 mock：模型库槽位未配置为可用真实模型"
+                        f"（受影响角色：{', '.join(mock_roles)}）。请先在模型中心配置并应用真实模型，"
+                        "或显式切换到 mock 模式。",
+                        {"roles": mock_roles, "pool_mode": "live", "source": "model_library"},
+                    )
             out: Dict[str, Any] = {
                 "mode": "mock" if mode == "mock" else "api",
                 "producers": producers,
@@ -1979,9 +2008,7 @@ class ModelPoolStore:
             "models": self.models,
             "last_discovery": self._compact_discovery(self.last_discovery),
         }
-        tmp = self.settings_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.settings_path)
+        atomic_write_json(self.settings_path, payload)
 
     def refresh_local_models(
         self,
@@ -2620,6 +2647,7 @@ class ModelPoolStore:
         existing_roster: Optional[Dict[str, Any]] = None,
         *,
         mode: Optional[str] = None,
+        forbid_mock_fallback: bool = False,
     ) -> Dict[str, Any]:
         with self._lock:
             routing, diag = resolve_all_layer_routing(
@@ -2692,6 +2720,29 @@ class ModelPoolStore:
                     else:
                         resolved_qa = _mock_execution_spec()
                 total_qa_spec = resolved_qa
+            if forbid_mock_fallback and resolved_mode != "mock":
+                mock_roles: List[str] = []
+                for prod in producers:
+                    if prod.get("adapter") == "mock":
+                        mock_roles.append(f"producer:{prod.get('id')}")
+                for disc, rev in reviewers.items():
+                    if rev.get("adapter") == "mock":
+                        mock_roles.append(f"reviewer:{disc}")
+                for role_name, spec in (
+                    ("dispatch", dispatch_spec),
+                    ("merge", merge_spec),
+                    ("total_qa", total_qa_spec),
+                ):
+                    if spec.get("adapter") == "mock":
+                        mock_roles.append(role_name)
+                if mock_roles:
+                    raise PoolModeError(
+                        ERR_MOCK_NOT_EXPLICIT,
+                        "真实模型模式下禁止静默回退 mock：模型池未找到可用的真实模型"
+                        f"（受影响角色：{', '.join(mock_roles)}）。请先在模型中心测通并启用真实模型，"
+                        "或显式切换到 mock 模式。",
+                        {"roles": mock_roles, "pool_mode": "live", "source": "model_pool"},
+                    )
             out: Dict[str, Any] = {
                 "mode": resolved_mode,
                 "producers": producers,

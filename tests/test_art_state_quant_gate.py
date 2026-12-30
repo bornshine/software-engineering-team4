@@ -150,12 +150,13 @@ class TestPerItemMaterialize(unittest.TestCase):
             ])
             manifest = materialize_assets(kind="ART", ctx=ctx, workdir=root, manifest=manifest_in)
 
-            # 合格模型件原样保留；缺失 off 已合成；同构 warn 已重合成且与 on 可辨
+            # Batch C (#05): 合格模型件原样保留；缺失 off 已合成；模型手绘同构 warn
+            # 不再被静默覆写为跨风格内置模板，保留原件交由 L1 ART.STATE.STRUCT_DIFF 打回修复。
             self.assertEqual((art_dir / "on.svg").read_text(encoding="utf-8"), good_on)
             self.assertTrue((art_dir / "off.svg").is_file())
             warn_now = (art_dir / "warn.svg").read_text(encoding="utf-8")
-            self.assertNotEqual(warn_now, iso_warn)
-            self.assertTrue(svg_structural_diff(good_on, warn_now)["passed"])
+            self.assertEqual(warn_now, iso_warn)
+            self.assertFalse(svg_structural_diff(good_on, warn_now)["passed"])
             # manifest 含三件 + index + 模型其它产物（无条件调用不丢文件）
             paths = {f.path for f in manifest.files}
             self.assertIn(f"{scope}notes.txt", paths)
@@ -210,12 +211,29 @@ class TestLevel1ArtStateGate(unittest.TestCase):
             self.assertFalse(rep.passed)
             self.assertEqual(rec.evidence["failures"][0]["score"], 0.0)
 
-            # 逐项合成修复后同一任务过门
+            # Batch C (#05): 模型手绘同构对不再被静默单件覆写，L1 仍打回触发 R-03 修复；
+            # 当缺失由平台从头合成同主体轮廓两态模板时，同一任务顺利过门。
             ctx = {"kind": "ART", "task_id": art_task.task_id,
                    "writable_paths": list(art_task.writable_paths),
                    "requirement": art_item.model_dump(mode="json"),
                    "discipline_global_constraints": bundle.art_requirements.global_constraints}
-            fixed = materialize_assets(kind="ART", ctx=ctx, workdir=ws, manifest=manifest)
+            preserved = materialize_assets(kind="ART", ctx=ctx, workdir=ws, manifest=manifest)
+            rep_still_rejected = run_level1_checks(
+                session, bundle, art_task, preserved, ws,
+                [f.path for f in preserved.files], is_mock_mode=False,
+            )
+            rec_still = next(r for r in rep_still_rejected.check_records if r.check_id == ART_STATE_DIFF_CHECK_ID)
+            self.assertEqual(rec_still.result, "FAIL")
+
+            # 移除手绘同构件，验证缺失项由平台模板合成（共享中心主体轮廓）可通过 L1 门禁
+            (ws / scope / "on.svg").unlink()
+            (ws / scope / "off.svg").unlink()
+            idx_only = ArtifactManifest(
+                task_id=art_task.task_id,
+                attempt=2,
+                files=[ArtifactFile(path=f"{scope}index.yaml", sha256=compute_file_sha256(ws / scope / "index.yaml"))],
+            )
+            fixed = materialize_assets(kind="ART", ctx=ctx, workdir=ws, manifest=idx_only)
             rep2 = run_level1_checks(session, bundle, art_task, fixed, ws,
                                      [f.path for f in fixed.files], is_mock_mode=False)
             rec2 = next(r for r in rep2.check_records if r.check_id == ART_STATE_DIFF_CHECK_ID)

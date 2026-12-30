@@ -171,8 +171,17 @@ MICRO_2D_SKELETON_RULE = (
 
 MICRO_2D_COPYWRITING_RULE = (
     "【极简模式 micro_2d 文案豁免】允许 characters 为空（无角色名册）、允许 dialogue 为空数组 []（无剧情对白），"
-    "无需长旁白；只需产出极简标题、按钮文案与状态提示等 HUD 文案（ui_copy 必填，短小直白）。"
+    "无需长旁白；常规极简原型只需产出极简标题、按钮文案与状态提示等 HUD 文案（短小直白）。"
+    "若需求明确声明零玩家可见文字（zero_player_text=true，即无标题、无按钮标签、无提示、无 HUD、无弹层），"
+    "则不得生成任何 ui_copy、场景文案或玩家可见文案任务（严格与仅无对白但有按钮/标题的轻叙事区分）。"
     "严禁擅自扩写角色关系、剧情分支、多关卡对白或额外音效说明。"
+)
+
+ZERO_PLAYER_TEXT_RULE = (
+    "【零玩家可见文字硬约束（zero_player_text=true）】本项目明确要求玩家可见文字严格为零"
+    "（无标题、无按钮标签、无提示、无 HUD、无弹层）："
+    "narrative_global_constraints 必须显式设置 zero_player_text=true，各场景 leaves.needs.narrative 必须为 false，"
+    "严禁生成任何需要玩家可见中文/界面文字的叙事需求或 HUD 文案条款（走 explicit_na_refs 显式声明无需叙事交付）。"
 )
 
 
@@ -319,7 +328,7 @@ _PAREN_IDS_RE = re.compile(
 )
 _DOTTED_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+(?![A-Za-z0-9_])")
 _SNAKE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])")
-_LEFTOVER_SYMBOL_RE = re.compile(r"(?<![A-Za-z0-9_])(ST|EVT|IN)_[A-Z0-9_]+(?![A-Za-z0-9_])")
+_LEFTOVER_SYMBOL_RE = re.compile(r"(?<![A-Za-z0-9_])(ST|EVT|IN)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])")
 _LEGACY_MERGE_NOTE_RE = re.compile(r"（已合稿修订：[\s\S]*）\s*$")
 
 

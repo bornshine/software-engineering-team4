@@ -1992,7 +1992,8 @@
       const summaryParts = [];
       if (pickedPillars.length) summaryParts.push(pickedPillars.map((p) => PILLAR_ZH[p]).join(" > "));
       if (negCount) summaryParts.push(`${negCount} 条避坑`);
-      $("s0-opt-summary").textContent = summaryParts.length ? ` · ${summaryParts.join(" · ")}` : "";
+      const optSummaryEl = $("s0-opt-summary");
+      if (optSummaryEl) optSummaryEl.textContent = summaryParts.length ? ` · ${summaryParts.join(" · ")}` : "";
     }
     renderPillarChips();
     const negInputEl = $("s0-negatives");
@@ -2031,100 +2032,125 @@
       });
     }
 
-    $("s0-opt-toggle").onclick = () => {
-      optOpen = !optOpen;
-      $("s0-opt-panel").classList.toggle("hidden", !optOpen);
-      $("s0-opt-caret").textContent = optOpen ? "▾" : "▸";
-    };
+    const optToggleBtn = $("s0-opt-toggle");
+    if (optToggleBtn) {
+      optToggleBtn.onclick = () => {
+        optOpen = !optOpen;
+        $("s0-opt-panel")?.classList.toggle("hidden", !optOpen);
+        const caretEl = $("s0-opt-caret");
+        if (caretEl) caretEl.textContent = optOpen ? "▾" : "▸";
+      };
+    }
 
-    $("s0-fill-demo").onclick = () => {
-      playTone("pick");
-      $("s0-nl").value =
-        "想做一款雨夜复古当铺 2D 独立游戏《雨夜记忆当铺》，顾客拿珍贵回忆来典当换情报，但我每收下一段回忆就必须忘掉一件关于自己的真相。";
-      if (optOpen) $("s0-name").value = "雨夜记忆当铺";
-    };
+    const fillDemoBtn = $("s0-fill-demo");
+    if (fillDemoBtn) {
+      fillDemoBtn.onclick = () => {
+        playTone("pick");
+        const nlEl = $("s0-nl");
+        if (nlEl) {
+          nlEl.value =
+            "想做一款雨夜复古当铺 2D 独立游戏《雨夜记忆当铺》，顾客拿珍贵回忆来典当换情报，但我每收下一段回忆就必须忘掉一件关于自己的真相。";
+        }
+        const nameEl = $("s0-name");
+        if (optOpen && nameEl) nameEl.value = "雨夜记忆当铺";
+      };
+    }
 
-    $("s0-submit").onclick = async () => {
-      const text = $("s0-nl").value.trim();
-      if (!text) {
-        toast("先随便写几句游戏想法吧", "err");
-        $("s0-nl").focus();
-        return;
-      }
-      let targetDevHours = null;
-      if (selectedHoursPreset === "custom") {
-        const rawHours = (devTimeCustomInput?.value || "").trim();
-        const parsedHours = Number(rawHours);
-        if (!rawHours || !Number.isFinite(parsedHours) || parsedHours < 1 || parsedHours > 2000) {
-          toast("请输入 1~2000 之间的规定工期小时数", "err");
-          if (devTimeCustomInput) devTimeCustomInput.focus();
+    const submitS0Btn = $("s0-submit");
+    if (submitS0Btn) {
+      submitS0Btn.onclick = async () => {
+        // 在任何 await / 重渲染之前一次性快照全部 Step 0 表单值，避免切步销毁 DOM 后读取 null.value
+        const nlEl = $("s0-nl");
+        const text = (nlEl?.value || "").trim();
+        if (!text) {
+          toast("先随便写几句游戏想法吧", "err");
+          nlEl?.focus();
           return;
         }
-        targetDevHours = parsedHours;
-      } else if (selectedHoursPreset !== "") {
-        targetDevHours = Number(selectedHoursPreset);
-      }
-      // 开工前模型就绪检查（仅 live 模式拦截，mock/离线/接口不可达时静默放行）
-      if (state.meta?.mode !== "mock") {
-        try {
-          const poolData = await api("GET", "/api/settings/model-pool");
-          const poolIsMock = Boolean(
-            poolData?.force_mock || poolData?.pool_mode === "mock" || poolData?.effective_mode === "mock"
-          );
-          if (!poolIsMock && poolData && Array.isArray(poolData.models)) {
-            const liveEnabled = poolData.models.filter((m) => {
-              if (!m || m.enabled === false) return false;
-              const adapter = String(m.adapter || "").toLowerCase();
-              const modelName = String(m.model || "").trim().toLowerCase();
-              return adapter !== "mock" && modelName !== "" && !modelName.startsWith("mock");
-            });
-            if (liveEnabled.length === 0) {
-              toast("请先在顶栏「模型中心」配置并测通可用模型后再开始创作", "err");
-              return;
-            }
-          }
-        } catch (_) {
-          // 接口不可达或测试桩环境：优雅放行，不阻塞演示或单测
-        }
-      }
-      const btn = $("s0-submit");
-      btn.disabled = true;
-      btn.textContent = "AI 团队头脑风暴中…";
-      state.chatMessages = [];
-      startLiveWait({ speaker_key: "lead_designer", speaker_name: "主策划", suit: "★" }, "正在阅读你的想法并召集发牌小组…", { openDrawer: true });
-      try {
+        const projectName = ($("s0-name")?.value || "").trim();
+        const scopeTier = $("s0-scope")?.value || "standard";
+        const ideationMode = $("s0-ideation")?.value || "auto";
+        const inputMode = $("s0-input-mode")?.value || "natural_language";
         const negList = ($("s0-negatives")?.value || "")
           .split(/[，,\n；;]+/)
           .map((x) => x.trim())
           .filter(Boolean);
         const refProj = ($("s0-ref-project")?.value || "").trim() || null;
-        const inputMode = $("s0-input-mode")?.value || "natural_language";
-        const data = await api("POST", "/api/projects", {
-          project_name: $("s0-name").value.trim(),
-          input_mode: inputMode,
-          raw_paragraph: text,
-          seed_idea: text,
-          negatives: negList,
-          scope_tier: $("s0-scope").value,
-          ideation_mode: $("s0-ideation").value,
-          lead_pillars: pickedPillars.length ? pickedPillars : null,
-          reference_or_parent_project: refProj,
-          preferred_engine_plugin: ($("s0-engine-plugin")?.value || "").trim() || null,
-          target_dev_hours: targetDevHours,
-        });
-        finishLiveWait();
-        await refreshProjectsList();
-        applySessionPayload(data, { autoFollowStage: true, triggerDeal: true, userSelected: true });
-        const modeLabel = IDEATION_ZH[data.session.boundary?.ideation_mode] || "多角度发散脑洞";
-        const isAuto = $("s0-ideation").value === "auto";
-        toast(isAuto ? `已按你的想法自动采用「${modeLabel}」` : `已生成「${modeLabel}」创意牌`, "ok");
-      } catch (err) {
-        finishLiveWait();
-        toast(err.message, "err");
-        btn.disabled = false;
-        btn.textContent = "生成创意牌 →";
-      }
-    };
+        const preferredEnginePlugin = ($("s0-engine-plugin")?.value || "").trim() || null;
+        const selectedPillars = pickedPillars.length ? [...pickedPillars] : null;
+        let targetDevHours = null;
+        if (selectedHoursPreset === "custom") {
+          const rawHours = (devTimeCustomInput?.value || "").trim();
+          const parsedHours = Number(rawHours);
+          if (!rawHours || !Number.isFinite(parsedHours) || parsedHours < 1 || parsedHours > 2000) {
+            toast("请输入 1~2000 之间的规定工期小时数", "err");
+            devTimeCustomInput?.focus();
+            return;
+          }
+          targetDevHours = parsedHours;
+        } else if (selectedHoursPreset !== "") {
+          targetDevHours = Number(selectedHoursPreset);
+        }
+        // 开工前模型就绪检查（仅 live 模式拦截，mock/离线/接口不可达时静默放行）
+        if (state.meta?.mode !== "mock") {
+          try {
+            const poolData = await api("GET", "/api/settings/model-pool");
+            const poolIsMock = Boolean(
+              poolData?.force_mock || poolData?.pool_mode === "mock" || poolData?.effective_mode === "mock"
+            );
+            if (!poolIsMock && poolData && Array.isArray(poolData.models)) {
+              const liveEnabled = poolData.models.filter((m) => {
+                if (!m || m.enabled === false) return false;
+                const adapter = String(m.adapter || "").toLowerCase();
+                const modelName = String(m.model || "").trim().toLowerCase();
+                return adapter !== "mock" && modelName !== "" && !modelName.startsWith("mock");
+              });
+              if (liveEnabled.length === 0) {
+                toast("请先在顶栏「模型中心」配置并测通可用模型后再开始创作", "err");
+                return;
+              }
+            }
+          } catch (_) {
+            // 接口不可达或测试桩环境：优雅放行，不阻塞演示或单测
+          }
+        }
+        const btn = $("s0-submit") || submitS0Btn;
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "AI 团队头脑风暴中…";
+        }
+        state.chatMessages = [];
+        startLiveWait({ speaker_key: "lead_designer", speaker_name: "主策划", suit: "★" }, "正在阅读你的想法并召集发牌小组…", { openDrawer: true });
+        try {
+          const data = await api("POST", "/api/projects", {
+            project_name: projectName,
+            input_mode: inputMode,
+            raw_paragraph: text,
+            seed_idea: text,
+            negatives: negList,
+            scope_tier: scopeTier,
+            ideation_mode: ideationMode,
+            lead_pillars: selectedPillars,
+            reference_or_parent_project: refProj,
+            preferred_engine_plugin: preferredEnginePlugin,
+            target_dev_hours: targetDevHours,
+          });
+          finishLiveWait();
+          await refreshProjectsList();
+          applySessionPayload(data, { autoFollowStage: true, triggerDeal: true, userSelected: true });
+          const modeLabel = IDEATION_ZH[data.session.boundary?.ideation_mode] || "多角度发散脑洞";
+          const isAuto = ideationMode === "auto";
+          toast(isAuto ? `已按你的想法自动采用「${modeLabel}」` : `已生成「${modeLabel}」创意牌`, "ok");
+        } catch (err) {
+          finishLiveWait();
+          toast(err.message, "err");
+          if (btn && btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = "生成创意牌 →";
+          }
+        }
+      };
+    }
   }
 
   /* ---------------- Step 1 · 逐维顺序定调 + 同维度随机 Roll + 跨 Roll 融合区 ---------------- */
@@ -5682,17 +5708,23 @@
         try {
           const parsed = JSON.parse(raw);
           if (!parsed || typeof parsed !== "object") throw new Error("需要 JSON 对象");
-          if (parsed.request_id && $("rfc-id")) $("rfc-id").value = parsed.request_id;
-          if (parsed.trigger_source && DELTA_SOURCE_ZH[parsed.trigger_source] && $("rfc-source")) {
-            $("rfc-source").value = parsed.trigger_source;
+          const rfcIdEl = $("rfc-id");
+          if (parsed.request_id && rfcIdEl) rfcIdEl.value = parsed.request_id;
+          const rfcSourceEl = $("rfc-source");
+          if (parsed.trigger_source && DELTA_SOURCE_ZH[parsed.trigger_source] && rfcSourceEl) {
+            rfcSourceEl.value = parsed.trigger_source;
           }
-          if (parsed.delta_tier && $("rfc-tier")) $("rfc-tier").value = parsed.delta_tier;
-          if (Array.isArray(parsed.impacted_req_ids) && $("rfc-reqs")) {
-            $("rfc-reqs").value = parsed.impacted_req_ids.join(", ");
+          const rfcTierEl = $("rfc-tier");
+          if (parsed.delta_tier && rfcTierEl) rfcTierEl.value = parsed.delta_tier;
+          const rfcReqsEl = $("rfc-reqs");
+          if (Array.isArray(parsed.impacted_req_ids) && rfcReqsEl) {
+            rfcReqsEl.value = parsed.impacted_req_ids.join(", ");
             syncReqChips();
           }
-          if (parsed.problem_statement && $("rfc-prob")) $("rfc-prob").value = parsed.problem_statement;
-          if (parsed.requested_delta && $("rfc-delta")) $("rfc-delta").value = parsed.requested_delta;
+          const rfcProbEl = $("rfc-prob");
+          if (parsed.problem_statement && rfcProbEl) rfcProbEl.value = parsed.problem_statement;
+          const rfcDeltaEl = $("rfc-delta");
+          if (parsed.requested_delta && rfcDeltaEl) rfcDeltaEl.value = parsed.requested_delta;
           v2Payload = hasRfcV2Fields(parsed) ? parsed : null;
           if ($("rfc-v2-slot")) $("rfc-v2-slot").innerHTML = renderRfcV2CapabilityHtml(v2Payload);
           if ($("rfc-schema-hint")) {
@@ -5708,20 +5740,19 @@
       };
     }
 
-    $("btn-submit-rfc").onclick = async () => {
-      const btn = $("btn-submit-rfc");
-      btn.disabled = true;
-      try {
-        const reqs = $("rfc-reqs").value.split(/[，,\s]+/).map((x) => x.trim()).filter(Boolean);
+    const submitRfcBtn = $("btn-submit-rfc");
+    if (submitRfcBtn) {
+      submitRfcBtn.onclick = async () => {
+        const reqs = ($("rfc-reqs")?.value || "").split(/[，,\s]+/).map((x) => x.trim()).filter(Boolean);
         const body = {
           schema_version: v2Payload ? "change_request/v2" : "change_request/v1",
-          request_id: $("rfc-id").value.trim(),
+          request_id: ($("rfc-id")?.value || "").trim(),
           base_spec_version: s.spec_version,
           trigger_source: $("rfc-source")?.value || rfcSourceVal,
-          delta_tier: $("rfc-tier").value,
+          delta_tier: $("rfc-tier")?.value || "TIER_A_LOCAL_TUNING",
           impacted_req_ids: reqs,
-          problem_statement: $("rfc-prob").value.trim(),
-          requested_delta: $("rfc-delta").value.trim(),
+          problem_statement: ($("rfc-prob")?.value || "").trim(),
+          requested_delta: ($("rfc-delta")?.value || "").trim(),
         };
         if (v2Payload) {
           if (v2Payload.escalation_context) body.escalation_context = v2Payload.escalation_context;
@@ -5731,16 +5762,19 @@
           if (Array.isArray(v2Payload.l2_adjustment_history)) body.l2_adjustment_history = v2Payload.l2_adjustment_history;
           if (Array.isArray(v2Payload.recommended_l1_options)) body.recommended_l1_options = v2Payload.recommended_l1_options;
         }
-        const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/delta-rfc`, body);
-        closeModal();
-        await refreshProjectsList();
-        applySessionPayload(data, { autoFollowStage: true });
-        toast(`已生成新版本 ${data.session.spec_version}，请确认定稿`, "ok");
-      } catch (err) {
-        btn.disabled = false;
-        toast(err.message, "err");
-      }
-    };
+        submitRfcBtn.disabled = true;
+        try {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/delta-rfc`, body);
+          closeModal();
+          await refreshProjectsList();
+          applySessionPayload(data, { autoFollowStage: true });
+          toast(`已生成新版本 ${data.session.spec_version}，请确认定稿`, "ok");
+        } catch (err) {
+          if (submitRfcBtn.isConnected) submitRfcBtn.disabled = false;
+          toast(err.message, "err");
+        }
+      };
+    }
   }
 
   const SLOT_PRODUCT_COPY = {

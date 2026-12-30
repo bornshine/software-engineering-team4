@@ -416,7 +416,7 @@ class QaFinalReport(BaseModel):
 
     def summary(self) -> Dict[str, Any]:
         """Compact projection for ``snapshot.integration.qa_final``."""
-        return {
+        summary = {
             "schema_version": self.schema_version,
             "head_commit": self.head_commit,
             "head_commit_short": short_commit(self.head_commit),
@@ -429,6 +429,14 @@ class QaFinalReport(BaseModel):
             "release_blockers": list(self.release_blockers),
             "verified_at": self.verified_at,
         }
+        # Preserve the QA-FINAL L2 error payload (dict / str / None) in the
+        # compact projection so L2/L3 and Studio can surface why L2 QA failed
+        # instead of dropping it during summary projection.
+        l2_error = getattr(self, "l2_error", None)
+        if l2_error is None and isinstance(getattr(self, "model_extra", None), dict):
+            l2_error = self.model_extra.get("l2_error")
+        summary["l2_error"] = l2_error
+        return summary
 
 
 class CompletionRecord(BaseModel):

@@ -74,10 +74,19 @@ _PLANNER_KEYS = (
 )
 
 
-def _bounded_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
+def _bounded_int(
+    value: Any,
+    default: int,
+    *,
+    minimum: int,
+    maximum: int,
+    zero_means_default: bool = False,
+) -> int:
     try:
         parsed = int(value)
     except (TypeError, ValueError):
+        parsed = default
+    if zero_means_default and parsed <= 0:
         parsed = default
     return max(minimum, min(parsed, maximum))
 
@@ -246,6 +255,7 @@ class ArchitectModelRegistry:
                 ARCHITECT_DEFAULT_MAX_TOKENS,
                 minimum=512,
                 maximum=ARCHITECT_MAX_TOKENS_LIMIT,
+                zero_means_default=True,
             ),
             "temperature": _bounded_float(block.get("temperature"), 0.2, minimum=0.0, maximum=1.5),
             "max_attempts": _bounded_int(
@@ -288,6 +298,14 @@ class ArchitectModelRegistry:
             ):
                 if key in raw and raw[key] is not None:
                     self._spec[key] = raw[key]
+            if "max_tokens" in self._spec:
+                self._spec["max_tokens"] = _bounded_int(
+                    self._spec.get("max_tokens"),
+                    ARCHITECT_DEFAULT_MAX_TOKENS,
+                    minimum=512,
+                    maximum=ARCHITECT_MAX_TOKENS_LIMIT,
+                    zero_means_default=True,
+                )
             self._spec["adapter"] = self._normalize_adapter(self._spec)
             self._spec["reasoning_effort"] = normalize_reasoning_effort(self._spec.get("reasoning_effort"))
             # 历史旧版 _architect_settings.json 可能残留 "fallback": "deterministic"；
@@ -304,9 +322,13 @@ class ArchitectModelRegistry:
 
     def _save_disk(self) -> None:
         payload = dict(self._spec)
-        payload["force_mock"] = bool(self.force_mock)
+        if self._force_mock_locked:
+            stored = bool(self._stored_force_mock) if self._stored_force_mock is not None else False
+        else:
+            stored = bool(self._stored_force_mock if self._stored_force_mock is not None else self.force_mock)
+        payload["force_mock"] = stored
         atomic_write_text(self.settings_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        self._stored_force_mock = bool(self.force_mock)
+        self._stored_force_mock = stored
 
     @staticmethod
     def _normalize_adapter(spec: Dict[str, Any]) -> str:
@@ -438,6 +460,7 @@ class ArchitectModelRegistry:
             new_spec = dict(self._spec)
             prev_provider = str(new_spec.get("provider") or "").strip().lower()
             prev_adapter = self._normalize_adapter(new_spec)
+            persist_mode = bool(payload.get("persist_mode", True))
             explicit_mode: Optional[bool] = None
             if payload.get("force_mock") is not None:
                 explicit_mode = bool(payload["force_mock"])
@@ -489,7 +512,8 @@ class ArchitectModelRegistry:
                 )
             if "max_tokens" in updates and updates["max_tokens"] is not None:
                 new_spec["max_tokens"] = _bounded_int(
-                    updates["max_tokens"], ARCHITECT_DEFAULT_MAX_TOKENS, minimum=512, maximum=ARCHITECT_MAX_TOKENS_LIMIT
+                    updates["max_tokens"], ARCHITECT_DEFAULT_MAX_TOKENS, minimum=512, maximum=ARCHITECT_MAX_TOKENS_LIMIT,
+                    zero_means_default=True,
                 )
             if "temperature" in updates and updates["temperature"] is not None:
                 new_spec["temperature"] = _bounded_float(updates["temperature"], 0.2, minimum=0.0, maximum=1.5)
@@ -609,6 +633,12 @@ class ArchitectModelRegistry:
 
             self._spec = new_spec
             self.force_mock = effective_mock
+            if (
+                persist_mode
+                and explicit_mode is not None
+                and not (self._force_mock_locked and not explicit_mode)
+            ):
+                self._stored_force_mock = bool(explicit_mode)
             self._save_disk()
             return self.get_settings_snapshot()
 
@@ -749,7 +779,7 @@ class CompositeOrchestratorRegistry:
     @staticmethod
     def _qa_payload(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         out: Dict[str, Any] = {}
-        for key in ("force_mock", "pool_mode"):
+        for key in ("force_mock", "pool_mode", "persist_mode"):
             if key in payload:
                 out[key] = payload[key]
         if isinstance(payload.get("qa_verifier"), dict):
@@ -760,14 +790,14 @@ class CompositeOrchestratorRegistry:
             picked = [e for e in payload["agents"] if isinstance(e, dict) and e.get("key") == "ROLE_QA_INTEG"]
             if picked:
                 out["agents"] = picked
-        if not out or (set(out) <= {"force_mock", "pool_mode"}):
+        if not out or (set(out) <= {"force_mock", "pool_mode", "persist_mode"}):
             return None
         return out
 
     @staticmethod
     def _arch_payload(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         out: Dict[str, Any] = {}
-        for key in ("force_mock", "pool_mode"):
+        for key in ("force_mock", "pool_mode", "persist_mode"):
             if key in payload:
                 out[key] = payload[key]
         if isinstance(payload.get("architect"), dict):
@@ -778,7 +808,7 @@ class CompositeOrchestratorRegistry:
             picked = [e for e in payload["agents"] if isinstance(e, dict) and e.get("key") == ARCHITECT_ROLE]
             if picked:
                 out["agents"] = picked
-        if not out or (set(out) <= {"force_mock", "pool_mode"}):
+        if not out or (set(out) <= {"force_mock", "pool_mode", "persist_mode"}):
             return None
         return out
 

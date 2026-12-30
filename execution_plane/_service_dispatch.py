@@ -133,12 +133,181 @@ class _ServiceDispatchMixin:
             summary["dirty_ids"] = sorted(set(summary["dirty_ids"]) | (group["items"].keys() - reused))
 
     @staticmethod
-    def _ownership_blocker(session, entries):
-        conflicts = sorted({tid for entry in entries for tid in entry["task_ids"]
-                            if session.tasks[tid].state not in (TaskStatus.PENDING, TaskStatus.READY) or session.tasks[tid].history})
+    def _ownership_blocker(session, entries, *, ignore_task_ids=None):
+        ignored = set(ignore_task_ids or ())
+        conflicts = sorted({
+            tid for entry in entries for tid in entry["task_ids"]
+            if tid not in ignored
+            and (session.tasks[tid].state not in (TaskStatus.PENDING, TaskStatus.READY) or session.tasks[tid].history)
+        })
         if conflicts:
             return {"task_ids": conflicts, "message": f"源任务 {'、'.join(conflicts)} 已由原编排器处理，保留其工程产物和状态。"}
         return None
+
+    def _hydrate_carried_reused_items(
+        self,
+        db,
+        key,
+        session,
+        bundle,
+        plan,
+        group,
+        carried_reused_tasks,
+        *,
+        full_group_reused: bool = False,
+    ):
+        """Hydrate verified cross-version reused items into APPROVED state on L3.
+
+        Verifies every declared file's SHA-256 against either the parent version's
+        MERGED TotalMerger Git repo or parent execution_plans MILESTONE_ACTIVE
+        artifacts. Never marks an item APPROVED on hash mismatch or unmerged source:
+        raises ERR_EXEC_CONFLICT when ``full_group_reused=True`` (so L2 falls back
+        to dirty rerun), or leaves the item QUEUED in a half-reused group.
+        """
+        import base64 as _b64
+
+        if not isinstance(carried_reused_tasks, dict) or not carried_reused_tasks:
+            return [], {}
+        blob_store = getattr(self.remote, "blob_store", None)
+        merger = self._get_total_merger() if hasattr(self, "_get_total_merger") else None
+        hydrated_ids = []
+        hydrated_artifacts = {}
+
+        for tid, cred in sorted(carried_reused_tasks.items()):
+            item = (group.get("items") or {}).get(tid)
+            if not isinstance(item, dict) or not isinstance(cred, dict):
+                continue
+            from_spec = str(cred.get("from_spec_version") or session.parent_version or "").strip()
+            file_hashes = cred.get("file_hashes") if isinstance(cred.get("file_hashes"), dict) else {}
+            if not from_spec or from_spec == key[1] or not file_hashes:
+                if full_group_reused:
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", f"复用任务 {tid} 缺少有效父版本或文件哈希凭证。")
+                continue
+
+            verified_blobs = None
+            source_gid = str(cred.get("source_group_id") or group["group_id"])
+            last_error = ""
+
+            # Source 1: Parent TotalMerger MERGED repo (authoritative in execution mode).
+            if merger is not None and hasattr(merger, "read_parent_verified_blobs"):
+                try:
+                    blobs, _commit, _vmode = merger.read_parent_verified_blobs(
+                        key[0],
+                        from_spec,
+                        source_group_id=source_gid,
+                        candidate_commit=cred.get("candidate_commit"),
+                        file_hashes=file_hashes,
+                        allowed_scope=item["write_scope"],
+                    )
+                    verified_blobs = blobs
+                except IntegrationError as exc:
+                    last_error = str(exc)
+                    if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
+                        if full_group_reused:
+                            raise OrchestratorError("ERR_EXEC_CONFLICT", f"复用基线校验失败 ({tid}): {last_error}") from exc
+                        continue
+
+            # Source 2: Parent SQLite execution_plans (MILESTONE_ACTIVE delivery) fallback.
+            if verified_blobs is None:
+                previous = self._load(db, (key[0], from_spec))
+                if previous:
+                    past_group = (previous.get("dispatched") or {}).get(source_gid)
+                    if past_group is None:
+                        past_group = next(
+                            (
+                                pg for pg in (previous.get("dispatched") or {}).values()
+                                if tid in (pg.get("items") or {})
+                            ),
+                            None,
+                        )
+                    past_delivery = (past_group or {}).get("delivery") or {}
+                    past_item = ((past_group or {}).get("items") or {}).get(tid) or {}
+                    past_versions = past_item.get("versions") or []
+                    if (
+                        past_delivery.get("status") == "MILESTONE_ACTIVE"
+                        and past_item.get("state") == "APPROVED"
+                        and past_versions
+                    ):
+                        past_files = {
+                            str(f.get("path")): f
+                            for f in (past_versions[-1].get("files") or [])
+                            if isinstance(f, dict) and f.get("path")
+                        }
+                        candidate_blobs = {}
+                        ok_all = True
+                        for rel_path, expected_sha in sorted(file_hashes.items()):
+                            norm_path = str(rel_path).replace("\\", "/").lstrip("./")
+                            f_entry = past_files.get(norm_path)
+                            if f_entry is None or not is_path_allowed(norm_path, item["write_scope"]):
+                                ok_all = False
+                                last_error = f"父版本缺少复用文件或路径越界: {norm_path}"
+                                break
+                            raw = _svc().artifact_bytes(f_entry, blob_store=blob_store)
+                            if hashlib.sha256(raw).hexdigest() != str(expected_sha):
+                                ok_all = False
+                                last_error = f"父版本复用文件哈希不匹配: {norm_path}"
+                                break
+                            candidate_blobs[norm_path] = raw
+                        if ok_all and candidate_blobs:
+                            verified_blobs = candidate_blobs
+
+            if not verified_blobs:
+                if full_group_reused:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT",
+                        f"复用基线校验失败 ({tid}): {last_error or '父版本未合流或缺少匹配文件'}",
+                    )
+                continue
+
+            files_payload = []
+            files_map = {}
+            for norm_path, raw in sorted(verified_blobs.items()):
+                sha = hashlib.sha256(raw).hexdigest()
+                files_map[norm_path] = sha
+                try:
+                    text_val = raw.decode("utf-8")
+                    f_obj = {"path": norm_path, "sha256": sha, "bytes": len(raw), "text": text_val}
+                except UnicodeDecodeError:
+                    f_obj = {
+                        "path": norm_path,
+                        "sha256": sha,
+                        "bytes": len(raw),
+                        "base64": _b64.b64encode(raw).decode("ascii"),
+                    }
+                files_payload.append(f_obj)
+
+            art_sha = stable_json_sha256(files_map)
+            artifact = {
+                "artifact_id": tid,
+                "version": 1,
+                "producer": "carried_baseline",
+                "worker_mode": "carried",
+                "verification_mode": str(cred.get("verification_mode") or "real"),
+                "input_sha256": artifact_input(group, item),
+                "files": files_payload,
+                "sha256": art_sha,
+                "bindings": [],
+                "checks": [
+                    {
+                        "check_id": "CARRIED.BASELINE.HASH",
+                        "result": "PASS",
+                        "evidence": {
+                            "from_spec_version": from_spec,
+                            "candidate_commit": cred.get("candidate_commit"),
+                        },
+                    }
+                ],
+                "carried_from_version": from_spec,
+            }
+            item["versions"] = [artifact]
+            item["state"] = "APPROVED"
+            item["state_revision"] = max(1, int(item.get("state_revision") or 0) + 1)
+            item["carried_from_version"] = from_spec
+            item["claim"] = None
+            hydrated_ids.append(tid)
+            hydrated_artifacts[tid] = artifact
+
+        return hydrated_ids, hydrated_artifacts
 
     @staticmethod
     def _pin_upstream(group, active):
@@ -230,8 +399,8 @@ class _ServiceDispatchMixin:
         self._report_capacity(db, key, plan, self._capacity(db, session, plan), session=session)
         return plan
 
-    def _require_unowned_tasks(self, session, entries):
-        blocker = self._ownership_blocker(session, entries)
+    def _require_unowned_tasks(self, session, entries, *, ignore_task_ids=None):
+        blocker = self._ownership_blocker(session, entries, ignore_task_ids=ignore_task_ids)
         if blocker:
             raise OrchestratorError("ERR_EXEC_CONFLICT", blocker["message"], {"task_ids": blocker["task_ids"]})
 

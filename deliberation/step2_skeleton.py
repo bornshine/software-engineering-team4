@@ -14,6 +14,7 @@ from .plain_language import (
     REVIEWER_ROLE_ZH,
     ROLE_ZH,
     UI_SIMPLICITY_HARD_RULE,
+    ZERO_PLAYER_TEXT_RULE,
     micro_2d_rule,
     role_zh,
     short_text,
@@ -256,6 +257,14 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
     ):
         if not isinstance(root.get(key), dict):
             root[key] = {}
+    is_zero_text = bool(
+        (boundary is not None and getattr(boundary, "zero_player_text", False))
+        or root["narrative_global_constraints"].get("zero_player_text") is True
+    )
+    if is_zero_text:
+        root["narrative_global_constraints"]["zero_player_text"] = True
+    if boundary is not None and getattr(boundary, "sandbox_no_win_loss", False):
+        root["system_global_constraints"]["sandbox_no_win_loss"] = True
     clean_entities: List[Dict[str, Any]] = []
     for idx, e in enumerate(_as_list(root.get("shared_entities")), start=1):
         if isinstance(e, str):
@@ -510,6 +519,8 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
                     d: bool(needs_raw.get(d, True))
                     for d in ("system", "narrative", "art", "audio")
                 }
+            if is_zero_text:
+                l_item["needs"]["narrative"] = False
             l_item["delta_brief"] = str(l_item.get("delta_brief") or "")
             clean_leaves.append(l_item)
         r_item["leaves"] = clean_leaves
@@ -574,12 +585,14 @@ def _review_instruction(role: ReviewerRole, boundary: Step0Boundary, skeleton_ve
             else "（当前 narrative_weight_tier=LORE_LIGHT_ATMOSPHERE，严禁硬塞长过场和复杂对话树！）"
         )
     micro_rule = micro_2d_rule(boundary.scope_tier, MICRO_2D_SKELETON_RULE)
+    zero_text_rule = ZERO_PLAYER_TEXT_RULE if getattr(boundary, "zero_player_text", False) else ""
     return (
         f"你是常驻圆桌评委（{role_zh(role)}）{extra_rule}。独立盲审骨架 {skeleton_version}，无真问题直接签 PASS；"
         "有意见必须交带级别和替代方案的结构化修改单。"
         f"{PLAIN_WRITING_RULES}"
         f"{UI_SIMPLICITY_HARD_RULE}"
         f"{micro_rule}"
+        f"{zero_text_rule}"
         "failure_reason 用 1~2 句直白中文（建议 25~70 字）讲清问题与坏结果；"
         "proposed_alternative 用 1~2 句直白中文（建议 25~90 字）讲清改成什么、改完和现在有什么区别；"
         "要改哪个节点只填在 target_tree_paths 里，不要把路径或编号写进正文。"
@@ -922,6 +935,7 @@ def draft_skeleton_and_run_roundtable(
         f"{PITCH_WRITING_RULES}"
         f"{UI_SIMPLICITY_HARD_RULE}"
         f"{micro_2d_rule(boundary.scope_tier, MICRO_2D_SKELETON_RULE)}"
+        f"{ZERO_PLAYER_TEXT_RULE if getattr(boundary, 'zero_player_text', False) else ''}"
         f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
         '严格只输出一个合法 JSON 对象（严禁额外未知字段）：'
         '{"milestone_scope": str, "core_loop_overview": str, '

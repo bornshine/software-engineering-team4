@@ -957,6 +957,9 @@ class _ServiceStateMixin:
                 "paused": bool((plan or {}).get("paused_by_orchestrator")),
                 "authorization_revoked": bool((plan or {}).get("revoked")),
                 "last_event_seq": cursor,
+                # Keep /live-status budget projection identical between full and
+                # light snapshots without shipping the heavy station board.
+                "capacity": {"budget": dict((capacity or {}).get("budget") or {})},
                 "groups": groups_out,
                 "plan": {
                     "groups": plan_groups_out,

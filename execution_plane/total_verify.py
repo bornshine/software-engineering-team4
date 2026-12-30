@@ -54,7 +54,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from se_contracts.acceptance_contract import frozen_numeric_grounding_mode
-from se_contracts.context import pack_task_context
+from se_contracts.context import CONTRACT_ID_PATTERN, pack_task_context
 from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.git_sandbox import GitSandbox
 from se_contracts.harness_bootstrap import inject_authoritative_replay_harness
@@ -111,11 +111,14 @@ from .total_adapter import (
     check_symbol_guard,
     collect_contract_symbols,
     collect_xintegr_checks,
+    contract_symbol_regex,
     evaluate_xintegr_check,
     filter_truncated_symbols,
     is_delegated,
     scan_tree_for_symbols,
 )
+
+_CONTRACT_SYMBOL_RE = contract_symbol_regex(CONTRACT_ID_PATTERN)
 
 __all__ = [
     "CONTRACT_PATHS",
@@ -1587,7 +1590,11 @@ def _verify_in_worktree(
     xintegr_results: List[Dict[str, Any]] = []
     if v6:
         guarded = [entry["symbol"] for entry in collect_contract_symbols(v6)]
-        known_contract_symbols: set[str] = set(guarded)
+        # Authoritative contract symbols come ONLY from session.state_events
+        # (states/events/inputs). Never seed this with plan/guarded symbols:
+        # a dirty or truncated plan symbol (e.g. EVT_W) must not legitimize
+        # itself as a declared contract identifier.
+        known_contract_symbols: set[str] = set()
         se_contract = getattr(session, "state_events", None)
         if se_contract is not None:
             for item_s in getattr(se_contract, "states", None) or []:
@@ -1604,7 +1611,7 @@ def _verify_in_worktree(
         for item in xintegr_raw:
             if isinstance(item["raw"], str):
                 found_syms = filter_truncated_symbols(
-                    re.findall(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b", item["raw"]),
+                    _CONTRACT_SYMBOL_RE.findall(str(item["raw"])),
                     known_contract_symbols or None,
                 )
                 wanted.update(found_syms)
@@ -1621,17 +1628,40 @@ def _verify_in_worktree(
         symbol_guard = check_symbol_guard(
             v6, candidate_paths=candidate_paths, base_symbols=base_symbols,
             group_task_ids=group_entry.get("task_ids") or [],
+            known_contract_symbols=(
+                known_contract_symbols if se_contract is not None else None
+            ),
         )
         guard_evidence = {"symbols": symbol_guard["symbols"]}
+        guard_detail = (
+            f"契约符号护栏通过（{len(symbol_guard['symbols'])} 个符号）"
+            if symbol_guard["passed"]
+            else "契约符号被删除/改名："
+            + "、".join(f["symbol"] for f in symbol_guard["failures"])
+        )
+        if symbol_guard.get("plan_symbol_defect"):
+            undeclared = symbol_guard.get("undeclared_guarded_symbols") or []
+            suspected = symbol_guard.get("suspected_prefix_matches") or {}
+            remediation = (
+                "缺失的契约守卫符号不在权威契约 session.state_events 中（可能是旧计划脏符号或"
+                "被截断的前缀，如 EVT_W）；请通过 L2 升版（G2）刷新计划后重试，"
+                "严禁在产物中添加假别名或猜测放行。"
+            )
+            guard_evidence.update({
+                "plan_symbol_defect": True,
+                "undeclared_guarded_symbols": list(undeclared),
+                "suspected_prefix_matches": dict(suspected),
+                "remediation": remediation,
+            })
+            if not symbol_guard["passed"]:
+                guard_detail += (
+                    f"；缺失符号 {'、'.join(undeclared)} 不在权威契约 session.state_events 中"
+                    "（疑似计划脏符号/截断前缀）。" + remediation
+                )
         outcome.verification.append({
             "check_id": "V6.SYMBOL_GUARD",
             "result": "PASS" if symbol_guard["passed"] else "FAIL",
-            "detail": (
-                f"契约符号护栏通过（{len(symbol_guard['symbols'])} 个符号）"
-                if symbol_guard["passed"]
-                else "契约符号被删除/改名："
-                + "、".join(f["symbol"] for f in symbol_guard["failures"])
-            ),
+            "detail": guard_detail,
             "evidence": guard_evidence,
         })
         for item in xintegr_raw:
@@ -1659,21 +1689,32 @@ def _verify_in_worktree(
             and entry.get("result") != "PASS"
         ]
         if v6_failures:
+            v6_evidence: Dict[str, Any] = {
+                "check_id": v6_failures[0].get("check_id"),
+                "delegation_error": "REWORK_NEEDED",
+                "failed_checks": [
+                    {"name": f.get("check_id"), "status": "FAIL",
+                     "detail": f.get("detail")}
+                    for f in v6_failures
+                ],
+                "symbol_guard": symbol_guard,
+                "xintegr": xintegr_results,
+            }
+            if symbol_guard.get("plan_symbol_defect"):
+                v6_evidence.update({
+                    "plan_symbol_defect": True,
+                    "undeclared_guarded_symbols": list(
+                        symbol_guard.get("undeclared_guarded_symbols") or []
+                    ),
+                    "suspected_prefix_matches": dict(
+                        symbol_guard.get("suspected_prefix_matches") or {}
+                    ),
+                })
             raise IntegrationError(
                 "V6_SELF_CHECK_FAILED",
                 "v6 自检未通过（REWORK_NEEDED，不交付、不生成回执）："
                 + "；".join(str(f.get("detail")) for f in v6_failures[:5]),
-                {
-                    "check_id": v6_failures[0].get("check_id"),
-                    "delegation_error": "REWORK_NEEDED",
-                    "failed_checks": [
-                        {"name": f.get("check_id"), "status": "FAIL",
-                         "detail": f.get("detail")}
-                        for f in v6_failures
-                    ],
-                    "symbol_guard": symbol_guard,
-                    "xintegr": xintegr_results,
-                },
+                v6_evidence,
             )
 
     # 8. Merge manifest + candidate commit pinned at the deterministic ref.

@@ -27,15 +27,18 @@ logger = logging.getLogger("se_contracts.context")
 # 标识符"，让审校把 submittedEvidence、currentDay、phase、final_state 等合法内部键
 # 误判成契约 ID。修复口径：
 #   * 契约 ID 白名单只从真实 state/event/input 契约读取（contract_id_whitelist）；
-#   * 只有全大写的 ST_/EVT_/IN_* 才是契约 ID；小写开头的驼峰/蛇形键是内部符号键，
-#     不参与契约白名单判定（classify_contract_symbol / collect_unknown_contract_references）；
+#   * 只有前缀为大写 ST_/EVT_/IN_ 且前缀后首字符为大写字母或数字的标识符才是契约 ID
+#     （后续允许混合大小写，如 ST_Mode / IN_PrimaryFire / EVT_ShotFired）；小写开头的
+#     驼峰/蛇形键（如 ST_lowercase、submittedEvidence）是内部符号键，不参与契约白名单判定；
 #   * 提示、allowed_contract_ids、自检守卫共用同一白名单，绝不再手写契约 ID 字面量。
 CONTRACT_ID_PREFIXES = ("ST_", "EVT_", "IN_")
 
 #: 与 se_contracts.level1 的 CONTRACT.ID.CLOSED 共用同一识别函数；显式用 ASCII
 #: 邻接排除：Python 里中文字符属于 \w，\b 会漏掉紧贴中文的 ST_XXX；这里取更严格的
 #: ASCII 边界，并保证提示/自检与 L1 校验器不会出现更宽松一侧。
-CONTRACT_ID_PATTERN = re.compile(r"(?<![A-Za-z0-9_])(?:ST|EVT|IN)_[A-Z0-9_]+(?![A-Za-z0-9_])")
+CONTRACT_ID_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:ST|EVT|IN)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])"
+)
 
 #: 合法内部符号键的代表性样例（小写开头的 camelCase / snake_case 持久化键、数据结构键）。
 #: 仅用于统一提示口径，不是穷举清单，也不参与契约白名单。
@@ -103,6 +106,93 @@ def _item_field(item: Any, field: str, default: Any = None) -> Any:
     if isinstance(item, dict):
         return item.get(field, default)
     return getattr(item, field, default)
+
+
+_NAR_STYLE_GUIDE_SPEC_MARKERS = (
+    "【整体文案基调】",
+    "【角色名册】",
+    "【极简 HUD 文案约定】",
+    "【使用说明】",
+)
+_NAR_STYLE_GUIDE_TITLE_MARKERS = (
+    "文案总则",
+    "文案风格",
+    "风格指南",
+    "全局文案",
+    "角色名册",
+)
+
+
+def is_non_runtime_nar_style_guide(
+    nar_item: Any,
+    global_constraints: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """单一事实源：基于语义元数据判定 NAR 交付项是否为非运行时文案风格指南。
+
+    供 L2 ``orchestrator/e1_planner.py`` 与 L3 ``execution_plane/plan.py`` 共同调用，
+    确保双层对 ``landing="none"`` / ``landing="required"`` 的口径 100% 一致：
+
+    1. ``global_constraints`` 显式列出该 ``req_id``（``non_runtime_style_guide_req_ids``
+       或 ``non_runtime_req_ids``）→ ``True``；
+    2. ``nar_item`` 显式携带 ``copy_role == "style_guide"`` 或 ``is_style_guide is True`` → ``True``；
+    3. 仅当无运行时状态/事件绑定（``linked_state_ids`` 与 ``trigger_event_ids`` 均为空）时：
+       - ``tree_path`` 以 ``/COPY-GUIDE``（或精确 ``COPY-GUIDE``）结尾 → ``True``；
+       - 标题/规格命中通用风格指南语义标记（文案总则/风格指南/角色名册等）→ ``True``；
+    4. 反向红线：不带上述任何语义标记、仅仅 ID 叫 ``NAR-COPY-GUIDE`` 的普通场景文案必须返回 ``False``。
+    """
+    if nar_item is None:
+        return False
+
+    req_id = str(
+        _item_field(nar_item, "req_id", "") or _item_field(nar_item, "task_id", "") or ""
+    ).strip()
+
+    if isinstance(global_constraints, dict) and req_id:
+        non_runtime_ids = {
+            str(x).strip()
+            for key in ("non_runtime_style_guide_req_ids", "non_runtime_req_ids")
+            for x in (global_constraints.get(key) or [])
+            if str(x).strip()
+        }
+        if req_id in non_runtime_ids:
+            return True
+
+    copy_role = str(_item_field(nar_item, "copy_role", "") or "").strip().lower()
+    if copy_role == "style_guide" or _item_field(nar_item, "is_style_guide", False) is True:
+        return True
+
+    linked_states = [
+        str(x).strip()
+        for x in (_item_field(nar_item, "linked_state_ids", None) or [])
+        if str(x).strip()
+    ]
+    trigger_events = [
+        str(x).strip()
+        for x in (_item_field(nar_item, "trigger_event_ids", None) or [])
+        if str(x).strip()
+    ]
+    if linked_states or trigger_events:
+        return False
+
+    tree_path = (
+        str(_item_field(nar_item, "tree_path", "") or "")
+        .replace("\\", "/")
+        .strip()
+        .rstrip("/")
+        .upper()
+    )
+    if tree_path == "COPY-GUIDE" or tree_path.endswith("/COPY-GUIDE"):
+        return True
+
+    spec = str(_item_field(nar_item, "deliverable_spec", "") or "")
+    if any(marker in spec for marker in _NAR_STYLE_GUIDE_SPEC_MARKERS):
+        return True
+
+    title = str(_item_field(nar_item, "title", "") or "")
+    if any(marker in title for marker in _NAR_STYLE_GUIDE_TITLE_MARKERS):
+        return True
+
+    return False
 
 
 def _dedupe_ids(values: Any) -> List[str]:
@@ -283,7 +373,7 @@ def flatten_contract_ids(whitelist: Any) -> Set[str]:
 
 
 def is_contract_identifier(symbol: Any) -> bool:
-    """是否形如 ST_*/EVT_*/IN_* 的契约标识符（前缀大写且整体全大写）。
+    """是否形如 ST_*/EVT_*/IN_* 的契约标识符（前缀大写，前缀后首字符大写/数字，后续可混合大小写）。
 
     ``submittedEvidence``、``currentDay``、``phase``、``final_state`` 等内部符号键
     返回 False：它们不受契约 ID 白名单约束。
@@ -302,10 +392,12 @@ def classify_contract_symbol(symbol: Any, allowed_ids: Any) -> str:
     - ``"internal-key"``：其它内部符号键（不参与契约 ID 白名单判定）。
     """
     name = str(symbol or "").strip()
+    allowed = allowed_ids if isinstance(allowed_ids, (set, frozenset)) else flatten_contract_ids(allowed_ids)
+    if name in allowed:
+        return "allowed-contract-id"
     if not is_contract_identifier(name):
         return "internal-key"
-    allowed = allowed_ids if isinstance(allowed_ids, (set, frozenset)) else flatten_contract_ids(allowed_ids)
-    return "allowed-contract-id" if name in allowed else "unknown-contract-id"
+    return "unknown-contract-id"
 
 
 def find_contract_identifiers(text: Any) -> List[str]:
@@ -355,7 +447,7 @@ def build_symbol_rule() -> str:
     internal_keys = "、".join(INTERNAL_SYMBOL_KEY_EXAMPLES)
     return (
         "契约 ID 与内部符号键分开判定："
-        "仅形如 ST_*/EVT_*/IN_*（前缀大写且整体全大写）的契约标识符必须出现在 "
+        "仅形如 ST_*/EVT_*/IN_*（前缀大写，前缀后首字符为大写字母或数字，后续允许混合大小写）的契约标识符必须出现在 "
         "output_contract.allowed_contract_ids 中，"
         "严禁在任何产物文件（.json/.ts/.js/.py 等，含注释、类型名、字符串与示例）中自造或引用白名单外的 "
         "ST_*/EVT_*/IN_* 标识符；"

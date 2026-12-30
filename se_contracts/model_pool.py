@@ -25,7 +25,9 @@ Design rules
 
 from __future__ import annotations
 
+import json
 import os
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Tuple
@@ -57,6 +59,25 @@ def local_model_pool_path() -> Path:
     xdg = str(os.environ.get("XDG_CONFIG_HOME") or "").strip()
     root = Path(xdg) if xdg else (Path.home() / ".config")
     return root / "se-game-studio" / "model_pool.json"
+
+
+def atomic_write_json(path: Path | str, payload: Any, *, indent: int = 2) -> None:
+    """Atomically write a JSON config file using a unique sibling temp file.
+
+    A fixed ``.tmp`` suffix races when two processes/threads save the same
+    model-library/pool file; the pid+random suffix guarantees each writer
+    atomically replaces the destination without clobbering another's temp file.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(
+        f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=indent) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, target)
 
 
 def resolve_model_pool_store_path(

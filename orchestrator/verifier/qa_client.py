@@ -43,9 +43,17 @@ QA_MAX_TOKENS = 32768
 
 
 def _bounded_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
+    """Clamp an integer setting; None / unparseable / non-positive -> default.
+
+    ``0`` (or a negative value) means "not specified / use the safe default",
+    never the minimum bound.  Treating explicit ``0`` as ``1`` caused L2 QA to
+    send ``max_tokens=1`` and truncate every response at 1-2 characters.
+    """
     try:
         parsed = int(value)
     except (TypeError, ValueError):
+        parsed = default
+    if parsed <= 0:
         parsed = default
     return max(minimum, min(parsed, maximum))
 
@@ -403,7 +411,7 @@ class QaModelRegistry:
         elif self._force_mock_locked:
             stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
         else:
-            stored_mock = effective_mock
+            stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
 
         # 事务式更新：在副本上应用全部变更并校验，失败时不留半成品。
         new_spec = dict(self._spec)

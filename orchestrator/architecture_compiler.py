@@ -24,6 +24,8 @@ from orchestrator.architecture_planner import (
     ARCH_SCHEMA_VERSION,
     PRODUCTION_KINDS,
     XINTEG_PREFIX,
+    _allowed_symbols,
+    _looks_like_contract_symbol,
     _production_tasks,
     architecture_hash,
 )
@@ -56,6 +58,45 @@ def compile_architecture(
     extra_plan = sorted(set(plan_tasks) - prod_ids)
     if extra_plan:
         raise OrchestratorError("ERR_ARCH_COMPILE", f"架构计划包含非生产任务: {extra_plan}")
+
+    # 0) Pre-publish deterministic contract-symbol guard: reject undeclared / truncated
+    # ST_/EVT_/IN_* symbols in cross_links and xintegr before freezing into the task graph.
+    allowed_symbols = _allowed_symbols(bundle)
+    if allowed_symbols:
+        symbol_violations: List[Dict[str, Any]] = []
+        for idx, link in enumerate(plan.get("cross_links") or []):
+            if not isinstance(link, dict):
+                continue
+            lid = str(link.get("link_id") or f"cross_links[{idx}]")
+            for raw_sym in link.get("symbols") or []:
+                sym = str(raw_sym or "").strip()
+                if not sym or sym in allowed_symbols:
+                    continue
+                if _looks_like_contract_symbol(sym):
+                    cands = [k for k in sorted(allowed_symbols) if k.startswith(sym) and len(k) > len(sym)]
+                    symbol_violations.append({"owner_id": lid, "kind": "cross_link", "symbol": sym, "candidates": cands[:6]})
+        for idx, node in enumerate(plan.get("xintegr") or []):
+            if not isinstance(node, dict):
+                continue
+            nid = str(node.get("node_id") or f"xintegr[{idx}]")
+            for raw_sym in node.get("symbols") or []:
+                sym = str(raw_sym or "").strip()
+                if not sym or sym in allowed_symbols:
+                    continue
+                if _looks_like_contract_symbol(sym):
+                    cands = [k for k in sorted(allowed_symbols) if k.startswith(sym) and len(k) > len(sym)]
+                    symbol_violations.append({"owner_id": nid, "kind": "xintegr", "symbol": sym, "candidates": cands[:6]})
+        if symbol_violations:
+            summary = "；".join(
+                f"{v['owner_id']}:{v['symbol']}"
+                + (f"(疑似截断, 候选={','.join(v['candidates'])})" if v["candidates"] else "(未在交接契约声明)")
+                for v in symbol_violations[:6]
+            )
+            raise OrchestratorError(
+                "ERR_ARCH_COMPILE",
+                f"架构计划发布前校验失败，包含未声明或疑似截断的契约符号：{summary}",
+                {"violations": symbol_violations},
+            )
 
     # 1) production tasks: hard deps + guidance notes
     for tid, entry in plan_tasks.items():

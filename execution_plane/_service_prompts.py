@@ -354,7 +354,15 @@ def _sys_input_prompt(ctx):
 
 NAR_PRODUCTION_PROMPT = (
     "叙事产物 index.yaml 顶层必须包含非空 items 列表，"
-    "每项必须包含必填键 line_id、req_id、speaker、text、when（避免触发 FILE.SCHEMA）。"
+    "每项必须包含非空必填键 line_id、req_id、speaker、text、when（避免触发 FILE.SCHEMA）。"
+    "最小合法 YAML 样例：\n"
+    "items:\n"
+    "  - line_id: L01\n"
+    "    req_id: <本任务REQ_ID>\n"
+    "    speaker: 旁白\n"
+    "    text: 简短可用的中文文案\n"
+    "    when: {event_trigger: {event_id: <契约EVT_ID>}}\n"
+    "（仅当全局叙事约束显式声明 zero_player_text: true 时，才可交付 zero_text_confirmed: true 与 items: []）。"
 )
 
 
@@ -362,6 +370,9 @@ ART_PRODUCTION_PROMPT = (
     "美术采用极简几何 SVG，以少量基础形状、统一线宽和契约色板构成清晰轮廓，"
     "保留负空间，用形状或明暗变化区分状态，保持系列视觉节奏一致。"
     "按 output_contract 交付，逐项核对 index.yaml 中的路径、格式、尺寸、req 覆盖及全部状态变体。"
+    "【同物体多态主体轮廓守恒硬约束】同一物理对象的多状态变体（如开关灯 on/off、门 open/closed、按钮 idle/pressed）"
+    "必须保持相同的主体几何形状、中心锚点与核心比例，仅通过在主体上增减发光环、放射短线、高光、拨杆位移或局部标记来区分状态，"
+    "严禁在不同状态间切换成完全无关的物体轮廓（例如关灯是圆形、开灯变成横向光束）。"
     "每件 SVG 必须有可区分的状态语义（轮廓/明暗/色板差异写进 intent），禁止三件同构仅改尺寸；index.yaml 每项写明 state/intent 对应需求状态。"
 )
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,9 +13,11 @@ from .plain_language import (
     MICRO_2D_COPYWRITING_RULE,
     MICRO_2D_SCOPE_GUARD_RULE,
     UI_SIMPLICITY_HARD_RULE,
+    ZERO_PLAYER_TEXT_RULE,
     micro_2d_rule,
     short_text,
 )
+from .step0_boundary import detect_zero_player_text
 from .schemas import (
     CanonFactEntry,
     DeliberationError,
@@ -558,6 +561,7 @@ def run_step3_tree_fill(
         for s in skeleton.symbol_registry.states
     }
     micro_step3_rule = micro_2d_rule(boundary.scope_tier, MICRO_2D_SCOPE_GUARD_RULE)
+    is_zero_text = _is_zero_player_text(boundary, skeleton)
     event_meta = {
         e.id: {"meaning": e.meaning, "owner_sys": e.owner_sys}
         for e in skeleton.symbol_registry.events
@@ -566,6 +570,13 @@ def run_step3_tree_fill(
     # ---- 3A：并行填充 SYSTEMS/* ----
     def _fill_one_sys(sys_node: Any) -> SystemNodeFill:
         adp = registry.get("specialist:system")
+        common_filter_notes: List[str] = []
+        if not getattr(sys_node, "needs_common_sfx", True):
+            common_filter_notes.append("本系统 needs_common_sfx=false，严禁在 common_deliverables 中输出任何 audio 需求。")
+        if not getattr(sys_node, "needs_common_ui_art", True):
+            common_filter_notes.append("本系统 needs_common_ui_art=false，严禁在 common_deliverables 中输出任何 art 需求。")
+        if is_zero_text:
+            common_filter_notes.append(ZERO_PLAYER_TEXT_RULE)
         resp = adp.invoke(
             "step3_fill_system",
             (
@@ -575,6 +586,7 @@ def run_step3_tree_fill(
                 f"{CANONICAL_TREE_PATH_RULE}"
                 f"{UI_SIMPLICITY_HARD_RULE}"
                 f"{micro_step3_rule}"
+                f"{''.join(common_filter_notes)}"
                 f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
                 f"{FROZEN_CANONICAL_RULE}"
                 "一次性产出本系统的 5 槽位、系统需求卡与跨场景通用表现需求（不得重复拆分具体场景资产）。"
@@ -622,10 +634,13 @@ def run_step3_tree_fill(
         )
         # 系统交付物的 req_id 必须与骨架 sys_id 对齐：符号表 owner_sys 与第二层任务 ID 都以它为唯一锚点
         sys_deliv_raw["req_id"] = sys_node.sys_id
-        common_raws = [
-            _sanitize_deliverable_dict(
+        common_raws = []
+        for x in d.get("common_deliverables", []):
+            if not isinstance(x, dict):
+                continue
+            sanitized = _sanitize_deliverable_dict(
                 x,
-                default_disc=str(x.get("discipline", "art")) if isinstance(x, dict) else "art",
+                default_disc=str(x.get("discipline", "art")),
                 default_req_id=f"ART-{sys_node.sys_id.split('-')[-1]}",
                 default_tree_path=sys_node.tree_path,
                 default_gdd_ref=sys_node.gdd_id,
@@ -634,9 +649,16 @@ def run_step3_tree_fill(
                 state_meta=state_meta,
                 event_meta=event_meta,
             )
-            for x in d.get("common_deliverables", [])
-            if isinstance(x, dict)
-        ]
+            # 举一反三硬过滤：遵循骨架 needs_common_sfx / needs_common_ui_art / zero_player_text，
+            # 彻底封死静音/无美术/零文字原型被惯性塞入多余 common_deliverables 引发下游死循环。
+            disc_val = str(sanitized.get("discipline") or "").strip().lower()
+            if disc_val == "audio" and not getattr(sys_node, "needs_common_sfx", True):
+                continue
+            if disc_val == "art" and not getattr(sys_node, "needs_common_ui_art", True):
+                continue
+            if disc_val == "narrative" and is_zero_text:
+                continue
+            common_raws.append(sanitized)
         return SystemNodeFill(
             sys_id=sys_node.sys_id,
             tree_path=sys_node.tree_path,
@@ -704,10 +726,15 @@ def run_step3_tree_fill(
 
         # 第 2 拍：按 needs 开关唤醒内容工种（叙事/美术/音频）读着 5 行节拍并行填场景绑定需求
         active_discs: List[DisciplineName] = [
-            d for d in ("narrative", "art", "audio") if leaf.needs.get(d, False)  # type: ignore[arg-type]
+            d for d in ("narrative", "art", "audio")
+            if leaf.needs.get(d, False) and not (d == "narrative" and is_zero_text)  # type: ignore[arg-type]
         ]
         skipped: Dict[str, str] = {
-            d: f"场景节点 {leaf.tree_path} 的 needs.{d}=false，本场景无需新增 {d} 专属交付。"
+            d: (
+                f"项目声明零玩家可见文字（zero_player_text=true），场景 {leaf.tree_path} 跳过叙事交付。"
+                if (d == "narrative" and is_zero_text)
+                else f"场景节点 {leaf.tree_path} 的 needs.{d}=false，本场景无需新增 {d} 专属交付。"
+            )
             for d in ("narrative", "art", "audio")
             if d not in active_discs
         }
@@ -911,15 +938,38 @@ def run_step3_tree_fill(
         if lf.scene_id in world_map:
             step3.world_fills[lf.scene_id] = world_map[lf.scene_id]
 
-    # ---- 3B+：文案填充（玩法/美术/音频定稿后，由叙事文案主笔写出玩家可见文案，并入现有叙事需求表） ----
-    with progress_lock:
-        active_workers = ["文案主笔"]
-    _emit_progress("copywriting", "撰写场景文案", "正在撰写角色名册与各场景文案")
-    generate_copywriting_pack(boundary, skeleton, canon_entries, step3, registry, human_directives=directives, emit=emit)
-    with progress_lock:
-        copywriting_done = True
-        active_workers = []
-    _emit_progress("copywriting", "撰写场景文案", "已完成场景文案")
+    # ---- 3B+：文案填充（零可见文字或全部场景声明不需要叙事时直接跳过，走 tree_reduce explicit_na_refs） ----
+    all_leaves_no_narrative = bool(all_leaves) and all(
+        not lf.needs.get("narrative", True) for _, lf in all_leaves
+    )
+    if is_zero_text or all_leaves_no_narrative:
+        with progress_lock:
+            copywriting_done = True
+            active_workers = []
+        skip_reason = (
+            "项目声明零玩家可见文字（zero_player_text=true），跳过场景文案与文案总则生成，交由 explicit_na_refs 闭合。"
+            if is_zero_text
+            else "全部场景节点声明 needs.narrative=false，跳过场景文案与文案总则生成，交由 explicit_na_refs 闭合。"
+        )
+        _emit_progress("copywriting", "跳过场景文案", skip_reason)
+        safe_emit(
+            emit,
+            "specialist:narrative",
+            registry.get("specialist:narrative"),
+            kind="message",
+            step="step3",
+            text=skip_reason,
+            tag="零文字豁免",
+        )
+    else:
+        with progress_lock:
+            active_workers = ["文案主笔"]
+        _emit_progress("copywriting", "撰写场景文案", "正在撰写角色名册与各场景文案")
+        generate_copywriting_pack(boundary, skeleton, canon_entries, step3, registry, human_directives=directives, emit=emit)
+        with progress_lock:
+            copywriting_done = True
+            active_workers = []
+        _emit_progress("copywriting", "撰写场景文案", "已完成场景文案")
 
     # ---- 3C：$0 Python DFS Tree Reduce 确定性归并 ----
     with progress_lock:
@@ -970,6 +1020,21 @@ def _fallback_scene_copy(leaf: WorldSceneLeaf, wf: WorldSceneFill) -> Dict[str, 
     }
 
 
+def _is_zero_player_text(boundary: Step0Boundary, skeleton: GameTreeSkeleton) -> bool:
+    """判断项目是否声明了「玩家可见文字严格为零」硬约束（显式开关优先，辅以全局约束/种子确定性检测）。"""
+    if bool(getattr(boundary, "zero_player_text", False)):
+        return True
+    nar_gc = getattr(getattr(skeleton, "root", None), "narrative_global_constraints", None) or {}
+    if isinstance(nar_gc, dict) and nar_gc.get("zero_player_text") is True:
+        return True
+    if detect_zero_player_text(boundary.seed_idea, boundary.negatives):
+        return True
+    if isinstance(nar_gc, dict) and nar_gc:
+        if detect_zero_player_text(json.dumps(nar_gc, ensure_ascii=False)):
+            return True
+    return False
+
+
 def generate_copywriting_pack(
     boundary: Step0Boundary,
     skeleton: GameTreeSkeleton,
@@ -983,9 +1048,20 @@ def generate_copywriting_pack(
     """
     Step 3B+ · 文案填充：玩法系统（代码/规则）与美术视觉、音频氛围定稿之后，由叙事文案主笔统一产出
     「名字、对白、旁白/简报、界面与提示文案」，按现有 narrative 需求表格式并入各场景需求，
-    不改需求表结构、不改交付格式。
+    不改需求表结构、不改交付格式。零玩家可见文字（zero_player_text=true）项目直接跳过，交由 explicit_na_refs 闭合。
     """
     adp = registry.get("specialist:narrative")
+    if _is_zero_player_text(boundary, skeleton):
+        safe_emit(
+            emit,
+            "specialist:narrative",
+            adp,
+            kind="message",
+            step="step3",
+            text="项目声明零玩家可见文字（zero_player_text=true），已跳过 NAR-COPY-* 与 NAR-COPY-GUIDE 生成。",
+            tag="零文字豁免",
+        )
+        return
     directives = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
     is_micro = str(getattr(boundary, "scope_tier", "") or "").strip() == "micro_2d"
     micro_copy_rule = micro_2d_rule(
@@ -1570,11 +1646,11 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
         for item in bucket_map[disc]:
             if seen_declared_states and "linked_state_ids" in item:
                 item["linked_state_ids"] = [x for x in item["linked_state_ids"] if x in seen_declared_states
-                                            or re.fullmatch(r"ST_[A-Z0-9_]+", str(x))]
+                                            or re.fullmatch(r"ST_[A-Z0-9][A-Za-z0-9_]*", str(x))]
             if seen_declared_events and "trigger_event_ids" in item:
                 item["trigger_event_ids"] = [
                     x for x in item["trigger_event_ids"] if not str(x).startswith("IN_") and (
-                        x in seen_declared_events or re.fullmatch(r"EVT_[A-Z0-9_]+", str(x)))
+                        x in seen_declared_events or re.fullmatch(r"EVT_[A-Z0-9][A-Za-z0-9_]*", str(x)))
                 ]
 
     all_gdd_ids = [m["gdd_id"] for m in gdd_modules]

@@ -6,6 +6,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
 from contextlib import closing, nullcontext
+import copy
 import json
 import logging
 import mimetypes
@@ -18,6 +19,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+import uuid
 import yaml
 
 from se_contracts.budget import BudgetGuard
@@ -538,7 +540,7 @@ def _infer_group_discipline(
     return "system"
 
 
-_HARD_PARKED_KINDS = ("convergence_gate", "no_verdict", "retry_exhausted")
+_HARD_PARKED_KINDS = ("convergence_gate", "no_verdict", "retry_exhausted", "internal_error")
 
 
 def _is_item_retryable_failure(item: Dict[str, Any]) -> bool:
@@ -1731,17 +1733,182 @@ class StandaloneExecutionRuntime:
                 break
         return {"file_char_limit": file_limit, "total_char_limit": total_limit}
 
-    def set_default_roster(self, roster: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _roster_agent_is_mock(agent: Any) -> bool:
+        if not isinstance(agent, dict):
+            return False
+        adapter = str(agent.get("adapter") or "").strip().lower()
+        provider = str(agent.get("provider") or "").strip().lower()
+        return adapter == "mock" or provider == "mock"
+
+    @staticmethod
+    def _roster_agent_signature(agent: Any) -> Tuple[Any, ...]:
+        if not isinstance(agent, dict):
+            return ()
+        return tuple(
+            agent.get(key)
+            for key in (
+                "adapter",
+                "provider",
+                "model",
+                "api_base",
+                "api_key_env",
+                "fallback_model",
+                "max_tokens",
+                "timeout_sec",
+                "max_attempts",
+            )
+        )
+
+    @classmethod
+    def _sync_roster_agent(cls, incoming: Any, existing: Any, previous_default: Any) -> Any:
+        """Merge one role slot when syncing a pool-wide default roster.
+
+        Rules (never clobber a project's live configuration with mock):
+        1. Incoming mock must not overwrite an existing live role -> keep existing.
+        2. A role that the user manually customized (differs from the previous
+           default) is preserved across syncs.
+        3. Otherwise the incoming role wins (mock -> live upgrades too).
+        """
+        if not isinstance(incoming, dict):
+            return copy.deepcopy(existing) if isinstance(existing, dict) else copy.deepcopy(incoming)
+        if not isinstance(existing, dict):
+            return copy.deepcopy(incoming)
+        if (
+            not cls._roster_agent_is_mock(existing)
+            and cls._roster_agent_is_mock(incoming)
+        ):
+            return copy.deepcopy(existing)
+        if (
+            isinstance(previous_default, dict)
+            and cls._roster_agent_signature(existing)
+            != cls._roster_agent_signature(previous_default)
+        ):
+            return copy.deepcopy(existing)
+        return copy.deepcopy(incoming)
+
+    @classmethod
+    def _merge_roster_for_sync(
+        cls,
+        incoming: Dict[str, Any],
+        existing: Dict[str, Any],
+        previous_default: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        merged = copy.deepcopy(incoming)
+        existing = existing if isinstance(existing, dict) else {}
+        prev = previous_default if isinstance(previous_default, dict) else {}
+        # producers: keyed by id
+        prev_producers = {
+            str(a.get("id")): a
+            for a in (prev.get("producers") or [])
+            if isinstance(a, dict) and a.get("id")
+        }
+        existing_producers = {
+            str(a.get("id")): a
+            for a in (existing.get("producers") or [])
+            if isinstance(a, dict) and a.get("id")
+        }
+        merged_producers = []
+        for agent in incoming.get("producers") or []:
+            if not isinstance(agent, dict):
+                continue
+            aid = str(agent.get("id") or "")
+            merged_producers.append(
+                cls._sync_roster_agent(
+                    agent, existing_producers.get(aid), prev_producers.get(aid)
+                )
+            )
+        # Preserve existing producers that the incoming pool omitted.
+        incoming_ids = {str(a.get("id") or "") for a in merged_producers}
+        for aid, agent in existing_producers.items():
+            if aid not in incoming_ids and aid not in prev_producers:
+                merged_producers.append(copy.deepcopy(agent))
+        if merged_producers:
+            merged["producers"] = merged_producers
+        # reviewers: keyed by discipline
+        merged_reviewers = {}
+        incoming_reviewers = incoming.get("reviewers") if isinstance(incoming.get("reviewers"), dict) else {}
+        existing_reviewers = existing.get("reviewers") if isinstance(existing.get("reviewers"), dict) else {}
+        prev_reviewers = prev.get("reviewers") if isinstance(prev.get("reviewers"), dict) else {}
+        for kind, agent in incoming_reviewers.items():
+            merged_reviewers[kind] = cls._sync_roster_agent(
+                agent, existing_reviewers.get(kind), prev_reviewers.get(kind)
+            )
+        for kind, agent in existing_reviewers.items():
+            if kind not in merged_reviewers and kind not in prev_reviewers:
+                merged_reviewers[kind] = copy.deepcopy(agent)
+        if merged_reviewers:
+            merged["reviewers"] = merged_reviewers
+        # dispatch / merge / total_qa
+        for role in ("dispatch", "merge", "total_qa"):
+            if isinstance(incoming.get(role), dict):
+                merged[role] = cls._sync_roster_agent(
+                    incoming.get(role), existing.get(role), prev.get(role)
+                )
+        # Unified mode: a still-live project is never forced into mock by a sync.
+        def _norm_mode(value: Any) -> str:
+            raw = str(value or "").strip().lower()
+            return "mock" if raw == "mock" else "live"
+
+        existing_mode = _norm_mode(existing.get("pool_mode") or existing.get("mode"))
+        incoming_mode = _norm_mode(incoming.get("pool_mode") or incoming.get("mode"))
+        merged_prod = [
+            merged.get(role)
+            for role in ("dispatch", "merge")
+        ] + list(merged.get("producers") or []) + list((merged.get("reviewers") or {}).values())
+        merged_has_mock = any(cls._roster_agent_is_mock(a) for a in merged_prod)
+        if merged_has_mock:
+            mode_value = "mock"
+        elif incoming_mode == "mock" and existing_mode == "live":
+            mode_value = "live"
+        else:
+            mode_value = incoming_mode
+        merged["mode"] = "mock" if mode_value == "mock" else "api"
+        merged["pool_mode"] = mode_value
+        merged.pop("effective_mode", None)
+        return merged
+
+    def set_default_roster(
+        self,
+        roster: Dict[str, Any],
+        *,
+        actor: str = "system_pool_sync",
+        reason: str = "sync_default_roster",
+    ) -> Dict[str, Any]:
+        incoming = copy.deepcopy(roster) if isinstance(roster, dict) else {}
+        change_actor = str(actor or "system_pool_sync").strip() or "system_pool_sync"
+        change_reason = str(reason or "sync_default_roster").strip() or "sync_default_roster"
         with self._lock:
-            self._default_roster = dict(roster)
-            tmp = self._default_roster_path.with_suffix(".tmp")
+            previous_default = (
+                dict(self._default_roster) if isinstance(self._default_roster, dict) else None
+            )
+            self._default_roster = dict(incoming)
+            self._default_roster_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._default_roster_path.with_name(
+                f"{self._default_roster_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            )
             tmp.write_text(json.dumps(self._default_roster, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             tmp.replace(self._default_roster_path)
             updated: List[str] = []
             for pid in list(self._sessions.keys()):
                 try:
                     cur = self.ai_settings(pid)
-                    self.ai_settings(pid, {"revision": cur["revision"], "roster": self._default_roster})
+                    cur_roster = cur.get("roster") if isinstance(cur.get("roster"), dict) else {}
+                    if int(cur.get("revision") or 0) == 0 or bool(getattr(self.service, "force_mock", False)):
+                        merged = copy.deepcopy(incoming)
+                    else:
+                        merged = self._merge_roster_for_sync(incoming, cur_roster, previous_default)
+                    if merged == cur_roster:
+                        continue
+                    self.ai_settings(
+                        pid,
+                        {
+                            "revision": cur["revision"],
+                            "roster": merged,
+                            "actor": change_actor,
+                            "reason": change_reason,
+                        },
+                    )
                     updated.append(pid)
                 except Exception as exc:
                     logger.warning("Failed to propagate default roster [project=%s]: %s", pid, exc)
@@ -1810,7 +1977,12 @@ class StandaloneExecutionRuntime:
                     if cur.get("revision", 0) == 0:
                         self.service.ai_settings(
                             session,
-                            {"revision": cur["revision"], "roster": self._default_roster},
+                            {
+                                "revision": cur["revision"],
+                                "roster": self._default_roster,
+                                "actor": "system_pool_sync",
+                                "reason": "default_roster_on_load",
+                            },
                         )
                 except Exception as exc:
                     logger.warning("Failed to apply default roster on load [project=%s]: %s", session.project_id, exc)
@@ -2200,9 +2372,89 @@ class StandaloneExecutionRuntime:
             self._require_project(project_id)
         return self.service.ai_runner.test_connection(body, force_mock=self.service.force_mock)
 
+    def _require_live_total_qa(self, project_id: str, action: str) -> None:
+        """Refuse live production/merge/QA actions while total_qa is a mock placeholder.
+
+        An explicit mock process/roster is still allowed (offline tests/demos); only
+        a live roster with a mock total_qa is blocked, because mock QA evidence can
+        never release and running the pipeline would silently waste real API calls.
+        """
+        svc = getattr(self, "service", None)
+        if svc is None or bool(getattr(svc, "force_mock", False)):
+            return
+        with self._lock:
+            session = self._sessions.get(project_id)
+        if session is None:
+            return
+        try:
+            settings = svc.ai_settings(session)
+        except Exception:
+            return
+        roster = settings.get("roster") if isinstance(settings, dict) else None
+        if not isinstance(roster, dict):
+            return
+        if str(settings.get("effective_mode") or "").strip().lower() == "mock":
+            return
+        if str(roster.get("pool_mode") or roster.get("mode") or "").strip().lower() == "mock":
+            return
+        qa = roster.get("total_qa") if isinstance(roster.get("total_qa"), dict) else {}
+        adapter = str(qa.get("adapter") or "").strip().lower()
+        provider = str(qa.get("provider") or "").strip().lower()
+        model = str(qa.get("model") or "").strip()
+        if adapter == "mock" or provider == "mock" or not model:
+            raise OrchestratorError(
+                "ERR_EXEC_AI_CONFIG",
+                "执行层处于真实模型模式，但总合流独立 QA（total_qa）仍为 mock 占位，"
+                "不能开始真实生产/合流/终检（mock 验收证据不可发布）。"
+                "请到模型中心为 total_qa 配置真实 API（或本地 CLI）模型并应用，"
+                "或显式切换为 mock 模式后再操作。",
+                {
+                    "reason": "total_qa_mock_in_live",
+                    "action": action,
+                    "role": "total_qa",
+                    "adapter": adapter or "mock",
+                    "provider": provider or "mock",
+                },
+            )
+
+    def _gate_bypass_depth(self) -> int:
+        local = getattr(self, "_gate_bypass_local", None)
+        if local is None:
+            local = threading.local()
+            self._gate_bypass_local = local
+        return int(getattr(local, "depth", 0) or 0)
+
+    def _gate_bypass_enter(self) -> None:
+        local = getattr(self, "_gate_bypass_local", None)
+        if local is None:
+            local = threading.local()
+            self._gate_bypass_local = local
+        local.depth = int(getattr(local, "depth", 0) or 0) + 1
+
+    def _gate_bypass_exit(self) -> None:
+        local = getattr(self, "_gate_bypass_local", None)
+        if local is None:
+            return
+        local.depth = max(0, int(getattr(local, "depth", 0) or 0) - 1)
+
+    _LIVE_TOTAL_QA_GATED_ACTIONS = frozenset({
+        # Gate actions that actually run the total merger / QA-FINAL / final
+        # acceptance against the total_qa slot. Pure setup/submission actions
+        # (dispatch/deliver) don't spend total_qa and stay usable for
+        # per-task production and hot-swap workflows; autorun_wave/chain are
+        # gated at their own entry below.
+        "receive",
+        "activate",
+        "run_qa_final",
+        "declare_complete",
+        "accept_total",
+    })
+
     def apply_command(self, project_id: str, action: str, body: Dict[str, Any], *, allow_live: bool = True) -> Dict[str, Any]:
         with self._lock:
             session, bundle = self._require_project(project_id)
+        if action in self._LIVE_TOTAL_QA_GATED_ACTIONS and self._gate_bypass_depth() == 0:
+            self._require_live_total_qa(project_id, action)
 
         def _on_usage(calls: int, cost: float) -> None:
             with self._lock:
@@ -2703,6 +2955,7 @@ class StandaloneExecutionRuntime:
         label = f"正在执行 {explicit_gid}" if explicit_gid else "正在自动推进任务组"
         with lock:
             token = self._autorun_enter(project_id, group_id=explicit_gid or None, label=label)
+            self._gate_bypass_enter()
             try:
                 return self._autorun_group_impl(
                     project_id,
@@ -2714,6 +2967,7 @@ class StandaloneExecutionRuntime:
                     force_rework_pending=force_rework_pending,
                 )
             finally:
+                self._gate_bypass_exit()
                 self._autorun_exit(project_id, token)
 
     def autorun_wave(
@@ -2728,7 +2982,9 @@ class StandaloneExecutionRuntime:
         reset_retries: bool = False,
     ) -> Dict[str, Any]:
         """并行推进一批互不依赖的可运行组（按工种轮询挑选，总合流与派发按项目串行）。"""
+        self._require_live_total_qa(project_id, "autorun_wave")
         wave_token = self._autorun_enter(project_id, group_id=None, label="正在并行推进任务波次")
+        self._gate_bypass_enter()
         try:
             return self._autorun_wave_impl(
                 project_id,
@@ -2740,7 +2996,86 @@ class StandaloneExecutionRuntime:
                 reset_retries=reset_retries,
             )
         finally:
+            self._gate_bypass_exit()
             self._autorun_exit(project_id, wave_token)
+
+    def _wave_waiting_disposition_view(
+        self, snap: Optional[Dict[str, Any]]
+    ) -> Tuple[List[str], List[Dict[str, Any]]]:
+        """Compact waiting-disposition projection shared with /live-status."""
+        groups_map = (snap or {}).get("groups") or {}
+        if not isinstance(groups_map, dict):
+            return [], []
+        try:
+            max_retries = int(self._autorun_max_item_retries())
+        except Exception:
+            max_retries = 3
+        try:
+            from ._service_review import build_item_diagnostic_summary
+        except Exception:  # pragma: no cover - defensive
+            build_item_diagnostic_summary = None  # type: ignore[assignment]
+
+        def _diag(it_obj: Any) -> Dict[str, Any]:
+            if not isinstance(it_obj, dict):
+                return {}
+            cached = it_obj.get("diagnostic_summary")
+            if isinstance(cached, dict) and cached.get("category"):
+                return cached
+            if build_item_diagnostic_summary is None:
+                return {}
+            try:
+                return build_item_diagnostic_summary(it_obj, max_highlights=3)
+            except Exception:
+                return {}
+
+        waiting_group_ids: set[str] = set()
+        waiting_items: List[Dict[str, Any]] = []
+        for gid, g in groups_map.items():
+            if not isinstance(g, dict):
+                continue
+            if g.get("delivery") or g.get("pending_review"):
+                continue
+            for tid, it in (g.get("items") or {}).items():
+                if not isinstance(it, dict):
+                    continue
+                st = str(it.get("state") or "")
+                blk = it.get("blocking") if isinstance(it.get("blocking"), dict) else {}
+                if st == "WAITING_DISPOSITION":
+                    waiting_group_ids.add(str(gid))
+                    waiting_items.append({
+                        "group_id": gid,
+                        "task_id": tid,
+                        "title": str(it.get("title") or tid),
+                        "discipline": str(it.get("discipline") or ""),
+                        "block_id": blk.get("block_id"),
+                        "kind": blk.get("kind"),
+                        "reason": str(blk.get("reason") or "")[:240],
+                        "group_state_revision": g.get("state_revision"),
+                        "disposition_kind": "waiting_disposition",
+                        "diagnostic_summary": _diag(it),
+                    })
+                elif (
+                    st in {"SCREEN_REJECTED", "QUEUED", "REJECTED_BY_GOD"}
+                    and _is_item_retry_exhausted(it, max_retries)
+                ):
+                    retry_count = int(it.get("autorun_retry_count") or 0)
+                    waiting_group_ids.add(str(gid))
+                    waiting_items.append({
+                        "group_id": gid,
+                        "task_id": tid,
+                        "title": str(it.get("title") or tid),
+                        "discipline": str(it.get("discipline") or ""),
+                        "block_id": blk.get("block_id"),
+                        "kind": blk.get("kind") or "retry_exhausted",
+                        "reason": str(
+                            blk.get("reason")
+                            or f"自动重试已达上限（{retry_count} 次），待人工重置或开启新一轮重做。"
+                        )[:240],
+                        "group_state_revision": g.get("state_revision"),
+                        "disposition_kind": "retry_exhausted",
+                        "diagnostic_summary": _diag(it),
+                    })
+        return sorted(waiting_group_ids), waiting_items
 
     def _autorun_wave_impl(
         self,
@@ -2758,6 +3093,7 @@ class StandaloneExecutionRuntime:
         approve_resolved, _approval_source = self._autorun_auto_approve(approve_pending)
         snap = self.get_snapshot(project_id)
         if snap.get("paused"):
+            wait_groups, wait_items = self._wave_waiting_disposition_view(snap)
             return {
                 "project_id": project_id,
                 "wave_groups": [],
@@ -2771,9 +3107,12 @@ class StandaloneExecutionRuntime:
                 "paused_for_human": False,
                 "stop_category": "noop",
                 "stopped_reason": "paused",
+                "waiting_disposition_groups": wait_groups,
+                "waiting_disposition_items": wait_items,
                 "snapshot": snap,
             }
         if snap.get("authorization_revoked"):
+            wait_groups, wait_items = self._wave_waiting_disposition_view(snap)
             return {
                 "project_id": project_id,
                 "wave_groups": [],
@@ -2787,6 +3126,8 @@ class StandaloneExecutionRuntime:
                 "paused_for_human": False,
                 "stop_category": "noop",
                 "stopped_reason": "authorization_revoked",
+                "waiting_disposition_groups": wait_groups,
+                "waiting_disposition_items": wait_items,
                 "snapshot": snap,
             }
 
@@ -2843,6 +3184,7 @@ class StandaloneExecutionRuntime:
             selected_gids = [str(c["group_id"]) for c in chosen]
 
         if not selected_gids:
+            wait_groups, wait_items = self._wave_waiting_disposition_view(snap)
             return {
                 "project_id": project_id,
                 "wave_groups": [],
@@ -2856,6 +3198,8 @@ class StandaloneExecutionRuntime:
                 "paused_for_human": False,
                 "stop_category": "noop",
                 "stopped_reason": "no_runnable_groups",
+                "waiting_disposition_groups": wait_groups,
+                "waiting_disposition_items": wait_items,
                 "snapshot": snap,
             }
 
@@ -2937,6 +3281,7 @@ class StandaloneExecutionRuntime:
         def _run_one(gid: str) -> Dict[str, Any]:
             with self._autorun_group_lock(project_id, gid):
                 token = self._autorun_enter(project_id, group_id=gid, label=f"正在执行 {gid}")
+                self._gate_bypass_enter()
                 try:
                     return self._autorun_group_impl(
                         project_id,
@@ -2947,6 +3292,7 @@ class StandaloneExecutionRuntime:
                         reset_retries=reset_retries,
                     )
                 finally:
+                    self._gate_bypass_exit()
                     self._autorun_exit(project_id, token)
 
         raw_results: Dict[str, Any] = {}
@@ -2973,6 +3319,7 @@ class StandaloneExecutionRuntime:
                         }
 
         final_snap = self.get_snapshot(project_id)
+        wait_groups, wait_items = self._wave_waiting_disposition_view(final_snap)
         final_groups = final_snap.get("groups") or {}
 
         for gid in to_run:
@@ -3052,6 +3399,8 @@ class StandaloneExecutionRuntime:
             "paused_for_human": bool(pending_review_groups),
             "stop_category": wave_stop_category,
             "stopped_reason": stopped_reason,
+            "waiting_disposition_groups": wait_groups,
+            "waiting_disposition_items": wait_items,
             "snapshot": final_snap,
         }
 
@@ -3085,8 +3434,10 @@ class StandaloneExecutionRuntime:
             if not isinstance(command_id, str) or not command_id.strip() or len(command_id) > 200:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", "command_id 必须为非空字符串（<=200 字符）。")
             command_id = command_id.strip()
+        self._require_live_total_qa(project_id, "autorun_chain")
         with self._autorun_project_lock(project_id):
             token = self._autorun_enter(project_id, group_id=None, label="正在链式推进任务组")
+            self._gate_bypass_enter()
             try:
                 return self._autorun_chain_impl(
                     project_id,
@@ -3099,6 +3450,7 @@ class StandaloneExecutionRuntime:
                     command_id=command_id,
                 )
             finally:
+                self._gate_bypass_exit()
                 self._autorun_exit(project_id, token)
 
     def _autorun_group_impl(
@@ -3181,7 +3533,11 @@ class StandaloneExecutionRuntime:
                         return False
                     cur_ro = self.ai_settings(project_id).get("roster") or self._default_roster
                     new_roster = pool_store.expand_execution_roster(cur_ro, mode="api")
-                    self.set_default_roster(new_roster)
+                    self.set_default_roster(
+                        new_roster,
+                        actor="auto_model_failover",
+                        reason=f"auto_model_failover:{failed_model}",
+                    )
                     pool_failovers_used += 1
                     steps.append({
                         "action": "auto_model_failover",
@@ -4544,12 +4900,26 @@ class StandaloneExecutionRuntime:
                 if resumable_gid is not None and resumable_gid not in attempted:
                     candidate_gid, candidate_mode = resumable_gid, "resume"
                 if candidate_gid is None:
+                    chain_max_retries = self._autorun_max_item_retries()
                     for entry in entries:
                         gid = entry.get("group_id")
-                        if not gid or gid in groups or gid in attempted:
+                        if not gid or gid in attempted:
                             continue
-                        if entry.get("can_dispatch"):
-                            candidate_gid, candidate_mode = gid, "dispatch"
+                        grp = groups.get(gid)
+                        if grp is None:
+                            if entry.get("can_dispatch"):
+                                candidate_gid, candidate_mode = gid, "dispatch"
+                                break
+                            continue
+                        # Groups already dispatched by L2/in a previous wave
+                        # must still be drivable by autorun_chain when they are
+                        # currently runnable (same predicate as autorun_wave).
+                        if _is_dispatched_group_runnable(
+                            grp,
+                            approve_pending=bool(policy["approve_pending"]),
+                            max_item_retries=chain_max_retries,
+                        ):
+                            candidate_gid, candidate_mode = gid, "resume"
                             break
                 if candidate_gid is None:
                     if resumable_gid is not None and resumable_gid in attempted:
@@ -5161,6 +5531,30 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         total_groups = len(plan_groups) or len(groups_map)
         integ = snap.get("integration") or {}
         integ_counts = integ.get("counts") or {}
+        capacity_compact: Dict[str, Any] = {
+            "budget": {
+                "blocked": False,
+                "reason": "",
+                "cost_used": 0.0,
+                "cost_cap": 0.0,
+                "calls_used": 0,
+                "calls_cap": 0,
+            }
+        }
+        try:
+            cap_raw = snap.get("capacity") if isinstance(snap.get("capacity"), dict) else {}
+            budget_raw = cap_raw.get("budget") if isinstance(cap_raw.get("budget"), dict) else {}
+            if budget_raw:
+                capacity_compact["budget"] = {
+                    "blocked": bool(budget_raw.get("blocked", False)),
+                    "reason": str(budget_raw.get("reason") or ""),
+                    "cost_used": float(budget_raw.get("cost_used") or 0.0),
+                    "cost_cap": float(budget_raw.get("cost_cap") or 0.0),
+                    "calls_used": int(budget_raw.get("calls_used") or 0),
+                    "calls_cap": int(budget_raw.get("calls_cap") or 0),
+                }
+        except Exception:
+            pass
         merged_groups = int(integ_counts.get("merged") or 0)
         if merged_groups == 0:
             merged_groups = sum(
@@ -5312,6 +5706,49 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     })
 
         rejected_packages: List[Dict[str, Any]] = []
+
+        def _compact_requirement_defects(pkg: Dict[str, Any], fail: Dict[str, Any], ev: Dict[str, Any]) -> List[Dict[str, Any]]:
+            out: List[Dict[str, Any]] = []
+
+            def _add(entry: Any) -> None:
+                if len(out) >= 5 or not isinstance(entry, dict):
+                    return
+                finding = entry.get("finding") if isinstance(entry.get("finding"), dict) else entry
+                if not isinstance(finding, dict):
+                    return
+                item = {
+                    "ac_id": finding.get("ac_id"),
+                    "defect_type": finding.get("defect_type"),
+                    "evidence": finding.get("evidence"),
+                    "failing_symbol_or_path": finding.get("failing_symbol_or_path"),
+                    "fix_hint": finding.get("fix_hint"),
+                    "requirement_quote": finding.get("requirement_quote"),
+                }
+                if not any(item.get(k) for k in item):
+                    return
+                if item not in out:
+                    out.append(item)
+
+            for src in (pkg.get("requirement_defects"), ev.get("requirement_defects")):
+                if isinstance(src, list):
+                    for entry in src:
+                        _add(entry)
+            for src in (ev.get("findings"), pkg.get("findings")):
+                if isinstance(src, list):
+                    for entry in src:
+                        if not isinstance(entry, dict):
+                            continue
+                        finding = entry.get("finding") if isinstance(entry.get("finding"), dict) else entry
+                        if isinstance(finding, dict) and str(finding.get("defect_type") or "").upper() == "REQUIREMENT_DEFECT":
+                            _add(entry)
+            for src in (pkg.get("failure"), fail):
+                if not isinstance(src, dict):
+                    continue
+                finding = src.get("finding") if isinstance(src.get("finding"), dict) else src
+                if isinstance(finding, dict) and str(finding.get("defect_type") or "").upper() == "REQUIREMENT_DEFECT":
+                    _add(src)
+            return out[:5]
+
         for p in (integ.get("packages") or []):
             if not isinstance(p, dict):
                 continue
@@ -5329,6 +5766,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     "code": str(fail.get("code") or pst),
                     "raw_detail": str(fail.get("detail") or "")[:1200],
                     "finding_count": len(ev.get("findings") or []) if isinstance(ev.get("findings"), list) else 0,
+                    "requirement_defects": _compact_requirement_defects(p, fail, ev),
                 })
 
         # 检测是否存在实时总工程试玩入口
@@ -5433,6 +5871,53 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                             qa_compact["status"] = qa_status
                         elif qa_key in qa_raw and qa_raw.get(qa_key) is not None:
                             qa_compact[qa_key] = qa_raw.get(qa_key)
+
+                    def _compact_reason_list(val: Any) -> List[str]:
+                        out: List[str] = []
+                        if isinstance(val, str):
+                            if val.strip():
+                                out.append(val.strip())
+                            return out
+                        if isinstance(val, (list, tuple)):
+                            for entry in val:
+                                if isinstance(entry, dict):
+                                    txt = (
+                                        entry.get("reason") or entry.get("detail")
+                                        or entry.get("message") or entry.get("code")
+                                        or json.dumps(entry, ensure_ascii=False)
+                                    )
+                                else:
+                                    txt = entry
+                                if txt is None:
+                                    continue
+                                txt = str(txt).strip()
+                                if txt:
+                                    out.append(txt)
+                        return out[:20]
+
+                    def _compact_error_text(val: Any) -> Optional[str]:
+                        if val is None:
+                            return None
+                        if isinstance(val, str):
+                            return val.strip() or None
+                        if isinstance(val, dict):
+                            parts: List[str] = []
+                            for key in ("reason", "code", "message", "detail", "error"):
+                                piece = val.get(key)
+                                if isinstance(piece, str) and piece.strip() and piece.strip() not in parts:
+                                    parts.append(piece.strip())
+                            if parts:
+                                return " — ".join(parts)[:1000]
+                            try:
+                                return json.dumps(val, ensure_ascii=False)[:1000]
+                            except Exception:
+                                return str(val)[:1000]
+                        return str(val)[:1000]
+
+                    qa_compact["blocking_reasons"] = _compact_reason_list(qa_raw.get("blocking_reasons"))
+                    qa_compact["release_blockers"] = _compact_reason_list(qa_raw.get("release_blockers"))
+                    qa_compact["l2_error"] = _compact_error_text(qa_raw.get("l2_error"))
+                    qa_compact["release_gate_error"] = _compact_error_text(qa_raw.get("release_gate_error"))
                 fd_raw = integ.get("final_delivery") if isinstance(integ.get("final_delivery"), dict) else None
                 fd_compact: Optional[Dict[str, Any]] = None
                 if fd_raw is not None:
@@ -5481,6 +5966,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             "last_event_seq": snap.get("last_event_seq"),
             "integration": integration_summary,
             "item_states": item_states,
+            "capacity": capacity_compact,
         })
 
     def _live_preview(self, project_id: str, relative: str) -> None:
@@ -5873,7 +6359,14 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 roster = body.get("roster")
                 if not isinstance(roster, dict):
                     raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 roster 参数。")
-                self._send_json(200, rt.set_default_roster(roster))
+                self._send_json(
+                    200,
+                    rt.set_default_roster(
+                        roster,
+                        actor=str(body.get("actor") or "system_pool_sync"),
+                        reason=str(body.get("reason") or "http_default_roster"),
+                    ),
+                )
                 return
 
             if path == "/api/projects/load":

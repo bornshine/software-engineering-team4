@@ -89,31 +89,64 @@ def find_cascade_ladder_rules(transitions: Any) -> List[str]:
                     break
     return findings
 
-def _check_required_index_fields(items: Any, required_fields: List[str], kind_label: str) -> List[str]:
-    if not isinstance(items, list) or not items:
-        return [f"{kind_label} index.yaml 缺少非空 items 列表。"]
+def _check_required_index_fields(
+    items: Any,
+    required_fields: List[str],
+    kind_label: str,
+    *,
+    allow_empty: bool = False,
+    path_label: str = "",
+) -> List[str]:
+    loc = f"{kind_label} {path_label}" if path_label else f"{kind_label} index.yaml"
+    if not isinstance(items, list):
+        return [f"{loc} 缺少合法 items 列表。"]
+    if not items:
+        if allow_empty:
+            return []
+        return [f"{loc} 缺少非空 items 列表。"]
     errs: List[str] = []
     for idx, entry in enumerate(items):
         if not isinstance(entry, dict):
-            errs.append(f"{kind_label} index.yaml 第 {idx} 项非字典对象。")
+            errs.append(f"{loc} 第 {idx} 项非字典对象。")
             continue
         for rf in required_fields:
             if rf not in entry or entry[rf] in (None, ""):
-                errs.append(f"{kind_label} index.yaml 第 {idx} 项缺少核心字段 '{rf}'。")
+                errs.append(f"{loc} 第 {idx} 项缺少核心字段 '{rf}'（须为非空值）。")
     return errs
 
 
-def _read_index_items(path: Path, kind: str, required_fields: List[str]) -> tuple[list, list[str]]:
+def _read_index_items(
+    path: Path,
+    kind: str,
+    required_fields: List[str],
+    *,
+    allow_zero_text_empty: bool = False,
+    path_label: str = "",
+) -> tuple[list, list[str]]:
+    loc = f"{kind} {path_label}" if path_label else f"{kind} index.yaml"
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         location = f"（第 {mark.line + 1} 行，第 {mark.column + 1} 列）" if mark is not None else ""
-        return [], [f"{kind} index.yaml 的 YAML 语法无效{location}。"]
+        return [], [f"{loc} 的 YAML 语法无效{location}。"]
     except (OSError, UnicodeError):
-        return [], [f"{kind} index.yaml 无法读取为 UTF-8 文本。"]
+        return [], [f"{loc} 无法读取为 UTF-8 文本。"]
     items = data.get("items") if isinstance(data, dict) else None
-    errors = _check_required_index_fields(items, required_fields, kind)
+    zero_text_empty_ok = (
+        allow_zero_text_empty
+        and isinstance(data, dict)
+        and data.get("zero_text_confirmed") is True
+        and isinstance(items, list)
+        and len(items) == 0
+    )
+    errors = _check_required_index_fields(
+        items,
+        required_fields,
+        kind,
+        allow_empty=zero_text_empty_ok,
+        path_label=path_label,
+    )
     return items if isinstance(items, list) else [], errors
 
 
@@ -503,7 +536,16 @@ def run_level1_checks(
                 if session.asset_schemas
                 else ["line_id", "req_id", "speaker", "text", "when"]
             )
-            items, schema_errs = _read_index_items(idx_path, "NAR", req_fields)
+            nar_gc = getattr(bundle.narrative_requirements, "global_constraints", None) or {}
+            allow_zero_text_empty = isinstance(nar_gc, dict) and nar_gc.get("zero_player_text") is True
+            idx_rel = idx_path.relative_to(workdir).as_posix()
+            items, schema_errs = _read_index_items(
+                idx_path,
+                "NAR",
+                req_fields,
+                allow_zero_text_empty=allow_zero_text_empty,
+                path_label=idx_rel,
+            )
             failed.extend(schema_errs)
 
             covered_states: Set[str] = set()
@@ -614,11 +656,39 @@ def run_level1_checks(
             )
             items, schema_errs = _read_index_items(idx_path, "ART", req_fields)
             failed.extend(schema_errs)
+            global_constraints = bundle.art_requirements.global_constraints or {}
+            palette_raw = global_constraints.get("color_palette")
+            if not palette_raw:
+                palette_raw = global_constraints.get("palette")
+            if isinstance(palette_raw, dict):
+                palette_values = palette_raw.values()
+            elif isinstance(palette_raw, (list, tuple, set)):
+                palette_values = palette_raw
+            elif isinstance(palette_raw, str):
+                palette_values = (palette_raw,)
+            else:
+                palette_values = ()
             palette = {
-                str(v).upper()
-                for v in bundle.art_requirements.global_constraints.get("color_palette", {}).values()
+                str(v).strip().upper() for v in palette_values if str(v).strip()
             }
-            base_frames: Set[str] = set()
+            dict_items = [entry for entry in items if isinstance(entry, dict)]
+            any_explicit_reuse_group = any(
+                str(entry.get("reuse_group") or "").strip() for entry in dict_items
+            )
+            base_frames_by_group: Dict[str, Set[str]] = {}
+
+            def _is_overlay_or_background(entry: Dict[str, Any]) -> bool:
+                kind = str(entry.get("kind") or "").strip().lower()
+                if kind in {"overlay", "background", "bg"}:
+                    return True
+                for field in ("asset_id", "base_frame_id", "file"):
+                    value = str(entry.get(field) or "").strip().lower()
+                    if value and re.search(
+                        r"(?:^|[_\-/.])(?:bg|background|backdrop)(?:$|[_\-/.])",
+                        value,
+                    ):
+                        return True
+                return False
 
             for entry in items:
                 if not isinstance(entry, dict):
@@ -636,13 +706,28 @@ def run_level1_checks(
                     failed.append(msg)
                     ref_errs.append(msg)
                     continue
-                if art_item.reuse_group:
+                entry_reuse_group = str(entry.get("reuse_group") or "").strip()
+                reuse_group_for_check = ""
+                if entry_reuse_group:
+                    # 优先使用条目自身声明的 reuse_group，各自组内独立校验 base_frame_id。
+                    reuse_group_for_check = entry_reuse_group
+                elif (
+                    art_item.reuse_group
+                    and not any_explicit_reuse_group
+                    and not _is_overlay_or_background(entry)
+                ):
+                    # 全部条目都未显式写 reuse_group 时，回退把独立 overlay/背景
+                    # 之外的主体条目归入需求级复用组；绝不把 overlay 强拉入精灵复用组。
+                    reuse_group_for_check = str(art_item.reuse_group)
+                if reuse_group_for_check:
                     if not entry.get("base_frame_id"):
                         msg = f"同复用组资产 {asset_id} 缺少 base_frame_id"
                         failed.append(msg)
                         reuse_errs.append(msg)
                     else:
-                        base_frames.add(str(entry["base_frame_id"]))
+                        base_frames_by_group.setdefault(
+                            reuse_group_for_check, set()
+                        ).add(str(entry["base_frame_id"]))
 
                 declared_size = entry.get("size_px")
                 expected_wh: Optional[Tuple[int, int]] = None
@@ -672,11 +757,26 @@ def run_level1_checks(
                             r"success|fail|empty|full|hover|pressed|disabled|damaged|idle)(?:$|[_\-])",
                             asset_id.lower())
                         state_label = m_state.group(1) if m_state else ""
+                    base_frame_id = str(entry.get("base_frame_id") or "").strip()
+                    if base_frame_id:
+                        # 同一物理对象的多状态变体以 base_frame_id 作为配对分组键。
+                        state_group = base_frame_id
+                    elif _is_overlay_or_background(entry):
+                        # 独立 overlay/背景无共享 base_frame_id 时绝不与前景精灵跨对象配对。
+                        state_group = f"__overlay__:{asset_id or asset_rel}"
+                    else:
+                        state_group = str(
+                            entry.get("reuse_group")
+                            or art_item.reuse_group
+                            or task.req_id
+                            or asset_id
+                            or asset_rel
+                        )
                     state_gate_items.append({
                         "asset_id": asset_id,
                         "state": state_label,
                         "file": asset_rel,
-                        "group": art_item.reuse_group or str(entry.get("base_frame_id") or task.req_id),
+                        "group": state_group,
                         "svg_text": svg_txt,
                     })
                     found_colors = {c.upper() for c in HEX_COLOR_RE.findall(svg_txt)}
@@ -699,10 +799,11 @@ def run_level1_checks(
                                 size_errs.append({"asset_id": asset_id, "path": asset_rel, "expected_size": list(expected_wh), "actual_size": list(actual_wh)})
                     bitmap_report.append({"file": asset_rel, "bytes": len(raw), "note": "位图色彩由 L2 结合预览审核"})
 
-            if len(base_frames) > 1:
-                msg = f"同复用组存在多个不一致的 base_frame_id: {sorted(base_frames)}"
-                failed.append(msg)
-                reuse_errs.append(msg)
+            for _reuse_group, _frames in sorted(base_frames_by_group.items()):
+                if len(_frames) > 1:
+                    msg = f"同复用组存在多个不一致的 base_frame_id: {sorted(_frames)}"
+                    failed.append(msg)
+                    reuse_errs.append(msg)
             if bitmap_report:
                 details["bitmap_color_report"] = bitmap_report
 

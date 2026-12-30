@@ -111,9 +111,23 @@ def _state_palette(colors: List[str], state: str) -> Tuple[str, str, str, str]:
     return bg, primary, accent, highlight
 
 
+_BEAM_ASSET_KEYWORDS = (
+    "beam", "searchlight", "cone", "lighthouse", "光束", "探照灯", "灯塔",
+)
+
+
+def _is_beam_asset_meta(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(k in low for k in _BEAM_ASSET_KEYWORDS)
+
+
 def _state_svg_lines(state: str, w: int, h: int, colors: List[str],
-                     px: int, py: int) -> List[str]:
-    """按 state 生成独有元素/构图；on/off/rewind/burst/beam/background 沿用既有几何。"""
+                     px: int, py: int, *, is_beam_asset: bool = False) -> List[str]:
+    """按 state 生成独有元素/构图。
+
+    横向光锥模板仅限显式 state=='beam' 或明确为 beam/searchlight/cone/lighthouse 的资产；
+    通用 state=='on'/'off' 共享同一中心主体几何轮廓，仅通过外发光环/放射短线/高光区分亮暗。
+    """
     bg, primary, accent, highlight = _state_palette(colors, state)
     cx, cy = w // 2, h // 2
     r = max(6, min(w, h) // 4)
@@ -129,7 +143,7 @@ def _state_svg_lines(state: str, w: int, h: int, colors: List[str],
             f'  <rect x="0" y="{horizon}" width="{w}" height="{max(1, h - horizon)}" fill="{primary}" opacity="0.28" />',
             f'  <circle cx="{int(w * 0.78)}" cy="{int(h * 0.24)}" r="{max(6, min(w, h) // 10)}" fill="{highlight}" opacity="0.85" />',
         ]
-    if state in ("on", "beam"):
+    if state == "beam" or (state == "on" and is_beam_asset):
         lines = [
             f'  <polygon points="{px},{max(0, py - max(4, h // 32))} {w},{max(4, int(h * 0.06))} '
             f'{w},{min(h - 4, int(h * 0.94))} {px},{min(h, py + max(4, h // 32))}" fill="{primary}" opacity="0.22" />',
@@ -138,7 +152,6 @@ def _state_svg_lines(state: str, w: int, h: int, colors: List[str],
             f'  <circle cx="{px}" cy="{py}" r="{max(4, min(w, h) // 24)}" fill="{highlight}" opacity="0.90" />',
         ]
         if state == "on":
-            # on 的独有元素：自光源发出的放射线（beam 只有光锥体积）
             ray = max(10, min(w, h) // 3)
             for k in range(6):
                 ang = math.radians(-75 + k * 30)
@@ -147,12 +160,44 @@ def _state_svg_lines(state: str, w: int, h: int, colors: List[str],
                     f'y2="{int(py + ray * math.sin(ang))}" stroke="{highlight}" stroke-width="2" />'
                 )
         return lines
-    if state == "off":
+    if state == "off" and is_beam_asset:
         return [
             f'  <polygon points="{px},{max(2, py - max(4, h // 24))} {int(w * 0.85)},{max(4, int(h * 0.18))} '
             f'{int(w * 0.85)},{min(h - 4, int(h * 0.82))} {px},{min(h - 2, py + max(4, h // 24))}" '
             f'fill="none" stroke="{accent}" stroke-width="2" stroke-dasharray="14 10" opacity="0.65" />',
             f'  <circle cx="{px}" cy="{py}" r="{max(4, min(w, h) // 32)}" fill="none" stroke="{accent}" stroke-width="2" stroke-dasharray="5 4" />',
+        ]
+    if state in ("on", "off"):
+        # 通用 on/off：共享同一中心圆主体 + 底座，严禁切换成完全无关的横向探照灯光束
+        base_w = max(6, int(r * 0.8))
+        base_h = max(4, int(r * 0.36))
+        base_x = cx - base_w // 2
+        base_y = min(h - base_h - 2, cy + r)
+        shared_mount = (
+            f'  <rect x="{base_x}" y="{base_y}" width="{base_w}" height="{base_h}" '
+            f'rx="{max(2, base_h // 4)}" fill="{accent}" fill-opacity="0.65" stroke="{accent}" stroke-width="2" />'
+        )
+        if state == "on":
+            glow_r = min(min(w, h) // 2 - 2, int(r * 1.38))
+            ray_in = int(r * 1.12)
+            ray_out = min(min(w, h) // 2 - 2, int(r * 1.65))
+            lines = [
+                f'  <circle cx="{cx}" cy="{cy}" r="{glow_r}" fill="{highlight}" fill-opacity="0.22" stroke="{highlight}" stroke-width="2" stroke-dasharray="8 6" />',
+                f'  <circle cx="{cx}" cy="{cy}" r="{r}" fill="{primary}" fill-opacity="0.88" stroke="{highlight}" stroke-width="3" />',
+                f'  <circle cx="{cx}" cy="{cy}" r="{max(3, r // 3)}" fill="{highlight}" opacity="0.95" />',
+                shared_mount,
+            ]
+            for k in range(6):
+                ang = math.radians(-150 + k * 60)
+                lines.append(
+                    f'  <line x1="{int(cx + ray_in * math.cos(ang))}" y1="{int(cy + ray_in * math.sin(ang))}" '
+                    f'x2="{int(cx + ray_out * math.cos(ang))}" y2="{int(cy + ray_out * math.sin(ang))}" '
+                    f'stroke="{highlight}" stroke-width="2" />'
+                )
+            return lines
+        return [
+            f'  <circle cx="{cx}" cy="{cy}" r="{r}" fill="{bg}" fill-opacity="0.72" stroke="{accent}" stroke-width="3" stroke-dasharray="10 6" />',
+            shared_mount,
         ]
     if state == "rewind":
         r_out = max(10, min(w, h) // 3)
@@ -1061,7 +1106,17 @@ def synthesize_svg_bytes(
     ]
     canonical_state = normalize_art_state(state)
     if canonical_state:
-        lines.extend(_state_svg_lines(canonical_state, w, h, colors, px, py))
+        lines.extend(
+            _state_svg_lines(
+                canonical_state,
+                w,
+                h,
+                colors,
+                px,
+                py,
+                is_beam_asset=_is_beam_asset_meta(low_meta),
+            )
+        )
         lines.append("</svg>\n")
         return "\n".join(lines).encode("utf-8")
     # intent 结构分支（2026-12-21 M05 实证）：无 state 的不同资产（门框/门板/符文）
@@ -1367,37 +1422,11 @@ def materialize_assets(
             prepared.append({"item": item, "rel": rel_file, "path": out_path, "kept": False})
 
         # 同组不同 state 结构差异门（与 L1 ART.STATE.STRUCT_DIFF 同一量化）：
-        # 模型件与同组另一 state 同构（仅改尺寸/色）时，只重合成该模型件。
-        for _ in range(2):
-            gate_items = [
-                {
-                    "asset_id": pr["item"]["asset_id"],
-                    "state": pr["item"].get("state"),
-                    "file": pr["rel"],
-                    "group": reuse_group or pr["item"].get("base_frame_id") or req_id,
-                    "svg_text": pr["path"].read_text(encoding="utf-8", errors="ignore")
-                    if pr["rel"].lower().endswith(".svg") and pr["path"].is_file() else "",
-                }
-                for pr in prepared
-            ]
-            gate = evaluate_art_state_pairs(gate_items)
-            if not gate["applicable"] or gate["passed"]:
-                break
-            resynthesized = False
-            by_id = {pr["item"]["asset_id"]: pr for pr in prepared}
-            for failure in gate["failures"]:
-                victims = [by_id[aid] for aid in failure["asset_ids"]
-                           if aid in by_id and by_id[aid]["kept"]
-                           and by_id[aid]["rel"].lower().endswith(".svg")]
-                if not victims:
-                    continue
-                victim = victims[-1]
-                victim["path"] = synthesize_single_asset(
-                    victim["item"], kind="ART", workdir=workdir, palette=palette)
-                victim["kept"] = False
-                resynthesized = True
-            if not resynthesized:
-                break
+        # 严禁局部跨风格单件替换（#05 实证：两件模型手绘圆形同构时，旧逻辑把 on 态
+        # 单方面替换成内置光束模板，造出灰圆 vs 红绿光束撕裂）。两件均为模型手绘时
+        # 保留原件，由 L1 ART.STATE.STRUCT_DIFF 报错触发 R-03 修复回合，让同一美术模型
+        # 在保留主体轮廓前提下自行补充状态视觉元素。
+        # （仅当某件本就是缺失后刚由合成器生成的非模型件时，才无需覆写模型手绘原件。）
 
         normalized_items = [pr["item"] for pr in prepared]
         for pr in prepared:

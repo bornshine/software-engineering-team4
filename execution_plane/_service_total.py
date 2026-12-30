@@ -1074,6 +1074,44 @@ class _ServiceTotalMixin:
             evidence = delivery.get("verification_evidence")
             if delivery.get("status") != "MILESTONE_ACTIVE":
                 return False  # wait for merge; red self-check -> REWORK, no delivery
+            merged_tree_files: dict = {}
+            merged_commit = str(delivery.get("candidate_commit") or "").strip()
+            if merged_commit:
+                try:
+                    merger = self._get_total_merger()
+                    if merger is not None and hasattr(merger, "_git"):
+                        from .total_verify import tree_files_of_commit
+
+                        merged_tree_files = tree_files_of_commit(
+                            merger._git(session.project_id, session.spec_version),
+                            merged_commit,
+                        )
+                except Exception:
+                    merged_tree_files = {}
+            if not merged_tree_files:
+                raw_delivery_tf = delivery.get("tree_files")
+                if isinstance(raw_delivery_tf, dict):
+                    merged_tree_files = {
+                        str(path): str(sha)
+                        for path, sha in raw_delivery_tf.items()
+                        if isinstance(path, str) and path
+                        and isinstance(sha, str) and sha
+                    }
+            raw_managed = delivery.get("managed_outputs")
+            if isinstance(raw_managed, dict):
+                managed_outputs_list = sorted(
+                    str(path) for path in raw_managed.keys() if str(path)
+                )
+            elif isinstance(raw_managed, (list, tuple, set)):
+                managed_outputs_list = sorted(
+                    {str(path) for path in raw_managed if str(path)}
+                )
+            else:
+                managed_outputs_list = []
+            if merged_tree_files:
+                delivery["tree_files"] = dict(merged_tree_files)
+            if managed_outputs_list:
+                delivery["managed_outputs"] = list(managed_outputs_list)
             audit = validate_merge_audit_receipt(
                 receipt, evidence, group_id=group["group_id"],
                 authorization_id=group["manifest"]["authorization_id"],
@@ -1109,6 +1147,8 @@ class _ServiceTotalMixin:
                         git_tree_sha=delivery.get("candidate_tree") or "",
                         merged_at=delivery.get("merged_at") or _svc().utc_now_iso(),
                         verification_evidence=evidence,
+                        tree_files=merged_tree_files,
+                        managed_outputs=managed_outputs_list,
                     )
                     audit = validate_merge_audit_receipt(
                         receipt, evidence, group_id=group["group_id"],
@@ -1142,6 +1182,15 @@ class _ServiceTotalMixin:
                 receipt_error = merge_policy.get("receipt_error")
                 payload["delegation"]["receipt_errors"] = [receipt_error] if receipt_error and not resend else audit["errors"]
             else:
+                # Align the receipt sent to L2 with the real post-merge commit
+                # tree hashes + managed-output list (never pre-merge artifact
+                # hashes such as game/package.json before harness injection).
+                receipt = {
+                    **receipt,
+                    "tree_files": dict(merged_tree_files),
+                    "managed_outputs": list(managed_outputs_list),
+                }
+                delivery["merge_audit_receipt"] = receipt
                 payload["merge_audit_receipt"] = receipt
                 payload["verification_evidence"] = evidence
                 payload["delegation"]["receipt_status"] = "generated"
@@ -1364,4 +1413,3 @@ class _ServiceTotalMixin:
                     "plan": {"graph_sha256": published["plan_sha256"]},
                     "integration": projection, "groups": groups,
                 })
-

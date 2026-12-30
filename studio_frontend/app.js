@@ -804,43 +804,86 @@
     applyVerificationBanner(view);
   }
 
+  function shouldPollL2ForProject(pid) {
+    if (!pid) return false;
+    const links = Array.isArray(state.studioStatus?.links) ? state.studioStatus.links : null;
+    const link = links ? links.find((x) => x && x.project_id === pid) || null : null;
+    if (link) {
+      return Boolean(link.in_l2 || link.l2_state || (state.l2 && state.l2.project_id === pid));
+    }
+    if (state.l2 && state.l2.project_id === pid) return true;
+    // 刚在 L1 新建、尚未同步到 L2 时不盲打 /orchestrator 接口（避免 404 噪声）
+    if (state.l1 && state.l1.project_id === pid) return false;
+    return true;
+  }
+
+  function shouldPollL3ForProject(pid) {
+    if (!pid) return false;
+    const links = Array.isArray(state.studioStatus?.links) ? state.studioStatus.links : null;
+    const link = links ? links.find((x) => x && x.project_id === pid) || null : null;
+    const execProjects = Array.isArray(state.studioStatus?.execution?.projects)
+      ? state.studioStatus.execution.projects.map((p) => (typeof p === "string" ? p : p?.project_id)).filter(Boolean)
+      : [];
+    const inExecList = execProjects.includes(pid);
+    const hasActiveOp = Boolean(
+      (state.optimisticBusy && state.optimisticBusy.projectId === pid) ||
+        (state.liveStatus && state.liveStatus.project_id === pid) ||
+        (state.l3 && state.l3.project_id === pid) ||
+        state.continuousRunPid === pid
+    );
+    if (hasActiveOp || inExecList) return true;
+    if (link) {
+      return Boolean(link.in_l3 || link.l3_present || link.l3_state);
+    }
+    if (state.l1 && state.l1.project_id === pid) return false;
+    return true;
+  }
+
   async function fetchProjectEvidence(pid, { force = false } = {}) {
     if (!pid) return null;
     const now = Date.now();
     const cached = state.projectEvidence[pid];
     const link = (state.studioStatus?.links || []).find((x) => x.project_id === pid) || null;
+    const pollL2 = shouldPollL2ForProject(pid);
+    const pollL3 = shouldPollL3ForProject(pid);
     const key = [
       pid,
       state.l2?.project_id === pid ? state.l2?.project_state || "" : "",
       state.l2?.project_id === pid ? state.l2?.spec_version || "" : "",
       link?.l2_state || "",
+      link?.l3_state || "",
       link?.verification_mode || "",
+      pollL2 ? "1" : "0",
+      pollL3 ? "1" : "0",
     ].join("|");
+    if (!pollL2 && !pollL3) {
+      state.projectEvidence[pid] = {
+        key,
+        at: now,
+        loaded: true,
+        loading: false,
+        evidence: null,
+        session: null,
+        execution: null,
+        error: "",
+      };
+      if (pid === findActiveProjectId()) renderVerificationBanner();
+      return state.projectEvidence[pid];
+    }
     if (!force && cached && cached.key === key && cached.loaded && now - (cached.at || 0) < 20000) return cached;
     if (cached && cached.loading && cached.key === key) return cached;
     state.projectEvidence[pid] = { ...(cached || {}), loading: true, key };
     renderVerificationBanner();
     const base = `/orchestrator/api/projects/${encodeURIComponent(pid)}`;
     const execUrl = `/execution/api/projects/${encodeURIComponent(pid)}/execution`;
-    const execProjectIds = Array.isArray(state.studioStatus?.execution?.projects)
-      ? state.studioStatus.execution.projects.map((p) => (typeof p === "string" ? p : p?.project_id)).filter(Boolean)
-      : null;
-    const likelyInL3 = Boolean(
-      state.activeLayer === "execution" ||
-        state.l3?.project_id === pid ||
-        (execProjectIds && execProjectIds.includes(pid)) ||
-        link?.l3_present ||
-        link?.in_l3 ||
-        (link?.l2_state && !["LOADED", "AWAITING_TECH_CONFIRM"].includes(link.l2_state))
-    );
     let evidenceRaw = null;
     let sessionRaw = null;
     let execRaw = null;
     try {
       const [evResp, seResp, exResp] = await Promise.all([
-        fetch(`${base}/evidence`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch(`${base}/session`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        likelyInL3 ? fetch(execUrl).then((r) => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null),
+        pollL2 ? fetch(`${base}/evidence`).then((r) => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null),
+        pollL2 ? fetch(`${base}/session`).then((r) => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null),
+        pollL3 ? fetch(execUrl).then((r) => (r.ok ? r.json() : null)).catch(() => null) : Promise.resolve(null),
       ]);
       evidenceRaw = evResp && typeof evResp === "object" ? evResp : null;
       sessionRaw = seResp && seResp.session && typeof seResp.session === "object" ? seResp.session : null;
@@ -2253,17 +2296,20 @@
       };
     });
 
-    $("mp-add-ep").onclick = async () => {
-      const val = ($("mp-custom-ep")?.value || "").trim();
-      if (!val) return;
-      if (!state.poolEndpoints.includes(val)) state.poolEndpoints.push(val);
-      $("mp-refresh").click();
-    };
+    const addEpBtn = $("mp-add-ep");
+    if (addEpBtn) {
+      addEpBtn.onclick = async () => {
+        const val = ($("mp-custom-ep")?.value || "").trim();
+        if (!val) return;
+        if (!state.poolEndpoints.includes(val)) state.poolEndpoints.push(val);
+        $("mp-refresh")?.click();
+      };
+    }
 
     root.querySelectorAll("[data-mp-del-ep]").forEach((btn) => {
       btn.onclick = () => {
         state.poolEndpoints.splice(Number(btn.dataset.mpDelEp), 1);
-        $("mp-refresh").click();
+        $("mp-refresh")?.click();
       };
     });
 
@@ -2707,22 +2753,24 @@
     const submitSc = $("ep-scaffold-submit");
     if (submitSc) {
       submitSc.onclick = async () => {
+        // 先快照全部未受控表单字段，再触发 renderPluginsPanel()，避免重渲染清空用户输入
         const pid = ($("sc-id")?.value || "").trim();
         if (!pid) {
           toast("请先填写插件 ID（如 godot4-2d）", "err");
           return;
         }
+        const scaffoldPayload = {
+          plugin_id: pid,
+          name: ($("sc-name")?.value || "").trim(),
+          engine_family: ($("sc-family")?.value || "custom").trim(),
+          default_platform: ($("sc-platform")?.value || "desktop").trim(),
+          default_language: ($("sc-lang")?.value || "gdscript").trim(),
+          default_render: ($("sc-render")?.value || "2d").trim(),
+        };
         state.pluginBusy = true;
         renderPluginsPanel();
         try {
-          const res = await apiPost("/api/studio/engine-plugins/scaffold", {
-            plugin_id: pid,
-            name: ($("sc-name")?.value || "").trim(),
-            engine_family: ($("sc-family")?.value || "custom").trim(),
-            default_platform: ($("sc-platform")?.value || "desktop").trim(),
-            default_language: ($("sc-lang")?.value || "gdscript").trim(),
-            default_render: ($("sc-render")?.value || "2d").trim(),
-          });
+          const res = await apiPost("/api/studio/engine-plugins/scaffold", scaffoldPayload);
           state.pluginData = res.snapshot;
           state.scaffoldOpen = false;
           await refreshStudioStatus();
@@ -2947,6 +2995,17 @@
         }
         postToFrame("frame-execution", { type: "studio:refresh-execution" });
         void pollActiveProjectLive();
+      } else if (msg.type === "studio:open-cr-modal") {
+        dismissAttentionModal();
+        switchLayer("orchestrator", { projectId: msg.project_id || null });
+        setTimeout(() => {
+          postToFrame("frame-orchestrator", {
+            type: "studio:open-cr-modal",
+            project_id: msg.project_id || state.activeProjectId || "",
+            group_id: msg.group_id || "",
+            prefill: msg.prefill || null,
+          });
+        }, 80);
       } else if (msg.type === "studio:switch-layer") {
         const gid = String(msg.group_id || msg.groupId || msg.group || "").trim();
         const tid = String(msg.task_id || msg.taskId || "").trim();
@@ -3046,11 +3105,18 @@
       });
     }
 
-    // 2) L2 关键关口（G1 选技术栈 / G4 封版 / 其他待确认抽检或决策项）
+    // 2) L2 关键关口（G1 选技术栈 / G4 封版 / BLOCKED / QA_FAILED / 其他待确认抽检或决策项）
     if (link?.l2_state === "AWAITING_TECH_CONFIRM") {
       items.push({ kind: "l2_gate", id: `gate:G1:${pid}`, priority: 2, gate: "G1", title: "请确认游戏技术栈（HTML5 Web / Godot 4）" });
     } else if (link?.l2_state === "AWAITING_RELEASE") {
       items.push({ kind: "l2_gate", id: `gate:G4:${pid}`, priority: 2, gate: "G4", title: "终检已就绪，请确认是否封版发布" });
+    } else if (link?.l2_state === "BLOCKED") {
+      items.push({
+        kind: "l2_blocked",
+        id: `blocked:${pid}`,
+        priority: 2,
+        title: "制作排程已阻断（BLOCKED）：返工收敛耗尽或前置阻塞，需要人工处置后恢复",
+      });
     } else if (Number(link?.l2_pending_gates || 0) > 0) {
       items.push({
         kind: "l2_gate",
@@ -3058,6 +3124,53 @@
         priority: 2,
         gate: "G2",
         title: `制作排程有 ${link.l2_pending_gates} 项待确认/抽检放行，放行后即可解锁下一波`,
+      });
+    }
+
+    // 2b) 预算锁死告警（消费 /live-status capacity.budget）
+    const budgetObj = ls?.capacity?.budget && typeof ls.capacity.budget === "object" ? ls.capacity.budget : null;
+    if (budgetObj?.blocked) {
+      items.push({
+        kind: "budget_blocked",
+        id: `budget:${pid}:${String(budgetObj.reason || "").slice(0, 40)}`,
+        priority: 2,
+        data: budgetObj,
+      });
+    }
+
+    // 2c) QA-FINAL 终检失败 / 待总验收（消费 /live-status integration.qa_final）
+    const integObj = ls?.integration && typeof ls.integration === "object" ? ls.integration : null;
+    const qaFinalObj = integObj?.qa_final && typeof integObj.qa_final === "object" ? integObj.qa_final : null;
+    const qaBlockers = Array.isArray(qaFinalObj?.blocking_reasons) ? qaFinalObj.blocking_reasons.filter(Boolean) : [];
+    const qaReleaseBlockers = Array.isArray(qaFinalObj?.release_blockers) ? qaFinalObj.release_blockers.filter(Boolean) : [];
+    const qaL2Err = qaFinalObj?.l2_error ? String(qaFinalObj.l2_error) : "";
+    const qaGateErr = qaFinalObj?.release_gate_error ? String(qaFinalObj.release_gate_error) : "";
+    if (
+      link?.l2_state === "QA_FAILED" ||
+      (qaFinalObj && qaFinalObj.passed === false && (qaBlockers.length || qaReleaseBlockers.length || qaL2Err || qaGateErr))
+    ) {
+      items.push({
+        kind: "qa_failed",
+        id: `qafail:${pid}:${qaBlockers.join(",")}:${qaL2Err.slice(0, 24)}:${qaGateErr.slice(0, 24)}`,
+        priority: 2,
+        data: {
+          blocking_reasons: qaBlockers,
+          release_blockers: qaReleaseBlockers,
+          l2_error: qaL2Err,
+          release_gate_error: qaGateErr,
+          verdict_reason: String(qaFinalObj?.verdict_reason || ""),
+        },
+      });
+    } else if (integObj?.state === "AWAITING_TOTAL_ACCEPTANCE" && link?.l2_state !== "AWAITING_RELEASE") {
+      items.push({
+        kind: "l3_total_acceptance",
+        id: `totalacc:${pid}`,
+        priority: 2,
+        data: {
+          release_eligible: qaFinalObj?.release_eligible,
+          verification_mode: qaFinalObj?.verification_mode,
+          release_blockers: qaReleaseBlockers,
+        },
       });
     }
 
@@ -3154,11 +3267,28 @@
     return false;
   }
 
+  function _extractWaitingDispositionInfo(res) {
+    if (!res || typeof res !== "object") return { groups: [], items: [] };
+    const rawGroups = Array.isArray(res.waiting_disposition_groups)
+      ? res.waiting_disposition_groups.filter(Boolean).map(String)
+      : [];
+    const rawItems = Array.isArray(res.waiting_disposition_items)
+      ? res.waiting_disposition_items.filter((x) => x && typeof x === "object")
+      : [];
+    const groupSet = new Set(rawGroups);
+    for (const it of rawItems) {
+      if (it.group_id) groupSet.add(String(it.group_id));
+    }
+    return { groups: Array.from(groupSet), items: rawItems };
+  }
+
   function isHumanPauseResult(res) {
     if (!res || typeof res !== "object") return false;
     if (res.paused_for_human === true) return true;
     const cat = String(res.stop_category || "").toLowerCase();
     if (["human_review", "human_disposition", "retry_exhausted"].includes(cat)) return true;
+    const wd = _extractWaitingDispositionInfo(res);
+    if (wd.groups.length > 0 || wd.items.length > 0) return true;
     const sr = String(res.stopped_reason || res.stop_detail || "");
     return /(待人工审批|待人工处置|待人工裁决|待人工审核|等待人工)/.test(sr);
   }
@@ -3167,22 +3297,42 @@
     const res = job && typeof job === "object" && job.result && typeof job.result === "object" ? job.result : {};
     const stopCategory = String(res.stop_category || job?.stop_category || "").toLowerCase();
     const stoppedReason = String(res.stop_detail || res.stopped_reason || "").trim();
+    const wd = _extractWaitingDispositionInfo(res);
+    const hasWaitingDisp = wd.groups.length > 0 || wd.items.length > 0;
     const pausedForHuman = Boolean(
       res.paused_for_human === true
       || job?.paused_for_human === true
       || ["human_review", "human_disposition", "retry_exhausted"].includes(stopCategory)
+      || hasWaitingDisp
       || /(待人工审批|待人工处置|待人工裁决|待人工审核|等待人工)/.test(stoppedReason)
     );
     if (pausedForHuman) {
       const catLabel = stopCategory === "retry_exhausted"
         ? "自动重试耗尽，待人工处置"
-        : stopCategory === "human_disposition"
+        : (stopCategory === "human_disposition" || hasWaitingDisp)
           ? "待人工裁决"
           : "待人工审批/审核";
+      if (hasWaitingDisp && (!stoppedReason || stoppedReason === "no_runnable_groups" || stopCategory === "noop")) {
+        const grpList = wd.groups.length ? `（${wd.groups.slice(0, 3).join("、")}${wd.groups.length > 3 ? " 等" : ""}）` : "";
+        const itemCount = wd.items.length;
+        const countDesc = wd.groups.length
+          ? `有 ${wd.groups.length} 组${grpList}${itemCount ? `共 ${itemCount} 项任务` : ""}等待人工裁决`
+          : `有 ${itemCount} 项任务等待人工裁决`;
+        return {
+          pausedForHuman: true,
+          stopCategory: stopCategory && stopCategory !== "noop" ? stopCategory : "human_disposition",
+          waitingDispositionGroups: wd.groups,
+          waitingDispositionItems: wd.items,
+          detail: countDesc,
+          message: `${label}已暂停：${countDesc}，请先处理待裁决项后再继续（已为你打开人工待处理入口）`,
+        };
+      }
       const detail = stoppedReason || formatStudioJobError(job);
       return {
         pausedForHuman: true,
         stopCategory: stopCategory || (/(待人工审批|待人工处置)/.test(stoppedReason) ? "human_review" : ""),
+        waitingDispositionGroups: wd.groups,
+        waitingDispositionItems: wd.items,
         detail,
         message: `${label}已暂停，${catLabel}：${detail || "请在人工待处理入口继续处理"}（已为你打开人工待处理入口）`,
       };
@@ -3190,6 +3340,8 @@
     return {
       pausedForHuman: false,
       stopCategory,
+      waitingDispositionGroups: [],
+      waitingDispositionItems: [],
       detail: stoppedReason || formatStudioJobError(job),
       message: "",
     };
@@ -3276,8 +3428,20 @@
 
     const humanRevCnt = items.filter((x) => x.kind === "human_review").length;
     const wdCnt = items.filter((x) => x.kind === "waiting_disposition").length;
-    const errCnt = items.filter((x) => x.kind === "ai_error" || x.kind === "rejected_pkg" || x.kind === "group_review").length;
-    const gateCnt = items.filter((x) => x.kind === "l2_gate").length;
+    const budgetItem = items.find((x) => x.kind === "budget_blocked") || null;
+    const qaFailedItem = items.find((x) => x.kind === "qa_failed") || null;
+    const l2BlockedItem = items.find((x) => x.kind === "l2_blocked") || null;
+    const totalAccItem = items.find((x) => x.kind === "l3_total_acceptance") || null;
+    const errCnt = items.filter((x) => ["ai_error", "rejected_pkg", "group_review", "budget_blocked", "qa_failed", "l2_blocked"].includes(x.kind)).length;
+    const gateCnt = items.filter((x) => x.kind === "l2_gate" || x.kind === "l3_total_acceptance").length;
+    const allGroupsMergedCollecting = Boolean(
+      !isWorking &&
+      totalGroups > 0 &&
+      mergedGroups >= totalGroups &&
+      ls?.integration?.state === "COLLECTING" &&
+      items.length === 0
+    );
+    const upgradeAvailable = link?.sync_status === "UPGRADE_AVAILABLE";
 
     let stripCls = "";
     let pillCls = "idle";
@@ -3308,10 +3472,26 @@
         ? firstRun
         : (firstRun?.group_id || firstRun?.label || "");
       pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在后台执行${runHint ? `：${esc(runHint)}` : "任务…"}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
+    } else if (budgetItem) {
+      stripCls = "is-blocked";
+      pillCls = "blocked";
+      pillText = `⛔ 预算已锁死：${esc(String(budgetItem.data?.reason || "费用或调用次数达上限").slice(0, 60))}`;
+    } else if (qaFailedItem) {
+      stripCls = "is-blocked";
+      pillCls = "blocked";
+      pillText = `⚠ 终检未通过（QA_FAILED）：点「立即处理」查看阻塞原因`;
+    } else if (l2BlockedItem) {
+      stripCls = "is-blocked";
+      pillCls = "blocked";
+      pillText = `⚠ 制作排程已阻断（BLOCKED）：需要人工处置后恢复`;
     } else if (wdCnt > 0) {
       stripCls = "is-blocked";
       pillCls = "blocked";
       pillText = `⚠ 待人工裁决 ${wdCnt} 项${humanRevCnt > 0 ? ` · 待审核 ${humanRevCnt} 项` : ""}`;
+    } else if (totalAccItem) {
+      stripCls = "is-attention";
+      pillCls = "attention";
+      pillText = `✦ 终检已就绪，待你前往 03 执行产出确认总验收发布`;
     } else if (humanRevCnt > 0 || gateCnt > 0) {
       stripCls = "is-attention";
       pillCls = "attention";
@@ -3320,6 +3500,13 @@
       stripCls = "is-blocked";
       pillCls = "blocked";
       pillText = `⚠ 已暂停：${errCnt} 项异常待处理`;
+    } else if (allGroupsMergedCollecting) {
+      stripCls = "is-attention";
+      pillCls = "attention";
+      pillText = `✦ 全部 ${mergedGroups}/${totalGroups} 组已合流，可前往 03 宣布交完并运行终检（QA-FINAL）`;
+    }
+    if (upgradeAvailable && !isWorking) {
+      pillText = `${pillText} · <strong style="color:var(--gold-bright);">有新版策划待同步</strong>`;
     }
 
     strip.className = `studio-live-strip ${stripCls}`;
@@ -3363,7 +3550,11 @@
         : "",
     ].filter(Boolean).join("");
     const runActionHtml = !isWorking
-      ? runnableGroups.length >= 2
+      ? budgetItem
+        ? ""
+        : allGroupsMergedCollecting
+        ? `<button type="button" class="sls-cta-attn" data-studio-live-act="goto-exec">✦ 前往 03 宣布交完 / 运行终检 →</button>`
+        : runnableGroups.length >= 2
         ? `<button type="button" class="sls-cta-run ${isWaveBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-wave" ${state.attentionBusy ? "disabled" : ""}>${isWaveBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在启动自动制作…` : `▶ 持续自动制作（并行 ${Math.min(4, runnableGroups.length)} 组 · 遇中断自动停）`}</button>`
         : nextRun
         ? `<button type="button" class="sls-cta-run ${isNextBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-next" data-group="${esc(nextRun.group_id)}" ${state.attentionBusy ? "disabled" : ""}>${isNextBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在启动自动制作…` : `▶ 持续自动制作：${esc(nextRun.title.slice(0, 14))}（遇中断自动停）`}</button>`
@@ -3505,6 +3696,57 @@
           </div>
         </div>`;
       }
+      if (entry.kind === "l2_blocked") {
+        return `<div class="studio-attn-item">
+          <strong style="font-size:14.5px;color:#ffb4a4;">${esc(entry.title)}</strong>
+          <div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">请前往 02 制作排程查看受阻任务并人工裁决返工或恢复。</div>
+          <div class="studio-attn-actions">
+            <button type="button" class="sls-cta-attn is-danger" data-attn-act="goto-l2">前往 02 制作排程处置 →</button>
+          </div>
+        </div>`;
+      }
+      if (entry.kind === "budget_blocked") {
+        const b = entry.data || {};
+        const costInfo = b.cost_cap ? `费用 $${Number(b.cost_used || 0).toFixed(2)} / $${Number(b.cost_cap || 0).toFixed(2)}` : "";
+        const callsInfo = b.calls_cap ? `调用 ${Number(b.calls_used || 0)} / ${Number(b.calls_cap || 0)} 次` : "";
+        const usageStr = [costInfo, callsInfo].filter(Boolean).join(" · ");
+        return `<div class="studio-attn-item">
+          <div style="font-size:14px;font-weight:600;color:#ffb4a4;">⛔ 预算守卫已暂停执行</div>
+          <div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${esc(b.reason || "当前费用或调用次数已达预算上限。")}${usageStr ? `（${esc(usageStr)}）` : ""}</div>
+          <div class="studio-attn-actions">
+            <button type="button" class="sls-cta-attn" data-attn-act="goto-l2">前往 02 查看预算与恢复 →</button>
+          </div>
+        </div>`;
+      }
+      if (entry.kind === "qa_failed") {
+        const q = entry.data || {};
+        const reasonList = [
+          ...(Array.isArray(q.blocking_reasons) ? q.blocking_reasons : []),
+          ...(Array.isArray(q.release_blockers) ? q.release_blockers.filter((x) => !(q.blocking_reasons || []).includes(x)) : []),
+        ].slice(0, 6);
+        return `<div class="studio-attn-item">
+          <div style="font-size:14px;font-weight:600;color:#ffb4a4;">⚠ 终检未通过（QA-FINAL）</div>
+          ${q.verdict_reason ? `<div style="font-size:12.5px;color:var(--text-sub);">${esc(q.verdict_reason)}</div>` : ""}
+          ${q.l2_error ? `<div style="font-size:12px;color:#ffd3c9;">QA 评审报错：${esc(q.l2_error)}</div>` : ""}
+          ${q.release_gate_error ? `<div style="font-size:12px;color:#ffd3c9;">发布硬门阻断：${esc(q.release_gate_error)}</div>` : ""}
+          ${reasonList.length ? `<ul style="margin:4px 0 6px 18px;padding:0;font-size:12px;color:#ffd3c9;line-height:1.45;">${reasonList.map((r) => `<li>${esc(formatBlockingReasonZh(r))}</li>`).join("")}</ul>` : ""}
+          <div class="studio-attn-actions">
+            <button type="button" class="sls-cta-attn is-danger" data-attn-act="goto-exec">前往 03 查看终检详情 →</button>
+            <button type="button" class="studio-btn" data-attn-act="goto-l2">前往 02 契约与治理</button>
+          </div>
+        </div>`;
+      }
+      if (entry.kind === "l3_total_acceptance") {
+        const ta = entry.data || {};
+        const notEligible = ta.release_eligible === false || (Array.isArray(ta.release_blockers) && ta.release_blockers.length > 0);
+        return `<div class="studio-attn-item">
+          <strong style="font-size:14.5px;color:var(--gold-bright);">✦ 总工程终检已就绪（待总验收）</strong>
+          <div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${notEligible ? "当前存在发布阻断项或非真实模式证据，请前往 03 核对后重跑终检或打回。" : "终检已通过，请前往 03 执行产出确认总验收发布（accept_total）。"}</div>
+          <div class="studio-attn-actions">
+            <button type="button" class="sls-cta-attn" data-attn-act="goto-exec">前往 03 总验收发布 →</button>
+          </div>
+        </div>`;
+      }
       if (entry.kind === "ai_error") {
         const ae = entry.data;
         return `<div class="studio-attn-item">
@@ -3520,18 +3762,31 @@
         const rp = entry.data;
         const isReq = rp.status === "SUSPENDED_REQ_DEFECT";
         const isReworkingThis = state.attentionBusy && state.attentionBusyAction === "rework-group" && state.attentionBusyGroup === rp.group_id;
+        const reqDefects = Array.isArray(rp.requirement_defects) ? rp.requirement_defects.filter(Boolean) : [];
+        const reqDefectsHtml = isReq && reqDefects.length
+          ? `<ul style="margin:6px 0;padding-left:18px;font-size:12px;color:#ffd3c9;line-height:1.5;">${reqDefects.slice(0, 5).map((d) => {
+              const acTag = d.ac_id ? `<code>${esc(d.ac_id)}</code> ` : "";
+              const sym = d.failing_symbol_or_path ? `（${esc(d.failing_symbol_or_path)}）` : "";
+              const ev = d.evidence || d.requirement_quote || "";
+              const hint = d.fix_hint ? ` · 建议：${esc(String(d.fix_hint).slice(0, 180))}` : "";
+              return `<li>${acTag}${esc(String(ev || d.defect_type || "需求冲突").slice(0, 200))}${sym}${hint}</li>`;
+            }).join("")}</ul>`
+          : "";
         const msg = isReq
-          ? "自动检查发现需求描述本身有冲突，需要你修改策划需求。"
+          ? "自动检查发现需求描述本身有冲突（SUSPENDED_REQ_DEFECT），后端禁止盲目自动返工，请发起需求变更回流 01 策划修改后再重跑。"
           : rp.code === "E8_L2_QA_FAILED"
           ? "AI 写的代码/测试未通过自动验收，不需要你逐行查代码，点下方按钮直接让 AI 按意见自动返工即可。"
           : "自动构建或接口检查未通过，点下方按钮直接让 AI 返工修复。";
-        return `<div class="studio-attn-item">
-          <div style="font-size:14px;font-weight:600;color:var(--gold-bright);">自动检查未通过：${esc(rp.title)}</div>
+        const actionHtml = isReq
+          ? `<button type="button" class="sls-cta-attn" data-attn-act="open-req-defect-cr" data-group="${esc(rp.group_id)}">✦ 前往需求变更（回流 01 改策划）→</button>
+             <button type="button" class="studio-btn" data-attn-act="goto-l2">查看 02 制作排程</button>`
+          : `<button type="button" class="sls-cta-attn ${isReworkingThis ? "is-busy-btn" : ""}" data-attn-act="rework-group" data-group="${esc(rp.group_id)}" ${state.attentionBusy ? "disabled" : ""}>${isReworkingThis ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在返工执行中…` : `↻ 让 AI 自动返工重修`}</button>`;
+        return `<div class="studio-attn-item" data-pkg-status="${esc(rp.status || "")}">
+          <div style="font-size:14px;font-weight:600;color:${isReq ? "#ffb4a4" : "var(--gold-bright)"};">${isReq ? "需求缺陷挂起" : "自动检查未通过"}：${esc(rp.title)}</div>
           <div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${esc(msg)}${rp.finding_count ? `（共 ${rp.finding_count} 条机器意见）` : ""}</div>
+          ${reqDefectsHtml}
           ${rp.raw_detail ? `<details style="font-size:11.5px;color:var(--text-muted);"><summary style="cursor:pointer;">查看技术细节（仅工程排查用）</summary><pre style="white-space:pre-wrap;max-height:150px;overflow:auto;margin-top:6px;padding:8px;border-radius:6px;background:rgba(0,0,0,0.35);font-size:11px;">${esc(rp.raw_detail)}</pre></details>` : ""}
-          <div class="studio-attn-actions">
-            <button type="button" class="sls-cta-attn ${isReworkingThis ? "is-busy-btn" : ""}" data-attn-act="rework-group" data-group="${esc(rp.group_id)}" ${state.attentionBusy ? "disabled" : ""}>${isReworkingThis ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在返工执行中…` : `↻ 让 AI 自动返工重修`}</button>
-          </div>
+          <div class="studio-attn-actions">${actionHtml}</div>
         </div>`;
       }
       if (entry.kind === "group_review") {
@@ -3806,23 +4061,30 @@
       return;
     }
     let livePayload = null;
-    try {
-      const resp = await fetch(`/execution/api/projects/${encodeURIComponent(pid)}/live-status`);
-      if (resp.ok) {
-        const payload = await resp.json();
-        if (pid !== resolveLiveProjectId()) return;
-        livePayload = payload;
-        state.liveStatus = payload;
-        state.liveStatusPid = pid;
-      } else if (resp.status === 404) {
-        if (pid !== resolveLiveProjectId()) return;
-        if (state.liveStatusPid === pid || (state.liveStatus && state.liveStatus.project_id === pid)) {
-          state.liveStatus = null;
+    if (shouldPollL3ForProject(pid)) {
+      try {
+        const resp = await fetch(`/execution/api/projects/${encodeURIComponent(pid)}/live-status`);
+        if (resp.ok) {
+          const payload = await resp.json();
+          if (pid !== resolveLiveProjectId()) return;
+          livePayload = payload;
+          state.liveStatus = payload;
+          state.liveStatusPid = pid;
+        } else if (resp.status === 404) {
+          if (pid !== resolveLiveProjectId()) return;
+          if (state.liveStatusPid === pid || (state.liveStatus && state.liveStatus.project_id === pid)) {
+            state.liveStatus = null;
+          }
+          state.liveStatusPid = pid;
         }
-        state.liveStatusPid = pid;
+      } catch (_) {
+        /* ignore transient */
       }
-    } catch (_) {
-      /* ignore transient */
+    } else {
+      if (state.liveStatus && state.liveStatus.project_id === pid) {
+        state.liveStatus = null;
+      }
+      state.liveStatusPid = pid;
     }
     if (pid !== resolveLiveProjectId()) return;
     // 202 异步提交后的乐观忙碌态：看到后端真实 busy===true 才释放（或 20s 兜底自动过期）
@@ -3863,10 +4125,32 @@
           max_workers: 2,
         });
         const fo = res?.failover || {};
+        const ar = res?.autorun && typeof res.autorun === "object" ? res.autorun : null;
         if (res?.ok && fo.new_model) {
-          toast(`已自动从 ${fo.failed_model || "失效模型"} 切至池内下一个健康模型 ${fo.new_model} 并继续执行！`, "ok");
-          state.attentionOpen = false;
-          renderAttentionModal();
+          if (ar?.job_id && ar.accepted !== false) {
+            const label = `换模后继续执行 ${groupId || ""}`.trim();
+            setOptimisticBusy(pid, label, { jobId: String(ar.job_id), group_id: groupId || "" });
+            startStudioJobPoller(pid, String(ar.job_id), label);
+            toast(
+              `已切至健康模型 ${fo.new_model}，后台任务（${String(ar.job_id).slice(0, 8)}）已启动…`,
+              "ok"
+            );
+            state.attentionOpen = false;
+            renderAttentionModal();
+          } else if (ar && ar.accepted === false) {
+            const rejReason = String(ar.error || ar.message || ar.error_code || ar.status || "请手动重试").trim();
+            toast(
+              `已切至健康模型 ${fo.new_model}，但自动重跑未受理（${rejReason}），请手动重试。`,
+              "warn"
+            );
+          } else {
+            toast(
+              `已自动从 ${fo.failed_model || "失效模型"} 切至池内下一个健康模型 ${fo.new_model} 并继续执行！`,
+              "ok"
+            );
+            state.attentionOpen = false;
+            renderAttentionModal();
+          }
         } else {
           toast("模型池内暂无可自动切换的备用健康模型，请先打开模型中心扫描/测通。", "err");
         }
@@ -3876,6 +4160,31 @@
         state.attentionBusy = false;
         void pollActiveProjectLive();
       }
+      return;
+    }
+    if (action === "open-req-defect-cr") {
+      const ls = state.liveStatus && state.liveStatus.project_id === pid ? state.liveStatus : null;
+      const rp = (ls?.rejected_packages || []).find((p) => p && p.group_id === groupId && p.status === "SUSPENDED_REQ_DEFECT") || null;
+      const defects = Array.isArray(rp?.requirement_defects) ? rp.requirement_defects.filter(Boolean) : [];
+      const probLines = defects.length
+        ? defects.map((d) => `[${d.ac_id || d.defect_type || "REQ"}] ${d.evidence || d.requirement_quote || ""}${d.failing_symbol_or_path ? ` (${d.failing_symbol_or_path})` : ""}`).join("\n")
+        : String(rp?.raw_detail || `执行组 ${groupId || ""} 因需求缺陷挂起（SUSPENDED_REQ_DEFECT），需调整需求定义。`).slice(0, 800);
+      const hintLines = defects.map((d) => d.fix_hint).filter(Boolean).join("；");
+      dismissAttentionModal();
+      switchLayer("orchestrator", { projectId: pid });
+      setTimeout(() => {
+        postToFrame("frame-orchestrator", {
+          type: "studio:open-cr-modal",
+          project_id: pid,
+          group_id: groupId || "",
+          prefill: {
+            trigger_source: "verification_escalation",
+            use_v2: true,
+            problem_statement: probLines,
+            requested_delta: hintLines || `请针对 ${groupId || "受阻组"} 的需求冲突修订策划并生成新版本。`,
+          },
+        });
+      }, 80);
       return;
     }
     if (action === "open-modal") {
@@ -4012,6 +4321,7 @@
         const deliv = Array.isArray(res?.delivered_groups) ? res.delivered_groups : [];
         const pend = Array.isArray(res?.pending_review_groups) ? res.pending_review_groups : [];
         const failed = Array.isArray(res?.failed_groups) ? res.failed_groups : [];
+        const wdInfo = _extractWaitingDispositionInfo(res);
         const stopReason = String(res?.stopped_reason || "").trim();
         const isAsyncJob = res?.status === "queued" || res?.status === "running" || Boolean(res?.job_id && res?.status !== "succeeded" && res?.status !== "failed");
         if (isAsyncJob) {
@@ -4031,16 +4341,27 @@
           if (res?.job_id) startStudioJobPoller(pid, res.job_id, "并行波次推进");
           state.attentionOpen = false;
           renderAttentionModal(true);
+        } else if (wdInfo.groups.length > 0 && errs.length === 0 && deliv.length === 0 && pend.length === 0) {
+          const grpTxt = wdInfo.groups.slice(0, 3).join("、") + (wdInfo.groups.length > 3 ? " 等" : "");
+          const itemTxt = wdInfo.items.length ? `共 ${wdInfo.items.length} 项任务` : "";
+          toast(`当前有 ${wdInfo.groups.length} 组（${grpTxt}）${itemTxt}等待人工裁决，请先处理待裁决项后再继续。`, "warn");
+          openHumanAttentionAfterPause(pid);
         } else if (errs.length > 0 || (stopReason && steps.length === 0 && deliv.length === 0 && pend.length === 0)) {
-          const msg = stopReason || errs[0]?.message || errs[0]?.error_code || "并行推进未完成，请查看详情";
+          const readableStop = stopReason === "no_runnable_groups"
+            ? "当前暂无可直接推进的制作组，请检查排程或待处理项"
+            : stopReason;
+          const msg = readableStop || errs[0]?.message || errs[0]?.error_code || "并行推进未完成，请查看详情";
           toast(msg, errs.length > 0 || failed.length > 0 ? "err" : "warn");
         } else {
           const parts = [];
           if (deliv.length) parts.push(`已交付 ${deliv.length} 组`);
           if (pend.length) parts.push(`${pend.length} 组待审核`);
+          if (wdInfo.groups.length) parts.push(`${wdInfo.groups.length} 组等待人工裁决`);
           if (failed.length) parts.push(`${failed.length} 组需处理`);
-          toast(parts.length ? `并行波次推进完成：${parts.join(" · ")}` : "已触发并行波次并推进", failed.length ? "warn" : "ok");
-          if (!failed.length) {
+          toast(parts.length ? `并行波次推进完成：${parts.join(" · ")}` : "已触发并行波次并推进", (failed.length || wdInfo.groups.length) ? "warn" : "ok");
+          if (wdInfo.groups.length > 0) {
+            openHumanAttentionAfterPause(pid);
+          } else if (!failed.length) {
             state.attentionOpen = false;
             renderAttentionModal(true);
           }
@@ -4275,6 +4596,10 @@
     handleStudioLiveAction,
     classifyStudioJobOutcome,
     isHumanPauseResult,
+    shouldPollL2ForProject,
+    shouldPollL3ForProject,
+    fetchProjectEvidence,
+    pollActiveProjectLive,
     setOptimisticBusy,
     releaseOptimisticBusyForJob,
     syncOptimisticBusyWithLive,
@@ -4293,6 +4618,9 @@
       attentionOpen: state.attentionOpen,
       continuousRunPid: state.continuousRunPid,
     }),
+    setStudioStatusForTest: (statusPayload) => {
+      state.studioStatus = statusPayload || null;
+    },
     setLiveStatusForTest: (payload) => {
       state.liveStatus = payload || null;
       state.liveStatusPid = payload?.project_id || "";

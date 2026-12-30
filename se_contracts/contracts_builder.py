@@ -20,7 +20,9 @@ from .schemas import (
     TechProfile,
 )
 
-STATE_OR_EVENT_RE = re.compile(r"\b(?:ST|EVT)_[A-Z0-9_]+\b")
+STATE_OR_EVENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:ST|EVT)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])"
+)
 
 #: 遗留题材词典白名单（仅用于旧需求自然语言动作的中文关键词映射）。
 #: 通用项目不依赖该词典：ASCII 词元或摘要哈希兜底可派生稳定契约 ID。
@@ -102,11 +104,11 @@ def extract_explicit_input_id(source_text: object) -> Optional[str]:
     """从如 'IN_PAUSE：暂停或继续单局' 的描述中提取显式 IN_* 动作标识（折叠误写的 IN_IN_ 前缀）。"""
     if not isinstance(source_text, str):
         return None
-    m = re.match(r"^\s*(IN_[A-Z0-9][A-Z0-9_]*)(?=\s*(?:[：:—–\-（(]|\s|$))", source_text)
+    m = re.match(r"^\s*(IN_[A-Z0-9][A-Za-z0-9_]*)(?=\s*(?:[：:—–\-（(]|\s|$))", source_text)
     if not m:
         return None
     token = re.sub(r"^(?:IN_)+", "IN_", m.group(1))
-    return token if re.fullmatch(r"IN_[A-Z0-9][A-Z0-9_]*", token) else None
+    return token if re.fullmatch(r"IN_[A-Z0-9][A-Za-z0-9_]*", token) else None
 
 
 def _derive_input_id(req_id: str, source_text: str, used_ids: Set[str], idx: int) -> str:
@@ -242,10 +244,10 @@ def build_state_events_contract(
                 in_id = _derive_input_id(sys_item.req_id, text, used_input_ids, idx)
                 if previous_contract is not None:
                     new_or_changed_inputs.append(in_id)
-            if not re.match(r"^IN_[A-Z0-9_]+$", in_id):
+            if not re.fullmatch(r"IN_[A-Z0-9][A-Za-z0-9_]*", in_id):
                 raise OrchestratorError(
                     "ERR_SCHEMA_INVALID",
-                    f"非法输入标识 {in_id}，必须满足 ^IN_[A-Z0-9_]+$。",
+                    f"非法输入标识 {in_id}，必须满足 ^IN_[A-Z0-9][A-Za-z0-9_]*$。",
                     {"input_id": in_id},
                 )
             inputs.append(InputActionDef(id=in_id, req_id=sys_item.req_id, source_text=text))

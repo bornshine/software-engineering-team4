@@ -431,8 +431,10 @@ class TestDecoupledArchitecture(unittest.TestCase):
         first = engine.dispatch_ready_groups("xiyou-nverguo")
         self.assertEqual(first["dispatched_groups"], ["TG-BOOTSTRAP-TECH"])
         sess = engine.get_session("xiyou-nverguo")
-        self.assertEqual(sess.budget.calls_reserved, 7)
-        self.assertAlmostEqual(sess.budget.cost_reserved, 1.0, places=6)
+        # 计划中 4 个未完成组（BOOTSTRAP + 2 模块 + INTEG-RUNTIME）共享预算切片：
+        # 单组就绪只按 1/4 份额预留（不再吞掉 100% 预算造成后续组死锁）。
+        self.assertEqual(sess.budget.calls_reserved, 1)
+        self.assertAlmostEqual(sess.budget.cost_reserved, 0.25, places=6)
 
         # 预算已被在途组预留：再次派发不得把“已预留”误判为“已耗尽”并暂停项目。
         again = engine.dispatch_ready_groups("xiyou-nverguo")

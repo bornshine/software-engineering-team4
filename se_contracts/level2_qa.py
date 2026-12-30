@@ -486,12 +486,15 @@ def resolve_l2_qa_call_settings(qa_config: Optional[Dict[str, Any]]) -> Dict[str
     except (TypeError, ValueError):
         base_sec = 2.0
     base_sec = min(base_sec, L2_QA_MAX_BACKOFF_SEC)
+    raw_max_tokens = cfg.get("max_tokens")
     try:
-        tokens = int(cfg.get("max_tokens", 24576))
+        tokens = 24576 if raw_max_tokens is None else int(raw_max_tokens)
     except (TypeError, ValueError):
         tokens = 24576
+    if tokens <= 0:
+        tokens = 24576
     return {
-        "max_tokens": max(1, min(tokens, 32768)),
+        "max_tokens": min(tokens, 32768),
         "timeout_sec": timeout_sec,
         "attempts": attempts,
         "max_retries": max_retries,
@@ -1017,8 +1020,11 @@ IMAGE_ARTIFACT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 def should_require_spot_check(
     kind: TaskKind,
     config: Dict[str, Any],
+    *,
+    artifact_paths: Optional[Sequence[str]] = None,
+    image_blocks: Optional[Sequence[Any]] = None,
 ) -> bool:
-    """§8.4：默认 AUD 开启人工抽检；未配置视觉模型时 ART 自动加入人工抽检。"""
+    """§8.4：默认 AUD 开启人工抽检；未配置视觉模型或 ART 仅含 SVG 且未附光栅预览图时自动加入人工抽检。"""
     spot_list = list(config.get("policy", {}).get("human_spot_check", ["AUD"]))
     if kind.value in spot_list:
         return True
@@ -1031,6 +1037,19 @@ def should_require_spot_check(
         has_vision = bool(qa_cfg.get("vision", False))
         if not has_vision:
             return True
+        # 即使配置了 vision=true，IMAGE_ARTIFACT_SUFFIXES 不含 .svg：
+        # 当调用方提供产物路径或视觉附件且产物仅含 SVG（无任何实际光栅预览图送入视觉模型）时，
+        # 不得误判“已由视觉模型审图”而静默跳过抽检。
+        if artifact_paths is not None or image_blocks is not None:
+            has_attached_images = bool(image_blocks)
+            if not has_attached_images:
+                if artifact_paths is None:
+                    return True
+                suffixes = {Path(str(p)).suffix.lower() for p in artifact_paths if str(p).strip()}
+                has_raster = bool(suffixes & IMAGE_ARTIFACT_SUFFIXES)
+                has_svg = ".svg" in suffixes
+                if has_svg and not has_raster:
+                    return True
     return False
 
 
@@ -2150,8 +2169,10 @@ def build_l2_review_messages(
     art_aud_guidance = ""
     if task.kind == TaskKind.ART:
         art_aud_guidance = (
-            "ART 只按以下客观项验收：文件存在、格式、尺寸、与 index.yaml 一致、req 覆盖、状态变体齐全。"
-            "即使 AC 或契约提及极简风格统一性、负空间、视觉节奏等主观审美，也只在 notes 写 "
+            "ART 只按以下客观项验收：文件存在、格式、尺寸、与 index.yaml 一致、req 覆盖、状态变体齐全，"
+            "以及同物理对象多状态变体的主体形状/轮廓连续性（例如开关灯 on/off 必须保持相同主体形体，"
+            "若关灯是圆形而开灯变成光束等完全无关物体属于客观状态一致缺陷，必须判 FAIL，严禁按主观审美放过）。"
+            "即使 AC 或契约提及极简风格统一性、负空间、视觉节奏等纯主观审美，也只在 notes 写 "
             "REVIEW_REQUIRED 交人工/终验审阅，不阻塞交付，不得据此否决 contract_checks。"
             "纯审美 AC 的 finding 填 PASS，客观项全部通过则 decision 为 PASS。"
             "每个客观缺陷单列 FAIL，写明文件、预期与实测差异。"
@@ -2249,6 +2270,10 @@ _ART_OBJECTIVE_DEFECT = re.compile(
     r"未提供|未交付|未落盘|不存在|漏项|不完整|不齐|未覆盖|不全|少了|"
     r"(?:尺寸|宽度|高度|分辨率|viewBox|格式)(?!正确|符合|一致|无误|合规)|解析失败|路径错误|损坏|空文件|"
     r"(?:index(?:\.yaml)?|索引|req(?:_id)?|状态|变体|路径|文件名|文件|资产|条目|绑定|引用|覆盖)(?:声明|记录|内容|数量|与实物|与实际)?(?:不一致|不符|错误|遗漏|不匹配|缺失|缺少|不足)|"
+    r"(?:主体|两态|多态|状态间|开关态|on/off|开关灯).{0,16}(?:形状|轮廓|形体|几何)(?:不一致|割裂|断裂|突变|完全不同|不符|不连续)|"
+    r"(?:形状|轮廓|形体|几何)(?:不一致|割裂|断裂|突变|完全不同)|"
+    r"(?:圆形|主体).{0,10}(?:变成|变为).{0,10}(?:光束|完全不同|无关物体)|"
+    r"STATE_INCONSISTENT|silhouette\s*(?:drift|mismatch|broken|rupture)|shape\s*(?:mismatch|inconsistent|rupture)|"
     r"缺少(?!负空间|留白|视觉节奏|风格|美感)|缺失(?!负空间|留白|视觉节奏|风格|美感)|missing|mismatch|invalid|wrong size|incomplete", re.I
 )
 

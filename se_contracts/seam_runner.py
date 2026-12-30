@@ -63,6 +63,21 @@ from .scenario_runner import (
 
 _SKIP_DIR_PARTS = {"node_modules", ".godot", "__pycache__", "tests", "test", ".git"}
 _SCAN_SUFFIXES = {".json", ".ts", ".js", ".mjs", ".py", ".gd", ".cs", ".yaml", ".yml"}
+#: Platform-managed runtime/harness files (same authoritative set as
+#: execution_plane/total_verify.py::_PLATFORM_MANAGED_RUNTIME_RELS and
+#: execution_plane/release_evidence.py::_PLATFORM_MANAGED_HARNESS_PATHS).
+#: They are injected/refreshed by the platform and may legitimately reference
+#: engine/platform internals; symbol-closure must not treat them as business
+#: source (and must still scan every real business source file).
+_PLATFORM_MANAGED_RELS = frozenset({
+    "game/tools/scenario_replay.gd",
+    "game/tools/scenario_replay.mjs",
+    "game/tools/rule_runtime.gd",
+    "game/tools/rule_runtime.mjs",
+    "game/src/platform/rule_runtime.mjs",
+    "game/src/platform/html5_media_runtime.mjs",
+})
+_PLATFORM_MANAGED_PREFIXES = ("game/src/platform/",)
 
 
 def _utc_now_iso() -> str:
@@ -90,6 +105,14 @@ def _iter_merged_code_files(workdir: Path, engine_plugin_id: str) -> List[Path]:
                 continue
             rel_parts = set(p.relative_to(game_dir).parts)
             if rel_parts & _SKIP_DIR_PARTS:
+                continue
+            try:
+                rel_posix = p.relative_to(workdir).as_posix()
+            except ValueError:
+                rel_posix = p.relative_to(game_dir).as_posix()
+            if rel_posix in _PLATFORM_MANAGED_RELS or any(
+                rel_posix.startswith(prefix) for prefix in _PLATFORM_MANAGED_PREFIXES
+            ):
                 continue
             if p not in seen:
                 seen.add(p)

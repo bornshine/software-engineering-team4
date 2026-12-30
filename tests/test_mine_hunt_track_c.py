@@ -426,6 +426,10 @@ groups:
             "release_eligible": False,
             "verification_mode": "mock",
             "stale": False,
+            "blocking_reasons": [],
+            "release_blockers": [],
+            "l2_error": None,
+            "release_gate_error": None,
         })
         self.assertEqual(
             integ["final_delivery"],

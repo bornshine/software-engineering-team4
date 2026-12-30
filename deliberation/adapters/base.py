@@ -977,6 +977,10 @@ class AdapterRegistry:
         with self._lock:
             self._mode_notice = None
             explicit_mode = self._extract_explicit_mode(payload)
+            # Explicit ``force_mock`` requests persist the user's mode preference;
+            # internal derived mode (e.g. pool temporarily empty) must not rewrite
+            # disk unless the caller explicitly asked for it.
+            persist_mode = bool(payload.get("persist_mode", True))
             hard_locked = self._cli_force_mock or self._config_test_mode
             requested_mock = self.force_mock if explicit_mode is None else explicit_mode
             notice: Optional[Dict[str, Any]] = None
@@ -999,7 +1003,9 @@ class AdapterRegistry:
 
             # 磁盘上的持久化偏好不应被 --mock 进程顺手污染成 mock；
             # 只有调用方显式请求 mock 时才写入 mock。
-            if explicit_mode is not None:
+            if not persist_mode:
+                stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
+            elif explicit_mode is not None:
                 if hard_locked and not explicit_mode:
                     stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
                 else:
@@ -1007,7 +1013,7 @@ class AdapterRegistry:
             elif hard_locked:
                 stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
             else:
-                stored_mock = effective_mock
+                stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
 
             # 事务式更新：先在工作副本上应用全部变更并校验，失败时不留下半成品。
             new_specs = copy.deepcopy(self._specs)

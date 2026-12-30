@@ -62,6 +62,25 @@ from ._service_prompts import (
 
 logger = logging.getLogger("execution_plane.service")
 
+# Builtin runtime exceptions raised by our own code (not OrchestratorError and
+# not a model/provider failure). These are code defects: never re-feed them to
+# the producer as product feedback and never auto-retry them unchanged.
+_INTERNAL_RUNTIME_ERROR_TYPES = (
+    UnboundLocalError,
+    NameError,
+    AttributeError,
+    TypeError,
+    KeyError,
+    IndexError,
+    ZeroDivisionError,
+    RecursionError,
+    ValueError,
+    RuntimeError,
+    AssertionError,
+    LookupError,
+    ArithmeticError,
+)
+
 
 def _supports_incremental_rework(task_kind, is_integ_runtime: bool, item: dict) -> bool:
     """判断本轮返工是否允许增量提交（仅返回修改文件，未改写域文件自动继承）。
@@ -504,6 +523,12 @@ class _ServiceProduceMixin:
     """Task production, AI review, R-03 bounded repair rounds, failure persistence, and claim heartbeat."""
 
     def _produce(self, session, bundle, group, item, budget, *, agent=None, reviewer=None, calls=None, review_lock=None):
+        # Derived items (e.g. runtime landing indexes) skip the task branch below;
+        # keep these bound so downstream lean-verify / repair logic can test them
+        # instead of raising UnboundLocalError.
+        task = None
+        payload = None
+        published = None
         version = len(item["versions"]) + 1
         initial_call_count = calls_count(calls)
         producer = agent.id if agent else "deterministic_mock"
@@ -958,6 +983,9 @@ class _ServiceProduceMixin:
         def _run_review(cur_files, cur_declared, cur_checks):
             """在给定候选文件上运行一次异构验收；把 AI.REVIEW.v1 追加进 cur_checks。"""
             nonlocal live_review_calls, reviewer_model_used, reviewer_fallback_used
+            # Mock reviewers never assign this below; keep it bound so the
+            # evidence dict reads an empty string instead of UnboundLocalError.
+            reviewer_served_model = ""
             excerpts = _svc().review_text_excerpts(
                 cur_files,
                 per_file_limit=self.review_excerpt_limit,
@@ -1059,6 +1087,8 @@ class _ServiceProduceMixin:
 
         is_tier1_lean = (
             _lean_verify_enabled()
+            and task is not None
+            and not item.get("derived")
             and task.kind in (TaskKind.ART, TaskKind.AUD, TaskKind.NAR)
             and not is_integ_runtime
             and not is_bootstrap_tech
@@ -1489,17 +1519,29 @@ class _ServiceProduceMixin:
         error_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
         message = self.guard.redact_text(exc.message if isinstance(exc, OrchestratorError) else str(exc))
         details = self.guard.redact_obj(exc.details) if isinstance(exc, OrchestratorError) else {}
+        internal_error = (
+            not isinstance(exc, OrchestratorError)
+            and isinstance(exc, _INTERNAL_RUNTIME_ERROR_TYPES)
+        )
+        if internal_error:
+            error_code = "ERR_INTERNAL_RUNTIME"
+            details = {
+                "reason": "internal_runtime_error",
+                "error_type": type(exc).__name__,
+                "error_class": "internal",
+                "retryable": False,
+            }
         calls_error = getattr(calls, "last_error", None)
         if isinstance(calls_error, dict):
             calls_error = self.guard.redact_obj(calls_error)
         now = _svc().utc_now_iso()
         # NO_VERDICT：传输/限流/超时/5xx/检查器崩溃/本地工种锁临时忙没有产生验收结论，
         # 与语义打回（REJECT）分离——不判失败、不打回生产者、不计返工。
-        machine = _svc().classify_machine_failure(
+        machine = None if internal_error else _svc().classify_machine_failure(
             error_code, details, calls_error, message)
         # 内部确定性检查错误（如 L1 检查器自身抛 TypeError）不属于模型输出错误：
         # 记录清楚并允许重试，避免把「检查器崩了」误报成不可重试的产物缺陷。
-        retryable = (
+        retryable = False if internal_error else (
             error_code in {
                 "ERR_EXEC_AI_PROVIDER",
                 "ERR_EXEC_AI_RESPONSE",
@@ -1508,7 +1550,7 @@ class _ServiceProduceMixin:
             or bool(details.get("retryable"))
             or (isinstance(machine, dict) and machine.get("kind") == "transient_lock_conflict")
         )
-        verdict = VERDICT_NO_VERDICT if machine else VERDICT_REJECT
+        verdict = "INTERNAL_ERROR" if internal_error else (VERDICT_NO_VERDICT if machine else VERDICT_REJECT)
         error_entry = {
             "at": now,
             "action": action,
@@ -1521,6 +1563,8 @@ class _ServiceProduceMixin:
             "calls_error": calls_error,
             "verdict": verdict,
             **({"machine_failure": machine} if machine else {}),
+            **({"error_class": "internal", "error_type": type(exc).__name__}
+               if internal_error else {}),
         }
         logger.warning(
             "L3 AI call failed [project=%s action=%s task=%s error=%s]: %s",
@@ -1586,7 +1630,25 @@ class _ServiceProduceMixin:
                 if item is not None:
                     item["last_ai_error"] = error_entry
                     item["claim"] = None
-                    if machine:
+                    if internal_error:
+                        # 执行层代码缺陷：不写生产者 feedback、不自动重试，挂起待人工。
+                        item["machine_failure_streak"] = 0
+                        self._park_item_for_human(
+                            db, key, group, item, kind="internal_error",
+                            verdict="INTERNAL_ERROR",
+                            reason=(
+                                f"执行层内部运行时异常（{type(exc).__name__}）："
+                                "代码缺陷导致，非产物缺陷；已挂起待人工，"
+                                "未打回生产者、未自动重试。"
+                            ),
+                            extra={
+                                "internal_error": {
+                                    "error_type": type(exc).__name__,
+                                    "message": message[:1000],
+                                }
+                            },
+                        )
+                    elif machine:
                         # 机器失败：不写 feedback（不是生产者的错）、不计
                         # machine_gap/god 返工；连败达上限挂起待人工。
                         streak = int(item.get("machine_failure_streak") or 0) + 1
@@ -1622,7 +1684,14 @@ class _ServiceProduceMixin:
                     group["state_revision"] += 1
                 if group is not None and action != "submit":
                     group["last_ai_error"] = error_entry
-                    if machine:
+                    if internal_error:
+                        group.pop("no_verdict", None)
+                        group["internal_error"] = {
+                            "error_type": type(exc).__name__,
+                            "message": message[:1000],
+                            "at": now,
+                        }
+                    elif machine:
                         # 回填复验/终检侧传输失败：只标记 NO_VERDICT 待重试，
                         # 不得据此判终检失败（终检侧同名三态消费此标记）。
                         group["no_verdict"] = {
@@ -1639,7 +1708,11 @@ class _ServiceProduceMixin:
                     **({"group_id": group["group_id"]} if group is not None else {}),
                     **({"task_id": body.get("task_id")} if isinstance(body, dict) and body.get("task_id") else {}),
                 }
-                self._emit(db, key, group, "ai_call_failed", payload, source="execution", actor="system")
+                self._emit(
+                    db, key, group,
+                    "internal_error" if internal_error else "ai_call_failed",
+                    payload, source="execution", actor="system",
+                )
                 if plan is not None:
                     self._save(db, key, plan)
         except Exception as record_exc:  # never mask the original model error

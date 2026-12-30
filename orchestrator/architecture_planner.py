@@ -27,6 +27,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from se_contracts.context import (
+    CONTRACT_ID_PATTERN,
+    contract_id_whitelist,
+    flatten_contract_ids,
+)
+from se_contracts.contracts_builder import (
+    build_state_events_contract,
+    extract_explicit_input_id,
+    is_requirement_input_id,
+)
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
@@ -52,7 +62,17 @@ XINTEG_PREFIX = "XINTEG-"
 DEFAULT_STAGE = "DEV_STAGE_2"
 DEFAULT_ROLE = "ROLE_DEV"
 
-_TOKEN_RE = re.compile(r"[A-Z][A-Z0-9_]{3,}")
+_MIXED_CASE_CONTRACT_SYMBOL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:ST|EVT|IN)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])"
+)
+# Reuse se_contracts.context.CONTRACT_ID_PATTERN directly once it supports mixed-case
+# identifiers (Wave 4 W4-1); keep the identical ASCII-bounded pattern as a safe bridge.
+_TOKEN_RE = (
+    CONTRACT_ID_PATTERN
+    if "[A-Za-z0-9_]" in CONTRACT_ID_PATTERN.pattern.split("_", 1)[-1]
+    else _MIXED_CASE_CONTRACT_SYMBOL_RE
+)
+_CONTRACT_PREFIX_RE = re.compile(r"^(?:ST|EVT|IN)_")
 _MODULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,23}$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -128,6 +148,79 @@ def _tokenize(text: Any) -> List[str]:
     if not text:
         return []
     return _TOKEN_RE.findall(str(text))
+
+
+def _looks_like_contract_symbol(symbol: str) -> bool:
+    return bool(symbol and _CONTRACT_PREFIX_RE.match(symbol))
+
+
+def _extract_declared_symbols(text: Any, allowed: Set[str]) -> List[str]:
+    """Extract full, case-sensitive declared contract identifiers from prose without truncation."""
+    if not text or not allowed:
+        return []
+    raw = str(text)
+    matches: List[Tuple[int, str]] = []
+    seen: Set[str] = set()
+    for m in _TOKEN_RE.finditer(raw):
+        tok = m.group(0)
+        if tok in allowed and tok not in seen:
+            seen.add(tok)
+            matches.append((m.start(), tok))
+    # Also handle any valid declared ID that might not match the standard ST_/EVT_/IN_ shape
+    # (e.g. explicit requirement input IDs), matching longest-first on ASCII word boundaries.
+    for ident in sorted((a for a in allowed if a not in seen), key=len, reverse=True):
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(ident)}(?![A-Za-z0-9_])")
+        m = pat.search(raw)
+        if m is not None:
+            seen.add(ident)
+            matches.append((m.start(), ident))
+    matches.sort(key=lambda pair: pair[0])
+    return [tok for _, tok in matches]
+
+
+def _validate_plan_symbol_list(
+    raw_symbols: Sequence[Any],
+    allowed: Set[str],
+    *,
+    owner_label: str,
+    err_code: str,
+    warn_code: str,
+    errors: List[str],
+    warnings: List[str],
+    limit: int,
+) -> List[str]:
+    """Strictly validate link/XINTEG symbol membership against authoritative contract IDs.
+
+    - Exact member of ``allowed`` -> kept (preserving exact casing).
+    - Contract-shaped token (``ST_`` / ``EVT_`` / ``IN_``) NOT in ``allowed`` (including
+      truncated or ambiguous prefixes like ``ST_M`` / ``EVT_W``) -> HARD error naming
+      ``owner_label`` (``link_id`` / ``node_id``) and prefix candidates so LLM repair runs.
+    - Non-contract prose/enum tokens (e.g. ``PLAYING``, ``ENDED``) -> warning & dropped.
+    """
+    syms: List[str] = []
+    for raw_s in raw_symbols:
+        ss = str(raw_s).strip()
+        if not ss:
+            continue
+        if ss in allowed:
+            if ss not in syms:
+                syms.append(ss)
+            continue
+        if _looks_like_contract_symbol(ss):
+            candidates = [k for k in sorted(allowed) if k.startswith(ss) and len(k) > len(ss)]
+            if candidates:
+                cand_text = ", ".join(candidates[:6])
+                errors.append(
+                    f"{err_code}: {owner_label} 包含疑似截断或歧义的契约符号 {ss!r}"
+                    f"（权威候选: {cand_text}），必须使用完整声明 ID"
+                )
+            else:
+                errors.append(
+                    f"{err_code}: {owner_label} 引用了交接契约中未声明的符号 {ss!r}"
+                )
+        else:
+            warnings.append(f"{warn_code}: {owner_label} 的非契约符号 {ss!r} 不在交接包契约中，已剔除")
+    return syms[:limit]
 
 
 def _id_list(value: Any) -> List[str]:
@@ -326,12 +419,42 @@ def _split_oversized_modules(
 
 
 def _allowed_symbols(bundle: HandoffBundle) -> Set[str]:
-    """All contract-like identifiers that legitimately exist in the handoff."""
+    """All authoritative contract identifiers declared in the handoff (exact case, no truncation)."""
+    allowed: Set[str] = set()
     try:
-        raw = json.dumps(bundle.model_dump(mode="json"), ensure_ascii=False)
+        se_contract, _ = build_state_events_contract(bundle)
+        allowed.update(flatten_contract_ids(contract_id_whitelist(se_contract)))
     except Exception:
-        raw = str(bundle)
-    return set(_TOKEN_RE.findall(raw))
+        pass
+    for disc in ("system", "narrative", "art", "audio"):
+        reqs = getattr(bundle, f"{disc}_requirements", None)
+        if reqs is None:
+            continue
+        for d in getattr(reqs, "stage_deliverables", []) or []:
+            for field_name in (
+                "exposed_state_ids",
+                "emitted_event_ids",
+                "linked_state_ids",
+                "trigger_event_ids",
+            ):
+                for ident in _id_list(getattr(d, field_name, None)):
+                    if ident:
+                        allowed.add(ident)
+            for raw_inp in getattr(d, "inputs", None) or []:
+                text = str(raw_inp or "").strip()
+                if not text:
+                    continue
+                if is_requirement_input_id(text):
+                    allowed.add(text)
+                    continue
+                explicit_id = extract_explicit_input_id(text)
+                if explicit_id:
+                    allowed.add(explicit_id)
+                    continue
+                m = re.match(r"^\s*(IN_[A-Z0-9][A-Za-z0-9_]*)(?=\s*(?:[：:—–\-（(]|\s|$))", text)
+                if m:
+                    allowed.add(re.sub(r"^(?:IN_)+", "IN_", m.group(1)))
+    return {s for s in allowed if s}
 
 
 def _deliverable_symbols(deliverable: Any) -> Tuple[List[str], List[str]]:
@@ -875,7 +998,7 @@ def _derive_relations(
                 "source": "system_interaction_matrix",
             }
         )
-        symbols = [s for s in dict.fromkeys(_tokenize(rule["resolution_rule"])) if s in allowed][:MAX_SYMBOLS]
+        symbols = _extract_declared_symbols(rule["resolution_rule"], allowed)[:MAX_SYMBOLS]
         add_link(
             {
                 "from_task": a,
@@ -907,9 +1030,8 @@ def _derive_relations(
         need["triggers"].update({a, b})
         rule = next((r for r in rules if tuple(sorted(r["pair"][:2])) == (a, b)), None)
         text = rule["resolution_rule"] if rule else ""
-        for s in _tokenize(text):
-            if s in allowed:
-                need["symbols"].add(s)
+        for s in _extract_declared_symbols(text, allowed):
+            need["symbols"].add(s)
         if text:
             need["checks"].append(f"联调验证 {a} 与 {b} 的并发/裁决规则：{_clean_text(text, 320)}")
             need["rationale"].append(f"{a}×{b} 存在跨模块并发裁决约束")
@@ -1290,14 +1412,6 @@ def validate_and_normalize(
         if sig in seen_link_sig:
             continue
         seen_link_sig.add(sig)
-        raw_symbols = raw.get("symbols") if isinstance(raw.get("symbols"), list) else []
-        syms: List[str] = []
-        for s in raw_symbols:
-            ss = str(s).strip()
-            if ss in allowed and ss not in syms:
-                syms.append(ss)
-            elif ss and ss not in allowed:
-                warnings.append(f"W_LINK_SYMBOL: {a}->{b} 的符号 {ss} 不在交接包契约中，已剔除")
         lid = str(raw.get("link_id") or "").strip()
         if not lid or lid in seen_lids:
             seq = len(links) + 1
@@ -1306,6 +1420,17 @@ def validate_and_normalize(
                 seq += 1
                 lid = f"L-{seq:03d}"
         seen_lids.add(lid)
+        raw_symbols = raw.get("symbols") if isinstance(raw.get("symbols"), list) else []
+        syms = _validate_plan_symbol_list(
+            raw_symbols,
+            allowed,
+            owner_label=f"cross_links {lid} ({a}->{b})",
+            err_code="E_LINK_SYMBOL_INVALID",
+            warn_code="W_LINK_SYMBOL",
+            errors=errors,
+            warnings=warnings,
+            limit=MAX_SYMBOLS,
+        )
         links.append(
             {
                 "link_id": lid,
@@ -1314,7 +1439,7 @@ def validate_and_normalize(
                 "from_module": task_modules.get(a, ""),
                 "to_module": task_modules.get(b, ""),
                 "kind": kind,
-                "symbols": syms[:MAX_SYMBOLS],
+                "symbols": syms,
                 "rationale": _clean_text(raw.get("rationale"), 240),
                 "hard": False,
             }
@@ -1384,11 +1509,16 @@ def validate_and_normalize(
         if raw_mods and raw_mods != mods_derived:
             warnings.append(f"W_XINTEG_MODULE: {nid} 的 module_ids 与触发任务所属模块不一致，已按触发任务重算")
         raw_syms = raw.get("symbols") if isinstance(raw.get("symbols"), list) else []
-        syms: List[str] = []
-        for s in raw_syms:
-            ss = str(s).strip()
-            if ss in allowed and ss not in syms:
-                syms.append(ss)
+        syms = _validate_plan_symbol_list(
+            raw_syms,
+            allowed,
+            owner_label=f"xintegr {nid}",
+            err_code="E_XINTEG_SYMBOL_INVALID",
+            warn_code="W_XINTEG_SYMBOL",
+            errors=errors,
+            warnings=warnings,
+            limit=MAX_SYMBOLS + 2,
+        )
         checks_raw = raw.get("checks") if isinstance(raw.get("checks"), list) else []
         checks = [c for c in (_clean_text(x, 360) for x in checks_raw) if c][:MAX_CHECKS]
         gdd_refs = sorted({mod_by_id[m]["gdd_ref"] for m in mods_derived if m in mod_by_id})
@@ -1399,7 +1529,7 @@ def validate_and_normalize(
                 "module_ids": mods_derived,
                 "trigger_task_ids": triggers,
                 "gdd_refs": gdd_refs,
-                "symbols": syms[:MAX_SYMBOLS + 2],
+                "symbols": syms,
                 "checks": checks,
                 "rationale": _clean_text(raw.get("rationale"), 200),
             }
@@ -1853,7 +1983,13 @@ def plan_architecture(
 
     previous_plan: Optional[Dict[str, Any]] = None
     last_errors: List[str] = []
-    current_max_tokens = max(512, int(cfg.get("max_tokens", 6144)))
+    raw_max_tokens = cfg.get("max_tokens")
+    try:
+        parsed_max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else 6144
+    except (TypeError, ValueError):
+        parsed_max_tokens = 6144
+    # None / 0 / negative means "unset" -> use the safe default, never 512.
+    current_max_tokens = 6144 if parsed_max_tokens <= 0 else max(512, parsed_max_tokens)
     fallback_model = str(cfg.get("fallback_model") or "").strip()
     fallback_switched = False
     pool_retries_used = 0

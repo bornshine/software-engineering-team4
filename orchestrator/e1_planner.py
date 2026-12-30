@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 import yaml
 
+from se_contracts.context import is_non_runtime_nar_style_guide
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integ_runtime_contract import (
@@ -317,6 +318,15 @@ def _make_production_group(
         for d in disciplines
         if hasattr(bundle, f"{d}_requirements")
     })
+    nar_reqs = getattr(bundle, "narrative_requirements", None)
+    nar_gc = getattr(nar_reqs, "global_constraints", None)
+    nar_gc_dict = nar_gc if isinstance(nar_gc, dict) else None
+    is_zero_text_nar = bool(nar_gc_dict and nar_gc_dict.get("zero_player_text") is True)
+    nar_deliverables_by_req = {
+        str(getattr(d, "req_id", "") or ""): d
+        for d in (getattr(nar_reqs, "stage_deliverables", None) or [])
+        if getattr(d, "req_id", None)
+    }
     policies: Dict[str, Dict[str, Any]] = {}
     last_in_reuse: Dict[str, str] = {}
     for t in mod_tasks:
@@ -325,10 +335,19 @@ def _make_production_group(
             if t.reuse_group in last_in_reuse:
                 intra_deps.append(last_in_reuse[t.reuse_group])
             last_in_reuse[t.reuse_group] = t.task_id
+        nar_req_id = str(t.req_id or t.task_id).strip()
+        nar_item = nar_deliverables_by_req.get(nar_req_id) if t.kind == TaskKind.NAR else None
+        skip_nar_landing = is_zero_text_nar or (
+            t.kind == TaskKind.NAR
+            and is_non_runtime_nar_style_guide(
+                nar_item if nar_item is not None else ({"req_id": nar_req_id} if nar_req_id else None),
+                nar_gc_dict,
+            )
+        )
         policies[t.task_id] = {
             "task_id": t.task_id,
             "rigidity": "RIGID" if t.kind in (TaskKind.ART, TaskKind.AUD) else "AUTO",
-            "landing": "required" if (has_sys and t.kind == TaskKind.NAR) else "none",
+            "landing": "required" if (has_sys and t.kind == TaskKind.NAR and not skip_nar_landing) else "none",
             "write_scope": list(t.writable_paths),
             "depends_on": intra_deps,
         }
@@ -383,6 +402,18 @@ def _make_runtime_integration_group(task: Any, bundle: HandoffBundle) -> Dict[st
     }
 
 
+def is_task_reused_or_waived(task: Any) -> bool:
+    """Whether a task is already satisfied via delta reuse (REUSED+SUCCEEDED) or waiver (SKIPPED+waiver)."""
+    if task is None:
+        return False
+    if task.state == TaskStatus.SUCCEEDED and getattr(task, "delta_tag", None) == "REUSED":
+        return True
+    skip = getattr(task, "skip", None)
+    if task.state == TaskStatus.SKIPPED and bool(getattr(skip, "waiver", False)):
+        return True
+    return False
+
+
 def group_is_ready(
     session: SessionState,
     entry: Dict[str, Any],
@@ -396,15 +427,25 @@ def group_is_ready(
     ``rework_ids`` (v6.3) narrows the readiness check after a partial L2
     rejection: only the failed subset must be retryable; the remaining items
     stay ``WAITING_VERIFY`` because L3 preserved their approved artifacts.
+
+    Batch B (#09): tasks already satisfied via cross-version reuse
+    (``delta_tag == "REUSED"`` and ``SUCCEEDED``) or explicit waiver
+    (``SKIPPED`` with ``skip.waiver is True``) do not block a partially
+    reused/waived group, while a group whose tasks are ALL satisfied returns
+    ``False`` so it never enters normal LLM production dispatch.
     """
     if any(dep not in active_groups for dep in entry.get("depends_on", [])):
         return False
     rework = {str(tid) for tid in (rework_ids or [])}
+    actionable_states = (TaskStatus.PENDING, TaskStatus.READY, TaskStatus.FAILED)
+    has_actionable = False
     for tid in entry.get("task_ids", []):
         task = session.tasks.get(tid)
         if task is None:
             return False
-        allowed = (TaskStatus.PENDING, TaskStatus.READY, TaskStatus.FAILED)
+        if is_task_reused_or_waived(task) and not (rework and tid in rework):
+            continue
+        allowed = actionable_states
         if rework and tid not in rework:
             allowed = (*allowed, TaskStatus.WAITING_VERIFY)
             if replaces_inflight:
@@ -413,7 +454,9 @@ def group_is_ready(
                 allowed = (*allowed, TaskStatus.RUNNING, TaskStatus.SUCCEEDED)
         if task.state not in allowed:
             return False
-    return True
+        if task.state in actionable_states or (rework and tid in rework):
+            has_actionable = True
+    return has_actionable
 
 
 def _propagate_group_dependencies(groups: Dict[str, Dict[str, Any]], tasks: Dict[str, Any]) -> None:

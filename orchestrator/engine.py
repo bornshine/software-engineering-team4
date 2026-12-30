@@ -62,7 +62,7 @@ from se_contracts.contracts_builder import (
 from se_contracts.git_sandbox import GitSandbox
 from se_contracts.handoff import load_handoff_bundle, resolve_project_display_name
 from se_contracts.hashing import DELIVERY_INDEX_FIELDS, canonical_file_bytes, compute_file_sha256, delivery_index_matches, stable_json_sha256
-from se_contracts.write_scope import get_scenario_dir
+from se_contracts.write_scope import get_scenario_dir, is_path_allowed
 from se_contracts.integration import (
     ERR_INTEGRATION_OWNER_DISABLED,
     INTEGRATION_OWNER_EXECUTION,
@@ -128,7 +128,7 @@ from .delegation_contract import (
     validate_merge_audit_receipt,
 )
 from .delta_reconciler import reconcile_delta_upgrade
-from .e1_planner import build_e1_plan, group_is_ready, load_e1_templates
+from .e1_planner import build_e1_plan, group_is_ready, is_task_reused_or_waived, load_e1_templates
 from .e8_receiver import check_delta_workspace, publish_e8_package, receive_e8_package
 from .estimator import add_rework_delay, apply_estimates
 from .execution_channel import (
@@ -1182,13 +1182,22 @@ class OrchestratorEngine(
                         and session.tasks[tid].state in (TaskStatus.RUNNING, TaskStatus.WAITING_VERIFY)
                         for tid in (group_entry.get("task_ids") or [])
                     )
-                    if rec.get("status") != "MILESTONE_ACTIVE" and in_flight:
+                    reserved = rec.get("budget_reserved") or {}
+                    has_unsettled_reservation = bool(reserved) and not reserved.get("settled")
+                    status_in_flight = str(rec.get("status") or "") in (
+                        "DISPATCH_PENDING", "DISPATCHED", "DELIVERED",
+                    )
+                    if rec.get("status") != "MILESTONE_ACTIVE" and (in_flight or status_in_flight):
                         rec["status"] = "REWORK_REQUESTED"
                         rec["revoked_at"] = utc_now_iso()
                         # A revoked dispatch must never be resent from its
                         # persisted pending event (item 8 x item 4).
                         rec.pop("pending_event", None)
-                        state["pending_deliveries"].pop(gid, None)
+                        state.setdefault("pending_deliveries", {}).pop(gid, None)
+                        self._release_group_budget_reservation(session, state, gid)
+                    elif rec.get("status") != "MILESTONE_ACTIVE" and has_unsettled_reservation:
+                        # 取消运行中任务时，非活跃组只要仍占用未结算预留即释放，
+                        # 不再受限于组内是否有 RUNNING/WAITING_VERIFY 任务。
                         self._release_group_budget_reservation(session, state, gid)
                 for t in session.tasks.values():
                     if t.state in (TaskStatus.RUNNING, TaskStatus.WAITING_VERIFY):
@@ -1199,6 +1208,25 @@ class OrchestratorEngine(
                 return {"project_state": session.project_state.value}
 
             raise OrchestratorError("ERR_CONTROL_INVALID", f"不支持的控制动作: {action}")
+
+    def activate_milestone(self, project_id: str, group_id: str, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        """激活里程碑并在 E8_MILESTONE_ACTIVE 后清理/结清历史投影升级残留。"""
+        result = super().activate_milestone(project_id, group_id, *args, **kwargs)
+        try:
+            with self._lock:
+                session = self._load_session(project_id)
+                bundle = self._get_bundle(session)
+                state = self._load_e1_e8_state(session, bundle)
+                if self._resolve_projection_escalations_locked(
+                    session, state, str(group_id), utc_now_iso()
+                ):
+                    self._save_e1_e8_state(project_id, state)
+        except Exception as exc:  # 清理失败不影响已成功的里程碑激活
+            logger.warning(
+                "Failed to resolve projection escalations after activation [project=%s group=%s]: %s",
+                project_id, group_id, exc,
+            )
+        return result
 
     def _refresh_dependencies_locked(self, session: SessionState) -> None:
         for t in session.tasks.values():

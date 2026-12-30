@@ -598,11 +598,16 @@ function loadStudio() {
   const execSrc = fs.readFileSync(path.join(REPO_ROOT, "frontend", "execution.js"), "utf8");
   assert.ok(execSrc.includes("repairInfo.rounds") && execSrc.includes("repairInfo.escalation"), "repairInfo 应优先读取后端真实字段 rounds/outcome/escalation/stop_reason");
   assert.ok(execSrc.includes("前往 02 制作排程核对场景"), "execution.js 必须保留 前往 02 制作排程核对场景 文案");
+  const parseAssetVer = (html, file) => {
+    const m = html.match(new RegExp(`${file.replace(".", "\\.")}\\?v=(\\d+)\\.(\\d+)\\.(\\d+)`));
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const verGe = (a, b) => Boolean(a && (a[0] !== b[0] ? a[0] > b[0] : a[1] !== b[1] ? a[1] > b[1] : a[2] >= b[2]));
   const l2Html = fs.readFileSync(path.join(REPO_ROOT, "frontend", "index.html"), "utf8");
-  assert.ok(l2Html.includes("execution.js?v=7.6.10"), "frontend/index.html 应递增 execution.js 版本号");
-  assert.ok(l2Html.includes("app.js?v=7.6.15"), "frontend/index.html 应递增 app.js 版本号");
+  assert.ok(verGe(parseAssetVer(l2Html, "execution.js"), [7, 6, 12]), "frontend/index.html 应递增 execution.js 版本号 (>= 7.6.12)");
+  assert.ok(verGe(parseAssetVer(l2Html, "app.js"), [7, 6, 17]), "frontend/index.html 应递增 app.js 版本号 (>= 7.6.17)");
   const studioHtml = fs.readFileSync(path.join(REPO_ROOT, "studio_frontend", "index.html"), "utf8");
-  assert.ok(studioHtml.includes("app.js?v=7.6.17"), "studio_frontend/index.html 应递增 app.js 版本号");
+  assert.ok(verGe(parseAssetVer(studioHtml, "app.js"), [7, 6, 19]), "studio_frontend/index.html 应递增 app.js 版本号 (>= 7.6.19)");
 
   // P1 #3 静态+逻辑校验：frontend/app.js bootstrap() 解析 URL query task_id / req_id / group_id 并触发 focusTaskAndScenarioFromL3
   const appJsSrc = fs.readFileSync(path.join(REPO_ROOT, "frontend", "app.js"), "utf8");
@@ -670,6 +675,277 @@ function loadStudio() {
   );
   assert.ok(liveHtml.includes("2 条验收场景中 1 条未通过：SYS-003-SC1"), liveHtml);
   assert.ok(!liveHtml.includes("共享编排 L1 确定性检查"), "L2 详情面板不应再展示静态空话");
+}
+
+/* ------------------------------------------------------------------ *
+ * 6. Wave 4 W4-4 回归：qa.l2_error、autorun_wave waiting_disposition、failover accepted:false、L1-only 防 404 盲轮询
+ * ------------------------------------------------------------------ */
+{
+  const { exec } = loadExecution();
+
+  // 6a. execution.js 渲染 qa.l2_error（对象形态 + 字符串形态）
+  const htmlDictErr = exec.renderTotalIntegration({
+    remote_role: "execution",
+    groups: {},
+    integration: {
+      state: "COLLECTING",
+      qa_final: {
+        passed: false,
+        verdict: "NO_VERDICT",
+        verification_mode: "real",
+        l2_error: { error_code: "ERR_QA_TIMEOUT", message: "独立 QA 模型响应超时" },
+      },
+    },
+  });
+  assert.ok(htmlDictErr.includes("QA 评审报错："), "dict 形态 qa.l2_error 必须渲染 QA 评审报错");
+  assert.ok(htmlDictErr.includes("独立 QA 模型响应超时"), htmlDictErr);
+
+  const htmlStrErr = exec.renderTotalIntegration({
+    remote_role: "execution",
+    groups: {},
+    integration: {
+      state: "COLLECTING",
+      qa_final: {
+        passed: false,
+        verdict: "REJECT",
+        verification_mode: "real",
+        l2_error: "QA 模型网关连接中断",
+      },
+    },
+  });
+  assert.ok(htmlStrErr.includes("QA 评审报错：") && htmlStrErr.includes("QA 模型网关连接中断"), "string 形态 qa.l2_error 必须渲染 QA 评审报错");
+
+  // 6b. execution.js summarizeAutorunWaveResult：含 waiting_disposition_groups（中文提示 + focusDisposition）vs 不含（保留既有 no_runnable_groups）
+  const waveWithWd = exec.summarizeAutorunWaveResult({
+    delivered_groups: [],
+    pending_review_groups: [],
+    failed_groups: [],
+    steps: [],
+    stopped_reason: "no_runnable_groups",
+    waiting_disposition_groups: ["TG-M01", "TG-M02"],
+    waiting_disposition_items: [
+      { group_id: "TG-M01", task_id: "SYS-001" },
+      { group_id: "TG-M02", task_id: "NAR-001" },
+    ],
+  });
+  assert.equal(waveWithWd.focusDisposition, true);
+  assert.equal(waveWithWd.error, "", "含 waiting_disposition_groups 时不应直接抛出英文 no_runnable_groups 错误");
+  assert.ok(waveWithWd.notice.includes("有 2 组") && waveWithWd.notice.includes("等待人工裁决"), waveWithWd.notice);
+  assert.ok(!waveWithWd.notice.includes("no_runnable_groups"));
+
+  const wavePureEmpty = exec.summarizeAutorunWaveResult({
+    delivered_groups: [],
+    pending_review_groups: [],
+    failed_groups: [],
+    steps: [],
+    stopped_reason: "no_runnable_groups",
+    waiting_disposition_groups: [],
+    waiting_disposition_items: [],
+  });
+  assert.equal(wavePureEmpty.focusDisposition, false);
+  assert.equal(wavePureEmpty.error, "no_runnable_groups", "不含 waiting_disposition 时保持既有 no_runnable_groups 行为");
+
+  // 6c. Studio classifyStudioJobOutcome：waiting_disposition_groups 非空时即使 noop + no_runnable_groups 也判 pausedForHuman 并给中文文案
+  const { ui } = loadStudio();
+  const wdOutcome = ui.classifyStudioJobOutcome(
+    {
+      status: "succeeded",
+      result: {
+        stop_category: "noop",
+        stopped_reason: "no_runnable_groups",
+        paused_for_human: false,
+        waiting_disposition_groups: ["TG-M03"],
+        waiting_disposition_items: [{ group_id: "TG-M03", task_id: "SYS-003" }],
+      },
+    },
+    "并行波次推进"
+  );
+  assert.equal(wdOutcome.pausedForHuman, true);
+  assert.ok(wdOutcome.message.includes("有 1 组（TG-M03）共 1 项任务等待人工裁决"), wdOutcome.message);
+  assert.ok(!wdOutcome.message.includes("no_runnable_groups"));
+
+  const pureNoopOutcome = ui.classifyStudioJobOutcome(
+    {
+      status: "succeeded",
+      result: {
+        stop_category: "noop",
+        stopped_reason: "no_runnable_groups",
+        paused_for_human: false,
+        waiting_disposition_groups: [],
+        waiting_disposition_items: [],
+      },
+    },
+    "并行波次推进"
+  );
+  assert.equal(pureNoopOutcome.pausedForHuman, false, "无待裁决项的纯 noop 不得误判 pausedForHuman");
+
+  // 6d. Studio L1-only 项目防盲轮询 L2/L3 + failover accepted:false 走 warn 而非 ok
+  const fetchedUrls = [];
+  const customStudioDoc = makeDocFromHtml(["studio_frontend/index.html"]);
+  let failoverMockResp = {
+    ok: true,
+    failover: { switched: true, failed_model: "m-old", new_model: "m-new" },
+    autorun: { accepted: false, status: "rejected", error: "已有任务正在运行 (HTTP 409)" },
+  };
+  const customSandbox = {
+    document: customStudioDoc,
+    window: {
+      location: { hash: "", search: "", origin: "http://127.0.0.1:8090", pathname: "/" },
+      addEventListener() {},
+      parent: null,
+      localStorage: { getItem: () => "", setItem() {}, removeItem() {} },
+      sessionStorage: { getItem: () => "", setItem() {}, removeItem() {} },
+    },
+    history: { replaceState() {} },
+    URLSearchParams: NodeURLSearchParams,
+    URL,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    fetch: (url) => {
+      const u = String(url);
+      fetchedUrls.push(u);
+      if (u.includes("/api/studio/model-pool/failover")) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => failoverMockResp });
+      }
+      if (u.includes("/api/studio/status")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            links: [
+              {
+                project_id: "proj-l1-only",
+                in_l1: true,
+                in_l2: false,
+                in_l3: false,
+                l3_present: false,
+                l1_stage: "STEP1_CARD_PICK",
+                l2_state: null,
+                l3_state: null,
+              },
+            ],
+            modes: { deliberation_mock: true, orchestrator_mock: true, execution_mock: true },
+          }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+    },
+    console,
+  };
+  customSandbox.window.parent = customSandbox.window;
+  customSandbox.globalThis = customSandbox;
+  vm.runInContext(
+    fs.readFileSync(path.join(REPO_ROOT, "studio_frontend", "app.js"), "utf8"),
+    vm.createContext(customSandbox),
+    { filename: "studio_frontend/app.js" }
+  );
+  const customUi = customSandbox.__studioUiTruth__;
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // L1-only 项目应跳过 L2 与 L3 轮询
+  customUi.setStudioStatusForTest({
+    links: [
+      {
+        project_id: "proj-l1-only",
+        in_l1: true,
+        in_l2: false,
+        in_l3: false,
+        l3_present: false,
+        l1_stage: "STEP1_CARD_PICK",
+        l2_state: null,
+        l3_state: null,
+      },
+    ],
+  });
+  fetchedUrls.length = 0;
+  assert.equal(customUi.shouldPollL2ForProject("proj-l1-only"), false);
+  assert.equal(customUi.shouldPollL3ForProject("proj-l1-only"), false);
+  customUi.setActiveProject("proj-l1-only", { broadcast: false, persist: false });
+  await customUi.fetchProjectEvidence("proj-l1-only", { force: true });
+  await customUi.pollActiveProjectLive();
+  const blindCalls = fetchedUrls.filter(
+    (u) => u.includes("/orchestrator/api/projects/proj-l1-only") || u.includes("/execution/api/projects/proj-l1-only")
+  );
+  assert.deepEqual(blindCalls, [], `L1-only 项目不得盲打 L2/L3 接口，实际请求: ${JSON.stringify(blindCalls)}`);
+
+  // 交接至 L2/L3 后立即恢复轮询
+  customUi.setStudioStatusForTest({
+    links: [
+      {
+        project_id: "proj-l1-only",
+        in_l1: true,
+        in_l2: true,
+        in_l3: true,
+        l3_present: true,
+        l1_stage: "FROZEN",
+        l2_state: "RUNNING",
+        l3_state: "COLLECTING",
+      },
+    ],
+  });
+  assert.equal(customUi.shouldPollL2ForProject("proj-l1-only"), true);
+  assert.equal(customUi.shouldPollL3ForProject("proj-l1-only"), true);
+
+  // failover 切模成功但 autorun.accepted === false -> 必须走 warn 而非 ok
+  customUi.dismissAllToasts();
+  await customUi.handleStudioLiveAction("failover-model", "TG-M01", "SYS-001", { model: "m-old", disc: "system", err: "429" });
+  const foToasts = customUi.getToastSnapshot();
+  assert.ok(
+    foToasts.some((t) => t.kind === "warn" && t.msg.includes("m-new") && t.msg.includes("未受理") && t.msg.includes("HTTP 409")),
+    `failover autorun.accepted=false 必须弹 warn 提示原因：${JSON.stringify(foToasts)}`
+  );
+  assert.ok(
+    !foToasts.some((t) => t.kind === "ok" && t.msg.includes("m-new")),
+    `failover autorun.accepted=false 不得弹绿 ok Toast：${JSON.stringify(foToasts)}`
+  );
+
+  // 6e. Polish-B 回归：frontend/app.js refreshModeAndEvidence 在空 currentProjectId 时跳过 /evidence，彻底杜绝 /projects//evidence 404
+  const l2Fetched = [];
+  const l2Sandbox = {
+    window: {
+      location: { pathname: "/orchestrator/", origin: "http://127.0.0.1:8090", search: "", hash: "" },
+      addEventListener() {},
+      parent: null,
+      localStorage: { getItem: () => "", setItem() {}, removeItem() {} },
+    },
+    module: { exports: {} },
+    exports: {},
+    console,
+    URLSearchParams: NodeURLSearchParams,
+    URL,
+    setTimeout: () => 0,
+    clearTimeout: () => 0,
+    setInterval: () => 0,
+    clearInterval: () => 0,
+    fetch: (url) => {
+      const u = String(url);
+      l2Fetched.push(u);
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ modes: { deliberation_mock: true, orchestrator_mock: true, execution_mock: true }, links: [] }),
+      });
+    },
+  };
+  l2Sandbox.window.parent = l2Sandbox.window;
+  l2Sandbox.exports = l2Sandbox.module.exports;
+  l2Sandbox.globalThis = l2Sandbox;
+  vm.runInContext(
+    fs.readFileSync(path.join(REPO_ROOT, "frontend", "app.js"), "utf8"),
+    vm.createContext(l2Sandbox),
+    { filename: "frontend/app.js" }
+  );
+  l2Fetched.length = 0;
+  await l2Sandbox.module.exports.refreshModeAndEvidence();
+  const emptyEvidenceCalls = l2Fetched.filter((u) => u.includes("/evidence"));
+  assert.deepEqual(
+    emptyEvidenceCalls,
+    [],
+    `空 currentProjectId 时 refreshModeAndEvidence 不得发起 /evidence 请求，实际请求: ${JSON.stringify(emptyEvidenceCalls)}`
+  );
 }
 
 console.log("customer_disposition_frontend_ok");

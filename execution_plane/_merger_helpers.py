@@ -7,12 +7,15 @@ import sys
 from typing import Any, Dict, Optional, Sequence, Set
 
 from se_contracts.hashing import stable_json_sha256
+from se_contracts.context import CONTRACT_ID_PATTERN
 from se_contracts.integration import (
     ERR_TOTAL_STATE_CONFLICT,
     MACHINE_FAILURE_CODES,
     IntegrationError,
 )
 from se_contracts.schemas import SAFE_IDENTIFIER_RE, HandoffBundle, SessionState
+
+from .total_adapter import contract_symbol_regex
 
 
 def _tm():
@@ -304,7 +307,7 @@ _INTERFACE_PATH_MARKERS = (
     "tech_profile", "state_events", "asset_schemas", "modules_registry",
     "module_binding", "_system.json", "replay_harness", "scenario_replay",
 )
-_SYMBOL_RE = re.compile(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b")
+_SYMBOL_RE = contract_symbol_regex(CONTRACT_ID_PATTERN)
 
 
 def interface_surface(payload: Any) -> Optional[Dict[str, Any]]:
@@ -356,4 +359,3 @@ def early_cutoff_decision(old_payload: Any, new_payload: Any) -> Dict[str, Any]:
             "new_interface_sha256": new["sha256"],
             "changed_symbols": changed_symbols[:20],
             "changed_interface_files": changed_files[:20]}
-

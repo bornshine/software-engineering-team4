@@ -1845,19 +1845,28 @@ async function refreshModeAndEvidence() {
     });
   }
   // 证据报告体积可达数百 KB：仅在项目切换或状态/事件推进时重取，避免 SSE 触发的高频刷新。
+  // 隐藏 iframe 或切至「+ 新建项目」时 currentProjectId 可能为空，直接跳过避免发出 /projects//evidence 404。
+  const evPid = String(currentProjectId || "").trim();
+  if (!evPid) {
+    qaEvidence = null;
+    evidenceProjectId = "";
+    evidenceStateKey = "";
+    layerMode = mode;
+    return;
+  }
   const stateKey = [
-    currentProjectId,
+    evPid,
     sessionData && sessionData.project_state,
     sessionData && sessionData.qa_final_report_ref,
     sessionData && sessionData.last_event_seq,
   ].join("|");
-  if (evidenceProjectId !== currentProjectId || evidenceStateKey !== stateKey) {
+  if (evidenceProjectId !== evPid || evidenceStateKey !== stateKey) {
     try {
-      qaEvidence = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/evidence`);
+      qaEvidence = await apiGet(`/api/projects/${encodeURIComponent(evPid)}/evidence`);
     } catch {
       qaEvidence = null;
     }
-    evidenceProjectId = currentProjectId;
+    evidenceProjectId = evPid;
     evidenceStateKey = stateKey;
   }
   const qaSummary = resolveQaSummary(qaEvidence);
@@ -2275,6 +2284,33 @@ function renderL2ActionBar() {
             <button type="button" class="primary-btn" onclick="resumeL2FromBar()">▶ 恢复制作</button>
           </div>
         </div>`;
+    } else if (s.project_state === "BLOCKED") {
+      html += `
+        <div class="l2-ab-card is-warn" role="alert">
+          <div class="l2-ab-main">
+            <div class="l2-ab-title"><span class="l2-ab-badge warn">⚠ 制作已阻断（BLOCKED）</span><span>存在返工收敛耗尽或受阻任务，需人工处置后恢复</span>${devHoursPill}</div>
+            <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong> · 请在右侧「待你确认」或「契约与治理」处置受阻项，也可点击恢复授予新一轮返工预算。</div>
+          </div>
+          <div class="l2-ab-actions">
+            <button type="button" class="primary-btn" onclick="document.querySelector('[data-side=gates]')?.click()">查看待确认处置</button>
+            <button type="button" class="quiet-btn" onclick="resumeL2FromBar()">▶ 解阻并恢复制作</button>
+          </div>
+        </div>`;
+    } else if (s.project_state === "QA_FAILED") {
+      const qaFailMsg = typeof runtimeStatusData?.qa_final_failure === "string"
+        ? runtimeStatusData.qa_final_failure
+        : (runtimeStatusData?.qa_final_failure?.reason || runtimeStatusData?.qa_final_failure?.message || "");
+      html += `
+        <div class="l2-ab-card is-warn" role="alert">
+          <div class="l2-ab-main">
+            <div class="l2-ab-title"><span class="l2-ab-badge warn">⚠ 终检未通过（QA_FAILED）</span><span>QA-FINAL 存在阻塞项，修复后可重新终检</span>${devHoursPill}</div>
+            <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong>${qaFailMsg ? ` · ${esc(String(qaFailMsg).slice(0, 180))}` : " · 请打开「契约与治理」查看失败证据并处置。"}</div>
+          </div>
+          <div class="l2-ab-actions">
+            <button type="button" class="primary-btn" onclick="document.querySelector('[data-tab=governance]')?.click()">查看终检与治理 →</button>
+            <button type="button" class="quiet-btn" onclick="resumeL2FromBar()">▶ 确认并恢复继续</button>
+          </div>
+        </div>`;
     } else if (activeJobForProj || dispatchedKeys.length > 0) {
       const l3Groups = l3LiveSnapshot?.groups && typeof l3LiveSnapshot.groups === "object" ? Object.values(l3LiveSnapshot.groups) : [];
       const l3Attn = countL3HumanAttention(l3LiveSnapshot);
@@ -2393,7 +2429,11 @@ function renderL2ActionBar() {
             </div>
             <div class="l2-ab-actions">
               ${brakeBtnsHtml}
-              <button type="button" class="quiet-btn" onclick="if(window.parent!==window){window.parent.postMessage({type:'studio:switch-layer',layer:'execution',project_id:'${esc(s.project_id)}'},window.location.origin);}">去执行层看试玩窗与待审 →</button>
+              <button type="button" class="quiet-btn" onclick="${
+                API_BASE === "/orchestrator"
+                  ? `window.open('/execution/?project=${encodeURIComponent(s.project_id)}', '_blank', 'noopener')`
+                  : `document.querySelector('[data-tab=execution]')?.click()`
+              }">去执行层看试玩窗与待审 →</button>
             </div>
           </div>`;
       }
@@ -2608,28 +2648,36 @@ window.openG4GatePanel = () => {
   document.querySelector('[data-side="gates"]')?.click();
 };
 
-window.openCrModal = () => {
+window.openCrModal = (prefill = null) => {
   const body = document.getElementById("modal-body");
   const titleEl = document.getElementById("modal-title");
   const backdrop = document.getElementById("modal-backdrop");
   if (!body || !titleEl || !backdrop) return;
+  const pf = prefill && typeof prefill === "object" ? prefill : {};
   titleEl.textContent = "提出修改需求（支持 change_request/v2）";
   const taskIds = Object.keys(sessionData?.tasks || {}).filter((tid) => /^(SYS|NAR|ART|AUD)-/.test(tid));
-  const defaultReqs = selectedTaskId && taskIds.includes(selectedTaskId) ? selectedTaskId : taskIds.slice(0, 2).join(", ");
+  const prefillReqs = Array.isArray(pf.impacted_req_ids)
+    ? pf.impacted_req_ids.filter(Boolean).join(", ")
+    : String(pf.impacted_req_ids || "").trim();
+  const defaultReqs = prefillReqs || (selectedTaskId && taskIds.includes(selectedTaskId) ? selectedTaskId : taskIds.slice(0, 2).join(", "));
+  const initSource = String(pf.trigger_source || "playtest_feedback");
+  const initUseV2 = Boolean(pf.use_v2 || initSource === "verification_escalation" || initSource === "l1_contradiction_ccr");
+  const initProb = String(pf.problem_statement || "");
+  const initDelta = String(pf.requested_delta || "");
   body.innerHTML = `
     <div class="form-row"><label>反馈来源</label>
       <select id="cr-source">
-        <option value="playtest_feedback">试玩体验反馈</option>
-        <option value="visual_first_frame">画面视觉调整</option>
-        <option value="scope_cut">精简内容范围</option>
-        <option value="new_chapter">新增内容扩展</option>
-        <option value="verification_escalation">验收升级（含能力边界与失败证据）</option>
-        <option value="l1_contradiction_ccr">L1 需求矛盾（来自 CCR 升级）</option>
+        <option value="playtest_feedback" ${initSource === "playtest_feedback" ? "selected" : ""}>试玩体验反馈</option>
+        <option value="visual_first_frame" ${initSource === "visual_first_frame" ? "selected" : ""}>画面视觉调整</option>
+        <option value="scope_cut" ${initSource === "scope_cut" ? "selected" : ""}>精简内容范围</option>
+        <option value="new_chapter" ${initSource === "new_chapter" ? "selected" : ""}>新增内容扩展</option>
+        <option value="verification_escalation" ${initSource === "verification_escalation" ? "selected" : ""}>验收升级（含能力边界与失败证据）</option>
+        <option value="l1_contradiction_ccr" ${initSource === "l1_contradiction_ccr" ? "selected" : ""}>L1 需求矛盾（来自 CCR 升级）</option>
       </select>
     </div>
     <div class="form-row">
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-        <input type="checkbox" id="cr-use-v2" />
+        <input type="checkbox" id="cr-use-v2" ${initUseV2 ? "checked" : ""} />
         导出为 change_request/v2（自动附带已证实能力清单与接缝失败证据）
       </label>
     </div>
@@ -2645,8 +2693,8 @@ window.openCrModal = () => {
         : ""
     }
     <div class="form-row"><label>涉及的任务编号（逗号分隔）</label><input id="cr-reqs" value="${esc(defaultReqs)}" placeholder="如 SYS-001, NAR-001" /></div>
-    <div class="form-row"><label>发现了什么问题</label><textarea id="cr-prob" rows="2" placeholder="描述具体问题、失败现象或体验卡点"></textarea></div>
-    <div class="form-row"><label>希望如何修改</label><textarea id="cr-delta" rows="2" placeholder="描述期望的最小修改方向或备选方案"></textarea></div>
+    <div class="form-row"><label>发现了什么问题</label><textarea id="cr-prob" rows="2" placeholder="描述具体问题、失败现象或体验卡点">${esc(initProb)}</textarea></div>
+    <div class="form-row"><label>希望如何修改</label><textarea id="cr-delta" rows="2" placeholder="描述期望的最小修改方向或备选方案">${esc(initDelta)}</textarea></div>
     <div class="btn-row">
       <button id="cr-submit" class="${IN_STUDIO ? "quiet-btn" : "primary-btn"}">保存修改记录</button>
       ${IN_STUDIO ? `<button id="cr-push-delib" class="primary-btn">✦ 提交修改并回策划定稿 →</button>` : `<span style="font-size:12px;color:var(--text-muted);align-self:center;">请通过 Studio 统一工作台访问以跨层回退定稿</span>`}
@@ -2654,38 +2702,43 @@ window.openCrModal = () => {
   backdrop.classList.remove("hidden");
   const srcEl = document.getElementById("cr-source");
   const v2El = document.getElementById("cr-use-v2");
-  srcEl.addEventListener("change", () => {
-    if (srcEl.value === "verification_escalation" || srcEl.value === "l1_contradiction_ccr") {
-      v2El.checked = true;
-    }
-  });
-  document.getElementById("cr-submit").addEventListener("click", async () => {
-    try {
-      const reqs = document.getElementById("cr-reqs").value.split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
-      const prob = document.getElementById("cr-prob").value.trim();
-      const delta = document.getElementById("cr-delta").value.trim();
-      if (!prob || !delta) {
-        showToast("请填写问题描述与希望如何修改。", "error");
-        return;
+  if (srcEl && v2El) {
+    srcEl.addEventListener("change", () => {
+      if (srcEl.value === "verification_escalation" || srcEl.value === "l1_contradiction_ccr") {
+        v2El.checked = true;
       }
-      const useV2 = Boolean(v2El.checked);
-      const endpoint = useV2
-        ? `/api/projects/${encodeURIComponent(currentProjectId)}/change-requests/v2`
-        : `/api/projects/${encodeURIComponent(currentProjectId)}/change-requests`;
-      const res = await apiPost(endpoint, {
-        ...(useV2 ? { schema_version: "change_request/v2" } : {}),
-        trigger_source: srcEl.value,
-        impacted_req_ids: reqs,
-        problem_statement: prob,
-        requested_delta: delta,
-      });
-      backdrop.classList.add("hidden");
-      showToast(`已保存修改记录：${res.change_request.request_id}`);
-      await refreshSession();
-    } catch (err) {
-      showToast(err.message, "error");
-    }
-  });
+    });
+  }
+  const crSubmitBtn = document.getElementById("cr-submit");
+  if (crSubmitBtn) {
+    crSubmitBtn.addEventListener("click", async () => {
+      try {
+        const reqs = (document.getElementById("cr-reqs")?.value || "").split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
+        const prob = (document.getElementById("cr-prob")?.value || "").trim();
+        const delta = (document.getElementById("cr-delta")?.value || "").trim();
+        if (!prob || !delta) {
+          showToast("请填写问题描述与希望如何修改。", "error");
+          return;
+        }
+        const useV2 = Boolean(v2El?.checked);
+        const endpoint = useV2
+          ? `/api/projects/${encodeURIComponent(currentProjectId)}/change-requests/v2`
+          : `/api/projects/${encodeURIComponent(currentProjectId)}/change-requests`;
+        const res = await apiPost(endpoint, {
+          ...(useV2 ? { schema_version: "change_request/v2" } : {}),
+          trigger_source: srcEl?.value || "playtest_feedback",
+          impacted_req_ids: reqs,
+          problem_statement: prob,
+          requested_delta: delta,
+        });
+        backdrop.classList.add("hidden");
+        showToast(`已保存修改记录：${res.change_request.request_id}`);
+        await refreshSession();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
   const pushDelibBtn = document.getElementById("cr-push-delib");
   if (pushDelibBtn) {
     pushDelibBtn.addEventListener("click", async () => {
@@ -2693,8 +2746,12 @@ window.openCrModal = () => {
         showToast("请通过 Studio 统一工作台访问以跨层回退定稿", "error");
         return;
       }
-      const prob = document.getElementById("cr-prob").value.trim();
-      const delta = document.getElementById("cr-delta").value.trim();
+      const reqs = (document.getElementById("cr-reqs")?.value || "").split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
+      const prob = (document.getElementById("cr-prob")?.value || "").trim();
+      const delta = (document.getElementById("cr-delta")?.value || "").trim();
+      const tier = document.getElementById("cr-tier")?.value || "TIER_A_LOCAL_TUNING";
+      const useV2 = Boolean(v2El?.checked);
+      const sourceVal = srcEl?.value || "playtest_feedback";
       if (!prob || !delta) {
         showToast("请填写问题描述与希望如何修改。", "error");
         return;
@@ -2702,13 +2759,10 @@ window.openCrModal = () => {
       pushDelibBtn.disabled = true;
       pushDelibBtn.textContent = "正在提交至策划构思…";
       try {
-        const reqs = document.getElementById("cr-reqs").value.split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
-        const tier = document.getElementById("cr-tier")?.value || "TIER_A_LOCAL_TUNING";
-        const useV2 = Boolean(v2El.checked);
         const res = await studioPost("/api/studio/cr-to-deliberation", {
           project_id: currentProjectId,
           ...(useV2 ? { schema_version: "change_request/v2" } : {}),
-          trigger_source: srcEl.value,
+          trigger_source: sourceVal,
           impacted_req_ids: reqs,
           problem_statement: prob,
           requested_delta: delta,
@@ -2730,8 +2784,10 @@ window.openCrModal = () => {
             : `已创建修改申请 ${res.change_request.request_id}，即将前往策划构思`
         );
       } catch (err) {
-        pushDelibBtn.disabled = false;
-        pushDelibBtn.textContent = "✦ 提交修改并回策划定稿 →";
+        if (pushDelibBtn.isConnected) {
+          pushDelibBtn.disabled = false;
+          pushDelibBtn.textContent = "✦ 提交修改并回策划定稿 →";
+        }
         showToast(err.message, "error");
       }
     });
@@ -2802,10 +2858,17 @@ function renderKpis() {
   const doneCount = tasks.filter((t) => t.state === "SUCCEEDED").length;
   document.getElementById("kpi-all-detail").textContent = `已完成 ${doneCount} / ${tasks.length} 项任务`;
 
-  const costPct = b.cost_cap > 0 ? Math.min(100, (b.cost_used / b.cost_cap) * 100) : 0;
-  document.getElementById("kpi-budget-cost").textContent = `$${Number(b.cost_used || 0).toFixed(2)}`;
-  document.getElementById("kpi-budget-bar").style.width = `${costPct}%`;
-  document.getElementById("kpi-budget-calls").textContent = `已调用 ${b.calls_used || 0} 次`;
+  const costUsed = Number(b.cost_used || 0);
+  const costReserved = Number(b.cost_reserved || 0);
+  const callsUsed = Number(b.calls_used || 0);
+  const callsReserved = Number(b.calls_reserved || 0);
+  const costPct = b.cost_cap > 0 ? Math.min(100, ((costUsed + costReserved) / b.cost_cap) * 100) : 0;
+  const costEl = document.getElementById("kpi-budget-cost");
+  if (costEl) costEl.textContent = costReserved > 0 ? `$${costUsed.toFixed(2)}（在途预留 $${costReserved.toFixed(2)}）` : `$${costUsed.toFixed(2)}`;
+  const costBarEl = document.getElementById("kpi-budget-bar");
+  if (costBarEl) costBarEl.style.width = `${costPct}%`;
+  const callsEl = document.getElementById("kpi-budget-calls");
+  if (callsEl) callsEl.textContent = callsReserved > 0 ? `已调用 ${callsUsed} 次（在途预留 ${callsReserved} 次）` : `已调用 ${callsUsed} 次`;
 
   document.getElementById("kpi-gate-count").textContent = `${totalGates} 项`;
   document.querySelector(".kpi-gates")?.classList.toggle("gold-card", totalGates > 0);
@@ -4580,6 +4643,56 @@ function renderDeltaView() {
   box.innerHTML = html;
 }
 
+function getCcrUiPermissions(entry) {
+  const e = entry && typeof entry === "object" ? entry : {};
+  const req = e.request && typeof e.request === "object" ? e.request : {};
+  const st = String(e.status || "AWAITING_DECISION");
+  const envCheck = String(e.envelope_check || "");
+  const isAwaiting = st === "AWAITING_DECISION";
+  const isPendingG2 = st === "APPROVED_PENDING_SCENARIO_G2";
+  const isL1Change = String(req.change_type || "") === "L1_CHANGE";
+  return {
+    status: st,
+    isAwaiting,
+    isPendingG2,
+    isL1Change,
+    canAdjudicateApprove: isAwaiting && !isL1Change,
+    canReject: isAwaiting,
+    canReview: isAwaiting && envCheck === "requires_independent_review",
+    canWithdraw: st === "APPROVED" && !e.withdrawal,
+    canOpenDeltaRfc: isAwaiting && isL1Change,
+  };
+}
+
+function buildDescopingPayload({ available_hours, estimated_remaining_hours, note = "" }) {
+  return {
+    available_hours: Number(available_hours),
+    estimated_remaining_hours: Number(estimated_remaining_hours),
+    note: String(note || "").trim(),
+  };
+}
+
+function formatBuildSmokeResult(res) {
+  const ok = Boolean(res && res.ok === true);
+  const rec = res && typeof res.record === "object" && res.record ? res.record : {};
+  const resultTag = String(rec.result || res?.result || res?.status || (ok ? "PASS" : "FAIL")).toUpperCase();
+  const isPass = ok && resultTag !== "FAIL" && resultTag !== "ERROR";
+  const detail = String(rec.detail || res?.message || "").trim();
+  return {
+    ok: isPass,
+    result: resultTag,
+    level: isPass ? "ok" : "error",
+    message: isPass
+      ? `构建冒烟通过：${resultTag}`
+      : `构建冒烟失败：${resultTag}${detail ? `（${detail.slice(0, 140)}）` : ""}`,
+  };
+}
+
+function canRewriteScenarioInG2(owner, dispatchedMap) {
+  const dispatchedCount = dispatchedMap && typeof dispatchedMap === "object" ? Object.keys(dispatchedMap).length : 0;
+  return !(String(owner || "") === "execution" && dispatchedCount > 0);
+}
+
 function renderGovernanceView() {
   const box = document.getElementById("governance-container");
   if (!box || !sessionData) return;
@@ -4706,11 +4819,9 @@ function renderGovernanceView() {
       </div>
       ${l3Ccrs.length ? l3Ccrs.map(([rid, entry]) => {
         const req = entry.request || {};
-        const st = String(entry.status || "AWAITING_DECISION");
-        const isAwaiting = st === "AWAITING_DECISION";
-        const isPendingG2 = st === "APPROVED_PENDING_SCENARIO_G2";
-        const canWithdraw = st === "APPROVED" && !entry.withdrawal;
-        const canReview = isAwaiting && (entry.envelope_check === "requires_independent_review" || req.change_type === "EQUIVALENT_MEASUREMENT");
+        const perms = getCcrUiPermissions(entry);
+        const st = perms.status;
+        const { isAwaiting, isPendingG2, isL1Change, canAdjudicateApprove, canReject, canReview, canWithdraw, canOpenDeltaRfc } = perms;
         const dec = entry.decision || null;
         const wd = entry.withdrawal || null;
         const rv = entry.review || null;
@@ -4718,46 +4829,41 @@ function renderGovernanceView() {
         const envCheckLabel = envCheckRaw === "policy_disabled"
           ? "未开启自动调标（需人工审批）"
           : envCheckRaw;
-        return `<div class="gov-item">
+        return `<div class="gov-item" data-ccr-status="${esc(st)}" data-ccr-type="${esc(req.change_type || "")}">
           <div class="gov-item-head">
             <strong><code>${esc(rid)}</code> · ${esc(req.task_id || entry.group_id || "")}${req.ac_id ? ` / ${esc(req.ac_id)}` : ""}</strong>
             <span class="gov-pill ${isAwaiting || isPendingG2 ? "is-warn" : st === "APPROVED" ? "is-ok" : ""}">${esc(st)}</span>
             ${req.change_type ? `<span class="gov-chip">${esc(req.change_type)}</span>` : ""}
             ${envCheckRaw ? `<span class="gov-chip" title="${esc(envCheckRaw)}">${esc(envCheckLabel)}</span>` : ""}
           </div>
-          <div class="gov-note">原因：${esc(req.reason || req.rationale || "—")}${entry.group_id ? ` · 组 ${esc(entry.group_id)}` : ""}</div>
+          <div class="gov-note">原因：${esc(req.reason || req.rationale || req.reproduction || "—")}${entry.group_id ? ` · 组 ${esc(entry.group_id)}` : ""}</div>
           ${req.proposed_standard ? `<div class="gov-note">提议标准：${esc(req.proposed_standard)}</div>` : ""}
           ${dec?.reason ? `<div class="gov-note">裁决备注（${esc(dec.actor || "")}）：${esc(dec.reason)}</div>` : ""}
           ${rv?.reason ? `<div class="gov-note">独立复核（${esc(rv.reviewer || "")} · ${esc(rv.decision || "")}）：${esc(rv.reason)}</div>` : ""}
           ${wd?.reason ? `<div class="gov-note">已撤回（${esc(wd.actor || "")}）：${esc(wd.reason)}</div>` : ""}
-          ${isPendingG2 ? `<div class="gov-note">已批准但需经 G2 重新冻结验收场景后生效。<button type="button" class="quiet-btn btn-xs" style="margin-left:6px" onclick="document.querySelector('[data-side=gates]')?.click()">前往 G2 →</button></div>` : ""}
+          ${isPendingG2 ? `<div class="gov-note">已批准但需经 G2 重新冻结验收场景后生效（已有批准决议，不能直接驳回）。<button type="button" class="quiet-btn btn-xs" style="margin-left:6px" onclick="document.querySelector('[data-side=gates]')?.click()">前往 G2 →</button></div>` : ""}
           ${isAwaiting ? `<div class="gov-inline-form">
             <input id="l3ccr-actor-${esc(rid)}" value="human_director" placeholder="裁决人 actor" />
-            <input id="l3ccr-sig-${esc(rid)}" placeholder="审批签名（批准/驳回必填）" />
-            <input id="l3ccr-reason-${esc(rid)}" placeholder="裁决理由" />
-            <button type="button" class="primary-btn btn-xs" onclick="actL3CriteriaChange('${esc(rid)}','adjudicate')">批准裁决</button>
-            <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','reject')">驳回</button>
+            ${canAdjudicateApprove ? `<input id="l3ccr-sig-${esc(rid)}" placeholder="审批签名（批准必填）" />` : ""}
+            <input id="l3ccr-reason-${esc(rid)}" placeholder="裁决理由（必填）" />
+            ${canAdjudicateApprove ? `<button type="button" class="primary-btn btn-xs" onclick="actL3CriteriaChange('${esc(rid)}','adjudicate')">批准裁决</button>` : ""}
+            ${canOpenDeltaRfc ? `<button type="button" class="primary-btn btn-xs" onclick="openCrModal({ trigger_source: 'l1_contradiction_ccr', use_v2: true, impacted_req_ids: ['${esc(req.source_req_id || req.task_id || "")}'], problem_statement: 'CCR ${esc(rid)}（L1_CHANGE）需要修改 L1 策划需求', requested_delta: '${esc(String(req.proposed_standard || "").replace(/'/g, ""))}' })">✦ 发起 Delta RFC 升版 L1 →</button>` : ""}
+            ${canReject ? `<button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','reject')">驳回</button>` : ""}
           </div>` : ""}
           ${canReview ? `<div class="gov-inline-form" style="margin-top:4px">
             <select id="l3ccr-role-${esc(rid)}">
               <option value="human_director">human_director</option>
               <option value="independent_qa">independent_qa</option>
             </select>
-            <input id="l3ccr-evpath-${esc(rid)}" placeholder="复核证据路径（如 evidence/check.json）" />
-            <input id="l3ccr-evsha-${esc(rid)}" placeholder="证据 sha256（可选）" />
+            <input id="l3ccr-evpath-${esc(rid)}" placeholder="复核证据路径（通过时必填，如 evidence/check.json）" />
+            <input id="l3ccr-evsha-${esc(rid)}" placeholder="证据 sha256（通过时必填 64 位十六进制）" />
             <button type="button" class="quiet-btn btn-xs" onclick="actL3CriteriaChange('${esc(rid)}','review')">独立复核通过</button>
             <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','review','REJECT')">独立复核驳回</button>
           </div>` : ""}
-          ${isPendingG2 ? `<div class="gov-inline-form" style="margin-top:4px">
-            <input id="l3ccr-actor-${esc(rid)}" value="human_director" placeholder="驳回人 actor" />
-            <input id="l3ccr-sig-${esc(rid)}" placeholder="审批签名（必填）" />
-            <input id="l3ccr-reason-${esc(rid)}" placeholder="驳回理由" />
-            <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','reject')">驳回</button>
-          </div>` : ""}
           ${canWithdraw ? `<div class="gov-inline-form" style="margin-top:4px">
             <input id="l3ccr-actor-${esc(rid)}" value="human_director" placeholder="撤回人 actor" />
-            <input id="l3ccr-sig-${esc(rid)}" placeholder="人工签名" />
-            <input id="l3ccr-reason-${esc(rid)}" placeholder="撤回理由" />
+            <input id="l3ccr-sig-${esc(rid)}" placeholder="人工签名（必填）" />
+            <input id="l3ccr-reason-${esc(rid)}" placeholder="撤回理由（必填）" />
             <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','withdraw')">人工签名撤回</button>
           </div>` : ""}
         </div>`;
@@ -4811,7 +4917,8 @@ function renderGovernanceView() {
       ${descopingData?.architecture_enabled ? `<details class="gov-details">
         <summary>+ 提交工期压力报告并生成减重评估</summary>
         <div class="gov-inline-form">
-          <input id="desc-avail-hours" type="number" min="1" step="1" placeholder="可用剩余工时（如 16）" />
+          <input id="desc-avail-hours" type="number" min="1" step="1" placeholder="可用剩余工时（available_hours，如 16）" />
+          <input id="desc-est-hours" type="number" min="0" step="1" value="${esc(String(sessionData?.cpm?.remaining_hours ?? sessionData?.cpm?.cp_length_hours ?? ""))}" placeholder="预计剩余工时（estimated_remaining_hours，必填）" />
           <input id="desc-note" placeholder="说明（可选）" />
           <button type="button" class="quiet-btn btn-xs" onclick="submitDescopingReport()">评估减重方案</button>
         </div>
@@ -5083,16 +5190,24 @@ function renderSideGates() {
 
     if (t.decision_kind === "REQUIREMENT_DEFECT") {
       html += `
-        <button class="btn btn-purple btn-sm" onclick="submitG3('${esc(t.task_id)}','submit_cr')">发起需求修改</button>
+        <button class="btn btn-purple btn-sm" onclick="openCrModal({ trigger_source: 'verification_escalation', use_v2: true, impacted_req_ids: ['${esc(t.req_id || t.task_id)}'], problem_statement: '任务 ${esc(t.task_id)} 验收触发需求缺陷（REQUIREMENT_DEFECT）', requested_delta: document.getElementById('gate-note-${esc(t.task_id)}')?.value || '' })">✦ 发起需求变更并回流 L1</button>
+        <button class="btn btn-secondary btn-sm" onclick="submitG3('${esc(t.task_id)}','submit_cr')">仅导出 G3 记录</button>
         <button class="btn btn-secondary btn-sm" onclick="submitG3('${esc(t.task_id)}','reject_defect')">维持原需求重做</button>`;
     } else if (t.decision_kind === "SPOT_CHECK") {
       html += `
         <button class="btn btn-emerald btn-sm" onclick="submitG2('${esc(t.task_id)}','approve')">确认通过</button>
         <button class="btn btn-danger btn-sm" onclick="submitG2('${esc(t.task_id)}','reject')">退回重做</button>`;
     } else if (t.decision_kind === "SCENARIO_DISPUTE") {
-      html += `
-        <button class="btn btn-primary btn-sm" onclick="submitG2('${esc(t.task_id)}','rewrite_scenario')">调整验收标准</button>
-        <button class="btn btn-warn btn-sm" onclick="submitG2('${esc(t.task_id)}','reject_dispute')">按原标准重做</button>`;
+      if (canRewriteScenarioInG2(owner, dispatchedMap)) {
+        html += `
+          <button class="btn btn-primary btn-sm" onclick="submitG2('${esc(t.task_id)}','rewrite_scenario')">调整验收标准</button>
+          <button class="btn btn-warn btn-sm" onclick="submitG2('${esc(t.task_id)}','reject_dispute')">按原标准重做</button>`;
+      } else {
+        html += `
+          <div class="gov-note" style="width:100%;margin-bottom:4px;">正式执行批次已冻结场景，后端禁止中途原地重写（ERR_ACCEPTANCE_BATCH_ACTIVE）；请按原标准重做或发起新版本需求变更。</div>
+          <button class="btn btn-warn btn-sm" onclick="submitG2('${esc(t.task_id)}','reject_dispute')">按原标准重做</button>
+          <button class="btn btn-purple btn-sm" onclick="openCrModal({ trigger_source: 'verification_escalation', use_v2: true, impacted_req_ids: ['${esc(t.req_id || t.task_id)}'], problem_statement: '任务 ${esc(t.task_id)} 存在场景争议，需通过新 spec_version 重新冻结验收场景', requested_delta: document.getElementById('gate-note-${esc(t.task_id)}')?.value || '' })">发起新版本变更 →</button>`;
+      }
     } else {
       html += `
         <button class="btn btn-primary btn-sm" onclick="submitG2('${esc(t.task_id)}','retry_with_guidance')">补充意见并重做</button>
@@ -5601,10 +5716,16 @@ window.actL3CriteriaChange = async (reqId, op, decisionOverride = "") => {
       const decision = decisionOverride === "REJECT" ? "REJECT" : "APPROVE";
       const reviewerRole = (document.getElementById(`l3ccr-role-${reqId}`)?.value || "human_director").trim();
       const evPath = (document.getElementById(`l3ccr-evpath-${reqId}`)?.value || "").trim();
-      const evSha = (document.getElementById(`l3ccr-evsha-${reqId}`)?.value || "").trim();
-      if (decision !== "REJECT" && !evPath) {
-        showToast("独立复核需要填写证据路径（evidence path）。", "error");
-        return;
+      const evSha = (document.getElementById(`l3ccr-evsha-${reqId}`)?.value || "").trim().toLowerCase();
+      if (decision !== "REJECT") {
+        if (!evPath) {
+          showToast("独立复核通过需要填写证据路径（evidence path）。", "error");
+          return;
+        }
+        if (!/^[0-9a-f]{64}$/.test(evSha)) {
+          showToast("独立复核通过必须填写有效的 64 位十六进制证据 sha256。", "error");
+          return;
+        }
       }
       const evidenceList = [];
       if (evPath) {
@@ -5626,6 +5747,12 @@ window.actL3CriteriaChange = async (reqId, op, decisionOverride = "") => {
         plan_sha256: expected_plan_sha256,
         acceptance_basis_sha256: expected_acceptance_basis_sha256,
       };
+    } else if (op === "reject") {
+      const rejectReason = reason || "人工驳回";
+      payload = {
+        actor,
+        reason: rejectReason,
+      };
     } else {
       if (!signature) {
         showToast("请先填写审批签名（signature）。", "error");
@@ -5634,7 +5761,7 @@ window.actL3CriteriaChange = async (reqId, op, decisionOverride = "") => {
       payload = {
         actor,
         signature,
-        reason: reason || (op === "reject" ? "人工驳回" : op === "withdraw" ? "人工版本化撤回" : "人工裁决通过"),
+        reason: reason || (op === "withdraw" ? "人工版本化撤回" : "人工裁决通过"),
         request_sha256: entry.request_sha256 || "",
         group_id: entry.group_id || "",
         authorization_id: entry.authorization_id || "",
@@ -5694,17 +5821,35 @@ window.decideDescopingProposal = async (proposalId, approve) => {
 window.submitDescopingReport = async () => {
   if (!currentProjectId) return;
   const hrs = Number(document.getElementById("desc-avail-hours")?.value || 0);
+  const rawEst = document.getElementById("desc-est-hours")?.value;
+  const fallbackEst = sessionData?.cpm?.remaining_hours ?? sessionData?.cpm?.cp_length_hours;
+  const estHrs = rawEst !== undefined && String(rawEst).trim() !== "" ? Number(rawEst) : Number(fallbackEst);
   const note = (document.getElementById("desc-note")?.value || "").trim();
   if (!Number.isFinite(hrs) || hrs <= 0) {
-    showToast("请输入大于 0 的可用工时。", "error");
+    showToast("请输入大于 0 的可用剩余工时（available_hours）。", "error");
+    return;
+  }
+  if (!Number.isFinite(estHrs) || estHrs < 0) {
+    showToast("请输入大于等于 0 的预计剩余工时（estimated_remaining_hours）。", "error");
     return;
   }
   try {
-    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/descoping`, {
+    const payload = buildDescopingPayload({
       available_hours: hrs,
+      estimated_remaining_hours: estHrs,
       note,
     });
-    showToast("已提交工期压力报告并刷新减重评估");
+    const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/descoping`, payload);
+    const out = res?.outcome || res || {};
+    const st = String(out?.status || "").toLowerCase();
+    if (st === "invalid_report" || res?.ok === false) {
+      const errs = Array.isArray(out?.errors) ? out.errors.join("；") : (out?.reason || out?.message || "工期报告校验未通过");
+      showToast(`减重评估未生成：${errs}`, "error");
+    } else if (st === "within_budget") {
+      showToast("当前工期仍在预算内，无需减重。");
+    } else {
+      showToast("已提交工期压力报告并生成减重评估");
+    }
     await refreshSession();
   } catch (err) {
     showToast(err.message, "error");
@@ -5726,7 +5871,8 @@ window.triggerBuildSmoke = async () => {
   if (!currentProjectId) return;
   try {
     const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/checks/build-smoke`, { force_run: true });
-    showToast(`构建冒烟完成：${res?.result || res?.status || "OK"}`);
+    const formatted = formatBuildSmokeResult(res);
+    showToast(formatted.message, formatted.level);
     await refreshSession();
   } catch (err) {
     showToast(err.message, "error");
@@ -5843,28 +5989,40 @@ async function openL2ModelsModal() {
       initialProvider: arProvider,
     });
     const readQa = () => ({
-      mode: document.getElementById("m-qa-mode").value,
+      mode: document.getElementById("m-qa-mode")?.value || "api",
       ...qaDraft.read(),
-      model: document.getElementById("m-qa-model").value.trim(),
-      fallback_model: document.getElementById("m-qa-fallback").value.trim(),
+      model: (document.getElementById("m-qa-model")?.value || "").trim(),
+      fallback_model: (document.getElementById("m-qa-fallback")?.value || "").trim(),
     });
     const readAr = () => ({
-      mode: document.getElementById("m-ar-mode").value,
+      mode: document.getElementById("m-ar-mode")?.value || "api",
       ...arDraft.read(),
-      model: document.getElementById("m-ar-model").value.trim(),
+      model: (document.getElementById("m-ar-model")?.value || "").trim(),
     });
-    document.getElementById("btn-save-qa-model").onclick = async () => {
-      try { await apiPost("/api/settings/qa-model", readQa()); showToast("已保存独立 QA 模型配置"); await refreshSession(); } catch (e) { showToast(e.message, "error"); }
-    };
-    document.getElementById("btn-test-qa-model").onclick = async () => {
-      try { const r = await apiPost("/api/settings/qa-model/test", readQa()); showToast(r.ok ? `QA 连通成功（${r.latency_sec ?? 0}s）` : (r.error_message || "连通失败"), r.ok ? "ok" : "error"); } catch (e) { showToast(e.message, "error"); }
-    };
-    document.getElementById("btn-save-ar-model").onclick = async () => {
-      try { await apiPost("/api/settings/architect-model", readAr()); showToast("已保存 DAG 架构师配置"); await refreshSession(); } catch (e) { showToast(e.message, "error"); }
-    };
-    document.getElementById("btn-test-ar-model").onclick = async () => {
-      try { const r = await apiPost("/api/settings/architect-model/test", readAr()); showToast(r.ok ? `架构师连通成功（${r.latency_sec ?? 0}s）` : (r.error_message || "连通失败"), r.ok ? "ok" : "error"); } catch (e) { showToast(e.message, "error"); }
-    };
+    const saveQaBtn = document.getElementById("btn-save-qa-model");
+    if (saveQaBtn) {
+      saveQaBtn.onclick = async () => {
+        try { await apiPost("/api/settings/qa-model", readQa()); showToast("已保存独立 QA 模型配置"); await refreshSession(); } catch (e) { showToast(e.message, "error"); }
+      };
+    }
+    const testQaBtn = document.getElementById("btn-test-qa-model");
+    if (testQaBtn) {
+      testQaBtn.onclick = async () => {
+        try { const r = await apiPost("/api/settings/qa-model/test", readQa()); showToast(r.ok ? `QA 连通成功（${r.latency_sec ?? 0}s）` : (r.error_message || "连通失败"), r.ok ? "ok" : "error"); } catch (e) { showToast(e.message, "error"); }
+      };
+    }
+    const saveArBtn = document.getElementById("btn-save-ar-model");
+    if (saveArBtn) {
+      saveArBtn.onclick = async () => {
+        try { await apiPost("/api/settings/architect-model", readAr()); showToast("已保存 DAG 架构师配置"); await refreshSession(); } catch (e) { showToast(e.message, "error"); }
+      };
+    }
+    const testArBtn = document.getElementById("btn-test-ar-model");
+    if (testArBtn) {
+      testArBtn.onclick = async () => {
+        try { const r = await apiPost("/api/settings/architect-model/test", readAr()); showToast(r.ok ? `架构师连通成功（${r.latency_sec ?? 0}s）` : (r.error_message || "连通失败"), r.ok ? "ok" : "error"); } catch (e) { showToast(e.message, "error"); }
+      };
+    }
   } catch (err) {
     body.innerHTML = `<div class="gov-alert">读取配置失败：${esc(err.message)}</div>`;
   }
@@ -5878,7 +6036,7 @@ function bindStaticEvents() {
       document.querySelectorAll(".tab-content").forEach((c) => c.classList.toggle("active", c.id === `tab-${target}`));
       if (target === "dag") renderDagView();
       const executionOpen = target === "execution";
-      document.querySelector(".main-layout").classList.toggle("execution-open", executionOpen);
+      document.querySelector(".main-layout")?.classList.toggle("execution-open", executionOpen);
       if (executionOpen) {
         executionBoard.open(currentProjectId, sessionData?.spec_version);
       } else {
@@ -6046,7 +6204,7 @@ function bindStaticEvents() {
         // 如果已派发任务正躺在执行层队列里等待开工，点击「开始制作」应直接拉起执行层开干，
         // 避免 L2 反复提示「费用被在途预留占满」而 L3 纹丝不动。
         let triggeredL3 = false;
-        if (IN_STUDIO && currentProjectId) {
+        if ((IN_STUDIO || API_BASE === "/orchestrator") && currentProjectId) {
           try {
             const lsResp = await fetch(`/execution/api/projects/${encodeURIComponent(currentProjectId)}/live-status`);
             if (lsResp.ok) {
@@ -6126,7 +6284,7 @@ function bindStaticEvents() {
   };
   ["pause", "cancel_running", "step"].forEach((act) => {
     const btnId = act === "pause" ? "btn-pause" : act === "cancel_running" ? "btn-cancel-running" : "btn-step";
-    document.getElementById(btnId).addEventListener("click", async () => {
+    document.getElementById(btnId)?.addEventListener("click", async () => {
       try {
         if (act === "step") {
           await runAsyncStep();
@@ -6145,11 +6303,11 @@ function bindStaticEvents() {
     void openL2ModelsModal();
   });
 
-  document.getElementById("btn-quick-g1").addEventListener("click", () => {
-    document.querySelector('[data-side="gates"]').click();
+  document.getElementById("btn-quick-g1")?.addEventListener("click", () => {
+    document.querySelector('[data-side="gates"]')?.click();
   });
   document.getElementById("btn-quick-g2-scenarios")?.addEventListener("click", () => {
-    document.querySelector('[data-side="gates"]').click();
+    document.querySelector('[data-side="gates"]')?.click();
   });
   document.getElementById("btn-quick-g4")?.addEventListener("click", () => {
     window.openG4GatePanel();
@@ -6330,6 +6488,17 @@ if (typeof window !== "undefined") {
           }
         }
         emitL2State();
+      } else if (msg.type === "studio:open-cr-modal") {
+        if (!EXECUTION_ENTRY) {
+          studioLayerActive = true;
+          if (msg.project_id && msg.project_id !== currentProjectId && projectsMeta.some((p) => p.project_id === msg.project_id)) {
+            currentProjectId = msg.project_id;
+            await refreshSession().catch(() => {});
+          } else if (currentProjectId && !sessionData) {
+            await refreshSession().catch(() => {});
+          }
+          window.openCrModal(msg.prefill || null);
+        }
       } else if (msg.type === "studio:focus-task") {
         if (!EXECUTION_ENTRY) {
           studioLayerActive = true;
@@ -9411,7 +9580,21 @@ if (typeof module !== "undefined" && module.exports) {
     renderDagView,
     renderTopology,
     refreshSession,
+    refreshModeAndEvidence,
+    // 前后端单一契约纯函数（Batch D）
+    getCcrUiPermissions,
+    buildDescopingPayload,
+    formatBuildSmokeResult,
+    canRewriteScenarioInG2,
   };
 } else if (typeof document !== "undefined") {
   bootstrap();
+}
+if (typeof globalThis !== "undefined") {
+  globalThis.__l2UiContract__ = {
+    getCcrUiPermissions,
+    buildDescopingPayload,
+    formatBuildSmokeResult,
+    canRewriteScenarioInG2,
+  };
 }

@@ -467,6 +467,10 @@ class StreamReadResult:
     timed_out: bool = False
     too_large: bool = False
     finish_reason: Optional[str] = None
+    saw_done: bool = False
+    saw_finish_reason: bool = False
+    stream_truncated: bool = False
+    end_reason: str = ""
     reasoning_runaway: bool = False
     reasoning_only_seconds: Optional[float] = None
     reasoning_stalled: bool = False
@@ -583,6 +587,7 @@ def read_openai_stream(
         if not data:
             return False
         if data == "[DONE]":
+            outcome.saw_done = True
             return True
         try:
             chunk = json.loads(data)
@@ -643,6 +648,7 @@ def read_openai_stream(
                         reasoning_chars_seen += len(reasoning)
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
+                    outcome.saw_finish_reason = True
         if content_parts:
             reasoning_started = None
         elif reasoning_parts and (guard_sec > 0 or guard_chars > 0 or stall_sec > 0):
@@ -731,6 +737,7 @@ def read_openai_stream(
                 else str(line).strip() == "data: [DONE]"
             )
             if is_done_line:
+                outcome.saw_done = True
                 break
             now_after = clock()
             if now_after - last_activity >= idle_sec or now_after > active_deadline:
@@ -790,6 +797,14 @@ def read_openai_stream(
                     outcome.reasoning_chars = len(r_text)
             if c0.get("finish_reason"):
                 outcome.finish_reason = c0["finish_reason"]
+                outcome.saw_finish_reason = True
+        outcome.end_reason = "finish_reason" if outcome.saw_finish_reason else "json"
+        outcome.raw["_stream_meta"] = {
+            "saw_done": outcome.saw_done,
+            "saw_finish_reason": outcome.saw_finish_reason,
+            "truncated": outcome.stream_truncated,
+            "end_reason": outcome.end_reason,
+        }
         return outcome
 
     content = "".join(content_parts)
@@ -797,11 +812,43 @@ def read_openai_stream(
     outcome.content_chars = len(content)
     outcome.reasoning_chars = len(reasoning)
     outcome.finish_reason = finish_reason
+    if outcome.timed_out:
+        outcome.end_reason = "timed_out"
+    elif outcome.too_large:
+        outcome.end_reason = "too_large"
+    elif outcome.reasoning_runaway:
+        outcome.end_reason = "reasoning_runaway"
+    elif outcome.error_obj is not None:
+        outcome.end_reason = "upstream_error"
+    elif outcome.saw_done:
+        outcome.end_reason = "done"
+    elif outcome.saw_finish_reason:
+        outcome.end_reason = "finish_reason"
+    elif outcome.chunks == 0 and not content and not reasoning:
+        outcome.end_reason = "empty"
+    else:
+        outcome.end_reason = "eof_unexpected"
+    if (
+        not outcome.timed_out
+        and not outcome.too_large
+        and not outcome.reasoning_runaway
+        and outcome.error_obj is None
+        and not outcome.saw_done
+        and not outcome.saw_finish_reason
+        and (content_parts or reasoning_parts or outcome.chunks > 0)
+    ):
+        outcome.stream_truncated = True
+    if finish_reason:
+        effective_finish = finish_reason
+    elif outcome.stream_truncated:
+        effective_finish = "incomplete"
+    else:
+        effective_finish = "stop"
     msg_obj: Dict[str, Any] = {"content": content}
     if reasoning:
         msg_obj["reasoning_content"] = reasoning
     choice_obj: Dict[str, Any] = {
-        "finish_reason": finish_reason or "stop",
+        "finish_reason": effective_finish,
         "message": msg_obj,
     }
     if reasoning:
@@ -810,6 +857,12 @@ def read_openai_stream(
         "model": model_name,
         "choices": [choice_obj],
         "usage": usage or {},
+        "_stream_meta": {
+            "saw_done": outcome.saw_done,
+            "saw_finish_reason": outcome.saw_finish_reason,
+            "truncated": outcome.stream_truncated,
+            "end_reason": outcome.end_reason,
+        },
     }
     return outcome
 
@@ -1274,6 +1327,13 @@ def build_messages_http_request(
     """
     prov = normalize_http_provider(provider)
     raw_base = (api_base or "").strip().rstrip("/")
+    # 0 / negative means "unset" (use provider default / omit the field); never
+    # emit a literal max_tokens=0 which some providers interpret as 1 token.
+    try:
+        if max_tokens is not None and int(max_tokens) <= 0:
+            max_tokens = None
+    except (TypeError, ValueError):
+        max_tokens = None
 
     if _is_native_google(prov, raw_base):
         base = raw_base or DEFAULT_GOOGLE_API_BASE
@@ -1692,6 +1752,11 @@ class HttpLlmClient:
         include_stream_options = bool(include_stream) and not bool(caps.get("no_stream_options"))
         use_max_completion_tokens = bool(caps.get("use_max_completion_tokens"))
         effective_max_tokens = max_tokens
+        try:
+            if effective_max_tokens is not None and int(effective_max_tokens) <= 0:
+                effective_max_tokens = None
+        except (TypeError, ValueError):
+            effective_max_tokens = None
         if caps.get("no_max_tokens"):
             effective_max_tokens = None
         elif effective_max_tokens is not None and caps.get("max_tokens_cap") is not None:
