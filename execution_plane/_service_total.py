@@ -11,6 +11,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Any, Optional
 from uuid import uuid4
 
 from se_contracts.integration import (
@@ -44,8 +45,27 @@ from ._service_helpers import (
     require,
 )
 from ._service_prompts import _svc
+from ._service_produce import emit_execution_stage_progress
 
 logger = logging.getLogger("execution_plane.service")
+
+
+def _emit_total_stage(
+    stage: str,
+    stage_label: str,
+    *,
+    project_id: Optional[str] = None,
+    group_id: Optional[str] = None,
+    **extra: Any,
+) -> None:
+    emit_execution_stage_progress(
+        stage=stage,
+        stage_label=stage_label,
+        project_id=project_id,
+        current_group_id=(str(group_id).strip() if isinstance(group_id, str) and group_id.strip() else group_id) or None,
+        **extra,
+    )
+
 
 QA_FINAL_REWORK_CHECKLIST_TITLE = (
     "【终检 QA-FINAL 必须同时满足的整改清单（严禁在单组返修中漏改）】"
@@ -1050,6 +1070,12 @@ class _ServiceTotalMixin:
             # Ensure registration (crash recovery / pending submission), then merge.
             self._submit_total_package(merger, key, plan, group, session, bundle)
             if action == "receive" or dirty_reverify:
+                _emit_total_stage(
+                    "total_merging",
+                    "正在合入总工程并运行构建冒烟/接缝/L2 验收",
+                    project_id=key[0],
+                    group_id=(group.get("group_id") if isinstance(group, dict) else None),
+                )
                 receipt = self._run_total_merge(merger, key, plan, group, session, bundle)
             else:
                 receipt = self._call_merger(
@@ -1090,6 +1116,11 @@ class _ServiceTotalMixin:
                         "expected_groups": captured["expected_groups"],
                         "integration": self._dto_dict(snapshot)}
             if action == "run_qa_final":
+                _emit_total_stage(
+                    "total_merging",
+                    "正在合入总工程并运行构建冒烟/接缝/L2 验收",
+                    project_id=key[0],
+                )
                 report = self._call_merger(merger, "run_qa_final", key[0], key[1],
                                            triggered_by=captured["triggered_by"],
                                            session=session, bundle=bundle)
@@ -1099,6 +1130,11 @@ class _ServiceTotalMixin:
                             "passed", "release_eligible", "verification_mode", "head_commit",
                             "head_tree", "blocking_reasons", "release_blockers", "verified_at")}}
             if action == "accept_total":
+                _emit_total_stage(
+                    "total_merging",
+                    "正在合入总工程并运行构建冒烟/接缝/L2 验收",
+                    project_id=key[0],
+                )
                 delivery = self._call_merger(merger, "accept_total", key[0], key[1],
                                              approved_by=captured["approved_by"],
                                              audit_id=captured["audit_id"])

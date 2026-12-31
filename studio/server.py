@@ -356,6 +356,11 @@ class StudioHTTPServer(ThreadingHTTPServer):
         from execution_plane.autorun_jobs import AutorunJobs
 
         self.autorun_jobs = AutorunJobs()
+        # Last successful per-project L3 live summary. A transient L3 timeout or
+        # disconnect falls back to this cache (marked stale=True) instead of
+        # silently zeroing busy/executing/merged counters in /api/studio/status.
+        self._l3_live_summary_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._l3_live_summary_cache_lock = threading.Lock()
         self.studio_frontend_dir = studio_frontend_dir.resolve()
         self.deliberation_frontend_dir = deliberation_frontend_dir.resolve()
         self.orchestrator_frontend_dir = orchestrator_frontend_dir.resolve()
@@ -722,7 +727,46 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def _collect_l3_live_summaries(self, pids: Sequence[str], *, l3_connected: bool) -> Dict[str, Dict[str, Any]]:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         unique_pids = [str(p) for p in dict.fromkeys(pids) if p]
+        cache = getattr(srv, "_l3_live_summary_cache", None)
+        cache_lock = getattr(srv, "_l3_live_summary_cache_lock", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            try:
+                setattr(srv, "_l3_live_summary_cache", cache)
+            except Exception:
+                pass
+        if cache_lock is None:
+            cache_lock = threading.Lock()
+            try:
+                setattr(srv, "_l3_live_summary_cache_lock", cache_lock)
+            except Exception:
+                pass
+
+        def _cache_put(pid: str, row: Dict[str, Any]) -> None:
+            with cache_lock:
+                cache[pid] = (time.time(), dict(row))
+
+        def _cache_stale(pid: str) -> Optional[Dict[str, Any]]:
+            with cache_lock:
+                entry = cache.get(pid)
+                if entry is None:
+                    return None
+                row = dict(entry[1])
+            row["stale"] = True
+            return row
+
+        def _cache_drop(pid: str) -> None:
+            with cache_lock:
+                cache.pop(pid, None)
+
+        def _cache_prune(known_pids: Sequence[str]) -> None:
+            known = set(known_pids)
+            with cache_lock:
+                for key in [k for k in cache if k not in known]:
+                    cache.pop(key, None)
+
         if not unique_pids:
+            _cache_prune(())
             return {}
         summaries: Dict[str, Dict[str, Any]] = {}
         if srv.execution_runtime is not None:
@@ -734,9 +778,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     else:
                         snap = rt.get_snapshot(pid)
                     active_autoruns = rt.active_autoruns_for(pid) if hasattr(rt, "active_autoruns_for") else []
-                    summaries[pid] = self._summarize_l3_snapshot(pid, snap, active_autoruns)
+                    row = self._summarize_l3_snapshot(pid, snap, active_autoruns)
+                    row["stale"] = False
+                    summaries[pid] = row
+                    _cache_put(pid, row)
                 except Exception as exc:
                     logger.debug("Failed to collect in-process L3 live summary [project=%s]: %s", pid, exc)
+                    fallback = _cache_stale(pid)
+                    if fallback is not None:
+                        summaries[pid] = fallback
+            _cache_prune(unique_pids)
             return summaries
         if srv.execution_url and l3_connected:
             exec_url = srv.execution_url
@@ -744,16 +795,29 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             def _fetch_one(pid: str) -> Tuple[str, Optional[Dict[str, Any]]]:
                 try:
                     path = f"/execution/api/projects/{quote(pid, safe='')}/live-status"
-                    ls = _fetch_l3_json(exec_url, path, timeout=1.5)
-                    return pid, self._normalize_l3_live_summary(pid, ls)
+                    ls = _fetch_l3_json(exec_url, path, timeout=3.5)
+                    row = self._normalize_l3_live_summary(pid, ls)
+                    row["stale"] = False
+                    _cache_put(pid, row)
+                    return pid, row
                 except Exception as exc:
                     logger.debug("Failed to collect HTTP L3 live summary [project=%s]: %s", pid, exc)
+                    status_match = re.search(r"HTTP\s+(\d{3})", str(exc))
+                    if status_match and status_match.group(1) == "404":
+                        # Project no longer exists on L3: drop any cached
+                        # summary so deleted projects never leave a zombie row.
+                        _cache_drop(pid)
+                        return pid, None
+                    fallback = _cache_stale(pid)
+                    if fallback is not None:
+                        return pid, fallback
                     return pid, None
 
             with ThreadPoolExecutor(max_workers=min(4, len(unique_pids))) as pool:
                 for pid, row in pool.map(_fetch_one, unique_pids):
                     if row is not None:
                         summaries[pid] = row
+            _cache_prune(unique_pids)
         return summaries
 
     def _build_studio_status(self) -> Dict[str, Any]:
@@ -2371,6 +2435,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         with _L3_LINK_CACHE_LOCK:
             for key in [k for k in _L3_LINK_CACHE if len(k) > 1 and k[1] == project_id]:
                 _L3_LINK_CACHE.pop(key, None)
+        srv = getattr(self, "server", None)
+        live_cache = getattr(srv, "_l3_live_summary_cache", None)
+        if isinstance(live_cache, dict):
+            live_lock = getattr(srv, "_l3_live_summary_cache_lock", None)
+            if live_lock is not None:
+                with live_lock:
+                    live_cache.pop(project_id, None)
+            else:
+                live_cache.pop(project_id, None)
 
     def _handle_delete_project(self, project_id: str) -> Dict[str, Any]:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]

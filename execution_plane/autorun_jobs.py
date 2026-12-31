@@ -57,16 +57,45 @@ class AutorunJobs:
                     label = f"正在执行 {gid}"
                 else:
                     label = "正在自动推进任务组"
-                out.append({
+                status = str(job.get("status") or "")
+                row = {
                     "job_id": job.get("job_id"),
+                    "token": str(job.get("job_id") or ""),
+                    "kind": kind,
                     "group_id": gid,
                     "job_kind": kind,
-                    "status": job.get("status"),
+                    "status": status,
                     "label": label,
                     "started_at": job.get("started_at"),
                     "elapsed_sec": round(max(0.0, now_mono - started_mono), 1),
-                })
+                    "stage": str(job.get("stage") or ("queued" if status == "queued" else "running")),
+                    "stage_label": str(job.get("stage_label") or label),
+                    "current": job.get("current"),
+                    "total": job.get("total"),
+                }
+                for extra_key in ("stage_started_at", "meta_exited"):
+                    if job.get(extra_key) is not None:
+                        row[extra_key] = job.get(extra_key)
+                out.append(row)
         return out
+
+    def mark_meta_exited(self, job_id: str) -> None:
+        """Mark that the in-memory autorun meta for this job has exited.
+
+        There is a micro-window between the runtime's ``_autorun_exit`` (inside
+        the run function's ``finally``) and the worker writing the terminal job
+        status. During that window ``active_jobs_for`` still reports
+        ``running``; this flag lets ``active_autoruns_for`` skip synthesizing a
+        generic placeholder so the job never flashes a vague entry right before
+        completion.
+        """
+        jid = str(job_id or "").strip()
+        if not jid:
+            return
+        with self.lock:
+            job = self.jobs.get(jid)
+            if job is not None and job.get("status") in ("queued", "running"):
+                self.jobs[jid] = dict(job, meta_exited=True)
 
     def purge_project(self, project_id: str) -> int:
         """清理项目终态任务的内存缓存（调用方需先确认无 queued/running 任务）。"""
@@ -83,6 +112,7 @@ class AutorunJobs:
     def submit(self, run, project, **kwargs):
         job_kind = str(kwargs.pop("_job_kind", "project") or "project")
         job_group_id = kwargs.pop("_job_group_id", None)
+        inject_job_id = bool(kwargs.pop("_inject_job_id", False))
         if job_group_id is not None:
             job_group_id = str(job_group_id).strip() or None
         job_id = uuid4().hex
@@ -127,7 +157,10 @@ class AutorunJobs:
         def worker():
             update("running")
             try:
-                result = run(project, **kwargs)
+                if inject_job_id:
+                    result = run(project, _job_id=job_id, **kwargs)
+                else:
+                    result = run(project, **kwargs)
                 is_dict = isinstance(result, dict)
                 errors = result.get("errors") if is_dict else None
                 is_wave = is_dict and "wave_groups" in result

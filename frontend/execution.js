@@ -71,6 +71,9 @@ const executionBoard = (() => {
   let qaFinalStageLabel = "";
   let backendBusySince = 0;
   let elapsedTimer = null;
+  let refreshSeq = 0;
+  let appliedRefreshSeq = 0;
+  let appliedStateClock = 0;
   let topLoadingBar = null;
   let notice = "";
   let error = "";
@@ -764,8 +767,28 @@ const executionBoard = (() => {
     return "";
   }
 
+  function _formatElapsedSec(sec) {
+    const sTotal = Math.max(1, Math.floor(Number(sec || 0)));
+    if (sTotal < 60) return `${sTotal}s`;
+    const m = Math.floor(sTotal / 60);
+    const s = sTotal % 60;
+    return `${m}m${s < 10 ? "0" : ""}${s}s`;
+  }
+
   function _detectBackendWork() {
-    if (!snapshot) return { active: false, label: "", detail: "", kind: "backend" };
+    if (!snapshot) {
+      return {
+        active: false,
+        label: "",
+        detail: "",
+        kind: "backend",
+        stageLabel: "",
+        currentTaskTitle: "",
+        groupId: "",
+        elapsedSec: null,
+        verifyingCount: 0,
+      };
+    }
     const activeItems = [];
     const activeGids = new Set();
     for (const [gid, gObj] of Object.entries(snapshot.groups || {})) {
@@ -776,49 +799,111 @@ const executionBoard = (() => {
         }
       }
     }
-    const qaRun = extractActiveQaFinalRun(snapshot.active_autoruns);
-    const hasAutoruns = _hasActiveAutoruns(snapshot.active_autoruns);
+    const arList = Array.isArray(snapshot.active_autoruns) ? snapshot.active_autoruns : [];
+    const qaRun = extractActiveQaFinalRun(arList);
+    const hasAutoruns = _hasActiveAutoruns(arList);
     const isBusyFlag = Boolean(snapshot.busy);
-    if (!isBusyFlag && !hasAutoruns && activeItems.length === 0) {
-      return { active: false, label: "", detail: "", kind: "backend" };
+    const verifyingCount = Number(snapshot?.integration?.counts?.verifying || 0);
+    if (!isBusyFlag && !hasAutoruns && activeItems.length === 0 && verifyingCount <= 0) {
+      return {
+        active: false,
+        label: "",
+        detail: "",
+        kind: "backend",
+        stageLabel: "",
+        currentTaskTitle: "",
+        groupId: "",
+        elapsedSec: null,
+        verifyingCount: 0,
+      };
     }
+    const primaryAr = arList.find(
+      (r) => r && typeof r === "object" && (r.stage_label || r.current_task_title)
+    ) || arList[0] || null;
+    const arObj = primaryAr && typeof primaryAr === "object" ? primaryAr : null;
+    const stageLabel = String(arObj?.stage_label || "").trim();
+    const curTaskTitle = String(arObj?.current_task_title || "").trim();
+    const curGroupId = String(arObj?.current_group_id || arObj?.group_id || "").trim();
+    const arLabel = String(arObj?.label || (typeof primaryAr === "string" ? primaryAr : "") || "").trim();
+    const arElapsedSec = (typeof arObj?.elapsed_sec === "number" && Number.isFinite(arObj.elapsed_sec) && arObj.elapsed_sec >= 0)
+      ? arObj.elapsed_sec
+      : null;
+
     if (qaRun && activeItems.length === 0) {
       return {
         active: true,
         kind: "backend",
         label: qaRun.label || "正在运行终检（QA-FINAL）",
         detail: qaRun.stageLabel || "正在执行构建冒烟、历史合流包复验与独立总 QA 终审…",
+        stageLabel: qaRun.stageLabel || "",
+        currentTaskTitle: "",
+        groupId: "__total__",
+        elapsedSec: arElapsedSec,
+        verifyingCount,
       };
     }
-    if (activeItems.length > 0) {
-      const first = activeItems[0];
-      const discZh = labels[first.disc] || first.disc || "";
+    if (curTaskTitle || activeItems.length > 0) {
+      const first = activeItems[0] || null;
+      const discZh = first ? (labels[first.disc] || first.disc || "") : "";
+      const displayTitle = curTaskTitle || first?.title || "";
+      const displayGid = curGroupId || first?.gid || "";
       if (activeGids.size > 1) {
+        const detailParts = [];
+        if (stageLabel) detailParts.push(stageLabel);
+        detailParts.push(`${displayTitle}${discZh ? `（${discZh}）` : ""} 等 ${activeItems.length} 项进行中`);
         return {
           active: true,
           kind: "backend",
           label: `AI 正在并行执行 ${activeGids.size} 组任务`,
-          detail: `${first.title}${discZh ? `（${discZh}）` : ""} 等 ${activeItems.length} 项进行中`,
+          detail: detailParts.join(" · "),
+          stageLabel,
+          currentTaskTitle: displayTitle,
+          groupId: displayGid,
+          elapsedSec: arElapsedSec,
+          verifyingCount,
         };
       }
+      const detailParts = [];
+      if (stageLabel) detailParts.push(stageLabel);
+      const locPart = `${discZh ? `${discZh} · ` : ""}${displayGid}${activeItems.length > 1 ? ` · 共 ${activeItems.length} 项` : ""}`.trim();
+      if (locPart) detailParts.push(locPart);
       return {
         active: true,
         kind: "backend",
-        label: `AI 正在执行：${first.title}`,
-        detail: `${discZh ? `${discZh} · ` : ""}${first.gid}${activeItems.length > 1 ? ` · 共 ${activeItems.length} 项` : ""}`,
+        label: `AI 正在执行：${displayTitle}`,
+        detail: detailParts.join(" · "),
+        stageLabel,
+        currentTaskTitle: displayTitle,
+        groupId: displayGid,
+        elapsedSec: arElapsedSec,
+        verifyingCount,
       };
     }
-    const arList = Array.isArray(snapshot.active_autoruns) ? snapshot.active_autoruns : [];
-    const firstAr = arList[0];
-    const arHint = typeof firstAr === "string"
-      ? firstAr
-      : (firstAr?.group_id || firstAr?.label || "");
-    const arName = arHint ? _getGroupDisplayName(arHint) : "";
+    if (verifyingCount > 0 && !stageLabel) {
+      return {
+        active: true,
+        kind: "backend",
+        label: arLabel || "正在执行总合流验证",
+        detail: `${verifyingCount} 个任务包合流校验中（构建冒烟与接缝核验）`,
+        stageLabel: `合流验证中（${verifyingCount} 包）`,
+        currentTaskTitle: "",
+        groupId: curGroupId,
+        elapsedSec: arElapsedSec,
+        verifyingCount,
+      };
+    }
+    const arHint = curGroupId || arLabel || "";
+    const arName = curGroupId && curGroupId !== "__total__" ? _getGroupDisplayName(curGroupId) : "";
     return {
       active: true,
       kind: "backend",
-      label: arName ? `AI 正在执行：${arName}` : "AI 正在后台执行任务…",
-      detail: arList.length > 1 ? `共 ${arList.length} 个后台任务推进中` : "正在等待模型返回与自动校验",
+      label: arName ? `AI 正在执行：${arName}` : (arLabel || "AI 正在后台执行任务…"),
+      detail: stageLabel || (arList.length > 1 ? `共 ${arList.length} 个后台任务推进中` : "正在等待模型返回与自动校验"),
+      stageLabel,
+      currentTaskTitle: "",
+      groupId: curGroupId,
+      elapsedSec: arElapsedSec,
+      verifyingCount,
     };
   }
 
@@ -877,7 +962,15 @@ const executionBoard = (() => {
   function _syncWorkingIndicators() {
     const backendWork = _detectBackendWork();
     if (backendWork.active) {
-      if (!backendBusySince) backendBusySince = Date.now();
+      const now = Date.now();
+      if (backendWork.elapsedSec != null && backendWork.elapsedSec >= 0) {
+        const expectedSince = now - Math.round(backendWork.elapsedSec * 1000);
+        if (!backendBusySince || Math.abs(backendBusySince - expectedSince) > 4000) {
+          backendBusySince = expectedSince;
+        }
+      } else if (!backendBusySince) {
+        backendBusySince = now;
+      }
     } else {
       backendBusySince = 0;
     }
@@ -887,7 +980,9 @@ const executionBoard = (() => {
       bar.classList.toggle("active", barActive);
     }
     const bannerActive = Boolean(busyAction || backendWork.active);
-    const startedAt = busyAction?.startedAt || backendBusySince || 0;
+    const startedAt = (backendWork.active && backendWork.elapsedSec != null && backendBusySince)
+      ? backendBusySince
+      : (busyAction?.startedAt || backendBusySince || 0);
     _syncElapsedTimer(bannerActive, startedAt);
     return { backendWork, bannerActive, startedAt };
   }
@@ -898,11 +993,26 @@ const executionBoard = (() => {
     const isLocal = Boolean(busyAction);
     const isRework = Boolean(busyAction && (busyAction.action === "autorun_rework" || busyAction.key.includes("rework")));
     const cls = isRework ? "is-rework" : (!isLocal ? "is-backend" : "");
-    const title = isLocal ? busyAction.label : info.backendWork.label;
-    const detail = isLocal
-      ? (notice && notice !== title ? notice : "请求正在处理中，请勿关闭页面")
-      : info.backendWork.detail;
-    const elapsedText = info.startedAt ? `已运行 ${_formatElapsed(info.startedAt)}` : "已运行 1s";
+    const bw = info.backendWork || {};
+    const hasConcreteBackend = Boolean(
+      bw.active && (
+        bw.stageLabel
+        || bw.currentTaskTitle
+        || bw.verifyingCount > 0
+        || (bw.label && bw.label !== "AI 正在后台执行任务…")
+      )
+    );
+    const title = hasConcreteBackend
+      ? bw.label
+      : (isLocal ? busyAction.label : bw.label);
+    const detail = hasConcreteBackend
+      ? (bw.detail || (isLocal && busyAction.label !== title ? busyAction.label : ""))
+      : (isLocal
+          ? (notice && notice !== title ? notice : "请求正在处理中，请勿关闭页面")
+          : bw.detail);
+    const elapsedText = bw.active && bw.elapsedSec != null && bw.elapsedSec >= 1
+      ? `已运行 ${_formatElapsedSec(bw.elapsedSec)}`
+      : (info.startedAt ? `已运行 ${_formatElapsed(info.startedAt)}` : "已运行 1s");
     return `<div id="exec-working-banner" class="exec-working-banner ${cls}" role="status" aria-live="polite">
       <div class="exec-working-row">
         <div class="exec-working-main">
@@ -1216,6 +1326,8 @@ const executionBoard = (() => {
     busyAction = null;
     qaFinalStageLabel = "";
     backendBusySince = 0;
+    appliedRefreshSeq = 0;
+    appliedStateClock = 0;
     _syncElapsedTimer(false, 0);
     error = notice = "";
     lastCommand = null;
@@ -1313,6 +1425,7 @@ const executionBoard = (() => {
   async function refresh(force = false) {
     const current = selection;
     if (!current) return;
+    const myReqSeq = ++refreshSeq;
     const isInitial = !snapshot;
     if (isInitial) {
       loadingInitial = true;
@@ -1321,8 +1434,21 @@ const executionBoard = (() => {
     try {
       const data = await apiGet(current.url);
       if (current !== selection || !visible || (current.version && data.spec_version !== current.version)) return;
+      if (myReqSeq < appliedRefreshSeq) return;
       if (!current.version && data.spec_version) current.version = data.spec_version;
       if (snapshot && data.last_event_seq < snapshot.last_event_seq) return;
+      const inClock = Number(data.state_clock || 0);
+      if (
+        snapshot
+        && data.last_event_seq === snapshot.last_event_seq
+        && inClock > 0
+        && appliedStateClock > 0
+        && inClock < appliedStateClock
+      ) {
+        return;
+      }
+      appliedRefreshSeq = myReqSeq;
+      if (inClock > 0) appliedStateClock = Math.max(appliedStateClock, inClock);
       const clearedTransientError = Boolean(
         error &&
           (errorCode === "ERR_EXEC_UNAVAILABLE" ||
@@ -1342,6 +1468,7 @@ const executionBoard = (() => {
           || Boolean(data.paused) !== Boolean(snapshot.paused)
           || Boolean(data.authorization_revoked) !== Boolean(snapshot.authorization_revoked)
           || Boolean(data.busy) !== Boolean(snapshot.busy)
+          || Number(data.active_autorun_rev || 0) !== Number(snapshot.active_autorun_rev || 0)
           || JSON.stringify(data.active_autoruns || null) !== JSON.stringify(snapshot.active_autoruns || null)
           || JSON.stringify(data.remote || null) !== JSON.stringify(snapshot.remote || null)
           || data.plan.graph_sha256 !== snapshot.plan.graph_sha256
@@ -1469,6 +1596,20 @@ const executionBoard = (() => {
     const costPct = budget.cost_cap ? Math.min(100, Math.round((budget.cost_used / budget.cost_cap) * 100)) : 0;
     const hasRunnable = Object.values(snapshot.groups || {}).some((g) => g.mutable && !g.delivery);
     const waitingAuth = (snapshot.plan.groups || []).every((e) => !snapshot.groups?.[e.group_id]);
+    const verifyingCount = Number(snapshot?.integration?.counts?.verifying || 0);
+    const arList = Array.isArray(snapshot?.active_autoruns) ? snapshot.active_autoruns : [];
+    const primaryAr = arList.find((r) => r && typeof r === "object" && (r.stage_label || r.label)) || arList[0] || null;
+    const activePhaseLabel = verifyingCount > 0
+      ? `合流验证中 ${verifyingCount}`
+      : (primaryAr && typeof primaryAr === "object"
+          ? String(primaryAr.stage_label || primaryAr.label || "自动推进中").trim()
+          : (snapshot?.busy ? "自动推进中" : ""));
+    const execProgressSub = totals.executing > 0
+      ? `已通过 ${totals.approved} / ${totals.total} 项 · 制作中 ${totals.executing} · 待审核 ${totals.pending}`
+      : activePhaseLabel
+        ? `已通过 ${totals.approved} / ${totals.total} 项 · ${activePhaseLabel} · 待审核 ${totals.pending}`
+        : `已通过 ${totals.approved} / ${totals.total} 项 · 制作中 0 · 待审核 ${totals.pending}`;
+    const slotSubSuffix = (totalSlot.used === 0 && activePhaseLabel) ? ` · 后台：${activePhaseLabel}` : "";
 
     return `
       <section class="exec-kpi-strip" aria-label="执行层实时指标">
@@ -1478,7 +1619,7 @@ const executionBoard = (() => {
             <strong class="num">${totals.pct}%</strong>
           </div>
           <div class="track"><div class="fill fill-gold" style="width:${totals.pct}%"></div></div>
-          <div class="kpi-sub num">已通过 ${totals.approved} / ${totals.total} 项 · 制作中 ${totals.executing} · 待审核 ${totals.pending}</div>
+          <div class="kpi-sub num">${esc(execProgressSub)}</div>
         </div>
 
         <div class="kpi-card game-card">
@@ -1487,7 +1628,7 @@ const executionBoard = (() => {
             <strong class="num">${totalSlot.used} / ${totalSlot.limit}</strong>
           </div>
           <div class="track"><div class="fill fill-steel" style="width:${slotPct}%"></div></div>
-          <div class="kpi-sub num">技术 ${slots.tech?.used ?? 0}/${slots.tech?.limit ?? 2} · 程序 ${slots.system?.used ?? 0}/${slots.system?.limit ?? 4} · 叙事 ${slots.narrative?.used ?? 0}/${slots.narrative?.limit ?? 3} · 美术 ${slots.art?.used ?? 0}/${slots.art?.limit ?? 3} · 音频 ${slots.audio?.used ?? 0}/${slots.audio?.limit ?? 2}</div>
+          <div class="kpi-sub num">技术 ${slots.tech?.used ?? 0}/${slots.tech?.limit ?? 2} · 程序 ${slots.system?.used ?? 0}/${slots.system?.limit ?? 4} · 叙事 ${slots.narrative?.used ?? 0}/${slots.narrative?.limit ?? 3} · 美术 ${slots.art?.used ?? 0}/${slots.art?.limit ?? 3} · 音频 ${slots.audio?.used ?? 0}/${slots.audio?.limit ?? 2}${esc(slotSubSuffix)}</div>
         </div>
 
         <div class="kpi-card game-card">
@@ -5254,10 +5395,14 @@ const executionBoard = (() => {
           if (selection !== currentSel) throw new Error("项目已切换，停止等待旧执行任务。");
           const job = await apiGet(`${currentSel.url}/jobs/${encodeURIComponent(jobId)}`);
           if (job.status === "queued" || job.status === "running") {
-            const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-            notice = `后台执行任务运行中（${jobId.slice(0, 8)} · ${elapsedSec}s）…`;
-            void refresh();
-            render();
+            await refresh();
+            const curWork = _syncWorkingIndicators();
+            if (status) {
+              const liveText = curWork.backendWork?.active && curWork.backendWork?.label
+                ? `${curWork.backendWork.label}${curWork.backendWork.detail ? `（${curWork.backendWork.detail}）` : ""}`
+                : (busyAction?.label || "后台执行任务运行中…");
+              status.textContent = liveText;
+            }
             continue;
           }
           if (job.result && typeof job.result === "object") {
@@ -5607,6 +5752,31 @@ const executionBoard = (() => {
           snapshot = prev;
         }
       },
+      renderWorkingBannerForTest: (snap, localAction = null) => {
+        const prevSnap = snapshot;
+        const prevAction = busyAction;
+        const prevSince = backendBusySince;
+        snapshot = snap;
+        busyAction = localAction;
+        backendBusySince = 0;
+        try {
+          return _renderWorkingBanner(_syncWorkingIndicators());
+        } finally {
+          snapshot = prevSnap;
+          busyAction = prevAction;
+          backendBusySince = prevSince;
+        }
+      },
+      prepareRefreshTest: (projectId, initialSnap = null) => {
+        visible = true;
+        selection = selected(projectId, initialSnap?.spec_version || null);
+        snapshot = initialSnap;
+        refreshSeq = 0;
+        appliedRefreshSeq = 0;
+        appliedStateClock = Number(initialSnap?.state_clock || 0);
+      },
+      runRefreshForTest: (force = false) => refresh(force),
+      getSnapshotForTest: () => snapshot,
       triggerBoardActionForTest: (snap, action, taskId = "", groupId = "") => {
         const prevSnap = snapshot;
         const prevSel = selection;

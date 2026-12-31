@@ -106,21 +106,72 @@ async function refresh() {
     const pending = items.filter((i) => i.state === "PENDING_GOD");
     const auto = items.filter((i) => !i.human_review);
     const approved = items.filter((i) => i.state === "APPROVED");
+    const activeAutoruns = Array.isArray(snap.active_autoruns) ? snap.active_autoruns : [];
+    const verifyingCnt = Number(snap.integration?.counts?.verifying || 0);
+    const integState = String(snap.integration?.state || "").toUpperCase();
+    const hasBackendStage = Boolean(
+      working.length === 0 && (activeAutoruns.length > 0 || verifyingCnt > 0 || integState === "QA_FINAL_RUNNING" || snap.busy)
+    );
+    const workingStatVal = working.length > 0
+      ? working.length
+      : (hasBackendStage ? (verifyingCnt || activeAutoruns.length || 1) : 0);
+    const workingStatLabel = working.length > 0
+      ? "正在制作"
+      : (verifyingCnt > 0
+          ? "合流验证中"
+          : (integState === "QA_FINAL_RUNNING" ? "终检验收中" : (hasBackendStage ? "后台推进中" : "正在制作")));
     const stat = (v, l) => `<div class="stat"><b>${v}</b><span>${l}</span></div>`;
     $("stats").innerHTML =
       stat(`${approved.length} / ${items.length}`, "已通过 / 总任务")
-      + stat(working.length, "正在制作")
+      + stat(workingStatVal, workingStatLabel)
       + stat(pending.length, "待人工审批")
       + stat(auto.filter((i) => i.state === "APPROVED").length, "自动校验已生效")
       + stat(items.filter((i) => ["QUEUED", "WAITING"].includes(i.state)).length, "排队 / 等授权");
 
+    const formatSec = (sec) => {
+      const s = Math.max(1, Math.floor(Number(sec || 0)));
+      if (s < 60) return `${s}s`;
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${m}m${r < 10 ? "0" : ""}${r}s`;
+    };
     const row = (i, tag, cls) => {
       const meta = [i.task_id, DISC[String(i.discipline || "").toLowerCase()], GNAME(i.group_id)]
         .filter(Boolean)
         .join(" · ");
       return `<div class="row"><div><span>${esc(i.title || i.task_id)}</span><span class="row-meta">${esc(meta)}</span></div><span class="tag ${cls}">${tag}</span></div>`;
     };
-    $("working").innerHTML = working.length ? working.map((i) => row(i, "制作中", "")).join("") : '<div class="empty">暂无正在制作的任务</div>';
+    const stageRow = (title, meta, tag) =>
+      `<div class="row"><div><span>${esc(title)}</span>${meta ? `<span class="row-meta">${esc(meta)}</span>` : ""}</div><span class="tag">${esc(tag)}</span></div>`;
+    let workingHtml = "";
+    if (working.length) {
+      workingHtml = working.map((i) => row(i, "制作中", "")).join("");
+    } else if (hasBackendStage) {
+      const rows = [];
+      for (const ar of activeAutoruns) {
+        if (!ar || typeof ar !== "object") continue;
+        const title = String(ar.current_task_title || ar.label || "后台自动推进中").trim();
+        const metaParts = [
+          ar.stage_label ? String(ar.stage_label).trim() : "",
+          GNAME(ar.current_group_id || ar.group_id || ""),
+          typeof ar.elapsed_sec === "number" && ar.elapsed_sec >= 1 ? `已运行 ${formatSec(ar.elapsed_sec)}` : "",
+        ].filter(Boolean);
+        rows.push(stageRow(title, metaParts.join(" · "), ar.action === "run_qa_final" ? "终检中" : "推进中"));
+      }
+      if (!rows.length && verifyingCnt > 0) {
+        rows.push(stageRow("总合流器正在验证并合入任务包", `${verifyingCnt} 个任务包构建冒烟与接缝核验中`, "合流验证中"));
+      }
+      if (!rows.length && integState === "QA_FINAL_RUNNING") {
+        rows.push(stageRow("终检（QA-FINAL）运行中", "正在执行构建冒烟与独立总 QA 终审", "终检中"));
+      }
+      if (!rows.length) {
+        rows.push(stageRow("后台自动推进任务中", "正在调度下一子项与校验", "推进中"));
+      }
+      workingHtml = rows.join("");
+    } else {
+      workingHtml = '<div class="empty">暂无正在制作的任务</div>';
+    }
+    $("working").innerHTML = workingHtml;
     $("pending").innerHTML = pending.length ? pending.map((i) => row(i, i.sampled ? "抽查必批" : "刚性必批", "hot")).join("") : '<div class="empty">暂无待批，当前无需人工介入</div>';
     $("auto").innerHTML = auto.length ? auto.map((i) => row(i, i.state === "APPROVED" ? "已自动通过" : (STATE[i.state] || i.state), i.state === "APPROVED" ? "ok" : "dim")).join("") : '<div class="empty">无自动校验任务</div>';
 

@@ -95,7 +95,9 @@ def _make_mock_l3_http_server(
                     self._send(404, {"error_code": "ERR_PROJECT_NOT_FOUND", "message": "not found"})
                     return
                 if pid in slow_set:
-                    time.sleep(2.5)
+                    # Must exceed Studio's L3 live-status fetch timeout (3.5s
+                    # since Item 43) so this fixture still simulates a timeout.
+                    time.sleep(5.0)
                     self._send(200, live_statuses.get(pid, {}))
                     return
                 if pid in live_statuses:

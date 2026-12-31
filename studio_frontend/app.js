@@ -123,9 +123,16 @@
     attentionBusy: false,
     attentionBusyAction: "",
     attentionBusyGroup: "",
-    optimisticBusy: null, // { group_id, label, startedAt }
+    optimisticBusy: null, // { group_id, label, startedAt, jobId?, handoff? }
     _backendBusySince: 0,
     _slsElapsedTimer: null,
+    _studioStatusReqSeq: 0,
+    _studioStatusAppliedSeq: 0,
+    _livePollReqSeq: 0,
+    _livePollAppliedSeq: 0,
+    _liveAppliedClock: 0,
+    _liveAppliedEventSeq: -1,
+    _busyHold: null, // { pid, lastBusyAt, missCount, label }
     attentionFeedbacks: {},
   };
 
@@ -1175,6 +1182,10 @@
     if (state.liveStatus && state.liveStatus.project_id !== pid) {
       state.liveStatus = null;
       state.liveStatusPid = "";
+      state._liveAppliedClock = 0;
+      state._liveAppliedEventSeq = -1;
+      state._busyHold = null;
+      state._backendBusySince = 0;
     }
     if (state.continuousRunPid && state.continuousRunPid !== pid) {
       state.continuousRunPid = "";
@@ -1211,6 +1222,10 @@
     state.liveStatusPid = "";
     state._liveDagSigPid = "";
     state._liveDagSig = "";
+    state._liveAppliedClock = 0;
+    state._liveAppliedEventSeq = -1;
+    state._busyHold = null;
+    state._backendBusySince = 0;
     state.optimisticBusy = null;
     cancelStudioJobPoller();
     state.continuousRunPid = "";
@@ -2044,10 +2059,14 @@
     }
   }
 
-  async function refreshStudioStatus({ force = false, skipSidePolls = false } = {}) {
+  async function refreshStudioStatus({ force = false, skipSidePolls = false, skipLivePoll = false } = {}) {
     if (!force && typeof document !== "undefined" && document.hidden) return false;
+    const reqSeq = ++state._studioStatusReqSeq;
     try {
-      state.studioStatus = await apiGet("/api/studio/status");
+      const nextStatus = await apiGet("/api/studio/status");
+      if (reqSeq < state._studioStatusAppliedSeq) return false;
+      state._studioStatusAppliedSeq = reqSeq;
+      state.studioStatus = nextStatus;
       const engEl = $("studio-active-engine");
       const ep = state.studioStatus?.engine_plugins_summary || state.studioStatus?.engine_plugins || state.pluginData || null;
       const defId = ep?.default_plugin_id || ep?.active_plugin_id || "";
@@ -2074,7 +2093,7 @@
       if (!skipSidePolls) {
         refreshActiveProjectEvidence(false);
         renderVerificationBanner();
-        void pollActiveProjectLive();
+        if (!skipLivePoll) void pollActiveProjectLive();
       }
       if (state.linksOpen) {
         renderLinksPopover();
@@ -2158,6 +2177,10 @@
     if (state.l3 && state.l3.project_id === pid) state.l3 = null;
     if (state.liveStatus && state.liveStatus.project_id === pid) state.liveStatus = null;
     if (state.liveStatusPid === pid) state.liveStatusPid = "";
+    if (state._busyHold && state._busyHold.pid === pid) {
+      state._busyHold = null;
+      state._backendBusySince = 0;
+    }
     if (state._liveDagSigPid === pid) {
       state._liveDagSigPid = "";
       state._liveDagSig = "";
@@ -3902,6 +3925,8 @@
   }
 
   const OPTIMISTIC_BUSY_MAX_MS = 20000;
+  const BUSY_IDLE_HYSTERESIS_MS = 2500;
+  const BUSY_IDLE_CONFIRM_POLLS = 2;
 
   function setOptimisticBusy(projectId, label, extra = {}) {
     const pid = String(projectId || resolveLiveProjectId() || "");
@@ -3910,6 +3935,7 @@
       projectId: pid,
       jobId: String(extra.jobId || ""),
       group_id: String(extra.group_id || ""),
+      handoff: Boolean(extra.handoff),
       label: String(label || "AI 正在执行任务…"),
       startedAt: prev && prev.projectId === pid ? Number(prev.startedAt || Date.now()) : Date.now(),
     };
@@ -3929,6 +3955,10 @@
     const cur = state.optimisticBusy;
     if (!cur) return false;
     if (cur.projectId && pid && cur.projectId !== pid) return false;
+    if (payload && typeof payload === "object" && payload.paused === true) {
+      state.optimisticBusy = null;
+      return true;
+    }
     const age = Date.now() - Number(cur.startedAt || 0);
     if (age > OPTIMISTIC_BUSY_MAX_MS) {
       state.optimisticBusy = null;
@@ -3948,6 +3978,104 @@
       return true;
     }
     return false;
+  }
+
+  function _isPayloadImmediatelyIdle(payload) {
+    if (!payload || typeof payload !== "object") return true;
+    if (payload.paused === true) return true;
+    if (payload.authorization_revoked === true) return true;
+    const integState = String(payload.integration?.state || "").toUpperCase();
+    if (["RELEASED", "AWAITING_TOTAL_ACCEPTANCE", "QA_FAILED"].includes(integState)) return true;
+    const totG = Number(payload.total_groups || 0);
+    const mrgG = Number(payload.merged_groups || 0);
+    if (totG > 0 && mrgG >= totG && integState !== "QA_FINAL_RUNNING") return true;
+    if (
+      (Array.isArray(payload.pending_reviews) && payload.pending_reviews.length > 0)
+      || (Array.isArray(payload.waiting_dispositions) && payload.waiting_dispositions.length > 0)
+      || (Array.isArray(payload.pending_group_reviews) && payload.pending_group_reviews.length > 0)
+      || (Array.isArray(payload.rejected_packages) && payload.rejected_packages.length > 0)
+      || (Array.isArray(payload.ai_errors) && payload.ai_errors.length > 0)
+      || Boolean(payload.capacity?.budget?.blocked)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function _deriveAutorunStartedAt(activeRuns, fallbackNow) {
+    const now = Number(fallbackNow || Date.now());
+    const list = Array.isArray(activeRuns) ? activeRuns : [];
+    for (const r of list) {
+      if (!r || typeof r !== "object") continue;
+      if (typeof r.elapsed_sec === "number" && Number.isFinite(r.elapsed_sec) && r.elapsed_sec >= 0) {
+        return now - Math.round(r.elapsed_sec * 1000);
+      }
+      if (r.started_at) {
+        const ts = Date.parse(String(r.started_at));
+        if (Number.isFinite(ts) && ts > 0 && ts <= now + 5000) return ts;
+      }
+    }
+    return now;
+  }
+
+  function _extractPrimaryAutorunDisplay(activeRuns) {
+    const list = Array.isArray(activeRuns) ? activeRuns : [];
+    const primary = list.find(
+      (r) => r && typeof r === "object" && (r.stage_label || r.current_task_title)
+    ) || list[0] || null;
+    if (!primary || typeof primary !== "object") {
+      const hint = typeof primary === "string" ? primary : "";
+      return { raw: primary, label: hint, stageLabel: "", taskTitle: "", groupId: "", elapsedSec: null };
+    }
+    const stageLabel = String(primary.stage_label || "").trim();
+    const taskTitle = String(primary.current_task_title || "").trim();
+    const groupId = String(primary.current_group_id || primary.group_id || "").trim();
+    const label = String(primary.label || "").trim();
+    const elapsedSec = (typeof primary.elapsed_sec === "number" && Number.isFinite(primary.elapsed_sec) && primary.elapsed_sec >= 0)
+      ? primary.elapsed_sec
+      : null;
+    return { raw: primary, label, stageLabel, taskTitle, groupId, elapsedSec };
+  }
+
+  function _updateBusyHoldFromLive(pid, payload) {
+    if (!pid || !payload || typeof payload !== "object") {
+      state._busyHold = null;
+      return;
+    }
+    const execList = Array.isArray(payload.executing) ? payload.executing : [];
+    const activeRuns = Array.isArray(payload.active_autoruns) ? payload.active_autoruns : [];
+    const rawBusy = Boolean(payload.busy) || _hasActiveAutoruns(activeRuns) || execList.length > 0;
+    const now = Date.now();
+    if (rawBusy && !payload.paused) {
+      const arDisp = _extractPrimaryAutorunDisplay(activeRuns);
+      const hintLabel = arDisp.taskTitle
+        ? (arDisp.stageLabel ? `${arDisp.taskTitle} · ${arDisp.stageLabel}` : arDisp.taskTitle)
+        : (arDisp.stageLabel || arDisp.label || execList[0]?.title || "正在切换下一子项…");
+      const anchoredSince = _deriveAutorunStartedAt(activeRuns, now);
+      if (!state._backendBusySince || (arDisp.elapsedSec != null && Math.abs((now - state._backendBusySince) - arDisp.elapsedSec * 1000) > 4000)) {
+        state._backendBusySince = anchoredSince;
+      }
+      state._busyHold = {
+        pid,
+        lastBusyAt: now,
+        missCount: 0,
+        label: hintLabel,
+      };
+      return;
+    }
+    if (_isPayloadImmediatelyIdle(payload)) {
+      state._busyHold = null;
+      return;
+    }
+    if (state._busyHold && state._busyHold.pid === pid) {
+      state._busyHold.missCount = Number(state._busyHold.missCount || 0) + 1;
+      const elapsedSinceBusy = now - Number(state._busyHold.lastBusyAt || 0);
+      if (state._busyHold.missCount >= BUSY_IDLE_CONFIRM_POLLS || elapsedSinceBusy >= BUSY_IDLE_HYSTERESIS_MS) {
+        state._busyHold = null;
+      }
+    } else {
+      state._busyHold = null;
+    }
   }
 
   function _extractWaitingDispositionInfo(res) {
@@ -4095,21 +4223,42 @@
 
     const execList = Array.isArray(ls?.executing) ? ls.executing : [];
     const execGroupCnt = new Set(execList.map((e) => e?.group_id).filter(Boolean)).size;
-    const backendBusy = Boolean(ls?.busy) || _hasActiveAutoruns(ls?.active_autoruns) || execList.length > 0;
+    const rawBackendBusy = Boolean(ls?.busy) || _hasActiveAutoruns(ls?.active_autoruns) || execList.length > 0;
     const isL3Paused = Boolean(ls && ls.paused);
     const pauseReason = String(ls?.pause_reason || "").trim();
     const pausedByCancelInflight = Boolean(
       isL3Paused &&
       (ls?.paused_by_cancel_inflight === true || /取消所有在途执行任务|取消当前在途/.test(pauseReason))
     );
+    const canHoldBusy = Boolean(
+      !rawBackendBusy &&
+      !isL3Paused &&
+      items.length === 0 &&
+      !_isPayloadImmediatelyIdle(ls) &&
+      state._busyHold &&
+      state._busyHold.pid === pid &&
+      Number(state._busyHold.missCount || 0) < BUSY_IDLE_CONFIRM_POLLS &&
+      (Date.now() - Number(state._busyHold.lastBusyAt || 0)) < BUSY_IDLE_HYSTERESIS_MS
+    );
+    const backendBusy = Boolean(rawBackendBusy || canHoldBusy);
     const optBusy = state.optimisticBusy && (!state.optimisticBusy.projectId || !pid || state.optimisticBusy.projectId === pid)
       ? state.optimisticBusy
       : null;
     const isWorking = Boolean(optBusy || backendBusy);
+    const activeRuns = Array.isArray(ls?.active_autoruns) ? ls.active_autoruns : [];
+    const primaryAr = _extractPrimaryAutorunDisplay(activeRuns);
     if (backendBusy) {
-      if (!state._backendBusySince) state._backendBusySince = Date.now();
-    } else {
+      if (!state._backendBusySince) {
+        state._backendBusySince = _deriveAutorunStartedAt(activeRuns, Date.now());
+      } else if (rawBackendBusy && primaryAr.elapsedSec != null) {
+        const expectedSince = Date.now() - Math.round(primaryAr.elapsedSec * 1000);
+        if (Math.abs(state._backendBusySince - expectedSince) > 4000) {
+          state._backendBusySince = expectedSince;
+        }
+      }
+    } else if (!isWorking) {
       state._backendBusySince = 0;
+      if (state._busyHold && state._busyHold.pid === pid) state._busyHold = null;
     }
     const workStartedAt = optBusy?.startedAt || state._backendBusySince || 0;
     const elapsedText = isWorking && workStartedAt ? `已运行 ${_formatElapsed(workStartedAt)}` : "";
@@ -4140,12 +4289,11 @@
     );
     const upgradeAvailable = link?.sync_status === "UPGRADE_AVAILABLE";
 
-    const activeRuns = Array.isArray(ls?.active_autoruns) ? ls.active_autoruns : [];
     const qaRun = activeRuns.find(
       (r) => r && typeof r === "object" && (
         r.action === "run_qa_final" ||
         r.group_id === "__total__" ||
-        Boolean(r.stage_label)
+        Boolean(r.stage_label && /终检|qa[_-]?final/i.test(`${r.action || ""} ${r.label || ""} ${r.stage || ""} ${r.stage_label || ""}`))
       )
     ) || null;
     const hasQaExecItem = execList.some((e) => e && String(e.task_id || "") === "run_qa_final");
@@ -4193,18 +4341,31 @@
       pillCls = "working";
       const first = execList[0];
       const disc = DISC_ZH[first.discipline] || first.discipline || "";
+      const stageSuffix = primaryAr.stageLabel && !String(first.title || "").includes(primaryAr.stageLabel)
+        ? ` · ${esc(primaryAr.stageLabel)}`
+        : "";
+      const displayTaskTitle = primaryAr.taskTitle || first.title || "";
       if (execGroupCnt > 1) {
-        pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在并行推进 ${execGroupCnt} 组（${execList.length} 项）：${esc(first.title)}${disc ? `（${esc(disc)}）` : ""} 等<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
+        pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在并行推进 ${execGroupCnt} 组（${execList.length} 项）：${esc(displayTaskTitle)}${disc ? `（${esc(disc)}）` : ""} 等${stageSuffix}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
       } else {
-        pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在做：${esc(first.title)}${disc ? `（${esc(disc)}）` : ""}${execList.length > 1 ? ` 等 ${execList.length} 项` : ""}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
+        pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在做：${esc(displayTaskTitle)}${disc ? `（${esc(disc)}）` : ""}${execList.length > 1 ? ` 等 ${execList.length} 项` : ""}${stageSuffix}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
       }
     } else if (backendBusy) {
       stripCls = "is-working";
       pillCls = "working";
-      const firstRun = activeRuns[0];
-      const runHint = typeof firstRun === "string"
-        ? firstRun
-        : (firstRun?.label || (firstRun?.group_id && firstRun.group_id !== "__total__" ? firstRun.group_id : ""));
+      const holdHint = canHoldBusy && state._busyHold?.label ? state._busyHold.label : "";
+      const stageParts = [];
+      if (primaryAr.taskTitle) stageParts.push(primaryAr.taskTitle);
+      if (primaryAr.stageLabel && !stageParts.some((p) => p.includes(primaryAr.stageLabel))) {
+        stageParts.push(primaryAr.stageLabel);
+      }
+      if (!stageParts.length) {
+        const fallbackHint = primaryAr.label
+          || (primaryAr.groupId && primaryAr.groupId !== "__total__" ? primaryAr.groupId : "")
+          || holdHint;
+        if (fallbackHint) stageParts.push(fallbackHint);
+      }
+      const runHint = stageParts.join(" · ");
       pillText = `<span class="sls-pulse"></span><span class="sls-spinner-sm" aria-hidden="true"></span>AI 正在后台执行${runHint ? `：${esc(runHint)}` : "任务…"}<span class="sls-elapsed" data-sls-elapsed>${esc(elapsedText)}</span>`;
     } else if (budgetItem) {
       stripCls = "is-blocked";
@@ -4653,14 +4814,17 @@
     return detail || codeLabel || "后台执行任务失败，请查看执行层详情";
   }
 
-  async function syncL2AndUnlockNextWave(pid, { quiet = false } = {}) {
+  async function syncL2AndUnlockNextWave(pid, { quiet = false, preserveOptimistic = false } = {}) {
     if (!pid) return null;
     if (state.attentionBusy && state.attentionBusyAction === "sync-next-wave") return null;
     const prevBusy = state.attentionBusy;
     if (!quiet) {
       state.attentionBusy = true;
       state.attentionBusyAction = "sync-next-wave";
-      setOptimisticBusy(pid, "正在同步合流回执并解锁下一波…");
+      setOptimisticBusy(pid, "正在同步合流回执并解锁下一波…", { handoff: preserveOptimistic });
+      renderStudioLiveStrip();
+    } else if (preserveOptimistic) {
+      setOptimisticBusy(pid, "波次已完成，正在同步合流回执并解锁下一波…", { handoff: true });
       renderStudioLiveStrip();
     }
     try {
@@ -4682,9 +4846,11 @@
           projectId: pid,
           jobId: String(jobId),
           group_id: "",
-          label: "正在同步合流回执并解锁下一波…",
+          handoff: Boolean(preserveOptimistic),
+          label: preserveOptimistic ? "波次已完成，正在同步合流回执并解锁下一波…" : "正在同步合流回执并解锁下一波…",
           startedAt: state.optimisticBusy?.startedAt || Date.now(),
         };
+        renderStudioLiveStrip();
         for (let i = 0; i < 60; i += 1) {
           await new Promise((r) => setTimeout(r, 800));
           const jr = await fetch(`/orchestrator/api/projects/${encodeURIComponent(pid)}/control-jobs/${encodeURIComponent(jobId)}`);
@@ -4698,12 +4864,12 @@
           }
           if (st === "FAILED") {
             stepJobTerminal = true;
-            releaseOptimisticBusyForJob(pid, jobId);
+            if (!preserveOptimistic) releaseOptimisticBusyForJob(pid, jobId);
             if (!quiet) toast(`同步解锁失败：${jd?.error || "未知错误"}`, "err");
             return null;
           }
         }
-        if (stepJobTerminal) releaseOptimisticBusyForJob(pid, jobId);
+        if (stepJobTerminal && !preserveOptimistic) releaseOptimisticBusyForJob(pid, jobId);
       }
       const disp = result?.dispatched || {};
       const dispGroups = Array.isArray(disp.dispatched_groups) ? disp.dispatched_groups : [];
@@ -4734,13 +4900,13 @@
       return null;
     } finally {
       if (!quiet) {
-        if (state.optimisticBusy && !state.optimisticBusy.jobId) state.optimisticBusy = null;
+        if (!preserveOptimistic && state.optimisticBusy && !state.optimisticBusy.jobId) state.optimisticBusy = null;
         state.attentionBusy = prevBusy;
         state.attentionBusyAction = "";
       }
       postToFrame("frame-execution", { type: "studio:refresh-execution" });
       postToFrame("frame-orchestrator", { type: "studio:shown" });
-      await refreshStudioStatus();
+      await refreshStudioStatus({ skipLivePoll: true });
       await pollActiveProjectLive();
     }
   }
@@ -4834,8 +5000,8 @@
           }
           if (job?.status === "succeeded") {
             cancelStudioJobPoller();
-            releaseOptimisticBusyForJob(pid, jobId);
             if (_isPausedJobResult(job)) {
+              releaseOptimisticBusyForJob(pid, jobId);
               if (state.continuousRunPid === pid) state.continuousRunPid = "";
               const pauseDetail = String(job?.result?.stop_detail || job?.message || "").trim()
                 || `${label}已暂停：当前项目处于暂停态，请先点击「▶ 恢复执行」再继续。`;
@@ -4847,6 +5013,7 @@
             }
             const outcome = classifyStudioJobOutcome(job, label);
             if (outcome.pausedForHuman) {
+              releaseOptimisticBusyForJob(pid, jobId);
               if (state.continuousRunPid === pid) state.continuousRunPid = "";
               toast(outcome.message, "warn");
               openHumanAttentionAfterPause(pid);
@@ -4862,13 +5029,35 @@
             if (note) {
               toast(`${label}完成：${note}`, "ok");
             }
+            const isContinuousHandoff = Boolean(state.continuousRunPid && state.continuousRunPid === pid);
+            if (isContinuousHandoff) {
+              setOptimisticBusy(pid, "波次已完成，正在同步合流回执并解锁下一波…", {
+                jobId: `handoff:${jobId}`,
+                handoff: true,
+              });
+              renderStudioLiveStrip();
+            } else {
+              releaseOptimisticBusyForJob(pid, jobId);
+            }
             // L3 组/波次完成后，自动触发 L2 同步接收回执并解锁下一波；若无中断且持续模式开启则默认自动续跑！
             void (async () => {
-              const stepRes = await syncL2AndUnlockNextWave(pid, { quiet: true });
-              if (resolveLiveProjectId() !== pid) return;
+              const clearHandoffBusy = () => {
+                if (state.optimisticBusy && state.optimisticBusy.projectId === pid && state.optimisticBusy.handoff) {
+                  state.optimisticBusy = null;
+                }
+              };
+              const stepRes = await syncL2AndUnlockNextWave(pid, {
+                quiet: true,
+                preserveOptimistic: isContinuousHandoff,
+              });
+              if (resolveLiveProjectId() !== pid) {
+                clearHandoffBusy();
+                return;
+              }
               const nextBundle = buildAttentionBundle();
               if (nextBundle.items.length > 0) {
                 state.continuousRunPid = "";
+                clearHandoffBusy();
                 renderStudioLiveStrip();
                 return;
               }
@@ -4877,6 +5066,7 @@
               const mrgG = Number(lsNow?.merged_groups || 0);
               if (totG > 0 && mrgG >= totG) {
                 state.continuousRunPid = "";
+                clearHandoffBusy();
                 toast("🎉 全部制作组已合流完成！可前往检查试玩或终检封版。", "ok");
                 renderStudioLiveStrip();
                 return;
@@ -4884,6 +5074,7 @@
               const settleErrs = Array.isArray(stepRes?.settled?.errors) ? stepRes.settled.errors : [];
               if (settleErrs.length > 0 || stepRes?.dispatched?.scenario_approval_required) {
                 state.continuousRunPid = "";
+                clearHandoffBusy();
                 renderStudioLiveStrip();
                 return;
               }
@@ -4895,6 +5086,9 @@
                 } else {
                   void handleStudioLiveAction("run-next", nextRunnable[0].group_id || "", "");
                 }
+              } else {
+                clearHandoffBusy();
+                renderStudioLiveStrip();
               }
             })();
             return;
@@ -4921,33 +5115,59 @@
       renderStudioLiveStrip();
       return;
     }
+    const reqSeq = ++state._livePollReqSeq;
     let livePayload = null;
     if (shouldPollL3ForProject(pid)) {
       try {
         const resp = await fetch(`/execution/api/projects/${encodeURIComponent(pid)}/live-status`);
+        if (pid !== resolveLiveProjectId()) return;
+        if (reqSeq < state._livePollAppliedSeq) return;
         if (resp.ok) {
           const payload = await resp.json();
           if (pid !== resolveLiveProjectId()) return;
+          if (reqSeq < state._livePollAppliedSeq) return;
+          const inClock = Number(payload?.state_clock || 0);
+          const inEvSeq = Number(payload?.last_event_seq ?? -1);
+          if (
+            state.liveStatus &&
+            state.liveStatus.project_id === pid &&
+            inClock > 0 &&
+            state._liveAppliedClock > 0 &&
+            inClock < state._liveAppliedClock
+          ) {
+            return;
+          }
+          state._livePollAppliedSeq = reqSeq;
+          if (inClock > 0) state._liveAppliedClock = Math.max(state._liveAppliedClock, inClock);
+          if (inEvSeq >= 0) state._liveAppliedEventSeq = Math.max(state._liveAppliedEventSeq, inEvSeq);
           livePayload = payload;
           state.liveStatus = payload;
           state.liveStatusPid = pid;
+          _updateBusyHoldFromLive(pid, payload);
         } else if (resp.status === 404) {
           if (pid !== resolveLiveProjectId()) return;
+          if (reqSeq < state._livePollAppliedSeq) return;
+          state._livePollAppliedSeq = reqSeq;
           if (state.liveStatusPid === pid || (state.liveStatus && state.liveStatus.project_id === pid)) {
             state.liveStatus = null;
           }
           state.liveStatusPid = pid;
+          state._busyHold = null;
         }
       } catch (_) {
         /* ignore transient */
       }
     } else {
+      if (reqSeq < state._livePollAppliedSeq) return;
+      state._livePollAppliedSeq = reqSeq;
       if (state.liveStatus && state.liveStatus.project_id === pid) {
         state.liveStatus = null;
       }
       state.liveStatusPid = pid;
+      state._busyHold = null;
     }
     if (pid !== resolveLiveProjectId()) return;
+    if (reqSeq < state._livePollAppliedSeq) return;
     // 202 异步提交后的乐观忙碌态：看到后端真实 busy===true 才释放（或 20s 兜底自动过期）
     syncOptimisticBusyWithLive(pid, livePayload);
     if (livePayload) {
@@ -5569,11 +5789,11 @@
     updateStudioHash(state.activeLayer, state.activeProjectId);
     updateModeIndicator(null);
     renderVerificationBanner();
-    refreshStudioStatus();
+    refreshStudioStatus({ skipLivePoll: true });
     void pollActiveProjectLive();
     setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
-      void refreshStudioStatus();
+      void refreshStudioStatus({ skipLivePoll: true });
     }, 10000);
     setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
@@ -5582,7 +5802,7 @@
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden) {
-          void refreshStudioStatus();
+          void refreshStudioStatus({ skipLivePoll: true });
           void pollActiveProjectLive();
         }
       });
@@ -5635,6 +5855,7 @@
     defaultBaseFor,
     resolveProviderSwitch,
     buildModelPoolUrl,
+    syncL2AndUnlockNextWave,
     getStudioState: () => ({
       activeLayer: state.activeLayer,
       activeProjectId: state.activeProjectId,
@@ -5645,6 +5866,8 @@
       liveStatus: state.liveStatus,
       attentionOpen: state.attentionOpen,
       continuousRunPid: state.continuousRunPid,
+      busyHold: state._busyHold ? { ...state._busyHold } : null,
+      backendBusySince: state._backendBusySince,
     }),
     setStudioStatusForTest: (statusPayload) => {
       state.studioStatus = statusPayload || null;
@@ -5652,6 +5875,10 @@
     setLiveStatusForTest: (payload) => {
       state.liveStatus = payload || null;
       state.liveStatusPid = payload?.project_id || "";
+      state._liveAppliedClock = Number(payload?.state_clock || 0);
+      state._liveAppliedEventSeq = Number(payload?.last_event_seq ?? -1);
+      state._busyHold = null;
+      state._backendBusySince = 0;
     },
     readDismissedAttnKey,
     dismissAttentionModal,

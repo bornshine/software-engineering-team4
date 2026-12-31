@@ -270,7 +270,7 @@ function _adaptL3LiveStatus(raw) {
       }
     }
   }
-  // 2. 合并 executing
+  // 2. 合并 executing（保留组内子项；项目级 group_id="" 保留在顶层 raw.executing 与 active_autoruns）
   for (const ex of Array.isArray(raw.executing) ? raw.executing : []) {
     if (ex && ex.group_id && ex.task_id) {
       mergeItem(ex.group_id, ex.task_id, {
@@ -278,6 +278,25 @@ function _adaptL3LiveStatus(raw) {
         discipline: ex.discipline || "",
         state: "EXECUTING",
       });
+    }
+  }
+  const normalizedActiveAutoruns = Array.isArray(raw.active_autoruns)
+    ? raw.active_autoruns.filter((ar) => ar != null)
+    : [];
+  for (const ar of normalizedActiveAutoruns) {
+    if (!ar || typeof ar !== "object") continue;
+    const arGroupIds = [];
+    if (ar.group_id && ar.group_id !== "__total__") arGroupIds.push(String(ar.group_id));
+    if (ar.current_group_id && ar.current_group_id !== "__total__") arGroupIds.push(String(ar.current_group_id));
+    if (Array.isArray(ar.active_group_ids)) {
+      for (const ag of ar.active_group_ids) {
+        if (ag && ag !== "__total__") arGroupIds.push(String(ag));
+      }
+    }
+    for (const gid of arGroupIds) {
+      const g = ensureGroup(gid);
+      if (ar.stage_label) g.active_stage_label = String(ar.stage_label);
+      if (ar.stage) g.active_stage = String(ar.stage);
     }
   }
   // 3. 合并 pending_reviews，保留 files / version / artifact_sha256 到 item.artifact
@@ -326,6 +345,10 @@ function _adaptL3LiveStatus(raw) {
   return {
     ...raw,
     is_live_status: true,
+    busy: Boolean(raw.busy || normalizedActiveAutoruns.length > 0 || (Array.isArray(raw.executing) && raw.executing.length > 0)),
+    active_autoruns: normalizedActiveAutoruns,
+    ...(raw.state_clock !== undefined ? { state_clock: Number(raw.state_clock) } : {}),
+    ...(raw.active_autorun_rev !== undefined ? { active_autorun_rev: Number(raw.active_autorun_rev) } : {}),
     groups,
     integration,
     ...(qaFinal ? { qa_final: qaFinal } : {}),
@@ -500,6 +523,109 @@ function countL3HumanAttention(l3Snapshot) {
 }
 
 let l3LiveSnapshot = null;
+let l3LiveAppliedClock = 0;
+let l3LiveAppliedEventSeq = -1;
+let l3LiveAppliedPid = "";
+let sessionReqSeq = 0;
+let sessionAppliedSeq = 0;
+
+function _resetL3LiveTrackers() {
+  l3LiveAppliedClock = 0;
+  l3LiveAppliedEventSeq = -1;
+  l3LiveAppliedPid = "";
+}
+
+function _shouldAcceptL3LiveSnapshot(raw, expectedPid = "") {
+  const pid = String(expectedPid || raw?.project_id || currentProjectId || "").trim();
+  if (!raw || typeof raw !== "object") return false;
+  const targetPid = String(raw.project_id || pid || "").trim();
+  if (pid && targetPid && targetPid !== pid) return false;
+  const inClock = Number(raw.state_clock || 0);
+  const inSeq = Number(raw.last_event_seq ?? -1);
+  if (l3LiveSnapshot && targetPid && l3LiveSnapshot.project_id === targetPid) {
+    if (inClock > 0 && l3LiveAppliedClock > 0 && inClock < l3LiveAppliedClock) {
+      return false;
+    }
+    if (inClock === 0 && l3LiveAppliedClock === 0 && inSeq >= 0 && l3LiveAppliedEventSeq >= 0 && inSeq < l3LiveAppliedEventSeq) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function _recordL3LiveAccepted(adapted, expectedPid = "") {
+  if (!adapted || typeof adapted !== "object") return;
+  const targetPid = String(adapted.project_id || expectedPid || currentProjectId || "").trim();
+  if (targetPid && l3LiveAppliedPid && l3LiveAppliedPid !== targetPid) {
+    _resetL3LiveTrackers();
+  }
+  adapted._stale = false;
+  const inClock = Number(adapted.state_clock || 0);
+  const inSeq = Number(adapted.last_event_seq ?? -1);
+  if (targetPid) l3LiveAppliedPid = targetPid;
+  if (inClock > 0) l3LiveAppliedClock = Math.max(l3LiveAppliedClock, inClock);
+  if (inSeq >= 0) l3LiveAppliedEventSeq = Math.max(l3LiveAppliedEventSeq, inSeq);
+}
+
+function _applyL3LiveSnapshot(raw, expectedPid = "") {
+  const pid = String(expectedPid || raw?.project_id || currentProjectId || "").trim();
+  if (!raw || typeof raw !== "object") {
+    // 瞬时超时/拉取失败返回 null 时，绝不清空当前同项目已有有效 L3 快照，仅标 stale
+    if (l3LiveSnapshot && (!pid || l3LiveSnapshot.project_id === pid)) {
+      l3LiveSnapshot._stale = true;
+    }
+    return false;
+  }
+  if (!_shouldAcceptL3LiveSnapshot(raw, pid)) return false;
+  const adapted = _adaptL3LiveStatus(raw);
+  if (!adapted) return false;
+  l3LiveSnapshot = adapted;
+  _recordL3LiveAccepted(adapted, pid);
+  return true;
+}
+
+function _formatL2ElapsedSec(sec) {
+  const n = Math.max(1, Math.floor(Number(sec || 0)));
+  if (n < 60) return `${n}s`;
+  const m = Math.floor(n / 60);
+  const s = n % 60;
+  return `${m}m${s < 10 ? "0" : ""}${s}s`;
+}
+
+function _describeL3LiveActivity(snap, l3ExecutingTitles = []) {
+  const activeRuns = Array.isArray(snap?.active_autoruns) ? snap.active_autoruns : [];
+  const primary = activeRuns.find((r) => r && typeof r === "object" && (r.stage_label || r.current_task_title))
+    || activeRuns[0]
+    || null;
+  const stageLabel = primary && typeof primary === "object" ? String(primary.stage_label || "").trim() : "";
+  const taskTitle = primary && typeof primary === "object" ? String(primary.current_task_title || "").trim() : "";
+  const arLabel = primary && typeof primary === "object"
+    ? String(primary.label || "").trim()
+    : (typeof primary === "string" ? primary.trim() : "");
+  const elapsedSec = primary && typeof primary === "object" && typeof primary.elapsed_sec === "number" && Number.isFinite(primary.elapsed_sec) && primary.elapsed_sec >= 0
+    ? primary.elapsed_sec
+    : null;
+  const parts = [];
+  if (taskTitle) {
+    parts.push(taskTitle);
+  } else if (Array.isArray(l3ExecutingTitles) && l3ExecutingTitles.length > 0) {
+    parts.push(l3ExecutingTitles.slice(0, 2).join("、") + (l3ExecutingTitles.length > 2 ? ` 等 ${l3ExecutingTitles.length} 项` : ""));
+  }
+  if (stageLabel && !parts.some((p) => p.includes(stageLabel))) {
+    parts.push(stageLabel);
+  } else if (!parts.length && arLabel) {
+    parts.push(arLabel);
+  }
+  if (!parts.length) {
+    const rawExec = Array.isArray(snap?.executing) ? snap.executing : [];
+    const firstRaw = rawExec.find((e) => e && e.title);
+    if (firstRaw?.title) parts.push(String(firstRaw.title));
+  }
+  if (elapsedSec != null && elapsedSec >= 1) {
+    parts.push(`已运行 ${_formatL2ElapsedSec(elapsedSec)}`);
+  }
+  return parts.join(" · ");
+}
 let workflowUiState = {
   zoom: 0.9,
   autoFit: false,
@@ -1357,6 +1483,7 @@ function clearL2StaleProjectView(missingPid) {
   topologyModel = null;
   executionOverview = null;
   l3LiveSnapshot = null;
+  _resetL3LiveTrackers();
   selectedTaskId = null;
   selectedGroupId = null;
   selectedTaskDetail = null;
@@ -1828,11 +1955,17 @@ async function refreshSession() {
     return;
   }
   const reqPid = currentProjectId;
+  const mySessionSeq = ++sessionReqSeq;
+  if (l3LiveSnapshot && l3LiveSnapshot.project_id && l3LiveSnapshot.project_id !== reqPid) {
+    l3LiveSnapshot = null;
+    _resetL3LiveTrackers();
+  }
   archPlanActivateProject(reqPid);
   setL2LoadingBar(true);
   try {
     const res = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/session`);
-    if (reqPid !== currentProjectId) return; // 请求期间已切换项目：丢弃旧响应，避免串项目
+    if (reqPid !== currentProjectId || mySessionSeq < sessionAppliedSeq) return; // 请求期间已切换项目或有更新请求已生效：丢弃旧响应
+    sessionAppliedSeq = Math.max(sessionAppliedSeq, mySessionSeq);
     sessionData = res.session;
     concurrencyMap = res.concurrency || concurrencyMap;
     if (typeof res.mock_mode === "boolean") {
@@ -1873,7 +2006,8 @@ async function refreshSession() {
           })
         : Promise.resolve(null),
     ]);
-    if (reqPid !== currentProjectId) return;
+    if (reqPid !== currentProjectId || mySessionSeq < sessionAppliedSeq) return;
+    sessionAppliedSeq = Math.max(sessionAppliedSeq, mySessionSeq);
     executionOverview = execRes;
     topologyMeta = topoRes;
     archPlanSyncTopology(topologyMeta);
@@ -1901,8 +2035,9 @@ async function refreshSession() {
         : Promise.resolve(null),
       refreshModeAndEvidence().catch(() => null),
     ]);
-    if (reqPid !== currentProjectId) return;
-    l3LiveSnapshot = _adaptL3LiveStatus(l3SnapRes);
+    if (reqPid !== currentProjectId || mySessionSeq < sessionAppliedSeq) return;
+    sessionAppliedSeq = Math.max(sessionAppliedSeq, mySessionSeq);
+    _applyL3LiveSnapshot(l3SnapRes, reqPid);
     acceptanceContractData = acRes;
     seamReceiptsData = srRes;
     l3CriteriaMetaData = l3CcrRes && typeof l3CcrRes === "object" ? l3CcrRes : null;
@@ -1961,7 +2096,7 @@ async function refreshSession() {
         }
       }
     }
-    if (reqPid !== currentProjectId) return;
+    if (reqPid !== currentProjectId || mySessionSeq < sessionAppliedSeq) return;
     topologyModel = deriveTopology(sessionData, executionOverview, topologyMeta);
     renderAll();
     // 旧项目（无 architecture）：按 planning 自动触发一次规划 POST 并轮询；ready 后自动展示架构视图。
@@ -2487,6 +2622,15 @@ function renderL2ActionBar() {
           else if (it.state === "QUEUED" || it.state === "RUNNABLE") l3QueuedOrRunnable += 1;
         }
       }
+      const l3ActiveAutoruns = Array.isArray(l3LiveSnapshot?.active_autoruns) ? l3LiveSnapshot.active_autoruns : [];
+      const l3RawExecuting = Array.isArray(l3LiveSnapshot?.executing) ? l3LiveSnapshot.executing : [];
+      const l3IsBusy = Boolean(
+        l3LiveSnapshot?.busy === true
+        || l3ActiveAutoruns.length > 0
+        || l3Executing.length > 0
+        || l3RawExecuting.length > 0
+      );
+      const l3ActivityDetail = l3IsBusy ? _describeL3LiveActivity(l3LiveSnapshot, l3Executing) : "";
       const l3Merged = Number(l3LiveSnapshot?.integration?.counts?.merged || 0);
       const l3Rejected = Math.max(Number(l3LiveSnapshot?.integration?.counts?.rejected || 0), l3Attn.rejectedPackages);
       const realCompletedGrp = Math.max(completedGrpCount, l3Merged);
@@ -2526,18 +2670,18 @@ function renderL2ActionBar() {
           </div>`;
       } else if (IN_STUDIO) {
         const l3StateRaw = String(l3LiveSnapshot?.project_state || s.project_state || "").toUpperCase();
-        const notFinished = l3StateRaw !== "RELEASED" && (totalGrpPlanCount === 0 || realCompletedGrp < totalGrpPlanCount || l3QueuedOrRunnable > 0 || l3Executing.length > 0 || l3WaitingDisposition > 0 || l3PendingHuman > 0);
+        const notFinished = l3StateRaw !== "RELEASED" && (totalGrpPlanCount === 0 || realCompletedGrp < totalGrpPlanCount || l3QueuedOrRunnable > 0 || l3IsBusy || l3WaitingDisposition > 0 || l3PendingHuman > 0);
         if (dispatchedKeys.length > 0 && notFinished) {
           const totalLabel = totalGrpPlanCount > 0 ? String(totalGrpPlanCount) : String(dispatchedKeys.length);
           const hasHumanAlert = l3WaitingDisposition > 0 || l3PendingHuman > 0 || l3PendingGroupReviews > 0;
-          const handoffCardCls = hasHumanAlert ? "is-warn" : "is-gold";
+          const handoffCardCls = hasHumanAlert ? "is-warn" : (l3IsBusy ? "is-live" : "is-gold");
           const handoffBadge = l3WaitingDisposition > 0
             ? `<span class="l2-ab-badge warn">⚠ 待人工裁决 ${esc(l3WaitingDisposition)} 项</span>`
             : l3PendingHuman > 0
               ? `<span class="l2-ab-badge warn">◈ 待你审核 ${esc(l3PendingHuman)} 项</span>`
               : l3PendingGroupReviews > 0
                 ? `<span class="l2-ab-badge warn">⚠ ${esc(l3PendingGroupReviews)} 组待人工处理</span>`
-              : l3Executing.length > 0
+              : l3IsBusy
                 ? `<span class="l2-ab-badge live"><span class="l2-pulse-dot"></span>执行中</span>`
                 : `<span class="l2-ab-badge gold">已派发</span>`;
           const handoffBtnText = l3WaitingDisposition > 0
@@ -2549,6 +2693,7 @@ function renderL2ActionBar() {
             <div class="l2-ab-card ${handoffCardCls}">
               <div class="l2-ab-main">
                 <div class="l2-ab-title">${handoffBadge}<span>已向执行层派发 ${esc(dispatchedKeys.length)} 组（当前已完成 ${esc(realCompletedGrp)} / ${esc(totalLabel)} 组）</span>${devHoursPill}</div>
+                ${l3ActivityDetail && !hasHumanAlert ? `<div class="l2-ab-sub">${esc(l3ActivityDetail)}</div>` : ""}
               </div>
               <div class="l2-ab-actions">
                 ${brakeBtnsHtml}
@@ -2569,11 +2714,11 @@ function renderL2ActionBar() {
       } else {
         // 以 L3 实时快照为唯一事实源：绝不把 L2 已派发但实际空闲的 47 个任务假标成绿灯“正在工作”！
         const progressText = totalGrpPlanCount > 0 ? `已完成 ${realCompletedGrp} / ${totalGrpPlanCount} 组` : `已派发 ${dispatchedKeys.length} 组`;
-        const isTrulyWorking = Boolean(activeJobForProj || l3Executing.length > 0);
+        const isTrulyWorking = Boolean(activeJobForProj || l3IsBusy);
         const whoWorking = activeJobForProj
           ? `编排后台正在处理：${activeJobForProj.action}`
-          : l3Executing.length > 0
-            ? `执行层正在做：${l3Executing.slice(0, 2).join("、")}${l3Executing.length > 2 ? ` 等 ${l3Executing.length} 项` : ""}`
+          : l3IsBusy
+            ? `执行层正在做：${l3ActivityDetail || (l3Executing.length > 0 ? `${l3Executing.slice(0, 2).join("、")}${l3Executing.length > 2 ? ` 等 ${l3Executing.length} 项` : ""}` : "正在推进后台任务…")}`
             : "当前空闲（执行层没有正在跑的任务）";
         const alertParts = [];
         if (l3WaitingDisposition > 0) alertParts.push(`⚠ 待人工裁决 ${l3WaitingDisposition} 项`);
@@ -6661,7 +6806,9 @@ if (typeof window !== "undefined") {
         if (!currentProjectId || (msg.project_id && msg.project_id !== currentProjectId)) return;
         if (!msg.live_status || typeof msg.live_status !== "object") return;
         studioLayerActive = true;
+        if (!_shouldAcceptL3LiveSnapshot(msg.live_status, currentProjectId)) return;
         l3LiveSnapshot = _adaptL3LiveStatus(msg.live_status);
+        _recordL3LiveAccepted(l3LiveSnapshot, currentProjectId);
         try { renderKpis(); } catch {}
         try { renderL2ActionBar(); } catch {}
         try { renderDagView(); } catch {}
@@ -9681,11 +9828,33 @@ if (typeof module !== "undefined" && module.exports) {
     renderWorkflowNodeSummary,
     renderL2ActionBar,
     renderUnifiedWorkflowDag,
-    setL2ActionBarTestState: ({ session, runtimeStatus, l3Live } = {}) => {
-      if (session !== undefined) sessionData = session;
+    setL2ActionBarTestState: ({ session, runtimeStatus, l3Live, executionOverview: execOv, projectId } = {}) => {
+      if (projectId !== undefined) currentProjectId = projectId;
+      if (session !== undefined) {
+        sessionData = session;
+        if (projectId === undefined && session?.project_id) currentProjectId = session.project_id;
+      }
+      if (execOv !== undefined) executionOverview = execOv;
       if (runtimeStatus !== undefined) runtimeStatusData = runtimeStatus;
-      if (l3Live !== undefined) l3LiveSnapshot = l3Live;
+      if (l3Live !== undefined) {
+        l3LiveSnapshot = l3Live;
+        _resetL3LiveTrackers();
+        if (l3Live && typeof l3Live === "object") {
+          l3LiveAppliedPid = String(l3Live.project_id || currentProjectId || "");
+          l3LiveAppliedClock = Number(l3Live.state_clock || 0);
+          l3LiveAppliedEventSeq = Number(l3Live.last_event_seq ?? -1);
+        }
+      }
     },
+    getL2LiveTestState: () => ({
+      currentProjectId,
+      l3LiveSnapshot,
+      l3LiveAppliedClock,
+      l3LiveAppliedEventSeq,
+      sessionReqSeq,
+      sessionAppliedSeq,
+    }),
+    _applyL3LiveSnapshot,
     defaultBaseForProvider,
     defaultEnvForProvider,
     resolveProviderSwitch,

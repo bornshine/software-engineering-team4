@@ -53,6 +53,10 @@ from ._merger_qa_final import (
     reset_qa_final_progress_callback,
     set_qa_final_progress_callback,
 )
+from ._service_produce import (
+    reset_execution_stage_progress_callback,
+    set_execution_stage_progress_callback,
+)
 from .config import load_templates
 from .integ_runtime import build_task as _build_integ_runtime_task
 from se_contracts.release_plan import runtime_task
@@ -1287,6 +1291,8 @@ class StandaloneExecutionRuntime:
         self._snapshot_global_gen: int = 0
         self._active_autoruns: Dict[str, int] = {}
         self._active_autorun_meta: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._active_autorun_rev: int = 0
+        self._state_clock: int = 0
         from .autorun_jobs import AutorunJobs
         self.autorun_jobs = AutorunJobs()
         self._snapshot_cache_ttl: float = 1.5
@@ -2474,6 +2480,7 @@ class StandaloneExecutionRuntime:
                     self._snapshot_flight_locks.pop(key, None)
                 self._active_autoruns.pop(pid, None)
                 self._active_autorun_meta.pop(pid, None)
+                self._active_autorun_rev = int(getattr(self, "_active_autorun_rev", 0) or 0) + 1
             for attr in (
                 "_autorun_locks",
                 "_total_merge_locks",
@@ -2546,13 +2553,25 @@ class StandaloneExecutionRuntime:
             self._snapshot_global_gen = 0
             self._active_autoruns = {}
             self._active_autorun_meta = {}
+            self._active_autorun_rev = 0
+            self._state_clock = 0
             self._snapshot_cache_ttl = 1.5
-        elif not hasattr(self, "_active_autorun_meta"):
-            self._active_autorun_meta = {}
+        else:
+            if not hasattr(self, "_active_autorun_meta"):
+                self._active_autorun_meta = {}
+            if not hasattr(self, "_active_autoruns"):
+                self._active_autoruns = {}
+            if not hasattr(self, "_active_autorun_rev"):
+                self._active_autorun_rev = 0
+            if not hasattr(self, "_state_clock"):
+                self._state_clock = 0
 
     def invalidate_snapshot_cache(self, project_id: Optional[str] = None) -> None:
         self._ensure_snapshot_cache_state()
+        now_ms = int(time.time() * 1000)
         with self._snapshot_cache_lock:
+            prev_clock = int(getattr(self, "_state_clock", 0) or 0)
+            self._state_clock = max(now_ms, prev_clock + 1)
             if project_id is None:
                 self._snapshot_global_gen += 1
                 self._snapshot_cache.clear()
@@ -2560,6 +2579,22 @@ class StandaloneExecutionRuntime:
                 self._snapshot_mutation_gen[project_id] = self._snapshot_mutation_gen.get(project_id, 0) + 1
                 for k in [k for k in self._snapshot_cache if k[0] == project_id]:
                     self._snapshot_cache.pop(k, None)
+
+    def state_clock(self) -> int:
+        """Monotonic per-process state clock (wall-clock ms, never decreases)."""
+        self._ensure_snapshot_cache_state()
+        now_ms = int(time.time() * 1000)
+        with self._snapshot_cache_lock:
+            prev = int(getattr(self, "_state_clock", 0) or 0)
+            val = max(now_ms, prev + 1)
+            self._state_clock = val
+            return val
+
+    def active_autorun_rev(self) -> int:
+        """Monotonic revision bumped on every autorun enter/update/exit."""
+        self._ensure_snapshot_cache_state()
+        with self._snapshot_cache_lock:
+            return int(getattr(self, "_active_autorun_rev", 0) or 0)
 
     def _snapshot_flight_lock(self, project_id: str, variant: str) -> threading.Lock:
         self._ensure_snapshot_cache_state()
@@ -2632,15 +2667,37 @@ class StandaloneExecutionRuntime:
                     tp_cnt = 0
             save_gens = getattr(svc, "_save_gens", None)
             save_gen = int(save_gens.get(key, 0)) if isinstance(save_gens, dict) else 0
+            jobs_reg = getattr(self, "autorun_jobs", None)
+            active_jobs_sig: Tuple[Any, ...] = ()
+            if jobs_reg is not None and hasattr(jobs_reg, "active_jobs_for"):
+                try:
+                    active_jobs = jobs_reg.active_jobs_for(project_id)
+                    active_jobs_sig = tuple(sorted(
+                        (
+                            str(j.get("job_id") or ""),
+                            str(j.get("job_kind") or j.get("kind") or ""),
+                            str(j.get("group_id") or ""),
+                            str(j.get("status") or ""),
+                            str(j.get("stage") or ""),
+                            str(j.get("stage_label") or ""),
+                            bool(j.get("meta_exited")),
+                        )
+                        for j in active_jobs
+                    ))
+                except Exception:
+                    active_jobs_sig = ()
             with self._snapshot_cache_lock:
                 global_gen = self._snapshot_global_gen
                 mut_gen = self._snapshot_mutation_gen.get(project_id, 0)
                 active_ar = self._active_autoruns.get(project_id, 0)
+                autorun_rev = int(getattr(self, "_active_autorun_rev", 0) or 0)
             return (
                 global_gen,
                 mut_gen,
                 save_gen,
                 active_ar,
+                autorun_rev,
+                active_jobs_sig,
                 spec,
                 str(getattr(session, "project_state", "")),
                 bool(getattr(svc, "force_mock", False)),
@@ -2711,6 +2768,9 @@ class StandaloneExecutionRuntime:
                     "Failed to enrich light integration projection [project=%s spec=%s]: %s",
                     session.project_id, session.spec_version, exc,
                 )
+        if isinstance(snap, dict):
+            snap["state_clock"] = self.state_clock()
+            snap["active_autorun_rev"] = self.active_autorun_rev()
         return snap
 
     def get_snapshot(self, project_id: str) -> Dict[str, Any]:
@@ -2919,6 +2979,7 @@ class StandaloneExecutionRuntime:
 
         busy_token: Optional[str] = None
         cb_token = None
+        stage_cb_token = None
         tracked_label = self._TRACKED_BUSY_COMMAND_LABELS.get(action)
         if tracked_label is not None:
             raw_gid = str(body.get("group_id") or "").strip() if isinstance(body, dict) else ""
@@ -2928,7 +2989,32 @@ class StandaloneExecutionRuntime:
                 group_id=busy_gid,
                 label=tracked_label,
                 action=action,
+                kind="action",
+                stage=action,
+                stage_label=tracked_label,
             )
+            if action in ("submit", "receive", "activate", "run_qa_final", "accept_total"):
+                def _on_stage_progress(ev: Dict[str, Any]) -> None:
+                    if busy_token is None:
+                        return
+                    fields: Dict[str, Any] = {
+                        "stage": str(ev.get("stage") or "").strip() or None,
+                        "stage_label": str(
+                            ev.get("stage_label") or ev.get("label") or ""
+                        ).strip() or None,
+                        "current_group_id": ev.get("current_group_id"),
+                        "current_task_id": ev.get("current_task_id"),
+                        "current_task_title": ev.get("current_task_title"),
+                    }
+                    if "current" in ev:
+                        fields["current"] = ev.get("current")
+                    if "total" in ev:
+                        fields["total"] = ev.get("total")
+                    if ev.get("stage_group_id") is not None:
+                        fields["stage_group_id"] = ev.get("stage_group_id")
+                    self._autorun_update(project_id, busy_token, **fields)
+
+                stage_cb_token = set_execution_stage_progress_callback(_on_stage_progress)
             if action == "run_qa_final":
                 def _on_qa_progress(ev: Dict[str, Any]) -> None:
                     stage = str(ev.get("stage") or "").strip()
@@ -2976,6 +3062,8 @@ class StandaloneExecutionRuntime:
         finally:
             if cb_token is not None:
                 reset_qa_final_progress_callback(cb_token)
+            if stage_cb_token is not None:
+                reset_execution_stage_progress_callback(stage_cb_token)
             if busy_token is not None:
                 self._autorun_exit(project_id, busy_token)
             self.invalidate_snapshot_cache(project_id)
@@ -3251,6 +3339,13 @@ class StandaloneExecutionRuntime:
         *,
         action: Optional[str] = None,
         job_id: Optional[str] = None,
+        kind: Optional[str] = None,
+        stage: Optional[str] = None,
+        stage_label: Optional[str] = None,
+        current_group_id: Optional[str] = None,
+        current_task_id: Optional[str] = None,
+        current_task_title: Optional[str] = None,
+        active_group_ids: Optional[List[str]] = None,
     ) -> str:
         from uuid import uuid4
 
@@ -3259,20 +3354,46 @@ class StandaloneExecutionRuntime:
         gid = str(group_id).strip() if group_id else ""
         lbl = str(label).strip() if label else (f"正在执行 {gid}" if gid else "正在执行任务组")
         started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        started_mono = time.monotonic()
+        resolved_stage = (
+            str(stage).strip() if stage
+            else (str(action).strip() if action else "running")
+        )
+        resolved_stage_label = str(stage_label).strip() if stage_label else lbl
+        resolved_kind = (
+            str(kind).strip() if kind
+            else ("action" if action else ("group" if gid else "project"))
+        )
+        resolved_current_gid = str(current_group_id).strip() if current_group_id else (gid or None)
         entry: Dict[str, Any] = {
+            "token": token,
+            "kind": resolved_kind,
             "group_id": gid or None,
             "label": lbl,
             "started_at": started_at,
-            "started_monotonic": time.monotonic(),
+            "started_monotonic": started_mono,
+            "stage": resolved_stage,
+            "stage_label": resolved_stage_label,
+            "stage_started_at": started_at,
+            "stage_started_monotonic": started_mono,
         }
         if action:
             entry["action"] = str(action).strip()
         if job_id:
             entry["job_id"] = str(job_id).strip()
+        if resolved_current_gid:
+            entry["current_group_id"] = resolved_current_gid
+        if current_task_id:
+            entry["current_task_id"] = str(current_task_id).strip()
+        if current_task_title:
+            entry["current_task_title"] = str(current_task_title).strip()
+        if active_group_ids is not None:
+            entry["active_group_ids"] = [str(g) for g in active_group_ids if str(g).strip()]
         with self._snapshot_cache_lock:
             self._active_autoruns[project_id] = self._active_autoruns.get(project_id, 0) + 1
             runs = self._active_autorun_meta.setdefault(project_id, {})
             runs[token] = entry
+            self._active_autorun_rev = int(getattr(self, "_active_autorun_rev", 0) or 0) + 1
         self.invalidate_snapshot_cache(project_id)
         return token
 
@@ -3283,21 +3404,44 @@ class StandaloneExecutionRuntime:
         **fields: Any,
     ) -> None:
         self._ensure_snapshot_cache_state()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        now_mono = time.monotonic()
         with self._snapshot_cache_lock:
+            self._active_autorun_rev = int(getattr(self, "_active_autorun_rev", 0) or 0) + 1
             runs = self._active_autorun_meta.get(project_id)
-            if not runs or token not in runs:
-                return
-            entry = runs[token]
-            for k, v in fields.items():
-                if v is None:
-                    entry.pop(k, None)
-                else:
-                    entry[k] = v
+            entry = runs.get(token) if runs and token in runs else None
+            if entry is not None:
+                updates = dict(fields)
+                if "active_group_ids" in updates and updates["active_group_ids"] is not None:
+                    updates["active_group_ids"] = [
+                        str(g) for g in (updates["active_group_ids"] or []) if str(g).strip()
+                    ]
+                prev_stage = entry.get("stage")
+                prev_stage_label = entry.get("stage_label")
+                new_stage = updates.get("stage", prev_stage)
+                new_stage_label = updates.get("stage_label", prev_stage_label)
+                if (
+                    "stage_started_at" not in updates
+                    and (
+                        new_stage != prev_stage
+                        or new_stage_label != prev_stage_label
+                        or not entry.get("stage_started_at")
+                    )
+                ):
+                    entry["stage_started_at"] = now_iso
+                    entry["stage_started_monotonic"] = now_mono
+                for k, v in updates.items():
+                    if v is None:
+                        entry.pop(k, None)
+                    else:
+                        entry[k] = v
         self.invalidate_snapshot_cache(project_id)
 
     def _autorun_exit(self, project_id: str, token: Optional[str] = None) -> None:
         self._ensure_snapshot_cache_state()
+        exited_job_id: Optional[str] = None
         with self._snapshot_cache_lock:
+            self._active_autorun_rev = int(getattr(self, "_active_autorun_rev", 0) or 0) + 1
             cur = self._active_autoruns.get(project_id, 0)
             if cur <= 1:
                 self._active_autoruns.pop(project_id, None)
@@ -3305,45 +3449,87 @@ class StandaloneExecutionRuntime:
                 self._active_autoruns[project_id] = cur - 1
             runs = self._active_autorun_meta.get(project_id)
             if runs is not None:
+                removed: Optional[Dict[str, Any]] = None
                 if token is not None:
-                    runs.pop(token, None)
+                    removed = runs.pop(token, None)
                 elif runs:
                     oldest_key = next(iter(runs))
-                    runs.pop(oldest_key, None)
+                    removed = runs.pop(oldest_key, None)
+                if isinstance(removed, dict):
+                    raw_job_id = removed.get("job_id")
+                    if raw_job_id:
+                        exited_job_id = str(raw_job_id)
                 if not runs:
                     self._active_autorun_meta.pop(project_id, None)
+        if exited_job_id:
+            jobs_reg = getattr(self, "autorun_jobs", None)
+            mark_fn = getattr(jobs_reg, "mark_meta_exited", None) if jobs_reg is not None else None
+            if callable(mark_fn):
+                try:
+                    mark_fn(exited_job_id)
+                except Exception as exc:
+                    logger.debug("mark_meta_exited failed [job=%s]: %s", exited_job_id, exc)
         self.invalidate_snapshot_cache(project_id)
 
     def active_autoruns_for(self, project_id: str) -> List[Dict[str, Any]]:
         self._ensure_snapshot_cache_state()
         now_mono = time.monotonic()
+        meta_job_ids: set[str] = set()
         with self._snapshot_cache_lock:
             runs = self._active_autorun_meta.get(project_id) or {}
             out: List[Dict[str, Any]] = []
             seen_group_ids: set[str] = set()
             has_project_level_run = False
-            for entry in runs.values():
+            for token_key, entry in runs.items():
                 started_mono = float(entry.get("started_monotonic") or now_mono)
                 gid = entry.get("group_id")
                 if gid:
                     seen_group_ids.add(str(gid))
                 else:
                     has_project_level_run = True
+                meta_job_id = str(entry.get("job_id") or "").strip()
+                if meta_job_id:
+                    meta_job_ids.add(meta_job_id)
                 item: Dict[str, Any] = {
+                    "token": str(entry.get("token") or token_key),
+                    "kind": str(entry.get("kind") or ("group" if gid else "project")),
                     "group_id": gid,
                     "label": entry.get("label") or "正在执行任务组",
                     "started_at": entry.get("started_at"),
                     "elapsed_sec": round(max(0.0, now_mono - started_mono), 1),
+                    "stage": str(entry.get("stage") or ""),
+                    "stage_label": str(entry.get("stage_label") or ""),
+                    "current": entry.get("current"),
+                    "total": entry.get("total"),
                 }
-                for extra_key in ("action", "job_id", "stage", "stage_label", "current", "total", "stage_group_id"):
+                for extra_key in (
+                    "action",
+                    "job_id",
+                    "stage_group_id",
+                    "current_group_id",
+                    "current_task_id",
+                    "current_task_title",
+                    "active_group_ids",
+                    "stage_started_at",
+                ):
                     if extra_key in entry and entry.get(extra_key) is not None:
                         item[extra_key] = entry[extra_key]
+                if item.get("active_group_ids") is not None:
+                    item["active_group_ids"] = [str(g) for g in item["active_group_ids"]]
                 out.append(item)
         jobs_reg = getattr(self, "autorun_jobs", None)
         if jobs_reg is not None and hasattr(jobs_reg, "active_jobs_for"):
             seen_job_ids: set[str] = set()
-            for j in jobs_reg.active_jobs_for(project_id):
-                jid = str(j.get("job_id") or "")
+            for raw_job in jobs_reg.active_jobs_for(project_id):
+                j = dict(raw_job)
+                jid = str(j.get("job_id") or j.get("token") or "")
+                if jid and jid in meta_job_ids:
+                    continue
+                if j.get("meta_exited"):
+                    # ``_autorun_exit`` already removed the detailed meta; this
+                    # job's terminal status write is imminent. Never flash a
+                    # generic synthetic placeholder in that micro-window.
+                    continue
                 if jid and jid in seen_job_ids:
                     continue
                 if jid:
@@ -3364,6 +3550,16 @@ class StandaloneExecutionRuntime:
                                 j[extra_key] = raw_job[extra_key]
                     else:
                         j["label"] = "正在运行终检（QA-FINAL）"
+                j["token"] = str(j.get("token") or jid or "")
+                j["kind"] = str(j.get("kind") or j.get("job_kind") or "project")
+                j["stage"] = str(
+                    j.get("stage") or ("queued" if str(j.get("status") or "") == "queued" else "running")
+                )
+                j["stage_label"] = str(j.get("stage_label") or j.get("label") or "")
+                j.setdefault("current", None)
+                j.setdefault("total", None)
+                if gid and j.get("current_group_id") is None:
+                    j["current_group_id"] = str(gid)
                 out.append(j)
         return out
 
@@ -3378,6 +3574,8 @@ class StandaloneExecutionRuntime:
         out["busy"] = bool(active_runs or has_exec)
         out["active_autoruns"] = active_runs
         out["autorun_max_item_retries"] = self._autorun_max_item_retries()
+        out["state_clock"] = self.state_clock()
+        out["active_autorun_rev"] = self.active_autorun_rev()
         return out
 
     def _park_retry_exhausted(
@@ -3687,6 +3885,7 @@ class StandaloneExecutionRuntime:
         max_workers: Optional[int] = None,
         reset_retries: bool = False,
         force_rework_pending: bool = False,
+        _job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         explicit_gid = str(group_id).strip() if group_id else ""
         lock = (
@@ -3695,22 +3894,38 @@ class StandaloneExecutionRuntime:
             else self._autorun_project_lock(project_id)
         )
         label = f"正在执行 {explicit_gid}" if explicit_gid else "正在自动推进任务组"
-        with lock:
-            token = self._autorun_enter(project_id, group_id=explicit_gid or None, label=label)
-            self._gate_bypass_enter()
-            try:
-                return self._autorun_group_impl(
+        token = self._autorun_enter(
+            project_id,
+            group_id=explicit_gid or None,
+            label=label,
+            job_id=_job_id,
+            kind="group" if explicit_gid else "project",
+            stage="waiting_lock",
+            stage_label="排队等待组执行锁",
+        )
+        try:
+            with lock:
+                self._autorun_update(
                     project_id,
-                    group_id=explicit_gid or None,
-                    approve_pending=approve_pending,
-                    allow_live=allow_live,
-                    max_workers=max_workers,
-                    reset_retries=reset_retries,
-                    force_rework_pending=force_rework_pending,
+                    token,
+                    stage="running",
+                    stage_label="正在推进任务组",
                 )
-            finally:
-                self._gate_bypass_exit()
-                self._autorun_exit(project_id, token)
+                self._gate_bypass_enter()
+                try:
+                    return self._autorun_group_impl(
+                        project_id,
+                        group_id=explicit_gid or None,
+                        approve_pending=approve_pending,
+                        allow_live=allow_live,
+                        max_workers=max_workers,
+                        reset_retries=reset_retries,
+                        force_rework_pending=force_rework_pending,
+                    )
+                finally:
+                    self._gate_bypass_exit()
+        finally:
+            self._autorun_exit(project_id, token)
 
     def autorun_wave(
         self,
@@ -3722,10 +3937,19 @@ class StandaloneExecutionRuntime:
         allow_live: bool = True,
         max_workers_per_group: int = 2,
         reset_retries: bool = False,
+        _job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """并行推进一批互不依赖的可运行组（按工种轮询挑选，总合流与派发按项目串行）。"""
         self._require_live_total_qa(project_id, "autorun_wave")
-        wave_token = self._autorun_enter(project_id, group_id=None, label="正在并行推进任务波次")
+        wave_token = self._autorun_enter(
+            project_id,
+            group_id=None,
+            label="正在并行推进任务波次",
+            job_id=_job_id,
+            kind="wave",
+            stage="running",
+            stage_label="正在并行推进任务波次",
+        )
         self._gate_bypass_enter()
         try:
             return self._autorun_wave_impl(
@@ -3736,6 +3960,7 @@ class StandaloneExecutionRuntime:
                 allow_live=allow_live,
                 max_workers_per_group=max_workers_per_group,
                 reset_retries=reset_retries,
+                _wave_token=wave_token,
             )
         finally:
             self._gate_bypass_exit()
@@ -3829,6 +4054,7 @@ class StandaloneExecutionRuntime:
         allow_live: bool = True,
         max_workers_per_group: int = 2,
         reset_retries: bool = False,
+        _wave_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         from uuid import uuid4
 
@@ -3926,6 +4152,13 @@ class StandaloneExecutionRuntime:
             )
             selected_gids = [str(c["group_id"]) for c in chosen]
 
+        if _wave_token:
+            self._autorun_update(
+                project_id,
+                _wave_token,
+                active_group_ids=[str(g) for g in selected_gids],
+            )
+
         if not selected_gids:
             wait_groups, wait_items = self._wave_waiting_disposition_view(snap)
             return {
@@ -4022,21 +4255,36 @@ class StandaloneExecutionRuntime:
                     }
 
         def _run_one(gid: str) -> Dict[str, Any]:
-            with self._autorun_group_lock(project_id, gid):
-                token = self._autorun_enter(project_id, group_id=gid, label=f"正在执行 {gid}")
-                self._gate_bypass_enter()
-                try:
-                    return self._autorun_group_impl(
+            token = self._autorun_enter(
+                project_id,
+                group_id=gid,
+                label=f"正在执行 {gid}",
+                kind="group",
+                stage="waiting_lock",
+                stage_label="排队等待组执行锁",
+            )
+            try:
+                with self._autorun_group_lock(project_id, gid):
+                    self._autorun_update(
                         project_id,
-                        group_id=gid,
-                        approve_pending=approve_pending,
-                        allow_live=allow_live,
-                        max_workers=max_workers_per_group,
-                        reset_retries=reset_retries,
+                        token,
+                        stage="running",
+                        stage_label="正在推进任务组",
                     )
-                finally:
-                    self._gate_bypass_exit()
-                    self._autorun_exit(project_id, token)
+                    self._gate_bypass_enter()
+                    try:
+                        return self._autorun_group_impl(
+                            project_id,
+                            group_id=gid,
+                            approve_pending=approve_pending,
+                            allow_live=allow_live,
+                            max_workers=max_workers_per_group,
+                            reset_retries=reset_retries,
+                        )
+                    finally:
+                        self._gate_bypass_exit()
+            finally:
+                self._autorun_exit(project_id, token)
 
         raw_results: Dict[str, Any] = {}
         if to_run:
@@ -4158,6 +4406,7 @@ class StandaloneExecutionRuntime:
         allow_live: bool = True,
         max_workers: Optional[int] = None,
         command_id: Optional[str] = None,
+        _job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """R-01：显式、可审计、可停止的跨组链式自动推进（opt-in）。
 
@@ -4179,7 +4428,15 @@ class StandaloneExecutionRuntime:
             command_id = command_id.strip()
         self._require_live_total_qa(project_id, "autorun_chain")
         with self._autorun_project_lock(project_id):
-            token = self._autorun_enter(project_id, group_id=None, label="正在链式推进任务组")
+            token = self._autorun_enter(
+                project_id,
+                group_id=None,
+                label="正在链式推进任务组",
+                job_id=_job_id,
+                kind="chain",
+                stage="running",
+                stage_label="正在链式推进任务组",
+            )
             self._gate_bypass_enter()
             try:
                 return self._autorun_chain_impl(
@@ -7036,6 +7293,31 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             logger.warning("Failed to build compact integration summary [project=%s]: %s", project_id, exc)
             integration_summary = None
 
+        live_state_clock = None
+        clock_getter = getattr(rt, "state_clock", None)
+        if callable(clock_getter):
+            try:
+                live_state_clock = int(clock_getter())
+            except Exception:
+                live_state_clock = None
+        if live_state_clock is None:
+            try:
+                # Legacy/test runtime doubles without ``state_clock()``: derive
+                # a deterministic, snapshot-derived int so full/light payloads
+                # built from the same snapshot state stay byte-identical.
+                live_state_clock = int(snap.get("last_event_seq") or 0)
+            except Exception:
+                live_state_clock = 0
+        live_autorun_rev = None
+        rev_getter = getattr(rt, "active_autorun_rev", None)
+        if callable(rev_getter):
+            try:
+                live_autorun_rev = int(rev_getter())
+            except Exception:
+                live_autorun_rev = None
+        if live_autorun_rev is None:
+            live_autorun_rev = 0
+
         self._send_json(200, {
             "project_id": project_id,
             "project_name": snap.get("project_name") or project_id,
@@ -7066,6 +7348,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             "live_preview_available": bool(live_preview_url),
             "live_preview_url": live_preview_url,
             "last_event_seq": snap.get("last_event_seq"),
+            "state_clock": live_state_clock,
+            "active_autorun_rev": live_autorun_rev,
             "integration": integration_summary,
             "item_states": item_states,
             "capacity": capacity_compact,
@@ -7553,6 +7837,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     force_rework_pending=bool(body.get("force_rework_pending", False)),
                     _job_kind="group" if gid_str else "project",
                     _job_group_id=gid_str or None,
+                    _inject_job_id=True,
                 )
                 if status == 202:
                     rt.invalidate_snapshot_cache(m.group(1))
@@ -7584,6 +7869,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     max_workers_per_group=body.get("max_workers_per_group", 2),
                     reset_retries=bool(body.get("reset_retries", False)),
                     _job_kind="wave",
+                    _inject_job_id=True,
                 )
                 if status == 202:
                     rt.invalidate_snapshot_cache(m.group(1))
@@ -7616,6 +7902,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     max_workers=body.get("max_workers"),
                     command_id=body.get("command_id"),
                     _job_kind="chain",
+                    _inject_job_id=True,
                 )
                 if status == 202:
                     rt.invalidate_snapshot_cache(m.group(1))

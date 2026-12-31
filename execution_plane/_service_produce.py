@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import hashlib
 import json
@@ -14,7 +15,7 @@ import wave
 import xml.etree.ElementTree as ET
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Dict, Optional
 
 from se_contracts.context import BOOTSTRAP_SKELETON_REVIEW_SCOPE
 from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
@@ -68,6 +69,40 @@ from ._service_prompts import (
 )
 
 logger = logging.getLogger("execution_plane.service")
+
+#: Zero-token, in-memory stage progress callback for long-running submit/receive
+#: phases. Mirrors the ``run_qa_final`` contextvar callback design: it never
+#: persists business events, never invokes an LLM, and is a no-op when unbound.
+_EXECUTION_STAGE_PROGRESS_CB: contextvars.ContextVar[Optional[Callable[[Dict[str, Any]], None]]] = (
+    contextvars.ContextVar("execution_stage_progress_cb", default=None)
+)
+
+
+def set_execution_stage_progress_callback(
+    cb: Optional[Callable[[Dict[str, Any]], None]],
+) -> contextvars.Token:
+    """Bind a per-context stage progress callback for long-running L3 stages."""
+    return _EXECUTION_STAGE_PROGRESS_CB.set(cb)
+
+
+def reset_execution_stage_progress_callback(token: contextvars.Token) -> None:
+    """Restore the previous execution stage progress callback."""
+    _EXECUTION_STAGE_PROGRESS_CB.reset(token)
+
+
+def emit_execution_stage_progress(**fields: Any) -> None:
+    """Emit one in-memory stage heartbeat (no-op when no callback is bound)."""
+    cb = _EXECUTION_STAGE_PROGRESS_CB.get()
+    if not callable(cb):
+        return
+    event = {k: v for k, v in fields.items() if v is not None}
+    if not event.get("stage"):
+        return
+    try:
+        cb(event)
+    except Exception as exc:  # progress must never interrupt production
+        logger.debug("execution stage progress callback ignored error: %s", exc)
+
 
 _TOTAL_REJECTION_FEEDBACK_MAX_CHARS = 8000
 QA_FINAL_REWORK_CHECKLIST_TITLE = (
@@ -1271,6 +1306,21 @@ class _ServiceProduceMixin:
         producer_fallback_used = False
         declared_bases = {}
         live_producer = agent is not None and agent.adapter != "mock"
+
+        def _emit_stage(stage: str, stage_label: str, **extra: Any) -> None:
+            emit_execution_stage_progress(
+                stage=stage,
+                stage_label=stage_label,
+                project_id=getattr(session, "project_id", None) or None,
+                current_group_id=(group.get("group_id") if isinstance(group, dict) else None) or None,
+                current_task_id=(item.get("task_id") if isinstance(item, dict) else None) or None,
+                current_task_title=(
+                    (item.get("title") or item.get("task_id")) if isinstance(item, dict) else None
+                ) or None,
+                **extra,
+            )
+
+        _emit_stage("claiming", "正在领取任务")
         # bootstrap/tech 身份：只有 TECH 工种走骨架审校口径，SYS 等全量审不变。
         is_bootstrap_tech = False
         is_integ_runtime = False
@@ -1291,6 +1341,10 @@ class _ServiceProduceMixin:
                 _prepend_qa_final_checklist(derived_feedback, item)
                 ctx = {"task_id": item["task_id"], "acceptance_criteria": item["acceptance_criteria"],
                        "source": payload, "previous_feedback": derived_feedback}
+                if live_producer:
+                    _emit_stage("producing_ai", f"正在调用模型生成产物 · {getattr(agent, 'model', '') or '默认模型'}")
+                else:
+                    _emit_stage("producing_ai", "正在调用模型生成产物 · Mock")
                 landing = ({"implementation_notes": calls.note(calls.call(
                     agent, '编写运行时索引接入说明。返回 {"summary":"..."}，仅使用给定文件与摘要。', ctx
                 ).get("summary"))} if live_producer else {})
@@ -1463,6 +1517,7 @@ class _ServiceProduceMixin:
                         and supports_deterministic_web_tech(engine_plugin_id)
                     )
                     if use_deterministic_web_tech:
+                        _emit_stage("producing_ai", "正在生成确定性 Web 骨架产物（0-Token）")
                         result = build_deterministic_web_tech_scaffold(session, bundle, ctx)
                         manifest = _svc().materialize(result, ctx, root)
                         scope_base = ctx.get("total_write_scope_base_sha256")
@@ -1480,6 +1535,7 @@ class _ServiceProduceMixin:
                         producer_served_model = "deterministic-web-scaffold"
                         producer_fallback_used = False
                     else:
+                        _emit_stage("producing_ai", f"正在调用模型生成产物 · {getattr(agent, 'model', '') or '默认模型'}")
                         incremental_rework = _supports_incremental_rework(
                             task.kind, is_integ_runtime, item
                         )
@@ -1626,6 +1682,7 @@ class _ServiceProduceMixin:
                         producer_served_model = getattr(calls, "last_served_model", "") or ""
                         producer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
                 else:
+                    _emit_stage("producing_ai", "正在调用模型生成产物 · Mock")
                     result = _svc().MockWorker(task.role).run(ctx, root, 30)
                     require(result.ok and result.manifest is not None, "模拟 Worker 未生成有效的产物清单。")
                     manifest = result.manifest
@@ -1650,6 +1707,7 @@ class _ServiceProduceMixin:
                 # 真实链路必须按真实口径做 L1（含外部 scenario harness）；只有 Mock 生产者
                 # 才允许走 mock 解释分支。此前这里漏传导致 live 生产误入 mock 分支，
                 # 模型把 inputs 写成对象数组时在 `set(...)` 处抛 TypeError（real-e2e 证据 346）。
+                _emit_stage("l1_checking", "正在运行确定性规则与构建体检")
                 if live_producer:
                     _svc().stage_l1_replay_harness(session, task, root)
                 report = _svc().run_level1_checks_guarded(
@@ -1730,6 +1788,12 @@ class _ServiceProduceMixin:
         def _run_review(cur_files, cur_declared, cur_checks):
             """在给定候选文件上运行一次异构验收；把 AI.REVIEW.v1 追加进 cur_checks。"""
             nonlocal live_review_calls, reviewer_model_used, reviewer_fallback_used
+            if reviewer is not None:
+                _emit_stage(
+                    "reviewing_ai",
+                    "正在由审校模型评审 · "
+                    + str(getattr(reviewer, "model", "") or getattr(reviewer, "id", "") or "默认模型"),
+                )
             # Mock reviewers never assign this below; keep it bound so the
             # evidence dict reads an empty string instead of UnboundLocalError.
             reviewer_served_model = ""
@@ -1924,6 +1988,7 @@ class _ServiceProduceMixin:
 
             def _run_repair_checks(candidate_files):
                 """在修复后的候选文件上重跑 L1、清单/联调静态门与复审（等价于一次完整审查）。"""
+                _emit_stage("l1_checking", "正在运行确定性规则与构建体检")
                 candidate_declared = {entry["path"]: entry["sha256"] for entry in candidate_files}
                 with _safe_temp_dir(prefix="se-exec-repair-") as repair_dir:
                     repair_root = Path(repair_dir)
@@ -2099,6 +2164,10 @@ class _ServiceProduceMixin:
                 }
                 if prev_fb and (sys_prompt or item.get("qa_final_rework_checklist")):
                     repair_input["task"]["previous_feedback"] = prev_fb
+                _emit_stage(
+                    "repairing",
+                    f"正在执行第 {record['round']}/{repair_policy['max_rounds']} 轮自动修复",
+                )
                 repair_result = calls.call(agent, REPAIR_INSTRUCTIONS + sys_prompt, repair_input)
                 repair_calls += 1
                 record["model"] = getattr(calls, "last_served_model", "") or getattr(calls, "last_model_used", "") or agent.model
@@ -2175,6 +2244,10 @@ class _ServiceProduceMixin:
                         }
                         record["correction_retried"] = True
                         record["correction_trigger_reason"] = rejected_exc.reason
+                        _emit_stage(
+                            "repairing",
+                            f"正在执行第 {record['round']}/{repair_policy['max_rounds']} 轮自动修复",
+                        )
                         repair_result = calls.call(agent, correction_prompt, retry_input)
                         repair_calls += 1
                         record["model"] = getattr(calls, "last_served_model", "") or getattr(calls, "last_model_used", "") or agent.model

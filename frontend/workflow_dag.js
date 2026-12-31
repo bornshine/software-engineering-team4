@@ -107,7 +107,7 @@
     }
     if ([
       "RUNNING", "EXECUTING", "SCREENING", "SUBMITTED", "WAITING_VERIFY",
-      "VERIFYING", "ACTIVE", "DISPATCHED", "TECH_ACCEPTED", "QA_FINAL_RUNNING",
+      "VERIFYING", "ACTIVE", "TECH_ACCEPTED", "QA_FINAL_RUNNING",
     ].includes(st)) {
       return "running";
     }
@@ -573,6 +573,45 @@
         if (tid) setLiveEntry(l3TaskLive, tid, info, "running");
         if (gid) setLiveEntry(l3GroupLive, gid, info, "running");
       }
+      // Project/group active_autoruns keep active modules/tasks stably highlighted across claim/submit/merge gaps.
+      for (const ar of arr(l3Snapshot.active_autoruns)) {
+        if (!ar || typeof ar !== "object") continue;
+        const arLabel = str(ar.stage_label || ar.label, L3_ITEM_STAGE.EXECUTING.label);
+        const arGids = [];
+        const addArGid = (v) => {
+          const s = str(v, "").trim();
+          if (s && s !== "__total__" && !arGids.includes(s)) arGids.push(s);
+        };
+        addArGid(ar.group_id);
+        addArGid(ar.current_group_id);
+        for (const ag of arr(ar.active_group_ids)) addArGid(ag);
+        const arTid = str(ar.current_task_id, "").trim();
+        const arTaskTitle = str(ar.current_task_title, "").trim();
+        for (const gid of arGids) {
+          setLiveEntry(
+            l3GroupLive,
+            gid,
+            { state: "EXECUTING", bucket: "running", label: arLabel, groupId: gid, title: arTaskTitle },
+            "running"
+          );
+        }
+        if (arTid) {
+          setLiveEntry(
+            l3TaskLive,
+            arTid,
+            { state: "EXECUTING", bucket: "running", label: arLabel, groupId: arGids[0] || "", title: arTaskTitle },
+            "running"
+          );
+        }
+        if (ar.action === "run_qa_final" || ar.group_id === "__total__") {
+          setLiveEntry(
+            l3TaskLive,
+            "QA-FINAL",
+            { state: "QA_FINAL_RUNNING", bucket: "running", label: arLabel, groupId: "__total__", title: arLabel },
+            "running"
+          );
+        }
+      }
       markBlockedList(l3Snapshot.pending_reviews, { label: L3_ITEM_STAGE.PENDING_GOD.label, withGroup: true });
       markBlockedList(l3Snapshot.waiting_dispositions, { label: L3_ITEM_STAGE.WAITING_DISPOSITION.label, withGroup: true });
       markBlockedList(l3Snapshot.ai_errors, { label: "AI 模型异常", withGroup: true });
@@ -605,7 +644,12 @@
       if (Array.isArray(node.tasks) && node.tasks.length) {
         for (const t of node.tasks) {
           taskToNodeId.set(t.task_id, node.id);
-          const baseBk = t.status_bucket || statusBucket(t.state, t.done);
+          const rawTaskState = str(t.state, "").toUpperCase();
+          let baseBk = t.status_bucket || statusBucket(t.state, t.done);
+          // 纯 DISPATCHED 尚未经 L3 确认正在执行时，归类为 queued（已派发待执行），避免 L2 假标 running
+          if (rawTaskState === "DISPATCHED" && baseBk === "running") {
+            baseBk = "queued";
+          }
           t.status_bucket = baseBk;
           const liveItem = l3TaskLive.get(t.task_id);
           if (liveItem) {
@@ -628,7 +672,12 @@
         node.progress_pct = node.total ? Math.round((node.done / node.total) * 100) : 0;
         node.status_bucket = recomputeModuleBucket(node.tasks, node.status_bucket);
       } else {
-        node.status_bucket = node.status_bucket || statusBucket(node.state);
+        const rawNodeState = str(node.state, "").toUpperCase();
+        let nodeBk = node.status_bucket || statusBucket(node.state);
+        if (rawNodeState === "DISPATCHED" && nodeBk === "running") {
+          nodeBk = "queued";
+        }
+        node.status_bucket = nodeBk;
       }
     }
 
