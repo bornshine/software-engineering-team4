@@ -1,4 +1,4 @@
-# TYCHE · 多智能体游戏生成系统（软件工程实践第四组）
+# TYCHE · 多智能体游戏生成系统
 
 ![TYCHE](docs/assets/brand/tyche-readme-header.png)
 
