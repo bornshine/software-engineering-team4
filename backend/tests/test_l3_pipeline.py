@@ -776,7 +776,9 @@ async def test_real_mode_model_failure_records_attention_and_raises(tmp_path: Pa
     state = l3.get_state(pid)
     assert state.tasks["task_foundation"].status == "merged"
     assert state.tasks["task_pilot_sys"].status == "blocked"
-    assert state.tasks["task_pilot_art"].status == "pending"
+    # Sibling tasks are produced concurrently inside the slice; when one
+    # discipline fails the interrupted group parks every launched task blocked.
+    assert state.tasks["task_pilot_art"].status == "blocked"
     assert [r.wave_index for r in state.receipts if r.merged] == [0]
     assert {package.group_id for package in l2.next_ready_wave_packages(pid)} == {"grp_pilot"}
 

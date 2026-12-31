@@ -764,8 +764,9 @@ export interface L1ResolveReviewRequest {
 }
 
 export interface L1AuditRepairRequest {
-  mode: "auto_repair" | "manual_waive" | "manual_edit";
+  mode: "auto_repair" | "manual_waive" | "manual_edit" | "fix_issue";
   waive_issue_ids?: string[];
+  issue_ids?: string[];
   manual_edits?: Record<string, string>;
 }
 

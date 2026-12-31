@@ -917,6 +917,9 @@ class Html5CanvasPlugin(GameEnginePlugin):
             requires_mcp=False,
             source="builtin",
             description="内置默认轻量级 Web 游戏载体，浏览器即开即玩，内置无头浏览器 7 项硬门验收。",
+            module_format="classic_global",
+            entry_script="runtime/engine_loop.js",
+            asset_loader_script="runtime/asset_loader.js",
         )
 
     def platform_managed_paths(self) -> list[str]:

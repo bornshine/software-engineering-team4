@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -168,6 +168,7 @@ class CopywritingPack(BaseModel):
     scene_dialogues: list[dict[str, str]] = Field(default_factory=list)
     narration_briefing: str = ""
     ui_hints: list[dict[str, str]] = Field(default_factory=list)
+    interaction_copy: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DisciplineRestatement(BaseModel):
@@ -184,6 +185,7 @@ class DetailDesignPack(BaseModel):
     art_requirements: list[RequirementItem] = Field(default_factory=list)
     audio_requirements: list[RequirementItem] = Field(default_factory=list)
     copywriting: CopywritingPack = Field(default_factory=CopywritingPack)
+    numeric_constants: list[dict[str, Any]] = Field(default_factory=list)
     restatements: list[DisciplineRestatement] = Field(default_factory=list)
     golden_sparks: list[dict[str, str]] = Field(default_factory=list)
 
@@ -251,6 +253,7 @@ class FrozenPlanBundle(BaseModel):
     art_requirements: list[RequirementItem]
     audio_requirements: list[RequirementItem]
     copywriting: CopywritingPack
+    numeric_constants: list[dict[str, Any]] = Field(default_factory=list)
     restatements: list[DisciplineRestatement]
     design_decisions: list[str]
     enabled_golden_sparks: list[str] = Field(default_factory=list)
@@ -331,8 +334,9 @@ class L1ResolveReviewRequest(BaseModel):
 
 
 class L1AuditRepairRequest(BaseModel):
-    mode: Literal["auto_repair", "manual_waive", "manual_edit"] = "auto_repair"
+    mode: Literal["auto_repair", "manual_waive", "manual_edit", "fix_issue"] = "auto_repair"
     waive_issue_ids: list[str] = Field(default_factory=list)
+    issue_ids: list[str] = Field(default_factory=list)
     manual_edits: dict[str, str] = Field(default_factory=dict)
 
 

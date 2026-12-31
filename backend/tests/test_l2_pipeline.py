@@ -193,6 +193,7 @@ def _build_env(
     calibrations: dict[str, tuple[float, float]] | None = None,
     time_budget_minutes: float = 30.0,
     execution_mode: str = "mock",
+    llm_client: Any = None,
 ) -> tuple[str, L2Engine, ProjectService, StubL1Engine, Settings]:
     settings = _make_settings(tmp_path)
     db = Database(settings.db_path)
@@ -202,7 +203,7 @@ def _build_env(
     pool = StubModelPool(calibrations=calibrations)
     plugins = StubPluginRegistry()
     l1_engine = StubL1Engine(projects, settings)
-    llm_client = StubLLMClient(should_fail=True)
+    llm_client = llm_client or StubLLMClient(should_fail=True)
     l2_engine = L2Engine(
         settings=settings,
         db=db,
@@ -475,6 +476,24 @@ def test_handshake_rejects_tampered_sha256_and_accepts_valid(tmp_path: Path) -> 
     assert projects.get_overview(project_id).current_layer == "l2"
 
 
+def test_handshake_rejects_cross_discipline_asset_id_conflict(tmp_path: Path) -> None:
+    project_id, l2_engine, projects, _, settings = _build_env(tmp_path)
+    bundle = _seed_frozen_l1(projects, settings, project_id)
+    bundle.audio_requirements[0].asset_ids = [
+        *bundle.audio_requirements[0].asset_ids,
+        "svg_ball",
+    ]
+    _, l1, _, _ = projects.load_all(project_id)
+    assert l1.frozen_bundle is not None
+    l1.frozen_bundle = bundle
+    projects.save_l1(project_id, l1)
+    with pytest.raises(WorkbenchError) as exc_info:
+        l2_engine.handshake_from_l1(project_id)
+    assert exc_info.value.envelope.code == "L2_HANDSHAKE_FAILED"
+    assert "跨工种资产 ID 冲突" in exc_info.value.envelope.meaning
+    assert "svg_ball" in exc_info.value.envelope.meaning
+
+
 # ---------------------------------------------------------------------------
 # 2. Kahn validator distinguishes duplicate node IDs vs true dependency cycles
 # ---------------------------------------------------------------------------
@@ -705,7 +724,7 @@ async def test_pilot_slice_hard_gate_blocks_wave2_until_inspected(tmp_path: Path
     first_feat_id = ready_after[0].group_id
     state = await l2_engine.ingest_l3_receipt(project_id, _make_receipt(first_feat_id, 2))
     if state.status == "AWAITING_SLICE_INSPECT":
-        state = l2_engine.control(
+        state = await l2_engine.control(
             project_id,
             L2ControlRequest(action="set_inspect_mode", slice_inspect_mode="direct_passthrough"),
         )

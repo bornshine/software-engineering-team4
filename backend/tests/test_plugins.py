@@ -250,6 +250,22 @@ def create_plugin():
     }
 
 
+def test_builtin_engine_manifests_declare_thin_code_convention_contract() -> None:
+    html5 = Html5CanvasPlugin().manifest()
+    assert html5.module_format == "classic_global"
+    assert html5.entry_script == "runtime/engine_loop.js"
+    assert html5.asset_loader_script == "runtime/asset_loader.js"
+    conv = html5.program_code_convention_text()
+    assert "禁止任何顶层 import/export" in conv
+    assert "window." in conv
+    assert "禁止 type=\"module\"" in conv
+    assert "runtime/asset_loader.js" in conv
+
+    godot = Godot4Plugin().manifest()
+    assert godot.module_format == "gdscript"
+    assert "GDScript" in godot.program_code_convention_text()
+
+
 def test_html5_scaffold_scopes_preview_and_real_headless_gate(tmp_path: Path) -> None:
     plugin = Html5CanvasPlugin()
     env = plugin.detect_environment()

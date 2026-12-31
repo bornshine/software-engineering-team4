@@ -1011,7 +1011,7 @@ async def test_hum07_skip_and_direct_mode_each_record_separate_human_decision(tm
     state = await _merge(eng, pid, "grp_feature_slice_1")
     assert state.status == "AWAITING_SLICE_INSPECT"
     _bind_snapshot(projects, pid)
-    state = eng.control(
+    state = await eng.control(
         pid,
         L2ControlRequest(
             action="set_inspect_mode",
@@ -1082,13 +1082,13 @@ async def test_st02_control_and_gates_only_apply_in_legal_states(tmp_path: Path)
     pid, eng, projects, _, _ = await _to_running(tmp_path, mode="dock_on_highlight")
     # RUNNING 时重复 resume 不产生状态变化
     state = eng.get_state(pid)
-    resumed = eng.control(
+    resumed = await eng.control(
         pid,
         L2ControlRequest(action="resume", expected_revision=state.revision, client_request_id="resume-noop"),
     )
     assert resumed.status == "RUNNING"
     # pause 仅 RUNNING/PAUSED 合法
-    state = eng.control(pid, L2ControlRequest(action="pause", note="暂停", expected_revision=resumed.revision))
+    state = await eng.control(pid, L2ControlRequest(action="pause", note="暂停", expected_revision=resumed.revision))
     assert state.status == "PAUSED"
     # 暂停状态下切片检验失败/不改变暂停状态
     await _merge(eng, pid, "grp_foundation")
@@ -1112,7 +1112,7 @@ async def test_st02_control_and_gates_only_apply_in_legal_states(tmp_path: Path)
     assert approved.status == "PAUSED"
     assert _node(approved, "grp_pilot_slice").status == "merged"
     # 恢复后继续；恢复必须有合法前置状态（此处已 RUNNING 重复 resume 幂等不变）
-    resumed = eng.control(
+    resumed = await eng.control(
         pid,
         L2ControlRequest(action="resume", expected_revision=approved.revision, client_request_id="resume-1"),
     )
@@ -1375,13 +1375,13 @@ async def test_con03_stale_expected_revision_rejected_across_control_plan_inspec
     old_rev = state.revision
 
     # control with stale expected_revision
-    state = eng.control(
+    state = await eng.control(
         pid,
         L2ControlRequest(action="pause", note="先暂停", expected_revision=old_rev),
     )
     assert state.status == "PAUSED"
     with pytest.raises(WorkbenchError) as exc:
-        eng.control(
+        await eng.control(
             pid,
             L2ControlRequest(action="resume", note="旧副本恢复", expected_revision=old_rev),
         )
@@ -1604,7 +1604,7 @@ async def test_con06_identical_retry_with_stale_expected_revision_returns_origin
     """[CON-06] identical retry returns the original success even when its expected_revision is now stale."""
     pid, eng, projects, _, _ = await _to_running(tmp_path, mode="dock_on_highlight")
     base = eng.get_state(pid)
-    paused = eng.control(
+    paused = await eng.control(
         pid,
         L2ControlRequest(
             action="pause",
@@ -1614,7 +1614,7 @@ async def test_con06_identical_retry_with_stale_expected_revision_returns_origin
         ),
     )
     assert paused.status == "PAUSED"
-    replay_pause = eng.control(
+    replay_pause = await eng.control(
         pid,
         L2ControlRequest(
             action="pause",
@@ -1625,7 +1625,7 @@ async def test_con06_identical_retry_with_stale_expected_revision_returns_origin
     )
     assert replay_pause.status == "PAUSED"
     assert replay_pause.revision == paused.revision
-    resumed = eng.control(
+    resumed = await eng.control(
         pid,
         L2ControlRequest(
             action="resume",

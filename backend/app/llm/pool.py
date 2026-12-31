@@ -703,6 +703,13 @@ class ModelPoolManager:
         with self._lock:
             cfg = self._config.model_copy(deep=True)
             self._refresh_runtime_fields(cfg)
+            qa_family = ""
+            if cfg.cross_family_isolated and slot != "independent_qa":
+                qa_entry = next(
+                    (e for e in cfg.entries if e.model_id == cfg.slots.independent_qa),
+                    None,
+                )
+                qa_family = str(getattr(qa_entry, "family", "") or "").lower()
             candidates = [
                 e
                 for e in cfg.entries
@@ -710,6 +717,14 @@ class ModelPoolManager:
                 and e.key_present
                 and e.last_probe_ok is not False
                 and not self.is_cooled_down(e)
+                and (
+                    not getattr(e, "capabilities", None)
+                    or slot in e.capabilities
+                )
+                and not (
+                    qa_family
+                    and str(getattr(e, "family", "") or "").lower() == qa_family
+                )
             ]
             if not candidates:
                 return []
@@ -1457,6 +1472,15 @@ class ModelPoolManager:
         with self._lock:
             emap = self._entry_map(self._config)
             effective_avoid = {f.lower() for f in (avoid_families or set()) if f}
+            producer_qa_family = ""
+            if (
+                slot != "independent_qa"
+                and getattr(self._config, "cross_family_isolated", False)
+            ):
+                qa_entry = emap.get(getattr(self._config.slots, "independent_qa", ""))
+                producer_qa_family = str(
+                    getattr(qa_entry, "family", "") or ""
+                ).lower()
             if slot == "independent_qa":
                 for prod_slot in ("system_code", "content_design"):
                     prod_entry = emap.get(getattr(self._config.slots, prod_slot, ""))
@@ -1470,6 +1494,15 @@ class ModelPoolManager:
                 if entry.model_id in exclude_ids:
                     continue
                 if self.is_cooled_down(entry):
+                    continue
+                capabilities = list(getattr(entry, "capabilities", None) or [])
+                if capabilities and slot not in capabilities:
+                    continue
+                if (
+                    producer_qa_family
+                    and str(getattr(entry, "family", "") or "").lower()
+                    == producer_qa_family
+                ):
                     continue
                 copy = entry.model_copy(deep=True)
                 copy.key_present = _compute_key_present(copy)

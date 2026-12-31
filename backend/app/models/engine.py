@@ -15,6 +15,41 @@ class EngineManifest(BaseModel):
     requires_mcp: bool = False
     source: Literal["builtin", "local_external", "env_external"] = "builtin"
     description: str = ""
+    # Thin engine code-convention contract (owned by the plugin, not the LLM):
+    # tells L2/L3 how program modules must be authored/loaded for this engine.
+    module_format: Literal["classic_global", "esm", "gdscript", "custom"] = "custom"
+    entry_script: str = ""
+    asset_loader_script: str = ""
+    code_convention: str = ""
+
+    def program_code_convention_text(self) -> str:
+        """Compact per-engine code contract injected into program task prompts."""
+        if self.code_convention.strip():
+            return self.code_convention.strip()
+        if self.module_format == "classic_global":
+            entry = self.entry_script or "runtime/engine_loop.js"
+            loader = self.asset_loader_script or "runtime/asset_loader.js"
+            return (
+                "引擎插件约定 classic_global（经典脚本 + 全局注册）："
+                "禁止任何顶层 import/export 语法（模块脚本不是 ES Module）；"
+                "每个程序模块必须用 IIFE 包裹并把接口导出函数挂到 window（如 window.init_<module_id>、"
+                "window.update_<module_id>、window.render_<module_id>），保留模块内常量表；"
+                "index.html 用普通 <script src=\"...\"> 按顺序加载模块，禁止 type=\"module\"；"
+                f"运行入口为 {entry}；资源通过 {loader} 的 asset_id 间接加载。"
+            )
+        if self.module_format == "esm":
+            entry = self.entry_script or "index.html"
+            return (
+                "引擎插件约定 esm（ES Module）：模块脚本使用 export/import 语法，"
+                "index.html 中模块脚本必须以 <script type=\"module\" src=\"...\"> 加载，"
+                f"入口为 {entry}；资源通过 asset_id 间接加载。"
+            )
+        if self.module_format == "gdscript":
+            return (
+                "引擎插件约定 gdscript（Godot 4）：程序模块使用 GDScript 与 Godot 节点/场景约定，"
+                "禁止输出 Web/JS 语法；资源通过 asset_id 与引擎资源加载约定间接引用。"
+            )
+        return ""
 
 
 class EnvDetectionResult(BaseModel):

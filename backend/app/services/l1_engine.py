@@ -306,20 +306,27 @@ class _SeatReviewLLMOutput(BaseModel):
     tickets: list[_SeatTicketRaw] = Field(default_factory=list)
 
 
+_COPY_KEY_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+
+
 class _SystemDetailLLMOutput(BaseModel):
     system_requirements: list[RequirementItem] = Field(default_factory=list)
     system_restatement: DisciplineRestatement
+    numeric_constants: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class _SceneDetailLLMOutput(BaseModel):
     scene_requirements: list[RequirementItem] = Field(default_factory=list)
     art_requirements: list[RequirementItem] = Field(default_factory=list)
     audio_requirements: list[RequirementItem] = Field(default_factory=list)
-    copywriting: CopywritingPack = Field(default_factory=CopywritingPack)
     art_restatement: DisciplineRestatement
     audio_restatement: DisciplineRestatement
-    narrative_restatement: DisciplineRestatement
     golden_sparks: list[dict[str, str]] = Field(default_factory=list)
+
+
+class _CopywritingLLMOutput(BaseModel):
+    copywriting: CopywritingPack = Field(default_factory=CopywritingPack)
+    narrative_restatement: DisciplineRestatement
 
 
 class _AuditIssueRaw(BaseModel):
@@ -332,6 +339,27 @@ class _AuditIssueRaw(BaseModel):
 class _ExperienceAuditLLMOutput(BaseModel):
     experience_summary: str
     issues: list[_AuditIssueRaw] = Field(default_factory=list)
+
+
+class _IssueRequirementPatch(BaseModel):
+    req_id: str
+    module_id: str | None = None
+    title: str | None = None
+    description: str | None = None
+    acceptance_criteria: str | None = None
+    asset_ids: list[str] | None = None
+
+
+class _IssueFixLLMOutput(BaseModel):
+    summary: str = ""
+    skeleton: SkeletonDraft | None = None
+    narration_briefing: str | None = None
+    ui_hints: list[dict[str, str]] | None = None
+    restatements: list[DisciplineRestatement] | None = None
+    interaction_copy: list[dict[str, Any]] | None = None
+    numeric_constants: list[dict[str, Any]] | None = None
+    requirement_updates: list[_IssueRequirementPatch] = Field(default_factory=list)
+    requirement_additions: list[RequirementItem] = Field(default_factory=list)
 
 
 class _RevisionRequirementPatch(BaseModel):
@@ -727,6 +755,8 @@ class L1Engine:
                 temperature=temperature,
             )
             self.projects.clear_model_failure_attention(project_id, slot=slot)
+            if slot in ("architect", "creative_review", "system_code", "content_design"):
+                self._note_producer_meta(project_id, meta)
             return result, meta or {}
         except WorkbenchError as err:
             self.projects.record_model_failure_attention(
@@ -746,6 +776,17 @@ class L1Engine:
             )
             raise
 
+    def _note_producer_meta(
+        self, project_id: str, meta: dict[str, Any] | None
+    ) -> None:
+        """Record every L1 authoring call's family/provider so Step 4B
+        independent QA avoids all producer families (not only system/content)."""
+        fam = str(
+            (meta or {}).get("family") or (meta or {}).get("provider") or ""
+        ).strip()
+        if fam:
+            self._last_producer_families.setdefault(project_id, set()).add(fam)
+
     @staticmethod
     def _all_requirements(pack: DetailDesignPack) -> list[RequirementItem]:
         return (
@@ -754,6 +795,80 @@ class L1Engine:
             + list(pack.art_requirements)
             + list(pack.audio_requirements)
         )
+
+    @staticmethod
+    def _normalize_frozen_copy_and_constants(detail: DetailDesignPack) -> DetailDesignPack:
+        """Normalize L1 frozen interaction-copy / numeric-constant tables.
+
+        The copywriting table is authoritative; ui_hints ids are merged into
+        it when missing so legacy/offline outputs still yield a frozen key
+        registry for L2.
+        """
+        cw = detail.copywriting
+        copy_items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in list(cw.interaction_copy or []):
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or item.get("id") or "").strip()
+            text = str(item.get("text") or item.get("hint") or "").strip()
+            if not key or not text or key in seen:
+                continue
+            seen.add(key)
+            copy_items.append(
+                {
+                    "key": key,
+                    "text": text,
+                    "context": str(
+                        item.get("context")
+                        or item.get("trigger")
+                        or item.get("note")
+                        or ""
+                    ).strip(),
+                }
+            )
+        for hint in list(cw.ui_hints or []):
+            if not isinstance(hint, dict):
+                continue
+            key = str(hint.get("key") or hint.get("id") or "").strip()
+            text = str(hint.get("text") or hint.get("hint") or "").strip()
+            if not key or not text or key in seen:
+                continue
+            seen.add(key)
+            copy_items.append(
+                {
+                    "key": key,
+                    "text": text,
+                    "context": str(
+                        hint.get("trigger")
+                        or hint.get("location")
+                        or hint.get("note")
+                        or ""
+                    ).strip(),
+                }
+            )
+        cw.interaction_copy = copy_items
+        constants: list[dict[str, Any]] = []
+        const_seen: set[str] = set()
+        for item in list(detail.numeric_constants or []):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("key") or "").strip()
+            raw_value = item.get("value")
+            value = "" if raw_value is None else str(raw_value).strip()
+            if not name or not value or name in const_seen:
+                continue
+            const_seen.add(name)
+            constants.append(
+                {
+                    "name": name,
+                    "value": value,
+                    "unit": str(item.get("unit") or "").strip(),
+                    "source": str(item.get("source") or "l1_freeze").strip(),
+                }
+            )
+        detail.numeric_constants = constants
+        return detail
 
     @staticmethod
     def _build_master_plan_markdown(
@@ -1236,6 +1351,7 @@ class L1Engine:
                         project_id=project_id,
                         temperature=0.82 if (is_wild or redraw) else 0.65,
                     )
+                    self._note_producer_meta(project_id, meta)
                     src = str(meta.get("model") or meta.get("model_id") or entry.display_name)
                     return IdeationCard(
                         card_id=f"card_{pillar}_{batch_tag}_{idx}",
@@ -2004,6 +2120,7 @@ class L1Engine:
                             project_id=project_id,
                             temperature=0.4,
                         )
+                        self._note_producer_meta(project_id, _meta)
                     except WorkbenchError as err:
                         self.projects.record_model_failure_attention(
                             project_id, layer="l1", slot="creative_review", error=err
@@ -2485,13 +2602,16 @@ class L1Engine:
                 )
 
                 if row["execution_mode"] == "real":
-                    sys_task = self._invoke_llm(
+                    # Step 3.1 — system rules first (authoritative WHAT baseline).
+                    sys_out, sys_meta = await self._invoke_llm(
                         project_id=project_id,
                         slot="system_code",
                         schema=_SystemDetailLLMOutput,
                         system_prompt=(
                             "你是游策工作台的系统规则策划。请基于冻结骨架产出纯系统需求表（system_requirements）"
-                            "与系统理解复述（system_restatement）。req_id 唯一，module_id 必须引用骨架中的真实模块，"
+                            "、系统理解复述（system_restatement）与可执行数值常量表"
+                            "（numeric_constants：[{name,value,unit}]，覆盖全部关键时长、次数、分数与判定窗口，name 用大写常量名）。"
+                            "req_id 唯一，module_id 必须引用骨架中的真实模块，"
                             "acceptance_criteria 必须非空。严禁出现任何引擎名、脚本后缀或代码 API。"
                         ),
                         user_prompt=(
@@ -2502,13 +2622,22 @@ class L1Engine:
                         ),
                         temperature=0.35,
                     )
-                    scene_task = self._invoke_llm(
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="systems", label="系统规则详设", progress=1.0,
+                        detail=f"产出 {len(sys_out.system_requirements)} 条系统需求", active_actor="程序系统生产",
+                    )
+                    # Step 3.2 — scene/art/audio detail consumes system detail output.
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="scenes", label="场景与美术音频", progress=0.25,
+                        detail="基于系统规则详设展开场景绑定需求", active_actor="内容与 SVG 美术生产",
+                    )
+                    scene_out, scene_meta = await self._invoke_llm(
                         project_id=project_id,
                         slot="content_design",
                         schema=_SceneDetailLLMOutput,
                         system_prompt=(
-                            "你是游策工作台的内容、美术、音频与文案策划。请基于冻结骨架产出场景/美术/音频三张纯需求表、"
-                            "统一文案包（copywriting）、以及美术/音频/叙事三份理解复述。"
+                            "你是游策工作台的内容、美术与音频策划。请基于冻结骨架，并严格承接已产出的系统规则详设，"
+                            "产出场景/美术/音频三张纯需求表，以及美术/音频两份理解复述。"
                             "req_id 全部唯一，module_id 必须引用骨架模块，acceptance_criteria 必须非空，"
                             "资产使用逻辑 asset_ids。严禁提及任何具体引擎实现。"
                         ),
@@ -2517,24 +2646,52 @@ class L1Engine:
                             f"灵感：{row['idea_text']}\n"
                             f"硬条件：{l1.hard_constraints.model_dump(mode='json')}\n"
                             f"骨架：{l1.skeleton.model_dump(mode='json')}\n"
+                            "系统规则详设（已产出，必须承接并与之一致）："
+                            f"{json.dumps([r.model_dump(mode='json') for r in sys_out.system_requirements], ensure_ascii=False)}\n"
+                            f"系统理解复述：{sys_out.system_restatement.model_dump_json()}\n"
                             f"注记：\n{self._format_notes_prompt(notes)}"
                         ),
                         temperature=0.45,
                     )
-                    (sys_out, sys_meta), (scene_out, scene_meta) = await asyncio.gather(sys_task, scene_task)
-                    families: set[str] = set()
-                    for m in (sys_meta, scene_meta):
-                        fam = str(m.get("family") or m.get("provider") or "").strip()
-                        if fam:
-                            families.add(fam)
-                    self._last_producer_families[project_id] = families
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="scenes", label="场景与美术音频", progress=1.0,
+                        detail="三张内容需求表就绪", active_actor="内容与 SVG 美术生产",
+                    )
+                    # Step 3.3 — copywriter reads the whole plan (skeleton + system +
+                    # scene/art/audio requirements) and produces the unified copywriting pack.
+                    self.event_bus.emit_stream_delta(
+                        project_id, layer="l1", track="copywriting", label="文案与角色名册", progress=0.35,
+                        detail="文案主笔通读全案，统一产出角色名册、短对白、旁白简报与界面提示",
+                        active_actor="文案主笔",
+                    )
+                    copy_out, copy_meta = await self._invoke_llm(
+                        project_id=project_id,
+                        slot="content_design",
+                        schema=_CopywritingLLMOutput,
+                        system_prompt=(
+                            "你是游策工作台的文案主笔。请通读冻结骨架、系统规则详设与场景/美术/音频需求，"
+                            "统一产出文案包（copywriting：character_roster、scene_dialogues、narration_briefing、ui_hints）"
+                            "、冻结交互文案键表（copywriting.interaction_copy：[{key,text,context}]，key 必须是小写 snake_case，"
+                            "完整覆盖全部玩家可见交互文案：开始/蓄力/未命中/点亮/回声窗口/回应/沉默/挑战回响/晋升切塔/重开等；"
+                            "ui_hints 的 id 必须逐字引用 interaction_copy 的 key）与叙事理解复述（narrative_restatement）。"
+                            "文案必须与既有需求口径一致，不得与系统规则冲突。"
+                        ),
+                        user_prompt=(
+                            f"项目：{row['project_name']}\n"
+                            f"灵感：{row['idea_text']}\n"
+                            f"硬条件：{l1.hard_constraints.model_dump(mode='json')}\n"
+                            f"骨架：{l1.skeleton.model_dump(mode='json')}\n"
+                            "系统规则详设："
+                            f"{json.dumps([r.model_dump(mode='json') for r in sys_out.system_requirements], ensure_ascii=False)}\n"
+                            "场景/美术/音频需求："
+                            f"{json.dumps([r.model_dump(mode='json') for r in [*scene_out.scene_requirements, *scene_out.art_requirements, *scene_out.audio_requirements]], ensure_ascii=False)}\n"
+                            f"注记：\n{self._format_notes_prompt(notes)}"
+                        ),
+                        temperature=0.45,
+                    )
+                    for m in (sys_meta, scene_meta, copy_meta):
+                        self._note_producer_meta(project_id, m)
 
-                    self.event_bus.emit_stream_delta(
-                        project_id, layer="l1", track="systems", label="系统规则详设", progress=1.0, detail=f"产出 {len(sys_out.system_requirements)} 条系统需求", active_actor="程序系统生产"
-                    )
-                    self.event_bus.emit_stream_delta(
-                        project_id, layer="l1", track="scenes", label="场景与美术音频", progress=1.0, detail="三张内容需求表就绪", active_actor="内容与 SVG 美术生产"
-                    )
                     self.event_bus.emit_stream_delta(
                         project_id, layer="l1", track="copywriting", label="文案与角色名册", progress=1.0, detail="文案包已统一归并", active_actor="文案主笔"
                     )
@@ -2544,12 +2701,13 @@ class L1Engine:
                         scene_requirements=scene_out.scene_requirements,
                         art_requirements=scene_out.art_requirements,
                         audio_requirements=scene_out.audio_requirements,
-                        copywriting=scene_out.copywriting,
+                        copywriting=copy_out.copywriting,
+                        numeric_constants=list(getattr(sys_out, "numeric_constants", None) or []),
                         restatements=[
                             sys_out.system_restatement,
                             scene_out.art_restatement,
                             scene_out.audio_restatement,
-                            scene_out.narrative_restatement,
+                            copy_out.narrative_restatement,
                         ],
                         golden_sparks=scene_out.golden_sparks,
                     )
@@ -2578,6 +2736,7 @@ class L1Engine:
                         project_id, layer="l1", track="restatements", label="四工种理解复述", progress=1.0, detail="4 份工种理解复述已完成", active_actor="归并引擎"
                     )
 
+                detail = self._normalize_frozen_copy_and_constants(detail)
                 l1.detail_pack = detail
                 self._consume_open_notes(l1, {"detail", "global"})
                 l1.stage = "STEP4_AUDIT"
@@ -2752,6 +2911,87 @@ class L1Engine:
                 "请补充明确文案并清除占位词。",
             )
 
+        # Cross-discipline asset ownership conflict: the same logical asset_id
+        # cannot simultaneously identify an SVG visual asset (art table) and a
+        # WAV audio asset (audio table); otherwise L2 audio contract and L3
+        # art/audio tasks collide on one manifest entry and cannot merge.
+        art_asset_owners: dict[str, list[str]] = {}
+        audio_asset_owners: dict[str, list[str]] = {}
+        for req in l1.detail_pack.art_requirements:
+            for aid in req.asset_ids:
+                token = str(aid or "").strip()
+                if token:
+                    art_asset_owners.setdefault(token, []).append(req.req_id)
+        for req in l1.detail_pack.audio_requirements:
+            for aid in req.asset_ids:
+                token = str(aid or "").strip()
+                if token:
+                    audio_asset_owners.setdefault(token, []).append(req.req_id)
+        for aid in sorted(set(art_asset_owners) & set(audio_asset_owners)):
+            _add(
+                "blocker",
+                f"asset:{aid}",
+                (
+                    f"资产 ID 跨工种冲突：{aid} 同时被美术需求"
+                    f"（{', '.join(art_asset_owners[aid])}）与音频需求"
+                    f"（{', '.join(audio_asset_owners[aid])}）声明；同一 asset_id 不能同时指向 SVG 矢量与 WAV 音频。"
+                ),
+                "请为美术视觉资产或音频音效分配唯一 asset_id（例如音频改用 sfx_/bgm_/vo_ 前缀的独立 ID），确保美术表与音频表资产 ID 不重叠。",
+            )
+
+        # Frozen interaction-copy registry checks
+        copy_seen: set[str] = set()
+        for item in l1.detail_pack.copywriting.interaction_copy or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            text = str(item.get("text") or "").strip()
+            if not key or not _COPY_KEY_RE.match(key):
+                _add(
+                    "blocker",
+                    f"copy:{key or '?'}",
+                    f"交互文案键 {key or '（空）'} 格式非法，必须为小写 snake_case（如 charge_start）。",
+                    "请修正 interaction_copy 的 key 为合法 snake_case，并保持全局唯一。",
+                )
+            if key in copy_seen:
+                _add(
+                    "blocker",
+                    f"copy:{key}",
+                    f"检测到重复交互文案键：{key}。",
+                    "请合并重复键，确保冻结交互文案表内 key 全局唯一。",
+                )
+            copy_seen.add(key)
+            if not text:
+                _add(
+                    "blocker",
+                    f"copy:{key or '?'}",
+                    f"交互文案键 {key or '（空）'} 缺少冻结文案 text。",
+                    "请为每个交互文案键填写最终可展示的冻结文案。",
+                )
+
+        # Frozen numeric-constant registry checks
+        const_seen: set[str] = set()
+        for item in l1.detail_pack.numeric_constants or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            value = str(item.get("value") if item.get("value") is not None else "").strip()
+            if not name or not value:
+                _add(
+                    "blocker",
+                    f"constant:{name or '?'}",
+                    f"数值常量 {name or '（空）'} 缺少 name 或 value。",
+                    "请以 {name,value,unit} 形式补全冻结数值常量表。",
+                )
+            if name in const_seen:
+                _add(
+                    "blocker",
+                    f"constant:{name}",
+                    f"检测到重复数值常量名：{name}。",
+                    "请合并重复常量，确保冻结数值常量表内 name 全局唯一。",
+                )
+            const_seen.add(name)
+
         return issues
 
     async def _run_4b_experience(
@@ -2776,7 +3016,10 @@ class L1Engine:
                     f"骨架：{l1.skeleton.model_dump(mode='json')}\n"
                     f"需求概览：系统{len(l1.detail_pack.system_requirements)}/场景{len(l1.detail_pack.scene_requirements)}/"
                     f"美术{len(l1.detail_pack.art_requirements)}/音频{len(l1.detail_pack.audio_requirements)}\n"
+                    "四张纯需求表（必须逐条核查与骨架/复述的一致性及需求间冲突）："
+                    f"{json.dumps({'system_requirements': [r.model_dump(mode='json') for r in l1.detail_pack.system_requirements], 'scene_requirements': [r.model_dump(mode='json') for r in l1.detail_pack.scene_requirements], 'art_requirements': [r.model_dump(mode='json') for r in l1.detail_pack.art_requirements], 'audio_requirements': [r.model_dump(mode='json') for r in l1.detail_pack.audio_requirements]}, ensure_ascii=False)}\n"
                     f"文案简报：{l1.detail_pack.copywriting.narration_briefing}\n"
+                    f"界面文案提示：{json.dumps(l1.detail_pack.copywriting.ui_hints, ensure_ascii=False)}\n"
                     f"理解复述：{[r.model_dump(mode='json') for r in l1.detail_pack.restatements]}"
                 ),
                 avoid_families=avoid,
@@ -3004,6 +3247,12 @@ class L1Engine:
                     rid, field = ref.split(".", 1)
                     if rid in all_reqs and field in ("title", "description", "acceptance_criteria", "module_id"):
                         setattr(all_reqs[rid], field, value)
+                    elif rid in all_reqs and field == "asset_ids":
+                        all_reqs[rid].asset_ids = [
+                            item.strip()
+                            for item in value.replace("，", ",").split(",")
+                            if item.strip()
+                        ]
                 elif ref in all_reqs:
                     all_reqs[ref].description = value
             elif key.startswith("module:"):
@@ -3022,6 +3271,86 @@ class L1Engine:
                         setattr(anchor_map[aid], field, value)
                 elif ref in anchor_map:
                     anchor_map[ref].description = value
+
+    def _apply_issue_fix_output(self, l1: L1State, out: _IssueFixLLMOutput) -> None:
+        if out.skeleton is not None:
+            previous_version = l1.skeleton.version
+            previous_frozen = l1.skeleton.frozen
+            skeleton = out.skeleton.model_copy(deep=True)
+            skeleton.version = previous_version
+            skeleton.frozen = previous_frozen
+            l1.skeleton = skeleton
+        if out.narration_briefing is not None and out.narration_briefing.strip():
+            l1.detail_pack.copywriting.narration_briefing = _clean_text(
+                out.narration_briefing.strip()
+            )
+        if out.ui_hints is not None:
+            l1.detail_pack.copywriting.ui_hints = [
+                {str(k): _clean_text(str(v)) for k, v in item.items()}
+                for item in out.ui_hints
+                if isinstance(item, dict)
+            ]
+        if out.restatements:
+            by_discipline = {
+                item.discipline: item for item in l1.detail_pack.restatements
+            }
+            for item in out.restatements:
+                by_discipline[item.discipline] = item
+            order = ("system", "art", "audio", "narrative")
+            merged = [by_discipline[d] for d in order if d in by_discipline]
+            merged.extend(
+                item for d, item in by_discipline.items() if d not in order
+            )
+            l1.detail_pack.restatements = merged
+        if out.interaction_copy is not None:
+            l1.detail_pack.copywriting.interaction_copy = [
+                dict(item)
+                for item in out.interaction_copy
+                if isinstance(item, dict)
+            ]
+        if out.numeric_constants is not None:
+            l1.detail_pack.numeric_constants = [
+                dict(item)
+                for item in out.numeric_constants
+                if isinstance(item, dict)
+            ]
+        req_map = {r.req_id: r for r in self._all_requirements(l1.detail_pack)}
+        for patch in out.requirement_updates:
+            target = req_map.get(patch.req_id)
+            if target is None:
+                continue
+            if patch.module_id is not None and patch.module_id.strip():
+                target.module_id = patch.module_id.strip()
+            if patch.title is not None and patch.title.strip():
+                target.title = _clean_text(patch.title.strip())
+            if patch.description is not None and patch.description.strip():
+                target.description = _clean_text(patch.description.strip())
+            if (
+                patch.acceptance_criteria is not None
+                and patch.acceptance_criteria.strip()
+            ):
+                target.acceptance_criteria = _clean_text(
+                    patch.acceptance_criteria.strip()
+                )
+            if patch.asset_ids is not None:
+                target.asset_ids = [
+                    str(item).strip()
+                    for item in patch.asset_ids
+                    if str(item).strip()
+                ]
+        table_by_category = {
+            "system": l1.detail_pack.system_requirements,
+            "scene": l1.detail_pack.scene_requirements,
+            "art": l1.detail_pack.art_requirements,
+            "audio": l1.detail_pack.audio_requirements,
+        }
+        existing_ids = set(req_map)
+        for item in out.requirement_additions:
+            if not item.req_id.strip() or item.req_id in existing_ids:
+                continue
+            existing_ids.add(item.req_id)
+            table_by_category[item.category].append(item)
+        self._normalize_frozen_copy_and_constants(l1.detail_pack)
 
     async def repair_audit(self, project_id: str, req: L1AuditRepairRequest) -> L1State:
         row, l1, _l2, _l3 = self.projects.load_all(project_id)
@@ -3093,6 +3422,139 @@ class L1Engine:
                     if passed
                     else f"仍剩 {sum(1 for i in combined if i.severity == 'blocker' and not i.waived)} 项阻断问题。"
                 ),
+            )
+            return l1
+
+        if req.mode == "fix_issue":
+            target_ids = list(
+                dict.fromkeys(i.strip() for i in req.issue_ids if i.strip())
+            )
+            if not target_ids:
+                raise WorkbenchError(
+                    "VALIDATION_ERROR",
+                    layer="l1",
+                    meaning="未指定要修复的体检问题，请先选择问题卡片。",
+                    action="请传入 issue_ids，或重新运行双轨体检后再试。",
+                )
+            issue_map = {
+                issue.issue_id: issue for issue in l1.audit_report.issues
+            }
+            missing_ids = [i for i in target_ids if i not in issue_map]
+            if missing_ids:
+                raise WorkbenchError(
+                    "VALIDATION_ERROR",
+                    layer="l1",
+                    meaning=(
+                        f"未找到对应的体检问题：{', '.join(missing_ids)}，"
+                        "体检结果可能已刷新。"
+                    ),
+                    action="请重新运行双轨体检后再点击一键修复。",
+                    details={"missing_issue_ids": missing_ids},
+                )
+            targets = [issue_map[i] for i in target_ids]
+            if row["execution_mode"] == "real":
+                requirement_brief = [
+                    {
+                        "req_id": item.req_id,
+                        "category": item.category,
+                        "module_id": item.module_id,
+                        "title": item.title,
+                        "description": item.description,
+                        "acceptance_criteria": item.acceptance_criteria,
+                        "asset_ids": list(item.asset_ids),
+                    }
+                    for item in self._all_requirements(l1.detail_pack)
+                ]
+                out, _meta = await self._invoke_llm(
+                    project_id=project_id,
+                    slot="architect",
+                    schema=_IssueFixLLMOutput,
+                    system_prompt=(
+                        "你是游策工作台的定向修复官。请严格依据体检问题的「哪里不对」与「建议怎么改」，"
+                        "对 L1 策划骨架、文案简报、理解复述与需求做最小而完整的定向修订，彻底消除该问题，"
+                        "同时保留未被问题涉及的既有设定（模块编号、四拍结构、亮点锚点与裁决记录）。"
+                        "必须严格输出合法 JSON；禁止出现任何具体游戏引擎名、代码文件后缀或 API 名，"
+                        "禁止 TODO、TBD、待定、占位等占位词。"
+                    ),
+                    user_prompt=(
+                        f"项目：{row['project_name']}\n"
+                        f"灵感：{row['idea_text']}\n"
+                        f"待修复体检问题：{json.dumps([t.model_dump(mode='json') for t in targets], ensure_ascii=False)}\n"
+                        f"当前骨架：{l1.skeleton.model_dump_json()}\n"
+                        f"当前需求清单：{json.dumps(requirement_brief, ensure_ascii=False)}\n"
+                        f"当前文案简报：{l1.detail_pack.copywriting.narration_briefing}\n"
+                        f"当前界面文案提示：{json.dumps(l1.detail_pack.copywriting.ui_hints, ensure_ascii=False)}\n"
+                        f"当前四工种复述：{json.dumps([r.model_dump(mode='json') for r in l1.detail_pack.restatements], ensure_ascii=False)}\n"
+                        "请返回：summary（一句话说明改了什么）；skeleton（完整更新后的骨架，保留原有 module_id 与依赖关系、"
+                        "4 拍、2-4 个亮点锚点、至少 1 条设计裁决）；narration_briefing（需要时给出完整更新后的文案简报，"
+                        "无需修改可为 null）；ui_hints（需要时给出完整更新后的列表，否则 null）；restatements（需要时给出"
+                        "被修改工种的完整复述列表，否则 null）；interaction_copy（需要时给出完整冻结交互文案键表，否则 null）；"
+                        "numeric_constants（需要时给出完整冻结数值常量表，否则 null）；requirement_updates（只列出需要修改的需求及要改的字段，"
+                        "支持 req_id、module_id、title、description、acceptance_criteria、asset_ids 字符串数组）；"
+                        "requirement_additions（仅在确需新增需求时给出完整需求条目）。"
+                    ),
+                    temperature=0.3,
+                )
+                fix_summary = out.summary.strip() or "已按体检建议完成定向修订。"
+                self._apply_issue_fix_output(l1, out)
+            else:
+                fix_summary = "已按体检建议完成定向修订（模拟模式）。"
+            self._apply_bidirectional_repair(l1)
+            l1.detail_pack.master_plan_markdown = self._build_master_plan_markdown(
+                project_name=row["project_name"],
+                idea_text=row["idea_text"],
+                constraints=l1.hard_constraints,
+                skeleton=l1.skeleton,
+                detail=l1.detail_pack,
+            )
+            # Per-issue one-click repair: keep the remaining 4B issue cards
+            # untouched (one issue at a time) and only re-run the deterministic
+            # 4A rules to make sure the patch did not introduce mechanical errors.
+            target_id_set = set(target_ids)
+            remaining_4b_issues = [
+                issue
+                for issue in l1.audit_report.issues
+                if issue.track == "4B_experience"
+                and issue.issue_id not in target_id_set
+            ]
+            issues_4a = self._run_4a_rules(l1)
+            combined = issues_4a + remaining_4b_issues
+            passed = not any(
+                issue.severity == "blocker" and not issue.waived
+                for issue in combined
+            )
+            l1.audit_report = AuditReport(
+                passed=passed,
+                repair_round=l1.audit_report.repair_round,
+                max_repair_rounds=l1.audit_report.max_repair_rounds or 2,
+                circuit_broken=l1.audit_report.circuit_broken and not passed,
+                issues=combined,
+                experience_summary=l1.audit_report.experience_summary,
+            )
+            l1.stage = "STEP5_REVIEW" if passed else "STEP4_AUDIT"
+            l1 = self.projects.save_l1(project_id, l1)
+            remaining_blockers = sum(
+                1
+                for issue in combined
+                if issue.severity == "blocker" and not issue.waived
+            )
+            self.event_bus.emit_event(
+                project_id=project_id,
+                layer="l1",
+                kind="l1_audit_issue_fixed",
+                actor="定向修复官",
+                title=f"已按体检建议修复 {len(targets)} 项问题",
+                message=(
+                    f"{fix_summary} 双轨体检通过。"
+                    if passed
+                    else f"{fix_summary} 仍有 {remaining_blockers} 项阻断问题待处理。"
+                ),
+                payload={
+                    "issue_ids": target_ids,
+                    "summary": fix_summary,
+                    "remaining_blockers": remaining_blockers,
+                    "passed": passed,
+                },
             )
             return l1
 
@@ -3185,6 +3647,7 @@ class L1Engine:
                 "scene_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.scene_requirements],
                 "art_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.art_requirements],
                 "audio_requirements": [r.model_dump(mode="json") for r in l1.detail_pack.audio_requirements],
+                "numeric_constants": [dict(x) for x in l1.detail_pack.numeric_constants],
             }
             (staging / "requirements.json").write_text(
                 json.dumps(requirements_payload, ensure_ascii=False, indent=2) + "\n",
@@ -3302,6 +3765,7 @@ class L1Engine:
             art_requirements=[r.model_copy(deep=True) for r in l1.detail_pack.art_requirements],
             audio_requirements=[r.model_copy(deep=True) for r in l1.detail_pack.audio_requirements],
             copywriting=l1.detail_pack.copywriting.model_copy(deep=True),
+            numeric_constants=[dict(x) for x in l1.detail_pack.numeric_constants],
             restatements=[r.model_copy(deep=True) for r in l1.detail_pack.restatements],
             design_decisions=list(l1.skeleton.design_decisions),
             enabled_golden_sparks=list(req.enabled_golden_sparks),
@@ -3708,6 +4172,7 @@ class L1Engine:
                 art_requirements=[r.model_copy(deep=True) for r in work.detail_pack.art_requirements],
                 audio_requirements=[r.model_copy(deep=True) for r in work.detail_pack.audio_requirements],
                 copywriting=work.detail_pack.copywriting.model_copy(deep=True),
+                numeric_constants=[dict(x) for x in work.detail_pack.numeric_constants],
                 restatements=[r.model_copy(deep=True) for r in work.detail_pack.restatements],
                 design_decisions=list(work.skeleton.design_decisions),
                 enabled_golden_sparks=list(l1.frozen_bundle.enabled_golden_sparks),

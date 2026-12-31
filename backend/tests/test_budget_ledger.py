@@ -474,12 +474,12 @@ async def test_bud07_actual_minutes_count_failed_attempts_rework_not_waiting(tmp
     assert st.budget.actual_minutes == pytest.approx(1.0 + 2.5 + 0.75)
     # 暂停等待期间不增加实际耗时
     before_pause = st.budget.actual_minutes
-    st = eng.control(pid, L2ControlRequest(action="pause", note="等待导演确认", expected_revision=st.revision))
+    st = await eng.control(pid, L2ControlRequest(action="pause", note="等待导演确认", expected_revision=st.revision))
     assert st.status == "PAUSED"
     time.sleep(0.05)
     st_after_pause = eng.get_state(pid)
     assert st_after_pause.budget.actual_minutes == pytest.approx(before_pause)
-    st = eng.control(pid, L2ControlRequest(action="resume", expected_revision=st_after_pause.revision))
+    st = await eng.control(pid, L2ControlRequest(action="resume", expected_revision=st_after_pause.revision))
     assert st.status == "RUNNING"
     assert st.budget.actual_minutes == pytest.approx(before_pause)
     # 合并/失败检查点事件都记录了真实累计，无等待时间项

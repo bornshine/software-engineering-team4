@@ -272,6 +272,7 @@ def test_routing_strategies_and_cross_family_warning(
 def test_scan_available_discovers_local_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_provider_keys(monkeypatch)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-key")
     monkeypatch.setattr("app.llm.pool.shutil.which", lambda name: f"/usr/bin/{name}" if name == "claude" else None)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -710,7 +711,7 @@ def test_auto_fallback_is_request_local_and_manual_switch_persists(
                 creative_review="deepseek_chat",
                 system_code="deepseek_chat",
                 content_design="deepseek_chat",
-                independent_qa="cli_local_agent",
+                independent_qa="qa_other",
                 fast_utility="deepseek_chat",
             ),
             entries=[
@@ -737,6 +738,18 @@ def test_auto_fallback_is_request_local_and_manual_switch_persists(
                     cli_args=["-p"],
                     enabled=True,
                     capabilities=["system_code", "independent_qa"],
+                ),
+                ModelEntry(
+                    model_id="qa_other",
+                    display_name="QA Other Family",
+                    provider="openai",
+                    family="qwen",
+                    transport="http",
+                    model_name="qwen-qa",
+                    base_url="https://api.openai.com/v1",
+                    api_key_env="OPENAI_API_KEY",
+                    enabled=True,
+                    capabilities=["independent_qa"],
                 ),
             ],
         )
@@ -769,16 +782,22 @@ def test_auto_fallback_is_request_local_and_manual_switch_persists(
     assert meta["transport"] == "cli"
     assert meta["switched_from"] == "deepseek_chat"
     assert meta["switch_count"] == 1
-    # A real request tests the fallback and leaves the operator's preferred binding intact.
-    assert events_order == ["call:deepseek_chat", "call:cli_local_agent"]
-    assert pool.get_config().slots.system_code == "deepseek_chat"
-    assert ModelPoolManager(settings, db).get_config().slots.system_code == "deepseek_chat"
+    # Plan §6.2: automatic failover probes the backup first, then hot-switches
+    # the slot binding and retries the request seamlessly.
+    assert events_order == [
+        "call:deepseek_chat",
+        "probe:cli_local_agent",
+        "call:cli_local_agent",
+    ]
+    assert pool.get_config().slots.system_code == "cli_local_agent"
+    assert ModelPoolManager(settings, db).get_config().slots.system_code == "cli_local_agent"
     # SSE event persisted & emitted
     evts = db.list_events("proj_switch")
     switch_evts = [e for e in evts if e["kind"] == "model_switch"]
     assert len(switch_evts) == 1
     assert switch_evts[0]["payload"]["to_model_id"] == "cli_local_agent"
     assert switch_evts[0]["payload"]["to_transport"] == "cli"
+    assert switch_evts[0]["payload"]["reason"] == "auto_probe_hot_switch"
     # Stats recorded
     stats = pool.get_stats()
     assert any(s.model_id == "cli_local_agent" and s.slot == "system_code" for s in stats)
@@ -1139,3 +1158,73 @@ def test_list_fast_flash_models_prioritizes_flash_across_families_over_heavy(
     cfg = pool.apply_strategy("balanced_cross_family")
     assert cfg.slots.creative_review in {"gemini_flash", "gemini_flash_lite", "openai_mini"}
     assert cfg.slots.fast_utility in {"gemini_flash", "gemini_flash_lite", "openai_mini"}
+
+
+def test_cross_family_guard_excludes_qa_family_from_producer_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_provider_keys(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-d")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-o")
+    settings, db, _ = _make_env(tmp_path)
+    pool = ModelPoolManager(settings, db)
+    pool.update_pool(
+        ModelPoolUpdateRequest(
+            strategy="balanced_cross_family",
+            slots=SlotBindings(
+                architect="ds_main",
+                creative_review="ds_main",
+                system_code="ds_main",
+                content_design="ds_main",
+                independent_qa="qa_qwen",
+                fast_utility="ds_main",
+                image_gen="",
+            ),
+            entries=[
+                ModelEntry(
+                    model_id="ds_main",
+                    display_name="DeepSeek Flash",
+                    provider="deepseek",
+                    family="deepseek",
+                    model_name="deepseek-chat",
+                    api_key_env="DEEPSEEK_API_KEY",
+                    enabled=True,
+                    quality_tier=4,
+                    speed_tier=5,
+                    capabilities=[
+                        "architect", "creative_review", "system_code",
+                        "content_design", "fast_utility",
+                    ],
+                    last_probe_ok=True,
+                ),
+                ModelEntry(
+                    model_id="qa_qwen",
+                    display_name="Qwen QA",
+                    provider="openai",
+                    family="qwen",
+                    model_name="qwen-flash",
+                    api_key_env="OPENAI_API_KEY",
+                    enabled=True,
+                    quality_tier=4,
+                    speed_tier=5,
+                    # Simulates a model added from the UI with every capability
+                    # tag enabled; backend cross-family guard must still exclude
+                    # it from producer pools.
+                    capabilities=[
+                        "architect", "creative_review", "system_code",
+                        "content_design", "independent_qa", "fast_utility",
+                    ],
+                    last_probe_ok=True,
+                ),
+            ],
+        )
+    )
+    cfg = pool.get_config()
+    assert cfg.cross_family_isolated is True
+    flash = [e.model_id for e in pool.list_fast_flash_models("creative_review", 6)]
+    assert "ds_main" in flash and "qa_qwen" not in flash
+    fallbacks = [
+        e.model_id
+        for e in pool.list_fallback_candidates("content_design", {"ds_main"})
+    ]
+    assert "qa_qwen" not in fallbacks

@@ -70,6 +70,14 @@ class TaskSpec(BaseModel):
     source_revision_id: str = ""
     requirement_source: str = ""
     execution_mode: Literal["standard", "micro_tweak"] = "standard"
+    # Minimal task-scoped context trimmed by L2's 0-token trimmer. The full
+    # frozen slice contract stays authoritative for deterministic gates and
+    # whole-slice QA but is never injected wholesale into worker prompts.
+    minimal_context: dict[str, Any] = Field(default_factory=dict)
+    # Critical-path routing tier (critical -> highest first-pass model;
+    # normal -> lowest-latency model). Empty routed_model_id means slot default.
+    routing_tier: Literal["critical", "normal"] = "normal"
+    routed_model_id: str = ""
 
 
 class AudioAssetContractItem(BaseModel):
@@ -112,6 +120,8 @@ class TaskGraphNode(BaseModel):
     tasks: list[TaskSpec] = Field(default_factory=list)
     exported_interfaces: list[ExportedInterface] = Field(default_factory=list)
     asset_ids: list[str] = Field(default_factory=list)
+    # L2-finalized, frozen slice UI interaction-copy table (key/text/context).
+    ui_interaction_copy: list[dict[str, Any]] = Field(default_factory=list)
     # ST-02..ST-04 / TWK-02 / TWK-03
     source_spec_version: str = ""
     source_revision_id: str = ""
@@ -148,6 +158,10 @@ class WaveTaskPackage(BaseModel):
     # REV-05: the package is bound to the controlled revision it was planned from.
     source_revision_id: str = ""
     engine_id: str
+    # Thin engine code-convention contract copied from the engine plugin
+    # manifest for deterministic checks and compact program-task prompting.
+    module_format: str = ""
+    code_convention: str = ""
     group_id: str
     title: str
     kind: NodeKind
@@ -163,6 +177,9 @@ class WaveTaskPackage(BaseModel):
     write_scopes: list[str] = Field(default_factory=list)
     acceptance_clauses: list[str] = Field(default_factory=list)
     audio_contract: list[AudioAssetContractItem] = Field(default_factory=list)
+    # Authoritative frozen contract for backend deterministic gates and
+    # whole-slice QA. Worker prompts only receive each task's trimmed
+    # ``TaskSpec.minimal_context`` subset, never this full object.
     slice_contract: dict[str, Any] | None = None
 
 

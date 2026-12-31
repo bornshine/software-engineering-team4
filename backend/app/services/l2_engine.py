@@ -8,7 +8,7 @@ import uuid
 import copy
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -64,6 +64,7 @@ from app.services.governance import (
 from app.services.l1_engine import compute_canonical_sha256
 from app.services.locks import LockManager
 from app.services.projects import ProjectService
+from app.services.task_context import build_task_minimal_context
 
 PILOT_GATE_LOCKED_KINDS = frozenset({"feature_slice", "integration_check", "final_release"})
 AUTO_SPLIT_THRESHOLD_MINUTES = 12.0
@@ -133,6 +134,42 @@ class _ScopeGuardPayload(BaseModel):
     reason: str
     target_disciplines: list[str] = Field(default_factory=list)
     est_rework_minutes: float = 1.5
+
+
+class _PlanSliceProposal(BaseModel):
+    node_id: str = ""
+    title: str = ""
+    kind: Literal["pilot_slice", "feature_slice"] = "feature_slice"
+    module_ids: list[str] = Field(default_factory=list)
+    req_ids: list[str] = Field(default_factory=list)
+    highlight_anchor_id: str = ""
+    depends_on: list[str] = Field(default_factory=list)
+    base_minutes: float = 2.5
+    rationale: str = ""
+
+
+class _PlanDAGLLMOutput(BaseModel):
+    slices: list[_PlanSliceProposal] = Field(default_factory=list)
+    rationale: str = ""
+
+
+class _AdjudicationOptionText(BaseModel):
+    option_id: Literal["A_workaround", "B_revise_spec", "C_scope_tradeoff"]
+    title: str = ""
+    description: str = ""
+    tradeoff_note: str = ""
+    keeps: str = ""
+    loses: str = ""
+
+
+class _AdjudicationPlanLLMOutput(BaseModel):
+    rationale: str = ""
+    options: list[_AdjudicationOptionText] = Field(default_factory=list)
+    cut_node_ids: list[str] = Field(default_factory=list)
+
+
+class _UiCopyFinalizeLLMOutput(BaseModel):
+    interaction_copy: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -713,6 +750,36 @@ class L2Engine:
             )
         notes.append(f"亮点锚点核验通过：{anchor_count} 处")
 
+        # Cross-discipline asset ownership check: an asset_id declared by both
+        # art and audio requirements would create two output files (SVG + WAV)
+        # under one logical id, breaking L3 manifest merge and naming checks.
+        art_asset_ids = {
+            str(aid).strip()
+            for req in bundle.art_requirements
+            for aid in list(getattr(req, "asset_ids", None) or [])
+            if str(aid).strip()
+        }
+        audio_asset_ids = {
+            str(aid).strip()
+            for req in bundle.audio_requirements
+            for aid in list(getattr(req, "asset_ids", None) or [])
+            if str(aid).strip()
+        }
+        asset_conflicts = sorted(art_asset_ids & audio_asset_ids)
+        if asset_conflicts:
+            raise WorkbenchError(
+                "L2_HANDSHAKE_FAILED",
+                layer="l2",
+                meaning=(
+                    "冻结策划包存在跨工种资产 ID 冲突："
+                    + ", ".join(asset_conflicts)
+                    + " 同时被美术需求与音频需求声明，SVG 与 WAV 输出路径会冲突；"
+                    "请回到 L1 受控升版修正 asset_ids 后再送入 L2。"
+                ),
+                details={"asset_conflicts": asset_conflicts},
+            )
+        notes.append("跨工种资产 ID 所有权核验通过：美术表与音频表无重叠")
+
         snapshot_dir = Path(bundle.snapshot_dir)
         if not snapshot_dir.exists() or not snapshot_dir.is_dir():
             raise WorkbenchError(
@@ -847,7 +914,18 @@ class L2Engine:
             )
 
             slot_calibrations = self._load_slot_calibrations()
-            nodes, edges = self._build_vertical_slice_dag(bundle, plugin, slot_calibrations)
+            if row["execution_mode"] == "real":
+                nodes, edges = await self._build_slice_dag_with_architect(
+                    project_id=project_id,
+                    row=row,
+                    bundle=bundle,
+                    plugin=plugin,
+                    slot_calibrations=slot_calibrations,
+                )
+            else:
+                nodes, edges = self._build_vertical_slice_dag(
+                    bundle, plugin, slot_calibrations
+                )
 
             # Verify zero unauthorized write scope overlap (except shared asset_manifest.json).
             self._verify_exclusive_write_scopes(nodes)
@@ -878,6 +956,7 @@ class L2Engine:
                 elapsed_minutes=0.0,
                 slot_calibrations=slot_calibrations,
             )
+            self._assign_task_model_routing(nodes)
 
             self.event_bus.emit_stream_delta(
                 project_id,
@@ -895,6 +974,15 @@ class L2Engine:
             )
             all_req_texts = self._collect_req_texts(bundle)
             checked_scenarios = self_check_acceptance_scenarios(scenarios, all_req_texts)
+            # L2 copy finalization: after program requirements/modules/interfaces
+            # are planned, finalize each slice's complete player-visible UI copy
+            # table and freeze it into the slice contract before any L3 code.
+            await self._finalize_slice_ui_copy_tables(
+                project_id=project_id,
+                row=row,
+                bundle=bundle,
+                nodes=nodes,
+            )
 
             # Preserve previously frozen slice contracts so an unchanged slice
             # keeps its contract_version/digest/frozen_at across plan rebuilds.
@@ -938,7 +1026,7 @@ class L2Engine:
 
             if schedule.over_budget:
                 over_amount = round(-schedule.budget_margin_minutes, 2)
-                self._open_adjudication_case(
+                await self._open_adjudication_case(
                     project_id=project_id,
                     l2=l2,
                     trigger="time_budget_overrun",
@@ -1106,7 +1194,7 @@ class L2Engine:
 
     # ---- Runtime Controls ----
 
-    def control(self, project_id: str, req: L2ControlRequest) -> L2State:
+    async def control(self, project_id: str, req: L2ControlRequest) -> L2State:
         row, _, l2, l3 = self.projects.load_all(project_id)
         base_revision = l2.revision
         # CON-06: an identical retry (same client_request_id) must return the
@@ -1164,7 +1252,7 @@ class L2Engine:
             if project_budget_blocked(l2, time_budget):
                 # BUD-03: never resume past a safe point into an unauthorized overrun.
                 l2.status = "AWAITING_ADJUDICATION"
-                open_case = self._ensure_budget_adjudication(project_id, l2, time_budget)
+                open_case = await self._ensure_budget_adjudication(project_id, l2, time_budget)
                 # Persist the new pending case + status BEFORE raising so the
                 # GUI can show the adjudication room (BUD-03 / BUD-04).
                 self.projects.save_l2(project_id, l2, expected_revision=base_revision)
@@ -1427,7 +1515,7 @@ class L2Engine:
                 emitted_kind = "slice_inspected"
                 emitted_title = f"切片「{node.title}」已{'通过' if req.action == 'approve' else ('跳过' if req.action == 'skip' else '切换直通并放行')}"
                 if project_budget_blocked(l2, time_budget):
-                    self._ensure_budget_adjudication(project_id, l2, time_budget)
+                    await self._ensure_budget_adjudication(project_id, l2, time_budget)
                 previous_status = l2.status
                 if any(c.status == "open" for c in l2.adjudication_cases):
                     l2.status = "AWAITING_ADJUDICATION"
@@ -1516,7 +1604,7 @@ class L2Engine:
             self._recompute_schedule(l2, time_budget)
             sync_budget_ledger(l2, time_budget, event_kind="checkpoint", source="slice_inspect:reject")
             if project_budget_blocked(l2, time_budget):
-                self._ensure_budget_adjudication(project_id, l2, time_budget)
+                await self._ensure_budget_adjudication(project_id, l2, time_budget)
             previous_status = l2.status
             if any(c.status == "open" for c in l2.adjudication_cases):
                 l2.status = "AWAITING_ADJUDICATION"
@@ -1708,7 +1796,7 @@ class L2Engine:
 
         if not decision_guard.in_scope:
             # 越界微调被拦截，升级到紧急裁决室；不创建可执行订单。
-            self._open_adjudication_case(
+            await self._open_adjudication_case(
                 project_id=project_id,
                 l2=l2,
                 trigger="scope_guard_violation",
@@ -1779,7 +1867,7 @@ class L2Engine:
             note=f"微调订单 {order.order_id}：{decision_guard.reason}",
         )
         if project_budget_blocked(l2, time_budget):
-            self._ensure_budget_adjudication(project_id, l2, time_budget)
+            await self._ensure_budget_adjudication(project_id, l2, time_budget)
         if any(c.status == "open" for c in l2.adjudication_cases):
             l2.status = "AWAITING_ADJUDICATION"
         elif any(n.status == "awaiting_inspect" for n in l2.nodes):
@@ -1894,9 +1982,9 @@ class L2Engine:
             if any(c.status == "open" for c in l2.adjudication_cases):
                 l2.status = "AWAITING_ADJUDICATION"
                 if project_budget_blocked(l2, time_budget):
-                    self._ensure_budget_adjudication(project_id, l2, time_budget)
+                    await self._ensure_budget_adjudication(project_id, l2, time_budget)
                 return self.projects.save_l2(project_id, l2, expected_revision=base_revision)
-            self._open_adjudication_case(
+            await self._open_adjudication_case(
                 project_id=project_id,
                 l2=l2,
                 trigger=req.trigger,
@@ -2295,7 +2383,7 @@ class L2Engine:
             # Recorded authorizations (if any) still do not cover the projected
             # total: stay frozen and require a new explicit human decision
             # (BUD-05: never auto-grant more minutes).
-            self._ensure_budget_adjudication(project_id, l2, time_budget)
+            await self._ensure_budget_adjudication(project_id, l2, time_budget)
         elif any(c.status == "open" for c in l2.adjudication_cases):
             l2.status = "AWAITING_ADJUDICATION"
         elif self._all_active_merged(l2):
@@ -2738,6 +2826,7 @@ class L2Engine:
                 slot_calibrations=slot_calibrations,
                 default_title_prefix=node.title,
                 audio_contract=audio_contract,
+                copywriting=getattr(bundle, "copywriting", None),
                 source_spec_version=new_version,
                 source_revision_id=revision_id,
             )
@@ -2899,7 +2988,7 @@ class L2Engine:
                 pending.last_updated_at = utc_now_iso()
                 l2.status = "AWAITING_ADJUDICATION"
             else:
-                self._open_adjudication_case(
+                await self._open_adjudication_case(
                     project_id=project_id,
                     l2=l2,
                     trigger="l3_circuit_breaker",
@@ -2914,7 +3003,7 @@ class L2Engine:
                 l2, time_budget, event_kind="checkpoint", source=f"receipt_failed:{node.node_id}"
             )
             if project_budget_blocked(l2, time_budget):
-                self._ensure_budget_adjudication(project_id, l2, time_budget)
+                await self._ensure_budget_adjudication(project_id, l2, time_budget)
             l2.applied_receipt_ids.append(receipt_key)
             return (
                 self.projects.save_l2(project_id, l2, expected_revision=l2.revision)
@@ -2962,7 +3051,7 @@ class L2Engine:
                     l2, time_budget, event_kind="checkpoint", source=f"receipt_merged:{node.node_id}"
                 )
                 if project_budget_blocked(l2, time_budget):
-                    self._ensure_budget_adjudication(project_id, l2, time_budget)
+                    await self._ensure_budget_adjudication(project_id, l2, time_budget)
                 return (
                     self.projects.save_l2(project_id, l2, expected_revision=l2.revision)
                     if persist
@@ -2996,7 +3085,7 @@ class L2Engine:
             elif project_budget_blocked(l2, time_budget):
                 # BUD-05: only re-ask when the projected total exceeds the latest
                 # explicit authorization (a fresh, quantified reason).
-                self._ensure_budget_adjudication(project_id, l2, time_budget)
+                await self._ensure_budget_adjudication(project_id, l2, time_budget)
             elif any(case.status == "open" for case in l2.adjudication_cases):
                 l2.status = "AWAITING_ADJUDICATION"
             elif l2.status != "PAUSED":
@@ -3027,7 +3116,7 @@ class L2Engine:
                 l2, time_budget, event_kind="checkpoint", source=f"receipt_failed:{node.node_id}"
             )
             if project_budget_blocked(l2, time_budget):
-                self._ensure_budget_adjudication(project_id, l2, time_budget)
+                await self._ensure_budget_adjudication(project_id, l2, time_budget)
             self.event_bus.emit_event(
                 project_id=project_id,
                 layer="l2",
@@ -3266,8 +3355,101 @@ class L2Engine:
             elapsed_minutes=elapsed,
             slot_calibrations=calibrations,
         )
+        self._assign_task_model_routing(l2.nodes)
         l2.schedule = schedule
         return schedule
+
+    def _assign_task_model_routing(self, nodes: list[TaskGraphNode]) -> None:
+        """§3.4 model routing linkage: critical-path tasks prefer the pool's
+        highest first-pass-rate model; non-critical branches prefer the
+        lowest-latency eligible model. Never mutates the global slot binding."""
+        pool = getattr(self, "pool", None)
+        entries: dict[str, Any] = {}
+        stats: dict[str, Any] = {}
+        qa_family = ""
+        try:
+            cfg = pool.get_config() if pool is not None and hasattr(pool, "get_config") else None
+            if cfg is not None and getattr(cfg, "cross_family_isolated", False):
+                qa_id = getattr(getattr(cfg, "slots", None), "independent_qa", "")
+                qa_entry = next(
+                    (e for e in list(getattr(cfg, "entries", []) or []) if e.model_id == qa_id),
+                    None,
+                )
+                qa_family = str(getattr(qa_entry, "family", "") or "").lower()
+            for entry in list(getattr(cfg, "entries", []) or []):
+                if getattr(entry, "enabled", False) and getattr(
+                    entry, "key_present", False
+                ):
+                    entries[str(entry.model_id)] = entry
+            if pool is not None and hasattr(pool, "get_stats"):
+                for item in list(pool.get_stats() or []):
+                    stats[str(getattr(item, "model_id", ""))] = item
+        except Exception:
+            entries, stats = {}, {}
+        for node in nodes:
+            if node.status == "cut":
+                continue
+            tier = "critical" if node.is_critical else "normal"
+            for task in node.tasks:
+                task.routing_tier = tier
+                if task.slot == "deterministic" or not entries:
+                    task.routed_model_id = ""
+                    continue
+                capable = [
+                    entry
+                    for entry in entries.values()
+                    if not getattr(entry, "capabilities", None)
+                    or task.slot in list(getattr(entry, "capabilities", []) or [])
+                ]
+                if (
+                    qa_family
+                    and task.slot != "independent_qa"
+                    and getattr(cfg, "cross_family_isolated", False)
+                ):
+                    capable = [
+                        entry
+                        for entry in capable
+                        if str(getattr(entry, "family", "") or "").lower() != qa_family
+                    ]
+                if not capable:
+                    task.routed_model_id = ""
+                    continue
+
+                def _first_pass(entry: Any) -> float:
+                    stat = stats.get(str(entry.model_id))
+                    if stat is None:
+                        return -1.0
+                    return float(getattr(stat, "first_pass_rate", 0.0) or 0.0)
+
+                def _latency(entry: Any) -> float:
+                    stat = stats.get(str(entry.model_id))
+                    if stat is None or int(getattr(stat, "total_calls", 0) or 0) <= 0:
+                        return float("inf")
+                    return float(getattr(stat, "avg_latency_sec", 0.0) or 0.0)
+
+                if tier == "critical":
+                    chosen = max(
+                        capable,
+                        key=lambda e: (
+                            _first_pass(e),
+                            -_latency(e),
+                            int(getattr(e, "quality_tier", 0) or 0),
+                            int(getattr(e, "speed_tier", 0) or 0),
+                            str(e.model_id),
+                        ),
+                    )
+                else:
+                    chosen = min(
+                        capable,
+                        key=lambda e: (
+                            _latency(e),
+                            -_first_pass(e),
+                            -int(getattr(e, "speed_tier", 0) or 0),
+                            int(getattr(e, "quality_tier", 0) or 0),
+                            str(e.model_id),
+                        ),
+                    )
+                task.routed_model_id = str(chosen.model_id)
 
     def _pick_overrun_target_group(self, nodes: list[TaskGraphNode]) -> str:
         candidates = [
@@ -3355,6 +3537,7 @@ class L2Engine:
         slot_calibrations: dict[str, tuple[float, float]],
         default_title_prefix: str,
         audio_contract: list[AudioAssetContractItem] | None = None,
+        copywriting: Any = None,
         source_spec_version: str = "",
         source_revision_id: str = "",
     ) -> list[TaskSpec]:
@@ -3425,11 +3608,95 @@ class L2Engine:
                 requirement_source="bundle",
             )
 
+        def _make_narrative_task() -> TaskSpec:
+            roster = list(getattr(copywriting, "character_roster", None) or [])
+            dialogues = list(getattr(copywriting, "scene_dialogues", None) or [])
+            narration = str(getattr(copywriting, "narration_briefing", "") or "").strip()
+            ui_hints = list(getattr(copywriting, "ui_hints", None) or [])
+            parts: list[str] = []
+            if roster:
+                parts.append("角色名册：" + json.dumps(roster, ensure_ascii=False))
+            if dialogues:
+                parts.append("场景对白：" + json.dumps(dialogues, ensure_ascii=False))
+            if narration:
+                parts.append("旁白简报：" + narration)
+            if ui_hints:
+                hint_lines: list[str] = []
+                for hint in ui_hints:
+                    if isinstance(hint, dict):
+                        hint_id = str(
+                            hint.get("key") or hint.get("id") or ""
+                        ).strip()
+                        loc = str(hint.get("location") or hint.get("scene") or "").strip()
+                        text = str(
+                            hint.get("text") or hint.get("hint") or hint.get("copy") or ""
+                        ).strip()
+                        note = str(hint.get("note") or "").strip()
+                        merged = "：".join(x for x in (loc, text) if x)
+                        if note:
+                            merged = f"{merged}（{note}）" if merged else note
+                        if merged:
+                            hint_lines.append(
+                                f"[{hint_id}] {merged}" if hint_id else merged
+                            )
+                    elif str(hint).strip():
+                        hint_lines.append(str(hint).strip())
+                if hint_lines:
+                    parts.append(
+                        "界面提示文案（请转写为 hud_hints 的键→单行字符串，不要嵌套对象）："
+                        + "；".join(hint_lines)
+                    )
+            title = f"{default_title_prefix}·叙事文案数据"
+            summary = (
+                f"{default_title_prefix}·叙事文案数据：请通读以下冻结文案依据，为本切片产出结构化叙事文案 JSON。\n"
+                + "\n".join(parts)
+                if parts
+                else f"{default_title_prefix} - {title}"
+            )
+            clauses = [
+                "叙事文案 JSON 必须合法可解析，且包含 characters、briefings、hud_hints、interaction_copy、ending_copy 字段并可供程序读取。",
+                "角色名册、场景对白、旁白简报与冻结策划案及文案包保持一致，不得偏离已确认的人物与语气。",
+            ]
+            if ui_hints:
+                clauses.append("界面提示与交互文案必须逐字覆盖冻结文案包中的界面提示条目，不得自创别名或改写含义。")
+            scopes = self._get_scopes(
+                plugin, "narrative", f"{group_id}_narrative", primary_mod
+            )
+            if not scopes:
+                scopes = [f"data/narrative/{group_id}_narrative.json"]
+            lat, rew = slot_calibrations.get("content_design", (1.0, 0.0))
+            est = round(
+                max(
+                    0.1,
+                    1.2
+                    * max(0.3, min(5.0, lat))
+                    * (1.0 + max(0.0, min(3.0, rew))),
+                ),
+                2,
+            )
+            return TaskSpec(
+                task_id=f"{group_id}_narrative",
+                group_id=group_id,
+                discipline="narrative",
+                title=title,
+                slot="content_design",
+                req_ids=[],
+                requirement_summary=summary,
+                write_scopes=list(dict.fromkeys(scopes)),
+                asset_ids=[],
+                acceptance_clauses=clauses,
+                base_minutes=1.2,
+                est_minutes=est,
+                source_spec_version=source_spec_version,
+                source_revision_id=source_revision_id,
+                requirement_source="bundle",
+            )
+
         return [
             _make_task("system", "system", f"{default_title_prefix}·程序系统", "system_code", sys_reqs, 3.0),
             _make_task("art", "art", f"{default_title_prefix}·SVG 矢量美术", "content_design", art_reqs, 2.0),
             _make_task("audio", "audio", f"{default_title_prefix}·WAV 音效合成", "deterministic", audio_reqs, 0.8),
-            _make_task("narrative", "narrative", f"{default_title_prefix}·叙事文案数据", "content_design", [], 1.2),
+            _make_narrative_task(),
         ]
 
     def _split_oversized_slice(
@@ -3486,6 +3753,729 @@ class L2Engine:
             base_minutes=round(sum(t.base_minutes for t in part_b_tasks) / max(1, len(part_b_tasks)), 2),
         )
         return [child_a, child_b]
+
+    @staticmethod
+    def _seed_ui_copy_table(bundle: Any) -> list[dict[str, Any]]:
+        cw = getattr(bundle, "copywriting", None) if bundle is not None else None
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for source in (
+            list(getattr(cw, "interaction_copy", None) or []),
+            list(getattr(cw, "ui_hints", None) or []),
+        ):
+            for item in source:
+                if not isinstance(item, dict):
+                    continue
+                key = str(item.get("key") or item.get("id") or "").strip()
+                text = str(
+                    item.get("text") or item.get("hint") or item.get("copy") or ""
+                ).strip()
+                if not key or not text or key in seen:
+                    continue
+                seen.add(key)
+                items.append(
+                    {
+                        "key": key,
+                        "text": text,
+                        "context": str(
+                            item.get("context")
+                            or item.get("trigger")
+                            or item.get("location")
+                            or item.get("note")
+                            or ""
+                        ).strip(),
+                    }
+                )
+        return items
+
+    async def _finalize_slice_ui_copy_tables(
+        self,
+        *,
+        project_id: str,
+        row: dict[str, Any],
+        bundle: Any,
+        nodes: list[TaskGraphNode],
+    ) -> None:
+        """Finalize and freeze per-slice UI copy AFTER program contract planning.
+
+        Real mode uses the content/copy slot to reconcile L1's initial copy
+        table with the slice's program requirements/modules/interfaces and
+        produce the complete player-visible UI text table; L3 code can only
+        reference this frozen table. Mock mode deterministically projects the
+        L1 table.
+        """
+        seed = self._seed_ui_copy_table(bundle)
+        req_by_id: dict[str, Any] = {}
+        for group in (
+            getattr(bundle, "system_requirements", []),
+            getattr(bundle, "scene_requirements", []),
+            getattr(bundle, "art_requirements", []),
+            getattr(bundle, "audio_requirements", []),
+        ):
+            for r in list(group or []):
+                req_by_id[str(getattr(r, "req_id", ""))] = r
+        module_by_id = {
+            str(getattr(m, "module_id", "")): m
+            for m in list(getattr(bundle, "modules", None) or [])
+        }
+        real_mode = str(row.get("execution_mode") or "mock") == "real"
+        for node in nodes:
+            if not any(getattr(t, "discipline", "") == "narrative" for t in node.tasks):
+                continue
+            if not real_mode:
+                node.ui_interaction_copy = copy.deepcopy(seed)
+                continue
+            slice_reqs = [
+                req_by_id[rid].model_dump(mode="json")
+                for rid in node.req_ids
+                if rid in req_by_id
+            ]
+            if not slice_reqs:
+                slice_reqs = [
+                    r.model_dump(mode="json")
+                    for r in list(getattr(bundle, "system_requirements", None) or [])
+                ]
+            material = {
+                "project_name": row.get("project_name", ""),
+                "slice_id": node.node_id,
+                "slice_title": node.title,
+                "slice_kind": node.kind,
+                "requirements": slice_reqs,
+                "modules": [
+                    module_by_id[mid].model_dump(mode="json")
+                    for mid in node.module_ids
+                    if mid in module_by_id
+                ],
+                "program_interfaces": [
+                    i.model_dump(mode="json") for i in node.exported_interfaces
+                ],
+                "tasks": [
+                    {
+                        "task_id": t.task_id,
+                        "discipline": t.discipline,
+                        "title": t.title,
+                        "requirement_summary": t.requirement_summary,
+                        "acceptance_clauses": list(t.acceptance_clauses or []),
+                    }
+                    for t in node.tasks
+                ],
+                "l1_seed_interaction_copy": seed,
+            }
+            system_prompt = (
+                "你是游策工作台的 UI 文案接口定稿师。此阶段的程序接口/模块/状态需求已经确定，"
+                "你要在程序契约之后、代码生成之前，定稿本切片全部玩家可见 UI 文案表 interaction_copy："
+                "[{key,text,context}]。必须遵守："
+                "1）逐字保留 l1_seed_interaction_copy 中的全部 key（不得删除或改名；文案可做一致润色）；"
+                "2）补齐本切片程序实际需要的全部玩家可见文本键，尤其检查这些 UI 状态：启动/开始/订约确认、"
+                "蓄力、未命中或失误提示、点亮成功、回声/特殊窗口、回应/沉默/挑战、晋升与切换、进度/复盘、"
+                "等待重试（如 retry_wait）、流程结束/完成（如 run_finished）、暂停恢复、错误/无操作提示、重开/返回；"
+                "3）每个 key 必须是小写 snake_case 且唯一，text 为可直接展示的最终中文文案（不得占位/TODO/待定），"
+                "context 写明触发界面/状态/所属模块；"
+                "4）这些 key 与 text 将随切片契约冻结，后续程序模块只能逐字引用本表，禁止再发明新文案键。"
+            )
+            base_prompt = (
+                "切片程序契约与初始文案依据：\n"
+                + json.dumps(material, ensure_ascii=False)
+            )
+            seed_map = {
+                str(item["key"]): str(item.get("text") or "")
+                for item in seed
+                if item.get("key")
+            }
+            errors: list[str] = []
+            for attempt in range(2):
+                prompt = base_prompt
+                if errors:
+                    prompt += (
+                        "\n\n【上一轮 UI 文案表未通过 0-Token 校验，请修正后重新输出完整表】\n"
+                        + "\n".join(f"- {e}" for e in errors)
+                    )
+                try:
+                    payload, _meta = await self.llm_client.invoke_structured(
+                        slot="content_design",
+                        schema=_UiCopyFinalizeLLMOutput,
+                        system_prompt=system_prompt,
+                        user_prompt=prompt,
+                        project_id=project_id,
+                    )
+                except WorkbenchError as err:
+                    self.projects.record_model_failure_attention(
+                        project_id, layer="l2", slot="content_design", error=err
+                    )
+                    raise
+                out = (
+                    payload
+                    if isinstance(payload, _UiCopyFinalizeLLMOutput)
+                    else _UiCopyFinalizeLLMOutput.model_validate(payload)
+                )
+                errors = []
+                items: list[dict[str, Any]] = []
+                seen: set[str] = set()
+                for item in out.interaction_copy:
+                    if not isinstance(item, dict):
+                        continue
+                    key = str(item.get("key") or "").strip()
+                    text = str(item.get("text") or "").strip()
+                    if not key or not self._CONTRACT_SNAKE_RE.match(key):
+                        errors.append(f"文案键格式非法：{key or '（空）'}（需小写 snake_case）")
+                        continue
+                    if key in seen:
+                        errors.append(f"文案键重复：{key}")
+                        continue
+                    if not text:
+                        errors.append(f"文案键 {key} 缺少 text")
+                        continue
+                    seen.add(key)
+                    items.append(
+                        {
+                            "key": key,
+                            "text": text,
+                            "context": str(item.get("context") or "").strip(),
+                        }
+                    )
+                missing_seed = [k for k in seed_map if k not in seen]
+                if missing_seed:
+                    errors.append(f"缺少 L1 冻结种子文案键：{', '.join(missing_seed)}")
+                if not items:
+                    errors.append("interaction_copy 不能为空")
+                if not errors:
+                    node.ui_interaction_copy = items
+                    break
+            else:
+                raise WorkbenchError(
+                    "L2_UI_COPY_TABLE_INVALID",
+                    layer="l2",
+                    meaning="L2 定稿 UI 交互文案表连续 2 轮未通过校验：" + "；".join(errors)[:300],
+                    details={"node_id": node.node_id, "errors": errors},
+                )
+
+    async def _build_slice_dag_with_architect(
+        self,
+        *,
+        project_id: str,
+        row: dict[str, Any],
+        bundle: FrozenPlanBundle,
+        plugin: Any,
+        slot_calibrations: dict[str, tuple[float, float]],
+    ) -> tuple[list[TaskGraphNode], list[TaskGraphEdge]]:
+        """M2 vertical-slice architect (LLM + 0-Token validation loop).
+
+        Real API mode never silently degrades to the legacy mechanical splitter:
+        the architect must produce a validated vertical-slice DAG and failed
+        validation is fed back for up to three attempts.
+        """
+        manifest = plugin.manifest()
+        all_reqs = (
+            list(bundle.system_requirements)
+            + list(bundle.scene_requirements)
+            + list(bundle.art_requirements)
+            + list(bundle.audio_requirements)
+        )
+        material = {
+            "project_name": row.get("project_name", ""),
+            "idea_text": row.get("idea_text", ""),
+            "spec_version": bundle.spec_version,
+            "pitch_10s": bundle.pitch_10s,
+            "experience_beats": [
+                beat.model_dump(mode="json") for beat in bundle.experience_beats
+            ],
+            "modules": [
+                {
+                    "module_id": module.module_id,
+                    "name": module.name,
+                    "summary": module.summary,
+                    "interaction_contract": module.interaction_contract,
+                    "depends_on": list(module.depends_on),
+                }
+                for module in bundle.modules
+            ],
+            "highlight_anchors": [
+                {
+                    "anchor_id": anchor.anchor_id,
+                    "title": anchor.title,
+                    "kind": anchor.kind,
+                    "related_module_ids": list(anchor.related_module_ids),
+                    "player_check_hint": anchor.player_check_hint,
+                }
+                for anchor in bundle.highlight_anchors
+            ],
+            "requirements": [
+                {
+                    "req_id": req.req_id,
+                    "category": req.category,
+                    "module_id": req.module_id,
+                    "title": req.title,
+                    "description": req.description,
+                }
+                for req in all_reqs
+            ],
+            "engine": {
+                "plugin_id": getattr(manifest, "plugin_id", ""),
+                "display_name": getattr(manifest, "display_name", ""),
+                "language": getattr(manifest, "language", ""),
+                "supported_assets": list(getattr(manifest, "supported_assets", []) or []),
+            },
+            "time_budget_minutes": float(
+                bundle.hard_constraints.time_budget_minutes
+                or row.get("time_budget_minutes")
+                or 30.0
+            ),
+            "slot_calibrations": {
+                slot: {
+                    "latency_factor": round(float(lat), 3),
+                    "rework_factor": round(float(rew), 3),
+                }
+                for slot, (lat, rew) in slot_calibrations.items()
+            },
+        }
+        system_prompt = (
+            "你是游策工作台的 L2 垂直切片架构师。请把冻结策划包拆成一棵「垂直可玩切片」任务图："
+            "必须且只能有 1 个覆盖核心闭环的 pilot_slice（系统会为每个切片自动派生程序/SVG美术/音频/文案 4 个工种任务，"
+            "严禁按工种横切成互不相通的孤岛），其余为若干 feature_slice，按玩法模块垂直打包。"
+            "硬约束：所有 modules 与 requirements 必须恰好被分配一次（不得遗漏、重复或编造编号）；"
+            "每个切片给出 node_id、title、kind、module_ids、req_ids、highlight_anchor_id、depends_on；"
+            "pilot_slice 必须映射 kind=core_loop 的亮点锚点并包含其关联模块；"
+            "feature_slice 默认依赖 pilot_slice，可按需增加对其它切片的依赖，depends_on 不得成环；"
+            "按给出估算让单个切片的内部并行耗时不超过 12 分钟，超过则继续拆分为更小的垂直切片；"
+            "不要输出 foundation/integration/final 节点（系统会按 0-Token 规则自动追加）。"
+            "只输出严格合法 JSON，禁止编造不存在的模块/需求/锚点编号。"
+        )
+        base_prompt = "冻结策划包、引擎能力与校准参数：\n" + json.dumps(material, ensure_ascii=False)
+        errors: list[str] = []
+        last_errors: list[str] = []
+        for attempt in range(3):
+            user_prompt = base_prompt
+            if errors:
+                user_prompt += (
+                    "\n\n【上一轮拆图未通过 0-Token 校验，请逐条修正后重新输出完整拆图】\n"
+                    + "\n".join(f"- {item}" for item in errors)
+                )
+            try:
+                payload, _meta = await self.llm_client.invoke_structured(
+                    slot="architect",
+                    schema=_PlanDAGLLMOutput,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    project_id=project_id,
+                )
+            except WorkbenchError as err:
+                self.projects.record_model_failure_attention(
+                    project_id, layer="l2", slot="architect", error=err
+                )
+                raise
+            output = (
+                payload
+                if isinstance(payload, _PlanDAGLLMOutput)
+                else _PlanDAGLLMOutput.model_validate(payload)
+            )
+            nodes, edges, errors, normalized = self._validate_and_build_architect_dag(
+                bundle=bundle,
+                plugin=plugin,
+                slot_calibrations=slot_calibrations,
+                output=output,
+            )
+            if not errors and nodes is not None and edges is not None:
+                self.event_bus.emit_event(
+                    project_id=project_id,
+                    layer="l2",
+                    kind="plan_architect_accepted",
+                    actor="L2 架构师",
+                    title="架构师 AI 垂直切片拆图通过 0-Token 校验",
+                    message=f"已拆解 {len(nodes)} 个任务图节点：{normalized}",
+                    payload={
+                        "attempts": attempt + 1,
+                        "node_ids": [node.node_id for node in nodes],
+                        "rationale": output.rationale[:500],
+                    },
+                )
+                return nodes, edges
+            last_errors = list(errors)
+            self.event_bus.emit_event(
+                project_id=project_id,
+                layer="l2",
+                kind="plan_architect_validation_failed",
+                actor="L2 架构师",
+                title=f"架构师 AI 拆图未通过 0-Token 校验（第 {attempt + 1} 轮）",
+                message="；".join(errors)[:500],
+                payload={"attempt": attempt + 1, "errors": errors},
+            )
+        raise WorkbenchError(
+            "L2_PLAN_INVALID",
+            layer="l2",
+            meaning=(
+                "架构师 AI 拆图连续 3 轮未通过 0-Token 校验（拓扑/覆盖/写域/锚点），"
+                "拒绝静默退化为机械模板：" + "；".join(last_errors)[:300]
+            ),
+            action="请检查模型输出或模型池状态后重新生成排期。",
+            details={"errors": last_errors},
+        )
+
+    def _validate_and_build_architect_dag(
+        self,
+        *,
+        bundle: FrozenPlanBundle,
+        plugin: Any,
+        slot_calibrations: dict[str, tuple[float, float]],
+        output: _PlanDAGLLMOutput,
+    ) -> tuple[list[TaskGraphNode] | None, list[TaskGraphEdge] | None, list[str], str]:
+        """0-Token validation + deterministic expansion of the architect DAG."""
+        errors: list[str] = []
+        all_reqs = (
+            list(bundle.system_requirements)
+            + list(bundle.scene_requirements)
+            + list(bundle.art_requirements)
+            + list(bundle.audio_requirements)
+        )
+        req_by_id = {req.req_id: req for req in all_reqs}
+        mod_by_id = {module.module_id: module for module in bundle.modules}
+        anchors_by_id = {anchor.anchor_id: anchor for anchor in bundle.highlight_anchors}
+        reserved = {
+            "grp_foundation",
+            "grp_integration",
+            "grp_final_release",
+        }
+        if not output.slices:
+            return None, None, ["slices 为空：至少需要 1 个 pilot_slice"], ""
+
+        proposals: list[tuple[str, _PlanSliceProposal]] = []
+        used_ids: set[str] = set()
+        for idx, item in enumerate(output.slices, start=1):
+            raw_id = re.sub(r"[^a-zA-Z0-9_]", "_", (item.node_id or "").strip().lower()).strip("_")
+            if len(raw_id) > 48:
+                raw_id = raw_id[:48].rstrip("_")
+            candidate = raw_id
+            if not candidate or candidate in reserved or candidate in used_ids:
+                candidate = f"grp_slice_{idx}"
+                suffix = 2
+                while candidate in used_ids or candidate in reserved:
+                    candidate = f"grp_slice_{idx}_{suffix}"
+                    suffix += 1
+            used_ids.add(candidate)
+            proposals.append((candidate, item))
+            if item.kind not in ("pilot_slice", "feature_slice"):
+                errors.append(f"{candidate} 的 kind 非法：{item.kind}")
+            if not item.title.strip():
+                errors.append(f"{candidate} 缺少 title")
+
+        pilot_items = [(nid, item) for nid, item in proposals if item.kind == "pilot_slice"]
+        if len(pilot_items) != 1:
+            errors.append(f"必须且只能有 1 个 pilot_slice，当前 {len(pilot_items)} 个")
+
+        module_owner: dict[str, str] = {}
+        req_owner: dict[str, str] = {}
+        for nid, item in proposals:
+            for raw in item.module_ids:
+                mid = str(raw).strip()
+                if mid not in mod_by_id:
+                    errors.append(f"{nid} 引用了未知模块 {mid}")
+                    continue
+                if mid in module_owner:
+                    errors.append(f"模块 {mid} 被重复分配到 {module_owner[mid]} 与 {nid}")
+                    continue
+                module_owner[mid] = nid
+            for raw in item.req_ids:
+                rid = str(raw).strip()
+                if rid not in req_by_id:
+                    errors.append(f"{nid} 引用了未知需求 {rid}")
+                    continue
+                if rid in req_owner:
+                    errors.append(f"需求 {rid} 被重复分配到 {req_owner[rid]} 与 {nid}")
+                    continue
+                req_owner[rid] = nid
+            anchor_id = item.highlight_anchor_id.strip()
+            if anchor_id and anchor_id not in anchors_by_id:
+                errors.append(f"{nid} 引用了未知亮点锚点 {anchor_id}")
+
+        missing_modules = [mid for mid in mod_by_id if mid not in module_owner]
+        if missing_modules:
+            errors.append(f"以下模块未被任何切片覆盖：{missing_modules}")
+        missing_reqs = [rid for rid in req_by_id if rid not in req_owner]
+        if missing_reqs:
+            errors.append(f"以下需求未被任何切片覆盖：{missing_reqs[:24]}")
+
+        core_anchor = next(
+            (a for a in bundle.highlight_anchors if a.kind == "core_loop"),
+            None,
+        )
+        if len(pilot_items) == 1:
+            pilot_id, pilot_item = pilot_items[0]
+            if core_anchor is not None:
+                if pilot_item.highlight_anchor_id.strip() != core_anchor.anchor_id:
+                    errors.append(
+                        f"pilot_slice ({pilot_id}) 必须映射 kind=core_loop 的亮点锚点 "
+                        f"{core_anchor.anchor_id}（当前 {pilot_item.highlight_anchor_id or '空'}）"
+                    )
+                missing_pilot_mods = [
+                    mid
+                    for mid in core_anchor.related_module_ids
+                    if mid in mod_by_id and mid not in set(pilot_item.module_ids)
+                ]
+                if missing_pilot_mods:
+                    errors.append(
+                        f"pilot_slice 必须包含核心亮点锚点关联模块：{missing_pilot_mods}"
+                    )
+            if pilot_item.depends_on:
+                errors.append("pilot_slice 不应依赖其它切片（foundation 依赖由系统自动追加）")
+
+        id_set = {nid for nid, _ in proposals}
+        dep_map: dict[str, list[str]] = {}
+        for nid, item in proposals:
+            deps: list[str] = []
+            for raw in item.depends_on:
+                dep = str(raw).strip()
+                if dep not in id_set:
+                    errors.append(f"{nid} 的 depends_on 引用了未知切片 {dep}")
+                    continue
+                if dep == nid:
+                    errors.append(f"{nid} 不能依赖自身")
+                    continue
+                if dep not in deps:
+                    deps.append(dep)
+            dep_map[nid] = deps
+
+        if errors:
+            return None, None, errors, ""
+
+        manifest = plugin.manifest()
+        lang_ext = "gd" if "gd" in str(getattr(manifest, "language", "")).lower() else "js"
+        audio_contract = build_audio_contract(bundle)
+        pilot_id = pilot_items[0][0]
+
+        # Ensure feature slices depend on the pilot unless explicitly chained.
+        for nid, item in proposals:
+            if item.kind == "feature_slice" and pilot_id not in dep_map[nid]:
+                dep_map[nid] = [pilot_id, *dep_map[nid]]
+
+        nodes: list[TaskGraphNode] = []
+        edges: list[TaskGraphEdge] = []
+        foundation_task = TaskSpec(
+            task_id="grp_foundation_scaffold",
+            group_id="grp_foundation",
+            discipline="foundation",
+            title="引擎底座脚手架与资产加载器",
+            slot="deterministic",
+            req_ids=[],
+            requirement_summary="0-Token 注入基础工程结构、统一运行时与空 asset_manifest.json",
+            write_scopes=self._get_scopes(plugin, "foundation", "foundation", "core"),
+            asset_ids=[],
+            acceptance_clauses=["工程入口与 asset_manifest.json 合法存在且无语法错误"],
+            base_minutes=1.0,
+            est_minutes=1.0,
+        )
+        nodes.append(
+            TaskGraphNode(
+                node_id="grp_foundation",
+                title="技术底座（Wave 0）",
+                kind="foundation",
+                wave_index=0,
+                is_core=True,
+                base_minutes=1.0,
+                tasks=[foundation_task],
+            )
+        )
+
+        slice_nodes: dict[str, TaskGraphNode] = {}
+        for nid, item in proposals:
+            mods = [mod_by_id[mid] for mid in item.module_ids]
+            reqs = [req_by_id[rid] for rid in item.req_ids]
+            anchor = anchors_by_id.get(item.highlight_anchor_id.strip())
+            is_pilot = item.kind == "pilot_slice"
+            title = item.title.strip() or (
+                anchor.title if anchor is not None else f"垂直切片 {nid}"
+            )
+            tasks = self._build_tasks_for_slice(
+                group_id=nid,
+                modules=mods,
+                reqs=reqs,
+                plugin=plugin,
+                slot_calibrations=slot_calibrations,
+                default_title_prefix=title,
+                audio_contract=audio_contract,
+                copywriting=getattr(bundle, "copywriting", None),
+            )
+            node = TaskGraphNode(
+                node_id=nid,
+                title=title,
+                kind=item.kind,
+                wave_index=1 if is_pilot else 2,
+                module_ids=[m.module_id for m in mods],
+                req_ids=[r.req_id for r in reqs],
+                is_pilot_slice=is_pilot,
+                is_human_inspect_anchor=bool(anchor),
+                highlight_anchor_id=anchor.anchor_id if anchor is not None else "",
+                highlight_anchor_title=anchor.title if anchor is not None else "",
+                player_check_hint=(
+                    anchor.player_check_hint if anchor is not None else ""
+                ),
+                is_core=bool(is_pilot or anchor is not None),
+                base_minutes=round(max(0.5, float(item.base_minutes or 2.5)), 2),
+                tasks=tasks,
+                exported_interfaces=[
+                    self._build_interface_for_module(m, lang_ext) for m in mods
+                ],
+                asset_ids=list(
+                    dict.fromkeys(aid for t in tasks for aid in t.asset_ids)
+                ),
+            )
+            # Evaluate the architect split gate on the design-time base budget.
+            # Dynamic slot calibration (latency/rework factors) is applied to
+            # task.est_minutes for CPM scheduling/budget warnings, but must not
+            # make the 12-minute split gate mathematically unsatisfiable: every
+            # vertical slice carries the same four disciplines, so multiplying
+            # fixed per-discipline base minutes by max calibration factors would
+            # reject every possible split forever.
+            base_parallel_est = 0.0
+            if tasks:
+                base_ests = [max(0.05, task.base_minutes) for task in tasks]
+                base_peak = max(base_ests)
+                base_parallel_est = round(
+                    base_peak + 0.15 * (sum(base_ests) - base_peak), 2
+                )
+            if base_parallel_est > AUTO_SPLIT_THRESHOLD_MINUTES:
+                errors.append(
+                    f"切片 {nid} 预计并行耗时 {base_parallel_est} 分钟超过阈值 "
+                    f"{AUTO_SPLIT_THRESHOLD_MINUTES} 分钟，请继续拆分为更小的垂直切片"
+                )
+            slice_nodes[nid] = node
+            nodes.append(node)
+        if errors:
+            return None, None, errors, ""
+
+        for nid, item in proposals:
+            deps = dep_map.get(nid) or []
+            if not deps:
+                deps = ["grp_foundation"]
+            for dep in deps:
+                edges.append(
+                    TaskGraphEdge(
+                        source=dep,
+                        target=nid,
+                        reason="architect_dependency",
+                    )
+                )
+        if not any(
+            edge.source == "grp_foundation" and edge.target == pilot_id
+            for edge in edges
+        ):
+            edges.append(
+                TaskGraphEdge(
+                    source="grp_foundation",
+                    target=pilot_id,
+                    reason="foundation_to_pilot",
+                )
+            )
+        # Integration/final are appended deterministically (0-Token).
+        leaf_ids = [
+            nid
+            for nid in slice_nodes
+            if not any(nid in deps for deps in dep_map.values())
+        ] or [pilot_id]
+        feature_waves = []
+        integration_node = TaskGraphNode(
+            node_id="grp_integration",
+            title="跨模块联调核验",
+            kind="integration_check",
+            wave_index=2,
+            is_core=True,
+            base_minutes=1.0,
+            tasks=[
+                TaskSpec(
+                    task_id="grp_integration_check",
+                    group_id="grp_integration",
+                    discipline="foundation",
+                    title="跨模块接口与资产闭合核验",
+                    slot="deterministic",
+                    req_ids=[],
+                    requirement_summary="0-Token 检查全部模块导出/导入闭合与 asset_manifest.json 完整性",
+                    write_scopes=[],
+                    asset_ids=[],
+                    acceptance_clauses=["零缺失导出函数、零未注册 asset_id、静态入口完整"],
+                    base_minutes=1.0,
+                    est_minutes=1.0,
+                )
+            ],
+        )
+        nodes.append(integration_node)
+        for leaf_id in leaf_ids:
+            edges.append(
+                TaskGraphEdge(
+                    source=leaf_id,
+                    target="grp_integration",
+                    reason="slice_to_integration",
+                )
+            )
+        final_node = TaskGraphNode(
+            node_id="grp_final_release",
+            title="总终验与封版门禁",
+            kind="final_release",
+            wave_index=3,
+            is_core=True,
+            base_minutes=2.0,
+            tasks=[
+                TaskSpec(
+                    task_id="grp_final_release_qa",
+                    group_id="grp_final_release",
+                    discipline="system",
+                    title="无头引擎硬门与独立总终验",
+                    slot="independent_qa",
+                    req_ids=[r.req_id for r in bundle.system_requirements[:3]],
+                    requirement_summary="执行真实引擎无头入口运行硬门与单次跨家族独立总终验",
+                    write_scopes=[],
+                    asset_ids=[],
+                    acceptance_clauses=[
+                        "零控制台报错、画布非纯色空白、可推进结局且独立终验通过"
+                    ],
+                    base_minutes=2.0,
+                    est_minutes=2.0,
+                )
+            ],
+        )
+        nodes.append(final_node)
+        edges.append(
+            TaskGraphEdge(
+                source="grp_integration",
+                target="grp_final_release",
+                reason="integration_to_final",
+            )
+        )
+
+        # Topological wave assignment (foundation 0, then longest path depth).
+        node_map = {node.node_id: node for node in nodes}
+        incoming: dict[str, list[str]] = defaultdict(list)
+        for edge in edges:
+            incoming[edge.target].append(edge.source)
+        depth: dict[str, int] = {"grp_foundation": 0}
+        pending = [node.node_id for node in nodes if node.node_id != "grp_foundation"]
+        guard = 0
+        while pending and guard <= len(nodes) * 2:
+            guard += 1
+            progressed = False
+            for nid in list(pending):
+                deps = [d for d in incoming.get(nid, []) if d in node_map]
+                if all(d in depth for d in deps):
+                    depth[nid] = max((depth[d] + 1 for d in deps), default=1)
+                    pending.remove(nid)
+                    progressed = True
+            if not progressed:
+                break
+        for node in nodes:
+            if node.node_id in depth:
+                node.wave_index = depth[node.node_id]
+        feature_waves = [
+            slice_nodes[nid].wave_index for nid in slice_nodes if not slice_nodes[nid].is_pilot_slice
+        ]
+        integration_node.wave_index = max([1, *feature_waves]) + 1
+        final_node.wave_index = integration_node.wave_index + 1
+
+        dag_ok, dag_errors = validate_dag_kahn(nodes, edges)
+        if not dag_ok:
+            return None, None, dag_errors, ""
+        try:
+            self._verify_exclusive_write_scopes(nodes)
+        except WorkbenchError as exc:
+            return None, None, [str(exc.envelope.meaning)], ""
+        summary = ", ".join(f"{node.node_id}({node.kind})" for node in nodes)
+        return nodes, edges, [], summary
 
     def _build_vertical_slice_dag(
         self,
@@ -3553,6 +4543,7 @@ class L2Engine:
             slot_calibrations=slot_calibrations,
             default_title_prefix="最小可玩切片",
             audio_contract=audio_contract,
+            copywriting=getattr(bundle, "copywriting", None),
         )
         pilot_node = TaskGraphNode(
             node_id="grp_pilot_slice",
@@ -3618,6 +4609,7 @@ class L2Engine:
                 slot_calibrations=slot_calibrations,
                 default_title_prefix=f_title,
                 audio_contract=audio_contract,
+                copywriting=getattr(bundle, "copywriting", None),
             )
             f_node = TaskGraphNode(
                 node_id=gid,
@@ -4017,7 +5009,156 @@ class L2Engine:
             est_rework_minutes=est_rework,
         )
 
-    def _open_adjudication_case(
+    async def _generate_adjudication_plan_with_architect(
+        self,
+        *,
+        project_id: str,
+        trigger: AdjudicationTrigger,
+        title: str,
+        problem_statement: str,
+        snapshot: SituationSnapshot,
+        target_group_id: str,
+        nodes: list[TaskGraphNode],
+        eligible_cut_ids: list[str],
+        reusable_ids: list[str],
+        a_delta: float,
+        b_delta: float,
+        base_projected: float,
+        limit_floor: float,
+        elapsed: float,
+    ) -> _AdjudicationPlanLLMOutput:
+        material = {
+            "trigger": trigger,
+            "case_title": title,
+            "problem_statement": problem_statement,
+            "target_group_id": target_group_id,
+            "situation_snapshot": snapshot.model_dump(mode="json"),
+            "eligible_cut_node_ids": eligible_cut_ids,
+            "reusable_node_ids": reusable_ids,
+            "estimates": {
+                "a_delta_minutes": a_delta,
+                "b_delta_minutes": b_delta,
+                "base_projected_minutes": base_projected,
+                "authorized_minutes": limit_floor,
+                "elapsed_minutes": elapsed,
+            },
+            "nodes": [
+                {
+                    "node_id": node.node_id,
+                    "title": node.title,
+                    "kind": node.kind,
+                    "status": node.status,
+                    "is_core": node.is_core,
+                    "est_minutes": node.est_minutes,
+                    "module_ids": list(node.module_ids),
+                }
+                for node in nodes
+                if node.status != "cut"
+            ],
+        }
+        system_prompt = (
+            "你是游策工作台的 L2 架构师，负责在紧急裁决室中统筹生成 3 套带时间账单的量化方案："
+            "A_workaround（保工期绕行，不改冻结策划案）、B_revise_spec（定向修订策划案并受控升版，"
+            "仅标脏受影响切片、未变切片复用）、C_scope_tradeoff（置换减重保总期，采纳修改同时裁剪非核心支线）。"
+            "必须恰好输出 A_workaround / B_revise_spec / C_scope_tradeoff 各 1 个选项，每项完整填写"
+            " title、description、tradeoff_note、keeps、loses，写清预计投入、保住什么、失去或降级什么、是否需要重新验收。"
+            "cut_node_ids 只能从 eligible_cut_node_ids 中选择；当存在可裁节点时方案 C 至少选择一个，否则留空。"
+            "不得编造不存在的节点或需求编号，不得把未经批准的投入写成已授权；只输出严格合法 JSON。"
+        )
+        base_prompt = "当前项目态势与 0-Token 量化账单：\n" + json.dumps(material, ensure_ascii=False)
+        errors: list[str] = []
+        last_errors: list[str] = []
+        for attempt in range(3):
+            user_prompt = base_prompt
+            if errors:
+                user_prompt += (
+                    "\n\n【上一轮裁决方案未通过 0-Token 校验，请逐条修正后重新输出完整 3 套方案】\n"
+                    + "\n".join(f"- {item}" for item in errors)
+                )
+            try:
+                payload, _meta = await self.llm_client.invoke_structured(
+                    slot="architect",
+                    schema=_AdjudicationPlanLLMOutput,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    project_id=project_id,
+                )
+            except WorkbenchError as err:
+                self.projects.record_model_failure_attention(
+                    project_id, layer="l2", slot="architect", error=err
+                )
+                raise
+            output = (
+                payload
+                if isinstance(payload, _AdjudicationPlanLLMOutput)
+                else _AdjudicationPlanLLMOutput.model_validate(payload)
+            )
+            errors = self._validate_adjudication_plan_output(output, eligible_cut_ids)
+            if not errors:
+                self.event_bus.emit_event(
+                    project_id=project_id,
+                    layer="l2",
+                    kind="adjudication_architect_plan_generated",
+                    actor="L2 架构师",
+                    title="架构师 AI 生成 3 套时间账单裁决方案",
+                    message=(output.rationale or "已生成方案 A/B/C 并等待人类拍板")[:500],
+                    payload={
+                        "attempts": attempt + 1,
+                        "option_ids": [item.option_id for item in output.options],
+                        "cut_node_ids": output.cut_node_ids,
+                    },
+                )
+                return output
+            last_errors = list(errors)
+            self.event_bus.emit_event(
+                project_id=project_id,
+                layer="l2",
+                kind="adjudication_architect_plan_validation_failed",
+                actor="L2 架构师",
+                title=f"架构师 AI 裁决方案未通过 0-Token 校验（第 {attempt + 1} 轮）",
+                message="；".join(errors)[:500],
+                payload={"attempt": attempt + 1, "errors": errors},
+            )
+        failure = WorkbenchError(
+            "L2_ADJUDICATION_PLAN_INVALID",
+            layer="l2",
+            meaning=(
+                "架构师 AI 连续 3 轮未通过裁决方案 0-Token 校验："
+                + "；".join(last_errors)[:300]
+            ),
+            action="请检查模型输出后重试，项目已冻结波次派发等待裁决。",
+            details={"errors": last_errors},
+        )
+        self.projects.record_model_failure_attention(
+            project_id, layer="l2", slot="architect", error=failure
+        )
+        raise failure
+
+    @staticmethod
+    def _validate_adjudication_plan_output(
+        output: _AdjudicationPlanLLMOutput,
+        eligible_cut_ids: list[str],
+    ) -> list[str]:
+        errors: list[str] = []
+        expected = {"A_workaround", "B_revise_spec", "C_scope_tradeoff"}
+        ids = [item.option_id for item in output.options]
+        if len(output.options) != 3 or set(ids) != expected or len(set(ids)) != 3:
+            errors.append(
+                "options 必须恰好包含 A_workaround / B_revise_spec / C_scope_tradeoff 各 1 个"
+            )
+        for item in output.options:
+            for field in ("title", "description", "tradeoff_note", "keeps", "loses"):
+                if not str(getattr(item, field, "") or "").strip():
+                    errors.append(f"{item.option_id} 缺少 {field}")
+        cut_ids = list(dict.fromkeys(cid.strip() for cid in output.cut_node_ids if cid.strip()))
+        invalid = [cid for cid in cut_ids if cid not in set(eligible_cut_ids)]
+        if invalid:
+            errors.append(f"cut_node_ids 包含不可裁剪节点：{invalid}")
+        if eligible_cut_ids and not cut_ids:
+            errors.append("当前存在可裁非核心支线，方案 C 必须在 cut_node_ids 中至少选择一个合法节点")
+        return errors
+
+    async def _open_adjudication_case(
         self,
         *,
         project_id: str,
@@ -4075,7 +5216,6 @@ class L2Engine:
         reusable_for_a = [
             n.node_id for n in l2.nodes if n.status == "merged" and n.node_id not in seed_ids
         ]
-
         # Step 2: Situation Snapshot.
         snapshot = SituationSnapshot(
             completed_slices=completed_count,
@@ -4088,24 +5228,92 @@ class L2Engine:
             error_summary=problem_statement,
         )
 
+        ai_text_by_id: dict[str, _AdjudicationOptionText] = {}
+        ai_plan: _AdjudicationPlanLLMOutput | None = None
+        row_meta = (
+            self.db.get_project_row(project_id)
+            if hasattr(self.db, "get_project_row")
+            else None
+        )
+        execution_mode = str((row_meta or {}).get("execution_mode") or "mock")
+        if execution_mode == "real":
+            eligible_cut_ids = [
+                node.node_id
+                for node in l2.nodes
+                if node.kind == "feature_slice"
+                and node.status not in ("cut", "merged")
+            ]
+            try:
+                ai_plan = await self._generate_adjudication_plan_with_architect(
+                    project_id=project_id,
+                    trigger=trigger,
+                    title=title,
+                    problem_statement=problem_statement,
+                    snapshot=snapshot,
+                    target_group_id=resolved_target,
+                    nodes=l2.nodes,
+                    eligible_cut_ids=eligible_cut_ids,
+                    reusable_ids=list(reusable_ids),
+                    a_delta=a_delta,
+                    b_delta=b_delta,
+                    base_projected=base_projected,
+                    limit_floor=limit_floor,
+                    elapsed=elapsed,
+                )
+            except WorkbenchError:
+                l2.status = "AWAITING_ADJUDICATION"
+                self.projects.save_l2(project_id, l2)
+                raise
+            ai_text_by_id = {item.option_id: item for item in ai_plan.options}
+            cut_node_ids = [
+                cid.strip()
+                for cid in dict.fromkeys(ai_plan.cut_node_ids)
+                if cid.strip()
+            ]
+            cut_saved = round(
+                sum(node_map[nid].est_minutes for nid in cut_node_ids if nid in node_map),
+                2,
+            )
+            c_delta = round(b_delta - cut_saved, 1)
+            c_projected = round(max(base_projected + b_delta - cut_saved, elapsed), 2)
+
         # Step 3: quantified time-bill options. Every option states projected
         # total cost, what is kept, what is lost and whether re-acceptance is needed.
         # BUD-07: budget inquiries must offer "add explicit budget", "cut/defer
         # scope", "change approach", and "pause or stop". Non-budget triggers keep
         # the classic 3-option A/B/C decision unless a real overrun is present.
         budget_involved = trigger == "time_budget_overrun" or overrun_now > 0
+        a_text = ai_text_by_id.get("A_workaround")
+        b_text = ai_text_by_id.get("B_revise_spec")
+        c_text = ai_text_by_id.get("C_scope_tradeoff")
         classic_options = [
             AdjudicationOption(
                 option_id="A_workaround",
-                title="方案 A · 保工期绕行",
-                description="不改动冻结策划案，通过现有参数与表现层微调逼近诉求。",
+                title=(a_text.title.strip() if a_text else "方案 A · 保工期绕行"),
+                description=(
+                    a_text.description.strip()
+                    if a_text
+                    else "不改动冻结策划案，通过现有参数与表现层微调逼近诉求。"
+                ),
                 delta_minutes=a_delta,
                 dirty_node_ids=sorted(seed_ids),
                 reusable_node_ids=reusable_for_a,
                 cut_node_ids=[],
-                tradeoff_note="改动最小、不升版，但可能仅实现部分理想效果。",
-                keeps="冻结策划案的范围与核心规则、已合流切片全部保留",
-                loses="部分理想效果（仅能以现有参数逼近诉求）",
+                tradeoff_note=(
+                    a_text.tradeoff_note.strip()
+                    if a_text
+                    else "改动最小、不升版，但可能仅实现部分理想效果。"
+                ),
+                keeps=(
+                    a_text.keeps.strip()
+                    if a_text
+                    else "冻结策划案的范围与核心规则、已合流切片全部保留"
+                ),
+                loses=(
+                    a_text.loses.strip()
+                    if a_text
+                    else "部分理想效果（仅能以现有参数逼近诉求）"
+                ),
                 requires_reacceptance=True,
                 projected_total_minutes=a_projected,
                 new_authorized_minutes=round(max(limit_floor, a_projected), 2),
@@ -4113,37 +5321,69 @@ class L2Engine:
             ),
             AdjudicationOption(
                 option_id="B_revise_spec",
-                title="方案 B · 定向修订策划案",
-                description="签发受控改案单升版至 v1.x，仅标脏依赖受影响切片，未变已合流切片 100% 复用。",
+                title=(b_text.title.strip() if b_text else "方案 B · 定向修订策划案"),
+                description=(
+                    b_text.description.strip()
+                    if b_text
+                    else "签发受控改案单升版至 v1.x，仅标脏依赖受影响切片，未变已合流切片 100% 复用。"
+                ),
                 delta_minutes=b_delta,
                 dirty_node_ids=dirty_ids,
                 reusable_node_ids=reusable_ids,
                 cut_node_ids=[],
-                tradeoff_note=f"精准满足诉求并保证策划案一致，预计新增 {b_delta:.1f} 分钟。",
-                keeps="完整满足诉求，未受影响已合流切片 100% 复用",
-                loses="新增修订与返工耗时，需复核受影响的方案与产物",
+                tradeoff_note=(
+                    b_text.tradeoff_note.strip()
+                    if b_text
+                    else f"精准满足诉求并保证策划案一致，预计新增 {b_delta:.1f} 分钟。"
+                ),
+                keeps=(
+                    b_text.keeps.strip()
+                    if b_text
+                    else "完整满足诉求，未受影响已合流切片 100% 复用"
+                ),
+                loses=(
+                    b_text.loses.strip()
+                    if b_text
+                    else "新增修订与返工耗时，需复核受影响的方案与产物"
+                ),
                 requires_reacceptance=True,
                 projected_total_minutes=b_projected,
                 new_authorized_minutes=round(max(limit_floor, b_projected), 2),
             ),
             AdjudicationOption(
                 option_id="C_scope_tradeoff",
-                title="方案 C · 置换减重保总期",
-                description="采纳本次调整的同时，裁减非核心支线切片以守住总时间预算。",
+                title=(c_text.title.strip() if c_text else "方案 C · 置换减重保总期"),
+                description=(
+                    c_text.description.strip()
+                    if c_text
+                    else "采纳本次调整的同时，裁减非核心支线切片以守住总时间预算。"
+                ),
                 delta_minutes=c_delta,
                 dirty_node_ids=sorted(seed_ids),
                 reusable_node_ids=reusable_ids,
                 cut_node_ids=cut_node_ids,
                 tradeoff_note=(
-                    f"裁剪 {', '.join(cut_node_ids)} 可节省 {cut_saved:.1f} 分钟以保护总工期。"
-                    if cut_node_ids
-                    else "当前无更多可裁支线，可按最小改动压减表现细节。"
+                    c_text.tradeoff_note.strip()
+                    if c_text
+                    else (
+                        f"裁剪 {', '.join(cut_node_ids)} 可节省 {cut_saved:.1f} 分钟以保护总工期。"
+                        if cut_node_ids
+                        else "当前无更多可裁支线，可按最小改动压减表现细节。"
+                    )
                 ),
-                keeps="本次调整诉求与核心交付，已合流切片保留",
+                keeps=(
+                    c_text.keeps.strip()
+                    if c_text
+                    else "本次调整诉求与核心交付，已合流切片保留"
+                ),
                 loses=(
-                    f"裁减非核心范围：{', '.join(cut_node_ids)}"
-                    if cut_node_ids
-                    else "压减部分表现细节"
+                    c_text.loses.strip()
+                    if c_text
+                    else (
+                        f"裁减非核心范围：{', '.join(cut_node_ids)}"
+                        if cut_node_ids
+                        else "压减部分表现细节"
+                    )
                 ),
                 requires_reacceptance=True,
                 projected_total_minutes=c_projected,
@@ -4237,7 +5477,7 @@ class L2Engine:
         )
         return case
 
-    def _ensure_budget_adjudication(
+    async def _ensure_budget_adjudication(
         self,
         project_id: str,
         l2: L2State,
@@ -4271,7 +5511,7 @@ class L2Engine:
                 f" 上一次裁决（{parent_id}）选择 {resolved[-1].chosen_option_id} 后，"
                 "最新预计总耗时仍超过已授权额度。"
             )
-        case = self._open_adjudication_case(
+        case = await self._open_adjudication_case(
             project_id=project_id,
             l2=l2,
             trigger="time_budget_overrun",
@@ -4545,20 +5785,47 @@ class L2Engine:
         for task in ordered_tasks:
             ttext = "；".join(task.acceptance_clauses or [])
             _add_numeric(self._contract_numeric_entries(ttext, task.task_id))
+        frozen_constants = list(
+            getattr(bundle, "numeric_constants", None) or []
+        ) if bundle is not None else []
+        for item in frozen_constants:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            raw_val = item.get("value")
+            value = "" if raw_val is None else str(raw_val).strip()
+            if not name or not value:
+                continue
+            _add_numeric(
+                [
+                    {
+                        "name": name,
+                        "value": value,
+                        "unit": str(item.get("unit") or "").strip(),
+                        "source": str(item.get("source") or "frozen_l1").strip(),
+                    }
+                ]
+            )
         numeric.sort(key=lambda e: (e["name"], e["value"], e["source"]))
         numeric_names = {e["name"] for e in numeric}
 
         copy_keys: dict[str, str] = {}
+        copy_texts: dict[str, str] = {}
+        copy_frozen_sources: set[str] = set()
 
-        def _maybe_add_copy_key(key: str) -> None:
+        def _maybe_add_copy_key(key: str, text: str = "") -> None:
             k = (key or "").strip()
             if not k or not self._CONTRACT_SNAKE_RE.match(k):
                 return
             if k in numeric_names or k in all_asset_ids or is_audio_asset_id(k):
                 return
             if k in copy_keys:
+                if text and not copy_texts.get(k):
+                    copy_texts[k] = text
                 return
             copy_keys[k] = self._copy_key_referrers(k, ordered_tasks)
+            if text:
+                copy_texts[k] = text
 
         # A copy key belongs to a slice only when this slice's requirements or
         # tasks actually reference it.  Global ui_hints are NOT blindly copied
@@ -4585,9 +5852,36 @@ class L2Engine:
         copywriting = (
             getattr(bundle, "copywriting", None) if bundle is not None else None
         )
+        node_ui_copy = list(
+            getattr(node, "ui_interaction_copy", None) or []
+        )
+        frozen_interaction_copy = [
+            item
+            for item in (
+                node_ui_copy
+                if node_ui_copy
+                else list(getattr(copywriting, "interaction_copy", None) or [])
+            )
+            if isinstance(item, dict)
+        ]
+        has_narrative_task = any(
+            getattr(task, "discipline", "") == "narrative"
+            for task in ordered_tasks
+        )
+        if frozen_interaction_copy and has_narrative_task:
+            for item in frozen_interaction_copy:
+                key = str(item.get("key") or item.get("id") or "").strip()
+                text = str(item.get("text") or "").strip()
+                if not key:
+                    continue
+                _maybe_add_copy_key(key, text)
+                if key in copy_keys:
+                    copy_frozen_sources.add(key)
+                    if not copy_keys[key]:
+                        copy_keys[key] = "frozen_l1:interaction_copy"
         for hint in getattr(copywriting, "ui_hints", None) or []:
-            if isinstance(hint, dict) and hint.get("key"):
-                key = str(hint["key"]).strip()
+            if isinstance(hint, dict):
+                key = str(hint.get("key") or hint.get("id") or "").strip()
                 if key and re.search(
                     rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])", slice_text
                 ):
@@ -4610,7 +5904,12 @@ class L2Engine:
             for m in self._CONTRACT_BACKTICK_RE.finditer(ttext):
                 _maybe_add_copy_key(m.group(1))
         copy_entries = [
-            {"key": k, "referenced_by": copy_keys[k]} for k in sorted(copy_keys)
+            {
+                "key": k,
+                "referenced_by": copy_keys[k] or "frozen_l1:interaction_copy",
+                **({"text": copy_texts[k]} if k in copy_texts else {}),
+            }
+            for k in sorted(copy_keys)
         ]
 
         clauses: list[dict[str, str]] = []
@@ -4753,6 +6052,13 @@ class L2Engine:
 
         adjacent_interfaces: list[ExportedInterface] = []
         seen_mods: set[str] = set()
+        # The task package's interface table must first describe this slice's
+        # own module contracts (program/system tasks must implement and call
+        # these exports), then the neighbouring node interfaces it integrates with.
+        for iface in node.exported_interfaces:
+            if iface.module_id not in seen_mods:
+                seen_mods.add(iface.module_id)
+                adjacent_interfaces.append(iface)
         for aid in sorted(adjacent_ids):
             for iface in node_map[aid].exported_interfaces:
                 if iface.module_id not in seen_mods:
@@ -4801,7 +6107,28 @@ class L2Engine:
         slice_contract: dict[str, Any] | None = None
         if bundle is not None:
             slice_contract = self._resolve_slice_contract(l2, node, bundle, tasks)
+        # M4 minimal-context trimmer (0-Token): attach each task's own
+        # branch-local contract slice. Complete contract remains in the package
+        # for L3 deterministic gates and whole-slice QA.
+        if slice_contract is not None:
+            tasks = [
+                task.model_copy(
+                    update={
+                        "minimal_context": build_task_minimal_context(
+                            slice_contract, task
+                        )
+                    }
+                )
+                for task in tasks
+            ]
 
+        engine_manifest = None
+        if l2.selected_engine:
+            try:
+                plugin = self.plugins.get_engine(l2.selected_engine)
+                engine_manifest = plugin.manifest()
+            except Exception:
+                engine_manifest = None
         return WaveTaskPackage(
             project_id=row["project_id"],
             # The package must declare the version the node's own tasks were
@@ -4817,6 +6144,16 @@ class L2Engine:
             or (bundle.spec_version if bundle else "v1.0.0"),
             source_revision_id=node.source_revision_id or l2.current_revision_id or "",
             engine_id=l2.selected_engine,
+            module_format=(
+                getattr(engine_manifest, "module_format", "") or ""
+            )
+            if engine_manifest is not None
+            else "",
+            code_convention=(
+                engine_manifest.program_code_convention_text()
+                if engine_manifest is not None
+                else ""
+            ),
             group_id=node.node_id,
             title=node.title,
             kind=node.kind,

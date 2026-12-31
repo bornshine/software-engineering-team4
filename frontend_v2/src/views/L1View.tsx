@@ -1096,6 +1096,32 @@ export function L1View() {
     }
   };
 
+  const handleFixIssue = async (issueId: string) => {
+    const next = await runAction(
+      () =>
+        apiClient.repairL1Audit(selectedProjectId, {
+          mode: "fix_issue",
+          issue_ids: [issueId],
+        }),
+      "一键修复失败"
+    );
+    if (next) {
+      setL1State(next);
+      setViewStage("STEP4_AUDIT");
+      await refreshOverview(selectedProjectId);
+      soundTone("fuse");
+      const remainingBlockers = next.audit_report.issues.filter(
+        (i) => i.severity === "blocker" && !i.waived
+      ).length;
+      pushToast(
+        next.audit_report.passed
+          ? "已按体检建议完成一键修复，双轨体检通过"
+          : `已按体检建议完成修复，仍有 ${remainingBlockers} 项阻断待处理`,
+        next.audit_report.passed ? "ok" : "warn"
+      );
+    }
+  };
+
   const handleManualEdit = async () => {
     const key = manualEditKey.trim();
     const value = manualEditValue.trim();
@@ -3885,15 +3911,26 @@ export function L1View() {
                             已记录人工豁免，冻结时将随体检记录归档
                           </span>
                         ) : (
-                          <button
-                            type="button"
-                            className="quiet-btn btn-xs"
-                            disabled={isBusy || isL1Frozen}
-                            title="显式豁免该问题；全部阻断项处理完后体检自动通过"
-                            onClick={() => void handleWaiveIssue(issue.issue_id)}
-                          >
-                            显式豁免
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="quiet-btn gold-outline btn-xs"
+                              disabled={isBusy || isL1Frozen}
+                              title="按体检建议自动修订骨架、文案与需求并重新体检"
+                              onClick={() => void handleFixIssue(issue.issue_id)}
+                            >
+                              ✦ 一键修复
+                            </button>
+                            <button
+                              type="button"
+                              className="quiet-btn btn-xs"
+                              disabled={isBusy || isL1Frozen}
+                              title="显式豁免该问题；全部阻断项处理完后体检自动通过"
+                              onClick={() => void handleWaiveIssue(issue.issue_id)}
+                            >
+                              显式豁免
+                            </button>
+                          </>
                         )}
                       </div>
                     </article>

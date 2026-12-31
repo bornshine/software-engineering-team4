@@ -1517,6 +1517,48 @@ def test_audio_contract_mechanical_gate_rejects_duplicate_unregistered_audio_pat
     assert new_rel in audio_check.detail and "未在 asset_manifest.json 登记" in audio_check.detail
 
 
+def test_mechanical_gate_enforces_engine_plugin_code_convention(tmp_path: Path) -> None:
+    """[插件契约] classic_global 引擎禁止 ES Module 顶层 import/export。"""
+    sandbox = tmp_path / "sandbox"
+    rel = "src/modules/demo/sr-001.js"
+    target = sandbox / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pkg = SimpleNamespace(
+        write_scopes=["src/modules/demo/*.js"],
+        tasks=[],
+        audio_contract=[],
+        module_format="classic_global",
+        code_convention="",
+    )
+    engine = object.__new__(L3Engine)
+    target.write_text("export const AUDIO_ASSETS = {};\n", encoding="utf-8")
+    checks = engine._run_mechanical_checks(
+        sandbox_dir=sandbox,
+        changed_files=[rel],
+        pkg=pkg,
+        platform_paths=[],
+        execution_mode="real",
+    )
+    conv = next(c for c in checks if c.name == "plugin_code_convention")
+    assert conv.passed is False
+    assert rel in conv.detail and "ES Module" in conv.detail
+
+    target.write_text(
+        "(function (global) { 'use strict'; global.init_demo = function () {}; "
+        "})(window);\n",
+        encoding="utf-8",
+    )
+    checks_ok = engine._run_mechanical_checks(
+        sandbox_dir=sandbox,
+        changed_files=[rel],
+        pkg=pkg,
+        platform_paths=[],
+        execution_mode="real",
+    )
+    conv_ok = next(c for c in checks_ok if c.name == "plugin_code_convention")
+    assert conv_ok.passed is True
+
+
 # ---------------------------------------------------------------------------
 # 全工种资产命名契约：美术 SVG / 文案 JSON / 程序模块 / 音频 WAV 同一张表强对齐
 # ---------------------------------------------------------------------------
@@ -2964,11 +3006,12 @@ async def test_artifact_coverage_fanout_is_generic_contract_driven_and_fills_onl
 
 
 @pytest.mark.asyncio
-async def test_twk04_twk06_system_prompt_carries_group_hard_constraints_and_sibling_clauses(
+async def test_twk04_twk06_system_prompt_carries_tree_scoped_task_context_only(
     tmp_path: Path,
 ) -> None:
-    """[TWK-04][TWK-06][HUM-08] 程序任务提示必须带上整组硬约束与同切片其他工种验收条款，
-    让程序在一开始就看到音频切换/优先级/拾取语义等联动要求，QA 与产出口径一致。
+    """[TWK-04][TWK-06][HUM-08] 程序任务提示只带根路径硬约束、本任务条款与
+    其引用的契约条目（树形最小上下文），不得灌入同切片其他工种验收条款；
+    切片级 QA 仍对照完整冻结契约审校并按文件归因。
     """
     from test_l3_pipeline import FakeLLMResult
     from app.models.l2 import AudioAssetContractItem
@@ -3012,13 +3055,17 @@ async def test_twk04_twk06_system_prompt_carries_group_hard_constraints_and_sibl
     system_calls = [kwargs for slot, kwargs in llm.calls if slot == "system_code"]
     assert system_calls
     prompt = system_calls[0]["user_prompt"]
-    # Whole-slice hard constraints (not just the task's own clauses) reach the program.
+    # Root hard constraints and the task's own tree-scoped context reach the program.
     assert "沉静卡牌桌深炭金风格" in prompt
-    assert "切片整体验收条款" in prompt
-    assert "同切片其他工种验收条款" in prompt
-    assert "[audio]" in prompt
-    assert "所有 WAV 为 22.05kHz 非静音 PCM" in prompt
+    assert "验收条款：" in prompt
+    assert "权威音频资产契约" in prompt
+    assert "sfx_collect" in prompt
+    # Minimal context: sibling discipline clauses are NOT injected into the worker.
+    assert "切片整体验收条款" not in prompt
+    assert "同切片其他工种验收条款" not in prompt
+    assert "所有 WAV 为 22.05kHz 非静音 PCM" not in prompt
     qa_calls = [kwargs for slot, kwargs in llm.calls if slot == "independent_qa"]
+    # Whole-slice QA still receives the complete frozen contract.
     assert qa_calls and "所有 WAV 为 22.05kHz 非静音 PCM" in qa_calls[0]["user_prompt"]
 
 
@@ -3181,8 +3228,8 @@ def test_twk04_twk06_hum02_hum08_slice_contract_digest_and_identity_validation()
 async def test_twk04_twk06_hum02_frozen_slice_contract_drives_producer_and_qa_prompts(
     tmp_path: Path,
 ) -> None:
-    """[TWK-04][TWK-06][HUM-02] 冻结契约是全工种提示与独立 QA 的唯一真相源：
-    提示中必须逐字出现冻结摘要、编号条款、冻结资产路径，而不是 L3 自行推导的旧口径。
+    """[TWK-04][TWK-06][HUM-02] 冻结契约是唯一真相源：生产提示只取本任务
+    最小上下文（摘要、自身编号条款、引用资产路径），独立 QA 取完整冻结契约。
     """
     from test_l3_pipeline import FakeLLMResult
     from app.services.l3_engine import GeneratedCodeOutput, QAReviewOutput
@@ -3254,12 +3301,15 @@ async def test_twk04_twk06_hum02_frozen_slice_contract_drives_producer_and_qa_pr
     ]
     assert system_prompts
     for prompt in system_prompts:
-        assert "【切片冻结契约（唯一真相源 · 全工种与验收唯一口径）】" in prompt
+        assert "【本任务最小上下文（树形裁剪 · 切片契约摘要）】" in prompt
         assert "digest=" + contract["digest"] in prompt
         assert "- [ac_task_pilot_sys_1] (system) 冻结条款：星核收集计数必须可核对" in prompt
-        assert "- [ac_task_pilot_audio_1] (audio) 冻结音频条款：WAV 必须为非静音 PCM" in prompt
         assert "assets/audio/sfx_collect.wav" in prompt
         assert "冻结文案键" in prompt
+        # 树形裁剪：兄弟工种条款与完整切片契约不进入生产提示
+        assert "【切片冻结契约（唯一真相源 · 全工种与验收唯一口径）】" not in prompt
+        assert "冻结音频条款：WAV 必须为非静音 PCM" not in prompt
+        assert "ac_task_pilot_audio_1" not in prompt
     qa_prompts = [
         kwargs["user_prompt"] for slot, kwargs in llm.calls if slot == "independent_qa"
     ]

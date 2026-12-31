@@ -70,6 +70,7 @@ from app.services.governance import project_budget_blocked
 from app.services.locks import LockManager
 from app.services.projects import ProjectService, safe_rmtree
 from app.services.runtime_acceptance import plan_wave_replay
+from app.services.task_context import build_task_minimal_context
 
 logger = logging.getLogger(__name__)
 
@@ -1764,6 +1765,7 @@ class L3Engine:
         self._sync_merge_locks: dict[str, threading.Lock] = {}
         self._sync_guard = threading.Lock()
         self._auto_resume_tasks: set[asyncio.Task[L3State]] = set()
+        self._state_locks: dict[str, asyncio.Lock] = {}
 
     def schedule_auto_resume(self, project_id: str) -> asyncio.Task[L3State]:
         """Continue runnable L3 waves after a human adjudication releases the gate."""
@@ -1791,6 +1793,62 @@ class L3Engine:
                 lock = threading.RLock()
                 self._sync_merge_locks[project_id] = lock
             return lock
+
+    def _state_lock(self, project_id: str) -> asyncio.Lock:
+        lock = self._state_locks.get(project_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._state_locks[project_id] = lock
+        return lock
+
+    async def _persist_group_tasks(
+        self,
+        project_id: str,
+        group_id: str,
+        local_l3: L3State,
+        *,
+        status: str | None = None,
+    ) -> L3State:
+        """Reload-merge-save only this group's task records so concurrently
+        executing slices never overwrite each other's receipts/artifacts."""
+        async with self._state_lock(project_id):
+            _, _, _, fresh = self.projects.load_all(project_id)
+            for task_id, rec in list(local_l3.tasks.items()):
+                if getattr(rec, "group_id", "") == group_id:
+                    fresh.tasks[task_id] = rec
+            if status is not None:
+                fresh.status = status  # type: ignore[assignment]
+            elif local_l3.status in ("RUNNING", "BLOCKED", "AWAITING_MANUAL_REVIEW"):
+                fresh.status = local_l3.status
+            fresh.preview_ready = local_l3.preview_ready
+            fresh.preview_url = local_l3.preview_url
+            fresh.preview_key = local_l3.preview_key
+            if local_l3.workspace_dir:
+                fresh.workspace_dir = local_l3.workspace_dir
+            if local_l3.engine_id:
+                fresh.engine_id = local_l3.engine_id
+            return self.projects.save_l3(project_id, fresh)
+
+    async def _persist_group_receipt(
+        self,
+        project_id: str,
+        group_id: str,
+        local_l3: L3State,
+        receipt: MergeAndVerifyReceipt,
+        *,
+        status: str | None = None,
+    ) -> L3State:
+        async with self._state_lock(project_id):
+            _, _, _, fresh = self.projects.load_all(project_id)
+            for task_id, rec in list(local_l3.tasks.items()):
+                if getattr(rec, "group_id", "") == group_id:
+                    fresh.tasks[task_id] = rec
+            fresh.receipts.append(receipt)
+            if status is not None:
+                fresh.status = status  # type: ignore[assignment]
+            elif local_l3.status in ("RUNNING", "BLOCKED", "AWAITING_MANUAL_REVIEW"):
+                fresh.status = local_l3.status
+            return self.projects.save_l3(project_id, fresh)
 
     # ------------------------------------------------------------------
     # CON-02 jobs / CON-06 idempotency / HUM-04/08 candidates / CON-07 reconciliation
@@ -3095,6 +3153,11 @@ class L3Engine:
                     "RELEASED",
                 ):
                     break
+                if l3.status == "BLOCKED":
+                    # A previous package in this same run stopped on a fatal
+                    # failure (e.g. naming-repair exhaustion); never re-pick
+                    # the dirty node and start another expensive production round.
+                    break
 
                 ready_packages = self._next_ready_packages(project_id)
                 if not ready_packages:
@@ -3107,6 +3170,82 @@ class L3Engine:
                         l3.status = "READY"
                         l3 = self.projects.save_l3(project_id, l3)
                     break
+
+                regular_pkgs = [
+                    pkg
+                    for pkg in ready_packages
+                    if pkg.kind not in ("final_release", "integration_check")
+                ]
+                special_pkgs = [
+                    pkg
+                    for pkg in ready_packages
+                    if pkg.kind in ("final_release", "integration_check")
+                ]
+                if len(regular_pkgs) > 1 and not special_pkgs:
+                    # D0 concurrent dispatch: ready independent slices run
+                    # concurrently up to the available concurrent slots; their
+                    # state writes / merges stay serialized by the state lock.
+                    semaphore = asyncio.Semaphore(
+                        max(1, min(self.settings.llm_max_concurrency, len(regular_pkgs)))
+                    )
+
+                    async def _run_ready_package(
+                        pkg: WaveTaskPackage,
+                    ) -> tuple[WaveTaskPackage, tuple[L3State, MergeAndVerifyReceipt, bool]]:
+                        async with semaphore:
+                            result = await self._execute_group_package(
+                                project_id=project_id,
+                                row=row,
+                                pkg=pkg,
+                                require_manual_review=req.require_manual_review,
+                                feedback_override="",
+                                target_disciplines=[],
+                                force_rework=False,
+                            )
+                            return pkg, result
+
+                    gathered = await asyncio.gather(
+                        *[_run_ready_package(pkg) for pkg in regular_pkgs],
+                        return_exceptions=True,
+                    )
+                    first_error: BaseException | None = None
+                    progressed_parallel = False
+                    paused_parallel = False
+                    circuit_parallel = False
+                    failed_parallel = False
+                    for item in gathered:
+                        if isinstance(item, BaseException):
+                            if first_error is None:
+                                first_error = item
+                            continue
+                        _pkg, (_l3_result, receipt, paused) = item
+                        if getattr(receipt, "receipt_kind", "") != "placeholder":
+                            await self._ingest_receipt(project_id, receipt)
+                            if receipt.merged:
+                                progressed_parallel = True
+                            else:
+                                failed_parallel = True
+                        if paused:
+                            paused_parallel = True
+                        if receipt.circuit_breaker_tripped:
+                            circuit_parallel = True
+                    if first_error is not None:
+                        raise first_error
+                    if paused_parallel or circuit_parallel or failed_parallel:
+                        _, _, _, l3_now = self.projects.load_all(project_id)
+                        return l3_now
+                    if req.run_until_pause:
+                        _, _, l2_after, l3_after = self.projects.load_all(project_id)
+                        if l2_after.status in (
+                            "PAUSED",
+                            "AWAITING_SLICE_INSPECT",
+                            "AWAITING_ADJUDICATION",
+                            "AWAITING_RELEASE",
+                        ):
+                            return l3_after
+                    if not progressed_parallel:
+                        break
+                    continue
 
                 progressed = False
                 for pkg in ready_packages:
@@ -3156,8 +3295,9 @@ class L3Engine:
                     await self._ingest_receipt(project_id, receipt)
                     progressed = True
 
-                    if receipt.circuit_breaker_tripped:
-                        return l3
+                    if receipt.circuit_breaker_tripped or not receipt.merged:
+                        _, _, _, l3_now = self.projects.load_all(project_id)
+                        return l3_now
 
                     if req.run_until_pause:
                         _, _, l2_after, _ = self.projects.load_all(project_id)
@@ -5022,7 +5162,7 @@ class L3Engine:
                 rec.approved_candidate_fingerprint = ""
             active_tasks.append((effective_spec, rec, is_targeted))
 
-        l3 = self.projects.save_l3(project_id, l3)
+        l3 = await self._persist_group_tasks(project_id, pkg.group_id, l3)
 
         self.event_bus.emit_stream_delta(
             project_id,
@@ -5077,14 +5217,23 @@ class L3Engine:
                 frozen_contract = self._resolve_slice_contract(pkg)
 
                 for attempt in range(MAX_REWORK_ATTEMPTS + 2):
-                    # Produce all tasks in group
+                    # Produce all scheduled tasks in this group concurrently in
+                    # isolated per-task staging sandboxes, then merge their
+                    # disjoint write scopes back into the group sandbox.
+                    run_tasks: list[tuple[Any, TaskExecutionRecord]] = []
                     for spec, rec, is_targeted in active_tasks:
                         if not is_targeted and (force_rework or attempt > 0):
                             continue
                         if retry_task_ids is not None and rec.task_id not in retry_task_ids:
                             continue
+                        if rec.task_id in {t.task_id for t, _ in run_tasks}:
+                            continue
                         rec.status = "running"
-                        l3 = self.projects.save_l3(project_id, l3)
+                        run_tasks.append((spec, rec))
+                    if run_tasks:
+                        l3 = await self._persist_group_tasks(project_id, pkg.group_id, l3)
+                    if len(run_tasks) == 1:
+                        spec, rec = run_tasks[0]
                         used_family = await self._produce_single_task(
                             project_id=project_id,
                             execution_mode=execution_mode,
@@ -5101,6 +5250,21 @@ class L3Engine:
                         )
                         if used_family:
                             producer_families.add(used_family)
+                    elif len(run_tasks) > 1:
+                        used_families = await self._produce_group_tasks_parallel(
+                            project_id=project_id,
+                            execution_mode=execution_mode,
+                            engine=engine,
+                            engine_id=engine_id,
+                            sandbox_dir=sandbox_dir,
+                            pkg=pkg,
+                            run_tasks=run_tasks,
+                            project_name=project_name,
+                            idea_text=idea_text,
+                            attempt_feedback=attempt_feedback,
+                            prior_contents=prior_contents,
+                        )
+                        producer_families.update(used_families)
 
                     if use_replay:
                         wire_html5_module_scripts(sandbox_dir / "index.html", sandbox_dir)
@@ -5448,10 +5612,15 @@ class L3Engine:
                         error_summary=error_summary,
                         completed_at=utc_now_iso(),
                     )
-                    l3.receipts.append(receipt)
                     if circuit_tripped or naming_exhausted:
                         l3.status = "BLOCKED"
-                    l3 = self.projects.save_l3(project_id, l3)
+                    l3 = await self._persist_group_receipt(
+                        project_id,
+                        pkg.group_id,
+                        l3,
+                        receipt,
+                        status="BLOCKED" if (circuit_tripped or naming_exhausted) else None,
+                    )
                     return l3, receipt, False
 
                 # Optional human manual review stop before merge
@@ -5483,7 +5652,9 @@ class L3Engine:
                                 micro_tweak_order_id=micro_order_id,
                             )
                     l3.status = "AWAITING_MANUAL_REVIEW"
-                    l3 = self.projects.save_l3(project_id, l3)
+                    l3 = await self._persist_group_tasks(
+                        project_id, pkg.group_id, l3, status="AWAITING_MANUAL_REVIEW"
+                    )
                     placeholder = MergeAndVerifyReceipt(
                         receipt_kind="placeholder",
                         group_id=pkg.group_id,
@@ -5503,7 +5674,7 @@ class L3Engine:
                 # Stage 2: verified candidate + durable journal + single-state commit.
                 elapsed_min = round(max(0.05, (time.monotonic() - started) / 60.0), 3)
                 try:
-                    async with self.locks.merge_lock(project_id):
+                    async with self._state_lock(project_id), self.locks.merge_lock(project_id):
                         l3, receipt, _, _ = await self._commit_merge_transaction(
                             project_id=project_id,
                             workspace=workspace,
@@ -5546,8 +5717,9 @@ class L3Engine:
                         error_summary=f"[{exc.code}] {exc.message}",
                         completed_at=utc_now_iso(),
                     )
-                    l3.receipts.append(receipt)
-                    l3 = self.projects.save_l3(project_id, l3)
+                    l3 = await self._persist_group_receipt(
+                        project_id, pkg.group_id, l3, receipt, status="BLOCKED"
+                    )
                     self.event_bus.emit_event(
                         project_id=project_id,
                         layer="l3",
@@ -5557,25 +5729,27 @@ class L3Engine:
                         message=f"[{exc.code}] {exc.message}",
                         payload={"group_id": pkg.group_id, "code": exc.code, "detail": exc.message},
                     )
-                    await self._ingest_receipt(project_id, receipt)
+                    async with self._state_lock(project_id):
+                        await self._ingest_receipt(project_id, receipt)
                     return l3, receipt, False
             except (Exception, asyncio.CancelledError) as exc:
                 # Never overwrite a durable in-flight transaction with the stale
                 # pre-commit L3 snapshot captured before _commit_merge_transaction
                 # started. Doing so would erase active_transaction and strand
                 # half-applied live files with no recovery pointer.
-                _, _, _, l3_latest = self.projects.load_all(project_id)
-                if l3_latest.active_transaction is None:
-                    l3_latest.status = "BLOCKED"
-                    for _, rec, is_targeted in active_tasks:
-                        latest_rec = l3_latest.tasks.get(rec.task_id)
-                        if (
-                            latest_rec is not None
-                            and is_targeted
-                            and latest_rec.status in ("running", "rework")
-                        ):
-                            latest_rec.status = "blocked"
-                    self.projects.save_l3(project_id, l3_latest)
+                async with self._state_lock(project_id):
+                    _, _, _, l3_latest = self.projects.load_all(project_id)
+                    if l3_latest.active_transaction is None:
+                        l3_latest.status = "BLOCKED"
+                        for _, rec, is_targeted in active_tasks:
+                            latest_rec = l3_latest.tasks.get(rec.task_id)
+                            if (
+                                latest_rec is not None
+                                and is_targeted
+                                and latest_rec.status in ("running", "rework")
+                            ):
+                                latest_rec.status = "blocked"
+                        self.projects.save_l3(project_id, l3_latest)
                 self.event_bus.emit_event(
                     project_id=project_id,
                     layer="l3",
@@ -5596,6 +5770,117 @@ class L3Engine:
 
     def _file_belongs_to_task(self, rel_path: str, spec: Any) -> bool:
         return is_path_allowed(rel_path, list(spec.write_scopes or []))
+
+    async def _produce_group_tasks_parallel(
+        self,
+        *,
+        project_id: str,
+        execution_mode: str,
+        engine: Any,
+        engine_id: str,
+        sandbox_dir: Path,
+        pkg: WaveTaskPackage,
+        run_tasks: list[tuple[Any, TaskExecutionRecord]],
+        project_name: str,
+        idea_text: str,
+        attempt_feedback: str,
+        prior_contents: dict[str, str],
+    ) -> set[str]:
+        """Run independent discipline tasks in parallel and merge their writes.
+
+        Each task gets a private copy of the current group sandbox so
+        ``asset_manifest.json`` and other shared bookkeeping cannot race.
+        Files created or modified by a task (including out-of-scope files, so
+        the mechanical write-scope guard still sees them) are merged back into
+        the group sandbox afterwards; manifests are merged key-level.
+        """
+        if not run_tasks:
+            return set()
+        run_token = uuid.uuid4().hex[:6]
+        stage_parent = sandbox_dir.parent
+        stages: dict[str, Path] = {}
+        task_feedback: dict[str, str] = {}
+        try:
+            base_hashes = snapshot_tree_hashes(sandbox_dir)
+            base_manifest = read_json_safe(sandbox_dir / "asset_manifest.json")
+            for idx, (spec, rec) in enumerate(run_tasks, start=1):
+                # Keep staging names short so Windows MAX_PATH is not exceeded
+                # by deep project asset paths inside the task sandbox.
+                stage = stage_parent / f".pt_{run_token}_{idx}"
+                if stage.exists():
+                    safe_rmtree(stage)
+                copy_workspace_to_sandbox(sandbox_dir, stage)
+                stages[spec.task_id] = stage
+                task_feedback[spec.task_id] = attempt_feedback or rec.last_feedback
+
+            async def _produce_one(spec: Any, rec: TaskExecutionRecord) -> str:
+                return await self._produce_single_task(
+                    project_id=project_id,
+                    execution_mode=execution_mode,
+                    engine=engine,
+                    engine_id=engine_id,
+                    sandbox_dir=stages[spec.task_id],
+                    pkg=pkg,
+                    spec=spec,
+                    rec=rec,
+                    project_name=project_name,
+                    idea_text=idea_text,
+                    attempt_feedback=task_feedback[spec.task_id],
+                    prior_contents=prior_contents,
+                )
+
+            results = await asyncio.gather(
+                *[_produce_one(spec, rec) for spec, rec in run_tasks],
+                return_exceptions=True,
+            )
+            first_error: BaseException | None = None
+            families: set[str] = set()
+            for result in results:
+                if isinstance(result, BaseException):
+                    if first_error is None:
+                        first_error = result
+                elif result:
+                    families.add(result)
+            if first_error is not None:
+                raise first_error
+
+            shared_art_assets: dict[str, set[str]] = {}
+            for task in pkg.tasks:
+                if getattr(task, "discipline", "") == "art":
+                    for aid, path in self._planned_art_paths(task).items():
+                        if path:
+                            shared_art_assets.setdefault(path, set()).add(aid)
+            merged_manifest = base_manifest
+            manifest_touched = False
+            for spec, _rec in run_tasks:
+                stage = stages[spec.task_id]
+                stage_hashes = snapshot_tree_hashes(stage)
+                for rel, digest in stage_hashes.items():
+                    if base_hashes.get(rel) == digest:
+                        continue
+                    src = stage / rel
+                    if rel == "asset_manifest.json":
+                        incoming = read_json_safe(src)
+                        if incoming is not None:
+                            manifest_touched = True
+                            merged_manifest = merge_asset_manifest_data(
+                                merged_manifest,
+                                incoming,
+                                reject_conflicts=False,
+                                shared_svg_assets=shared_art_assets,
+                            )
+                        continue
+                    dst = sandbox_dir / rel
+                    atomic_copy_file(src, dst)
+            if manifest_touched and merged_manifest is not None:
+                atomic_write_text(
+                    sandbox_dir / "asset_manifest.json",
+                    json.dumps(merged_manifest, ensure_ascii=False, indent=2) + "\n",
+                )
+            return families
+        finally:
+            for stage in stages.values():
+                safe_rmtree(stage)
 
     def _invalidate_group_descendants(
         self,
@@ -6550,6 +6835,107 @@ class L3Engine:
                 lines.append(f"- {path} <= {ids}")
         return "\n".join(lines)
 
+    def _resolve_task_minimal_context(
+        self,
+        pkg: WaveTaskPackage,
+        spec: Any,
+        contract: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        existing = getattr(spec, "minimal_context", None)
+        if isinstance(existing, dict) and existing:
+            if contract is None or str(existing.get("digest") or "") == str(
+                contract.get("digest") or ""
+            ):
+                return existing
+        if contract is not None:
+            return build_task_minimal_context(contract, spec)
+        return {}
+
+    def _format_task_minimal_context_prompt(
+        self,
+        pkg: WaveTaskPackage,
+        spec: Any,
+        contract: dict[str, Any] | None,
+    ) -> str:
+        """Render only the tree-scoped branch context allocated to this task.
+
+        The complete frozen slice contract is reserved for deterministic gates
+        and whole-slice independent QA. Worker prompts receive their own clauses
+        plus the referenced asset/copy-key/constant entries only.
+        """
+        context = self._resolve_task_minimal_context(pkg, spec, contract)
+        lines = ["【本任务最小上下文（树形裁剪 · 切片契约摘要）】"]
+        if context:
+            lines.append(
+                f"contract_version={context.get('contract_version', '')} | "
+                f"digest={context.get('digest', '')} | "
+                f"group_id={context.get('group_id', pkg.group_id)} | "
+                f"spec_version={context.get('spec_version', pkg.spec_version)} | "
+                f"revision_id={context.get('revision_id', pkg.source_revision_id)}"
+            )
+            lines.append(
+                "说明：完整冻结契约仅由后端确定性门与切片独立 QA 使用；"
+                "你只负责本任务验收条款与下列被引用契约条目，不得改名、换目录、改数值或另起别名。"
+            )
+            lines.append("本任务验收条款（缺陷必须引用条款编号）：")
+            clauses = context.get("acceptance_clauses") or []
+            if clauses:
+                for clause in clauses:
+                    lines.append(
+                        f"- [{clause.get('id', '')}] ({clause.get('discipline', '')}) "
+                        f"{clause.get('text', '')}"
+                    )
+            else:
+                lines.append("-（无）")
+            lines.append("与本任务相关的资产（资产ID | 类型 | 规范路径 | 说明）：")
+            assets = context.get("assets") or []
+            if assets:
+                for row in assets:
+                    lines.append(
+                        f"{row.get('asset_id', '')} | {row.get('kind', '')} | "
+                        f"{row.get('path') or '（未定路径）'} | {row.get('label', '')}"
+                    )
+            else:
+                lines.append("-（无）")
+            copy_entries = [
+                item
+                for item in context.get("copy_keys") or []
+                if isinstance(item, dict) and item.get("key")
+            ]
+            copy_lines = []
+            for item in copy_entries:
+                k = str(item.get("key"))
+                frozen_text = str(item.get("text") or "").strip()
+                copy_lines.append(f"{k}={frozen_text}" if frozen_text else k)
+            lines.append(
+                "冻结文案键（key=冻结文本，必须逐字复用，不得自创新键）："
+                + (", ".join(copy_lines) if copy_lines else "（无）")
+            )
+            constants = context.get("numeric_constants") or []
+            lines.append("冻结数值常量：")
+            if constants:
+                for item in constants:
+                    unit = f" {item.get('unit')}" if item.get("unit") else ""
+                    lines.append(
+                        f"- {item.get('name', '')} = {item.get('value', '')}{unit}"
+                        f"（来源: {item.get('source', '')}）"
+                    )
+            else:
+                lines.append("-（无）")
+            audio_ids = [str(a) for a in context.get("audio_ids") or [] if a]
+            if audio_ids:
+                lines.append(
+                    "权威音频资产契约（仅限以下已登记音频资产ID，逐字引用，禁止自行命名或编造未登记别名）："
+                    + ", ".join(audio_ids)
+                )
+            return "\n".join(lines)
+        lines.append("本任务验收条款（缺陷必须引用条款编号）：")
+        for text in list(getattr(spec, "acceptance_clauses", []) or []):
+            lines.append(f"- {text}")
+        lines.append(f"允许写域：{list(getattr(spec, 'write_scopes', []) or [])}")
+        lines.append(f"逻辑资产ID：{list(getattr(spec, 'asset_ids', []) or [])}")
+        return "\n".join(lines)
+
     def _artifact_naming_contract(
         self, pkg: WaveTaskPackage, sandbox_dir: Path
     ) -> list[dict[str, str]]:
@@ -6784,7 +7170,18 @@ class L3Engine:
             "6. 交互文案键（narrative.interaction_copy）一律小写 snake_case，单词之间必须用下划线分隔（如 buy_fire_rate、shop_panel_title）；禁止把多词连写成 firerate、corehealth 这类拼法，英文词必须分开（fire_rate、core_health）。",
             "7. 升级/购买类文案键统一为 buy_<对象> 与 buy_<对象>_insufficient（对象如 fire_rate、damage、core_repair）；其余商店面板/标签/推荐/描述类文案可用 shop_<名称>（如 shop_panel_title、shop_price_label、shop_recommend_label、shop_upgrade_fire_rate_desc）。程序模块必须在文件顶部以 INTERACTION_COPY_KEYS（对象或数组）集中声明本切片引用的全部交互文案键；narrative 必须逐字复制系统注入的键表到 interaction_copy，不得改拼写、漏键或多键。",
             "8. 程序模块必须把所有影响玩法的数值集中声明在文件顶层的命名常量（如 WAVE_ENEMY_TABLE、ELITE_WAVE_INDEX、ELITE_COUNT、CORE_MAX_HP、UPGRADE_DEFS、KILL_COIN_TABLE）；WAVE_ENEMY_TABLE 的第 N 项是第 N 波敌人总数（含精英），ELITE_COUNT 是其中精英数量且不得超过该波总数。美术卡面数字、文案简报/提示中的敌人数与波数、升级价格、核心血量、击杀金币必须逐字引用这些常量，不得自行编造、换算或叠加。",
+            "9. 程序模块的 INTERACTION_COPY_KEYS 只能逐字取自本任务最小上下文的冻结文案键表；禁止发明表外键或别名；表内没有语义完全对应的键时，必须从表内选择最接近的键复用并在代码中保持同一含义。",
         ])
+        if discipline == "narrative":
+            lines.extend(
+                [
+                    "叙事 JSON 字段结构强约束（违反会被 Schema 校验直接拒绝）：",
+                    "- hud_hints、interaction_copy、ending_copy 必须是扁平的 {键: 单行字符串} 对象；每个值只能是字符串，禁止对象、数组或数字。",
+                    "- characters 必须是对象数组；briefings 必须是字符串数组。",
+                    "- 任务摘要中的界面提示条目仅供文案参考，必须转写为 hud_hints 中的一行字符串值，不得把 location/text/note 对象直接作为值。",
+                    "- interaction_copy 的键集合必须与本任务最小上下文的冻结文案键表完全一致（不增不减不改拼写）；每个值必须使用冻结文本原文，不得自行改写或造通用兜底文案。",
+                ]
+            )
         if discipline in ("narrative", "independent_qa"):
             system_copy_keys = self._extract_system_copy_keys(pkg, sandbox_dir)
             if system_copy_keys:
@@ -7570,17 +7967,52 @@ class L3Engine:
         system_prompt: str,
         user_prompt: str,
         avoid_families: list[str] | None = None,
+        preferred_model_id: str = "",
     ) -> tuple[Any, str, str]:
         try:
-            kwargs: dict[str, Any] = {
-                "system_prompt": system_prompt,
-                "user_prompt": user_prompt,
-                "schema": schema,
-                "project_id": project_id,
-            }
-            if avoid_families:
-                kwargs["avoid_families"] = avoid_families
-            result = await self.llm_client.invoke_structured(slot, **kwargs)
+            preferred_entry = None
+            if (
+                preferred_model_id
+                and self.pool is not None
+                and hasattr(self.llm_client, "invoke_structured_with_entry")
+            ):
+                try:
+                    cfg = self.pool.get_config()
+                    preferred_entry = next(
+                        (
+                            entry
+                            for entry in cfg.entries
+                            if entry.model_id == preferred_model_id
+                            and entry.enabled
+                            and entry.key_present
+                        ),
+                        None,
+                    )
+                except Exception:
+                    preferred_entry = None
+            if preferred_entry is not None and hasattr(
+                self.llm_client, "invoke_structured_with_entry"
+            ):
+                result = await self.llm_client.invoke_structured_with_entry(
+                    preferred_entry,
+                    slot,
+                    schema,
+                    system_prompt,
+                    user_prompt,
+                    project_id=project_id,
+                    temperature=0.4,
+                    reasoning_effort=None,
+                )
+            else:
+                kwargs: dict[str, Any] = {
+                    "system_prompt": system_prompt,
+                    "user_prompt": user_prompt,
+                    "schema": schema,
+                    "project_id": project_id,
+                }
+                if avoid_families:
+                    kwargs["avoid_families"] = avoid_families
+                result = await self.llm_client.invoke_structured(slot, **kwargs)
         except WorkbenchError as exc:
             self.projects.record_model_failure_attention(
                 project_id,
@@ -7625,10 +8057,19 @@ class L3Engine:
         prior_contents: dict[str, str],
         is_rework: bool,
     ) -> str:
-        audio_contract_section = _format_audio_contract_prompt_clean(pkg)
-        naming_contract_section = self._format_artifact_naming_contract_prompt(
-            pkg, sandbox_dir, discipline=spec.discipline
-        )
+        frozen_task_contract = self._resolve_slice_contract(pkg)
+        if frozen_task_contract is not None:
+            naming_contract_section = self._format_task_minimal_context_prompt(
+                pkg, spec, frozen_task_contract
+            )
+            audio_contract_section = ""
+        else:
+            # Legacy packages without a frozen contract fall back to the
+            # deterministically derived naming/audio tables for this task.
+            naming_contract_section = self._format_artifact_naming_contract_prompt(
+                pkg, sandbox_dir, discipline=spec.discipline
+            )
+            audio_contract_section = _format_audio_contract_prompt_clean(pkg)
         rework_section = ""
         if is_rework:
             previous_files = {}
@@ -7654,48 +8095,31 @@ class L3Engine:
                 + json.dumps(self._replay_dependency_sources(pkg, sandbox_dir), ensure_ascii=False)
                 if replay_section else ""
             )
-            # The independent QA judges the whole slice (pkg.acceptance_clauses and
-            # every discipline's clauses), so the program task must be given the same
-            # scope up front: group hard constraints and sibling acceptance clauses
-            # (BGM switching, audio priority, pickup semantics...) otherwise the
-            # engineer never sees them and gets reworked on requirements it was
-            # never told about.
-            cross_discipline_clauses: list[str] = []
-            for other in list(getattr(pkg, "tasks", []) or []):
-                if getattr(other, "task_id", "") == getattr(spec, "task_id", ""):
-                    continue
-                other_clauses = [
-                    str(c).strip()
-                    for c in list(getattr(other, "acceptance_clauses", []) or [])
-                    if str(c).strip()
-                ]
-                if other_clauses:
-                    cross_discipline_clauses.append(
-                        f"[{getattr(other, 'discipline', '')}] "
-                        f"{getattr(other, 'title', '') or ''}：{'；'.join(other_clauses)}"
-                    )
             hard_constraints_text = str(getattr(pkg, "hard_constraints_summary", "") or "").strip()
             hard_constraints_section = f"项目硬约束：{hard_constraints_text}\n" if hard_constraints_text else ""
-            group_requirements_section = (
-                f"切片整体验收条款（程序必须联动满足）：{list(getattr(pkg, 'acceptance_clauses', []) or [])}\n"
-                f"同切片其他工种验收条款（程序必须提供可执行的触发、接口与优先级/拾取语义）："
-                f"{cross_discipline_clauses}\n"
+            code_convention_text = str(getattr(pkg, "code_convention", "") or "").strip()
+            code_convention_section = (
+                f"【引擎插件代码规范（必须严格遵守；违反将触发 0-Token 机械门失败）】\n{code_convention_text}\n\n"
+                if code_convention_text
+                else ""
             )
             sys_prompt = (
-                "你是游策工作台 L3 程序系统工程师。只输出严格符合 schema 的合法可运行代码，遵守独占写域。"
-                "程序引用的所有音频 ID 必须逐字来自权威音频资产契约，不得虚构未登记的 sfx_/bgm_/vo_ 别名。"
-                "必须同时落实切片整体验收条款与同切片其他工种的联动要求："
-                "音频的播放/切换时机与优先级控制、金币与拾取的真实时序语义、"
-                "界面状态与程序常量的数值一致。不得只实现本任务自己的条款。"
+                "你是游策工作台 L3 程序系统工程师。只负责本任务写域与本任务验收条款，"
+                "只输出严格符合 schema 的合法可运行代码，遵守独占写域。"
+                "必须严格遵守任务上下文中的引擎插件代码规范。"
+                "程序引用的所有音频 ID 必须逐字来自本任务最小上下文中登记的音频资产，"
+                "不得虚构未登记的 sfx_/bgm_/vo_ 别名。"
+                "跨工种联动以相邻导出接口与本任务最小上下文中的资产ID、文案键、数值常量为准；"
+                "不要越界实现或修改其他工种负责的文件。"
             )
             user_prompt = (
                 f"项目：{project_name}\n想法：{idea_text}\n引擎：{engine_id}\n"
                 f"任务：{spec.title}\n需求：{spec.requirement_summary}\n"
                 f"允许写域：{spec.write_scopes}\n逻辑资产：{spec.asset_ids}\n"
                 f"验收条款：{spec.acceptance_clauses}\n"
-                f"相邻导出接口：{[i.model_dump() for i in pkg.adjacent_interfaces]}\n\n"
-                f"{hard_constraints_section}{group_requirements_section}"
-                f"{naming_contract_section}\n\n{audio_contract_section}{replay_section}{upstream_section}{rework_section}"
+                f"模块导出接口表（本切片模块导出 + 相邻节点接口）：{[i.model_dump() for i in pkg.adjacent_interfaces]}\n\n"
+                f"{hard_constraints_section}{code_convention_section}{naming_contract_section}\n\n"
+                f"{audio_contract_section}{replay_section}{upstream_section}{rework_section}"
             )
             data, model_id, family = await self._call_llm_structured(
                 project_id=project_id,
@@ -7703,6 +8127,7 @@ class L3Engine:
                 schema=GeneratedCodeOutput,
                 system_prompt=sys_prompt,
                 user_prompt=user_prompt,
+                preferred_model_id=str(getattr(spec, "routed_model_id", "") or ""),
             )
             payload = GeneratedCodeOutput.model_validate(data)
             payload_rel = _normalize_rel_posix(payload.file_path)
@@ -7757,6 +8182,7 @@ class L3Engine:
                 multi_group = len(groups) > 1
                 # 返工反馈存在时整组重新生成（质量返工需要新内容）；否则只补契约缺口。
                 regenerate_all = bool(is_rework and attempt_feedback.strip())
+                manifest_lock = asyncio.Lock()
 
                 async def _generate_art_group(group: ArtifactGroup) -> None:
                     nonlocal last_model_id, last_family
@@ -7790,6 +8216,7 @@ class L3Engine:
                         schema=GeneratedSvgOutput,
                         system_prompt=sys_prompt,
                         user_prompt=user_prompt,
+                        preferred_model_id=str(getattr(spec, "routed_model_id", "") or ""),
                     )
                     payload = GeneratedSvgOutput.model_validate(data)
                     payload_rel = _normalize_rel_posix(payload.file_path)
@@ -7802,25 +8229,25 @@ class L3Engine:
                     else:
                         rel_path = planned_art.get(payload.asset_id, "") or group.target_path
                     atomic_write_text(sandbox_dir / rel_path, payload.svg_markup)
-                    for unit in group.units:
-                        update_manifest_entry(
-                            sandbox_dir / "asset_manifest.json", unit.unit_id, rel_path, "svg",
-                            payload.label if unit.unit_id == payload.asset_id else unit.label,
-                        )
-                    written_files.append(rel_path)
-                    last_model_id, last_family = model_id, family
+                    async with manifest_lock:
+                        for unit in group.units:
+                            update_manifest_entry(
+                                sandbox_dir / "asset_manifest.json", unit.unit_id, rel_path, "svg",
+                                payload.label if unit.unit_id == payload.asset_id else unit.label,
+                            )
+                        written_files.append(rel_path)
+                        last_model_id, last_family = model_id, family
 
                 if regenerate_all:
-                    for group in groups:
-                        await _generate_art_group(group)
+                    await asyncio.gather(*[_generate_art_group(group) for group in groups])
                     remaining = [group for group in groups if not _art_group_covered(group)]
                 else:
-                    remaining = await run_artifact_coverage(
-                        groups,
-                        is_satisfied=_art_group_covered,
-                        generate=_generate_art_group,
-                        max_rounds=1,
-                    )
+                    pending_groups = [group for group in groups if not _art_group_covered(group)]
+                    if pending_groups:
+                        await asyncio.gather(
+                            *[_generate_art_group(group) for group in pending_groups]
+                        )
+                    remaining = [group for group in groups if not _art_group_covered(group)]
                 rec.model_used = last_model_id
                 rec.files_written = list(dict.fromkeys(written_files)) + ["asset_manifest.json"]
                 if not remaining:
@@ -7843,6 +8270,7 @@ class L3Engine:
                 schema=GeneratedSvgOutput,
                 system_prompt=sys_prompt,
                 user_prompt=user_prompt,
+                preferred_model_id=str(getattr(spec, "routed_model_id", "") or ""),
             )
             payload = GeneratedSvgOutput.model_validate(data)
             payload_rel = _normalize_rel_posix(payload.file_path)
@@ -7886,7 +8314,7 @@ class L3Engine:
         user_prompt = (
             f"项目：{project_name}\n想法：{idea_text}\n任务：{spec.title}\n"
             f"需求：{spec.requirement_summary}\n允许写域：{spec.write_scopes}\n"
-            f"本工种验收条款：{spec.acceptance_clauses}\n切片验收上下文：{pkg.acceptance_clauses}\n"
+            f"本工种验收条款：{spec.acceptance_clauses}\n"
             f"可引用的登记资产 ID：{list(available_assets)}\n"
             f"{audio_contract_section}\n"
             "对于本切片中的实体交互、采购、升级、修复等操作，在 interaction_copy 中提供玩家可读文案。"
@@ -7901,6 +8329,7 @@ class L3Engine:
             schema=GeneratedNarrativeOutput,
             system_prompt=sys_prompt,
             user_prompt=user_prompt,
+            preferred_model_id=str(getattr(spec, "routed_model_id", "") or ""),
         )
         payload = GeneratedNarrativeOutput.model_validate(data)
         payload_rel = _normalize_rel_posix(payload.file_path)
@@ -8250,6 +8679,12 @@ class L3Engine:
             interaction_copy = {}
         if not isinstance(interaction_copy, dict):
             return messages, repaired
+        contract = self._resolve_slice_contract(pkg)
+        frozen_texts = {
+            str(item.get("key")): str(item.get("text") or "").strip()
+            for item in (contract.get("copy_keys") or [])
+            if isinstance(item, dict) and item.get("key")
+        }
         changed = False
         for row in rows:
             if row.get("kind") != "missing_copy_key":
@@ -8257,10 +8692,17 @@ class L3Engine:
             key = str(row.get("asset_id") or "").strip()
             if not key or key in interaction_copy:
                 continue
-            interaction_copy[key] = key.replace("_", " ").strip() or key
+            # Only repair keys that belong to the frozen contract table; an
+            # invented system key must be fixed by the owning system module,
+            # never silently backfilled into narrative as a new alias.
+            if key not in frozen_texts:
+                continue
+            interaction_copy[key] = (
+                frozen_texts.get(key) or key.replace("_", " ").strip() or key
+            )
             changed = True
             repaired.append(row)
-            messages.append(f"已自动补齐 narrative.interaction_copy.{key}（兜底文案，待人工润色）")
+            messages.append(f"已按冻结文案补齐 narrative.interaction_copy.{key}")
         if changed:
             data["interaction_copy"] = interaction_copy
             narrative_path.parent.mkdir(parents=True, exist_ok=True)
@@ -9011,6 +9453,61 @@ class L3Engine:
             )
         )
 
+        # 2b. Engine-plugin code convention (thin contract: module format/loading)
+        module_format = str(getattr(pkg, "module_format", "") or "").strip()
+        if module_format in ("classic_global", "esm"):
+            convention_errors: list[str] = []
+            if module_format == "classic_global":
+                esm_re = re.compile(
+                    r"(?m)^[ \t]*(?:"
+                    r"export\s+(?:default|async\s+function|function|class|const|let|var)\b"
+                    r"|import\s+(?:[^;\n]*\bfrom\s+)?['\"])"
+                )
+                for rel in changed_files:
+                    if not rel.endswith(".js"):
+                        continue
+                    fp = sandbox_dir / rel
+                    if not fp.exists():
+                        continue
+                    text = fp.read_text(encoding="utf-8", errors="replace")
+                    m = esm_re.search(text)
+                    if m:
+                        line_no = text[: m.start()].count("\n") + 1
+                        convention_errors.append(
+                            f"{rel}:{line_no} 使用了 ES Module import/export 语法，"
+                            "与引擎插件约定 classic_global 冲突（需经典 IIFE + window 全局注册）"
+                        )
+                detail = (
+                    "；".join(convention_errors[:6])
+                    if convention_errors
+                    else f"已按引擎插件 classic_global 规范检查 {len([f for f in changed_files if f.endswith('.js')])} 个脚本。"
+                )
+            else:
+                index_file = sandbox_dir / "index.html"
+                if index_file.exists():
+                    html_text = index_file.read_text(encoding="utf-8", errors="replace")
+                    for tag in re.findall(
+                        r"<script\b[^>]*\bsrc=[\"'][^\"']*src/modules/[^\"']*[\"'][^>]*>",
+                        html_text,
+                        flags=re.IGNORECASE,
+                    ):
+                        if "type=\"module\"" not in tag and "type='module'" not in tag:
+                            convention_errors.append(
+                                "index.html 的模块脚本缺少 type=\"module\"，与引擎插件约定 esm 冲突"
+                            )
+                detail = (
+                    "；".join(convention_errors[:6])
+                    if convention_errors
+                    else "已按引擎插件 esm 规范检查入口模块脚本标签。"
+                )
+            checks.append(
+                MechanicalCheckItem(
+                    name="plugin_code_convention",
+                    passed=len(convention_errors) == 0,
+                    detail=detail,
+                )
+            )
+
         # 3. SVG structure check
         svg_files = [f for f in changed_files if f.endswith(".svg")]
         svg_errors: list[str] = []
@@ -9531,6 +10028,8 @@ class L3Engine:
                 "引用的资产 ID 必须逐字来自契约表；发现改名、换目录、未登记 SVG/文案或虚构别名一律判缺陷。"
                 "交互文案键也必须遵守命名契约：小写 snake_case、单词之间用下划线分隔（fire_rate 不得写成 firerate）；"
                 "系统模块引用的文案键必须逐字存在于 narrative.interaction_copy。"
+                "每个缺陷必须按文件归因到唯一责任工种；程序任务只对其自身写域和本任务验收条款负责，"
+                "不要因为程序未实现其他工种内部条款而判其缺陷（跨工种接口缺失请归因到对应文件的责任工种或接缝）。"
                 "【结构化缺陷】defects 优先输出对象数组，每个对象字段："
                 '{"file":"变更文件相对路径（POSIX）","requirement_id":"冻结验收条款编号 ac_... 或契约条款名","severity":"error|warning","evidence":"可核对的具体证据（文件、行号/符号、期望与实际）"}。'
                 "只有无法定位文件时才允许用纯文本字符串。一个缺陷只针对一个文件/一个责任工种；跨工种的缺陷必须拆成多行。"

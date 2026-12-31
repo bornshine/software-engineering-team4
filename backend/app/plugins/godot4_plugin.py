@@ -285,6 +285,8 @@ class Godot4Plugin(GameEnginePlugin):
             requires_mcp=True,
             source="builtin",
             description="内置 Godot 4 (2D) 桌面工程载体；底座内置跨平台中文字体回退，校验严格 fail-closed。",
+            module_format="gdscript",
+            entry_script="project.godot",
         )
 
     def platform_managed_paths(self) -> list[str]:

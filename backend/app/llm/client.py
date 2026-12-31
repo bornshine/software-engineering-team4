@@ -95,6 +95,63 @@ def extract_json_payload(raw_text: str) -> str:
     raise ValueError("未能在模型输出中定位合法的 JSON 对象或数组")
 
 
+def _compact_schema_for_prompt(schema: type[BaseModel]) -> dict[str, Any]:
+    """Compact Pydantic JSON Schema for prompt injection.
+
+    Keeps field names, types, required lists and enums, but resolves ``$defs``
+    references and strips purely verbose keys (``title``/``default``/
+    ``additionalProperties``). This cuts repeated schema boilerplate on every
+    structured call without relaxing server-side Pydantic validation.
+    """
+    raw = schema.model_json_schema()
+    defs = raw.get("$defs") if isinstance(raw, dict) else {}
+    if not isinstance(defs, dict):
+        defs = {}
+
+    def _resolve(node: Any, stack: frozenset[str]) -> Any:
+        if isinstance(node, list):
+            return [_resolve(item, stack) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            ref = str(node.get("$ref") or "")
+            name = ref.rsplit("/", 1)[-1]
+            extra = {
+                key: _resolve(value, stack)
+                for key, value in node.items()
+                if key != "$ref"
+            }
+            if name in stack or name not in defs:
+                return {"type": "object", **extra}
+            resolved = _resolve(defs[name], stack | {name})
+            if isinstance(resolved, dict):
+                return {**resolved, **extra}
+            return resolved
+        out: dict[str, Any] = {}
+        for key, value in node.items():
+            if key in {"title", "default", "additionalProperties", "$defs"}:
+                continue
+            out[key] = _resolve(value, stack)
+        any_of = out.get("anyOf")
+        if isinstance(any_of, list):
+            non_null = [item for item in any_of if item != {"type": "null"}]
+            has_null = any(item == {"type": "null"} for item in any_of)
+            if has_null and len(non_null) == 1 and set(non_null[0].keys()) == {"type"}:
+                base_type = non_null[0]["type"]
+                if isinstance(base_type, str) and not isinstance(base_type, list):
+                    out = {"type": [base_type, "null"]}
+                elif isinstance(base_type, list):
+                    out = {"type": [*base_type, "null"]}
+                else:
+                    out = {"anyOf": any_of}
+            else:
+                out["anyOf"] = non_null if has_null else any_of
+        return out
+
+    compact = _resolve(raw, frozenset())
+    return compact if isinstance(compact, dict) else raw
+
+
 class LLMClient:
     """One deadline and retry policy for text, structured output and model fallback."""
 
@@ -254,7 +311,10 @@ class LLMClient:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._settings.llm_request_timeout_sec
         primary = self._pool.resolve_slot_model(slot)
-        configured_id = preferred.model_id if preferred else getattr(self._pool.get_config().slots, slot)
+        pool_config = self._pool.get_config()
+        configured_id = preferred.model_id if preferred else getattr(pool_config.slots, slot)
+        entries_by_id = {entry.model_id: entry for entry in pool_config.entries}
+        configured_entry = preferred or entries_by_id.get(configured_id)
         ordered: dict[str, ModelEntry] = {}
         for entry in (preferred, primary):
             if entry and entry.enabled and entry.key_present and not self._pool.is_cooled_down(entry):
@@ -268,12 +328,31 @@ class LLMClient:
             )
             if entry.key_present
         )
+        last_resort_entry: ModelEntry | None = None
+        enabled_entry_count = sum(
+            1 for entry in pool_config.entries if getattr(entry, "enabled", False)
+        )
+        if (
+            not ordered
+            and configured_entry is not None
+            and configured_entry.enabled
+            and configured_entry.key_present
+            and (
+                str(getattr(pool_config, "strategy", "")) == "single_model"
+                or enabled_entry_count <= 1
+            )
+        ):
+            # Single-model setups must not lock the user out after a short
+            # cooldown: when every candidate is cooling down, retry the
+            # configured primary as an explicit last resort.
+            last_resort_entry = configured_entry
+            ordered[last_resort_entry.model_id] = last_resort_entry
 
         if schema is not None:
             system_prompt = (
                 f"{system_prompt.strip()}\n\n"
                 "必须严格返回合法 JSON（不要 Markdown 围栏、不要多余解释），满足以下 JSON Schema：\n"
-                f"{json.dumps(schema.model_json_schema(), ensure_ascii=False)}"
+                f"{json.dumps(_compact_schema_for_prompt(schema), ensure_ascii=False, separators=(',', ':'))}"
             )
 
         attempted: list[str] = []
@@ -281,24 +360,64 @@ class LLMClient:
         last_code = "MODEL_UNAVAILABLE"
         repair_round = 0
 
+        initial_entry_ids = {
+            entry.model_id
+            for entry in (preferred, primary)
+            if entry is not None
+        }
         for entry in ordered.values():
             now = loop.time()
             if now >= deadline:
                 break
-            if self._pool.is_cooled_down(entry):
+            is_last_resort = (
+                last_resort_entry is not None
+                and entry.model_id == last_resort_entry.model_id
+            )
+            if self._pool.is_cooled_down(entry) and not is_last_resort:
                 continue
+            is_fallback = entry.model_id not in initial_entry_ids
+            probe_latency_ms: float | None = None
+            if is_fallback and not is_last_resort:
+                try:
+                    probe_ok, probe_latency_ms, probe_message = (
+                        await self._transport.probe_entry(entry)
+                    )
+                except Exception as exc:  # pragma: no cover - defensive probe guard
+                    probe_ok, probe_message = False, str(exc)
+                if not probe_ok:
+                    self._pool.set_cooldown(
+                        entry.model_id,
+                        60.0,
+                        f"备用模型探活失败：{probe_message}",
+                    )
+                    last_error = TransportError(
+                        f"备用模型 {entry.display_name} 探活失败：{probe_message}",
+                        kind="probe_failed",
+                        retryable=False,
+                    )
+                    continue
+                try:
+                    self._pool.hot_switch_slot(slot, entry.model_id)
+                except Exception:  # pragma: no cover - binding update is best effort
+                    pass
             model_deadline = min(deadline, now + self._transport.model_timeout(entry))
             from_id = attempted[-1] if attempted else configured_id
             if project_id and from_id and from_id != entry.model_id:
                 self._event_bus.emit_event(
                     project_id=project_id, layer="system", kind="model_switch", actor="model_pool",
-                    title="本次请求使用备用模型",
-                    message=f"槽位 {slot} 使用 {entry.display_name} 继续当前请求。",
+                    title="自动探活并热切换备用模型",
+                    message=(
+                        f"槽位 {slot} 已探活并热切换至 {entry.display_name}"
+                        + (f"（探活 {probe_latency_ms:.0f}ms）" if probe_latency_ms is not None else "")
+                        + "，继续当前请求。"
+                    ),
                     payload={
                         "slot": slot, "from_model_id": from_id, "to_model_id": entry.model_id,
                         "to_display_name": entry.display_name, "to_family": entry.family,
                         "to_transport": entry.transport,
-                        "reason": str(last_error)[:300] if last_error else "首选模型暂不可用",
+                        "reason": "auto_probe_hot_switch",
+                        "last_error": str(last_error)[:300] if last_error else "首选模型暂不可用",
+                        "probe_latency_ms": probe_latency_ms,
                     },
                 )
             attempted.append(entry.model_id)

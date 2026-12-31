@@ -67,7 +67,7 @@ async def control_l2(
     req: L2ControlRequest,
     c: AppContainer = Depends(get_container),
 ) -> L2State:
-    return c.l2_engine.control(project_id, req)
+    return await c.l2_engine.control(project_id, req)
 
 
 @router.post(

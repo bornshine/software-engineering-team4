@@ -426,6 +426,26 @@ async def test_4a_blocks_duplicate_ids_and_bidirectional_engine_term_cleaning(tm
         assert bad.lower() not in combined_text.lower()
 
 
+async def test_4a_blocks_cross_discipline_asset_id_conflict(tmp_path: Path) -> None:
+    _settings, _db, _bus, projects, engine = _make_env(tmp_path)
+    pid = await _run_mock_to_step4(engine, projects)
+    l1 = engine.get_state(pid)
+    art_asset = next(
+        aid
+        for req in l1.detail_pack.art_requirements
+        for aid in req.asset_ids
+        if aid.strip()
+    )
+    audio_req = l1.detail_pack.audio_requirements[0]
+    audio_req.asset_ids = list(dict.fromkeys([*audio_req.asset_ids, art_asset]))
+    projects.save_l1(pid, l1)
+    issues = engine._run_4a_rules(l1)
+    conflict = [i for i in issues if "资产 ID 跨工种冲突" in i.message]
+    assert conflict and conflict[0].severity == "blocker"
+    assert art_asset in conflict[0].message
+    assert "音频需求" in conflict[0].message and "美术需求" in conflict[0].message
+
+
 async def test_repair_circuit_breaker_and_manual_waive_and_edit(tmp_path: Path) -> None:
     _settings, _db, _bus, projects, engine = _make_env(tmp_path)
     pid = await _run_mock_to_step4(engine, projects)
@@ -472,6 +492,141 @@ async def test_repair_circuit_breaker_and_manual_waive_and_edit(tmp_path: Path) 
     assert edited.audit_report.passed is True
     sys001 = next(r for r in edited.detail_pack.system_requirements if r.req_id == "SYS-001")
     assert "0.2 秒" in sys001.acceptance_criteria
+
+
+async def test_fix_issue_mode_reaudits_and_clears_waivers(tmp_path: Path) -> None:
+    _settings, db, _bus, projects, engine = _make_env(tmp_path)
+    pid = await _run_mock_to_step4(engine, projects)
+    l1 = engine.get_state(pid)
+    l1.stage = "STEP4_AUDIT"
+    l1.audit_report.passed = False
+    l1.audit_report.circuit_broken = False
+    l1.audit_report.issues = [
+        AuditIssue(
+            issue_id="4b_1",
+            track="4B_experience",
+            severity="blocker",
+            node_ref="experience",
+            message="旧问题",
+            suggestion="请按建议修复",
+            waived=False,
+        ),
+        AuditIssue(
+            issue_id="4b_2",
+            track="4B_experience",
+            severity="warning",
+            node_ref="experience",
+            message="建议项",
+            suggestion="可选优化",
+            waived=True,
+        ),
+    ]
+    projects.save_l1(pid, l1)
+
+    with pytest.raises(WorkbenchError) as exc_info:
+        await engine.repair_audit(pid, L1AuditRepairRequest(mode="fix_issue", issue_ids=[]))
+    assert exc_info.value.envelope.code == "VALIDATION_ERROR"
+
+    with pytest.raises(WorkbenchError) as missing_info:
+        await engine.repair_audit(
+            pid, L1AuditRepairRequest(mode="fix_issue", issue_ids=["4b_missing"])
+        )
+    assert missing_info.value.envelope.code == "VALIDATION_ERROR"
+
+    fixed = await engine.repair_audit(
+        pid, L1AuditRepairRequest(mode="fix_issue", issue_ids=["4b_1"])
+    )
+    assert fixed.audit_report.passed is True
+    assert fixed.stage == "STEP5_REVIEW"
+    # Only the targeted issue is removed; other issue cards stay untouched.
+    assert [issue.issue_id for issue in fixed.audit_report.issues] == ["4b_2"]
+    assert fixed.audit_report.issues[0].waived is True
+    kinds = [event["kind"] for event in db.list_events(pid, limit=20)]
+    assert "l1_audit_issue_fixed" in kinds
+
+
+async def test_fix_issue_real_mode_applies_llm_patch(tmp_path: Path) -> None:
+    fake_llm = FakeLLMClient()
+    _settings, db, _bus, projects, engine = _make_env(tmp_path, llm_client=fake_llm)
+    pid = await _run_mock_to_step4(engine, projects)
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE projects SET execution_mode = 'real' WHERE project_id = ?",
+            (pid,),
+        )
+    l1 = engine.get_state(pid)
+    req_id = l1.detail_pack.system_requirements[0].req_id
+    fixed_skeleton = l1.skeleton.model_dump(mode="json")
+    fixed_skeleton["pitch_10s"] = "修复后的十秒卖点：一键修复。"
+    fixed_skeleton["design_decisions"] = list(fixed_skeleton["design_decisions"]) + [
+        "按体检建议补充新裁决。"
+    ]
+
+    def arch_handler(
+        schema: type[BaseModel], _sys: str, _usr: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        assert schema.__name__ == "_IssueFixLLMOutput"
+        return (
+            {
+                "summary": "按建议补充了卖点、文案与需求描述。",
+                "skeleton": fixed_skeleton,
+                "narration_briefing": "修复后的旁白简报。",
+                "ui_hints": [{"location": "选择台", "text": "修复文案", "note": "中性提示"}],
+                "restatements": [
+                    {
+                        "discipline": "narrative",
+                        "label": "叙事",
+                        "understanding": "修复后的叙事复述。",
+                        "key_risks": ["保持连续选择"],
+                    }
+                ],
+                "requirement_updates": [
+                    {"req_id": req_id, "description": "修复后的需求描述。"}
+                ],
+                "requirement_additions": [],
+            },
+            {"model_id": "fake-arch", "family": "fam_arch"},
+        )
+
+    fake_llm.handlers = {
+        "architect": arch_handler,
+    }
+    l1.stage = "STEP4_AUDIT"
+    l1.audit_report.passed = False
+    l1.audit_report.issues = [
+        AuditIssue(
+            issue_id="4b_1",
+            track="4B_experience",
+            severity="blocker",
+            node_ref="experience",
+            message="存在体验问题",
+            suggestion="请按建议补齐卖点与描述",
+        )
+    ]
+    projects.save_l1(pid, l1)
+
+    fixed = await engine.repair_audit(
+        pid, L1AuditRepairRequest(mode="fix_issue", issue_ids=["4b_1"])
+    )
+    assert fixed.skeleton.pitch_10s == "修复后的十秒卖点：一键修复。"
+    assert fixed.skeleton.version == l1.skeleton.version
+    assert fixed.skeleton.frozen is True
+    assert fixed.detail_pack.copywriting.narration_briefing == "修复后的旁白简报。"
+    assert fixed.detail_pack.copywriting.ui_hints[0]["text"] == "修复文案"
+    narrative = next(
+        r for r in fixed.detail_pack.restatements if r.discipline == "narrative"
+    )
+    assert narrative.understanding == "修复后的叙事复述。"
+    updated_req = next(
+        r for r in fixed.detail_pack.system_requirements if r.req_id == req_id
+    )
+    assert updated_req.description == "修复后的需求描述。"
+    assert "按体检建议补充新裁决" in fixed.detail_pack.master_plan_markdown
+    assert fixed.audit_report.passed is True
+    assert fixed.stage == "STEP5_REVIEW"
+    called = {(c["slot"], c["schema"]) for c in fake_llm.calls}
+    assert ("architect", "_IssueFixLLMOutput") in called
+    assert not any(call["schema"] == "_ExperienceAuditLLMOutput" for call in fake_llm.calls)
 
 
 async def test_real_mode_invokes_exact_slots_and_never_falls_back_on_error(tmp_path: Path) -> None:
@@ -574,11 +729,22 @@ async def test_real_mode_invokes_exact_slots_and_never_falls_back_on_error(tmp_p
                     "understanding": "单一输入窗口驱动状态。",
                     "key_risks": ["边界误差"],
                 },
+                "numeric_constants": [
+                    {
+                        "name": "PARRY_WINDOW_SEC",
+                        "value": "0.5",
+                        "unit": "s",
+                    }
+                ],
             },
             {"model_id": "fake-sys", "family": "fam_alpha"},
         )
 
+    seen_content_prompts: list[str] = []
+    seen_qa_prompts: list[str] = []
+
     def content_handler(_schema: type[BaseModel], _sys: str, _usr: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        seen_content_prompts.append(_usr)
         return (
             {
                 "scene_requirements": [
@@ -621,7 +787,10 @@ async def test_real_mode_invokes_exact_slots_and_never_falls_back_on_error(tmp_p
                     "character_roster": [{"role": "主角", "name": "守灯人", "tone": "沉稳"}],
                     "scene_dialogues": [{"scene": "开局", "speaker": "守灯人", "line": "稳住呼吸。"}],
                     "narration_briefing": "在闪光瞬间完成反击。",
-                    "ui_hints": [{"key": "cta", "text": "开始"}],
+                    "ui_hints": [{"key": "start_cta", "text": "开始"}],
+                    "interaction_copy": [
+                        {"key": "start_cta", "text": "开始", "context": "开局提示"}
+                    ],
                 },
                 "art_restatement": {"discipline": "art", "label": "美术理解", "understanding": "暖金高对比。", "key_risks": []},
                 "audio_restatement": {"discipline": "audio", "label": "音频理解", "understanding": "脆爽短音。", "key_risks": []},
@@ -632,6 +801,7 @@ async def test_real_mode_invokes_exact_slots_and_never_falls_back_on_error(tmp_p
         )
 
     def qa_handler(_schema: type[BaseModel], _sys: str, _usr: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        seen_qa_prompts.append(_usr)
         return (
             {"experience_summary": "独立审校通过，节奏清晰。", "issues": []},
             {"model_id": "fake-qa", "family": "fam_gamma"},
@@ -678,7 +848,41 @@ async def test_real_mode_invokes_exact_slots_and_never_falls_back_on_error(tmp_p
     assert "content_design" in slots_called
     qa_calls = [c for c in fake_llm.calls if c["slot"] == "independent_qa"]
     assert len(qa_calls) == 1
-    assert set(qa_calls[0]["avoid_families"]) == {"fam_alpha", "fam_beta"}
+    assert set(qa_calls[0]["avoid_families"]) == {
+        "fam_alpha", "fam_beta", "fam_creative", "fam_arch"
+    }
+    # Step 3 must run system -> scene -> copywriter as sequential dependent stages.
+    schema_positions = {
+        c["schema"]: idx for idx, c in enumerate(fake_llm.calls)
+        if c["schema"] in {"_SystemDetailLLMOutput", "_SceneDetailLLMOutput", "_CopywritingLLMOutput"}
+    }
+    assert (
+        schema_positions["_SystemDetailLLMOutput"]
+        < schema_positions["_SceneDetailLLMOutput"]
+        < schema_positions["_CopywritingLLMOutput"]
+    )
+    assert len(seen_content_prompts) == 2
+    # Scene detail prompt consumes the system requirements output.
+    assert "弹反时机判定" in seen_content_prompts[0]
+    assert "系统规则详设" in seen_content_prompts[0]
+    # Copywriter prompt reads the whole plan (system + scene/art/audio requirements).
+    assert "弹反时机判定" in seen_content_prompts[1]
+    assert "对决场景" in seen_content_prompts[1]
+    assert "清脆弹反音" in seen_content_prompts[1]
+    # Step 4B audit receives full requirement tables, not just counts.
+    assert seen_qa_prompts
+    assert "SYS-R1" in seen_qa_prompts[0] and "弹反时机判定" in seen_qa_prompts[0]
+    assert "SCN-R1" in seen_qa_prompts[0] and "对决场景" in seen_qa_prompts[0]
+    assert "ART-R1" in seen_qa_prompts[0] and "AUD-R1" in seen_qa_prompts[0]
+    # Frozen L1 tables: interaction copy + numeric constants reach the audit state.
+    assert any(
+        item.get("key") == "start_cta" and item.get("text") == "开始"
+        for item in audited.detail_pack.copywriting.interaction_copy
+    )
+    assert any(
+        item.get("name") == "PARRY_WINDOW_SEC"
+        for item in audited.detail_pack.numeric_constants
+    )
 
     # Now test NO silent fallback on WorkbenchError in real mode!
     failing_llm = FakeLLMClient(
