@@ -2250,6 +2250,7 @@ const executionBoard = (() => {
       if (kind === "retry_exhausted") return "自动重试已耗尽";
       return "多次返工待处理";
     };
+    const isPaused = Boolean(snap?.paused);
     const wdCount = waitingDispositionItems.filter((e) => e.kind === "waiting_disposition").length;
     const retryExhaustedCount = waitingDispositionItems.filter((e) => e.kind === "retry_exhausted").length;
     const headerBits = [];
@@ -2258,7 +2259,7 @@ const executionBoard = (() => {
     return `<section class="game-card" style="padding:14px 16px;margin-bottom:12px;border:1px solid rgba(224,108,85,0.78);background:rgba(196,90,69,0.12);" aria-label="待人工裁决的任务">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
             <strong style="font-size:14px;color:#ffb4a4;">⚠ 待人工处置（${waitingDispositionItems.length} 项：${esc(headerBits.join(" · "))}）— 查看失败摘要后可直接重做或补充指导</strong>
-            <span class="exec-note">修改指导为选填，留空点「开启新一轮」或「重置自动重试并继续运行」会自动记录审计说明</span>
+            <span class="exec-note">${isPaused ? "当前执行已暂停：可先仅重置自动重试计数，恢复执行后再继续自动运行" : "修改指导为选填，留空点「开启新一轮」或「重置自动重试并继续运行」会自动记录审计说明"}</span>
           </div>
           <div style="display:flex;flex-direction:column;gap:12px;">
             ${waitingDispositionItems.map(({ group: gObj, item: it, kind }) => {
@@ -2373,7 +2374,9 @@ const executionBoard = (() => {
                     ${modelSelectHtml}
                     ${guidanceBoxHtml}
                     <div class="exec-actions">
-                      <button type="button" class="primary-btn btn-xs" data-exec-action="reset_retries_and_run" data-task="${esc(tid)}" data-group="${esc(gid)}" ${enabled ? "" : "disabled"}>↻ 重置自动重试并继续运行</button>
+                      ${isPaused
+                        ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="reset_autorun_retries" data-task="${esc(tid)}" data-group="${esc(gid)}" ${enabled ? "" : "disabled"}>↻ 仅重置自动重试计数</button>${renderPausedActionHint()}`
+                        : `<button type="button" class="primary-btn btn-xs" data-exec-action="reset_retries_and_run" data-task="${esc(tid)}" data-group="${esc(gid)}" ${enabled ? "" : "disabled"}>↻ 重置自动重试并继续运行</button>`}
                       <button type="button" class="quiet-btn btn-xs" data-exec-action="open_worktable" data-task="${esc(tid)}" data-group="${esc(gid)}">展开工作台详情</button>
                       ${scenarioRelated ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="goto_l2_scenario" data-group="${esc(gid)}" data-task="${esc(tid)}" data-req="${esc(reqId)}" style="border-color:rgba(212,180,117,0.65);color:#f7e4b8;white-space:nowrap;">前往 02 核对场景 →</button>` : ""}
                     </div>
@@ -4846,7 +4849,7 @@ const executionBoard = (() => {
   board.addEventListener("click", handleBoardClick);
   function triggerBoardAction(action, taskId = "", groupId = "") {
     const fakeButton = {
-      dataset: { execAction: action, task: String(taskId || "") },
+      dataset: { execAction: action, task: String(taskId || ""), group: String(groupId || "") },
       closest(sel) {
         if (sel === "[data-review-group]") {
           return groupId ? { dataset: { reviewGroup: String(groupId) } } : null;
@@ -5156,6 +5159,13 @@ const executionBoard = (() => {
       render();
     } else if (action === "reset_retries_and_run") {
       if (busy || !selection || !snapshot) return;
+      if (snapshot?.paused) {
+        error = "";
+        notice = "执行层已暂停，无法重置并继续运行；请先点击上方「▶ 恢复执行」，或使用「仅重置自动重试计数」。";
+        if (typeof showToast === "function") showToast(notice, "warn");
+        render();
+        return;
+      }
       const tid = button.dataset.task || "";
       const gid = button.dataset.group || selectedGroupId || "";
       void (async () => {
@@ -5595,6 +5605,28 @@ const executionBoard = (() => {
           return _detectBackendWork();
         } finally {
           snapshot = prev;
+        }
+      },
+      triggerBoardActionForTest: (snap, action, taskId = "", groupId = "") => {
+        const prevSnap = snapshot;
+        const prevSel = selection;
+        const prevNotice = notice;
+        const prevError = error;
+        snapshot = snap;
+        selection = {
+          project: snap?.project_id || "proj-test",
+          url: `/api/projects/${encodeURIComponent(snap?.project_id || "proj-test")}/execution`,
+        };
+        notice = "";
+        error = "";
+        try {
+          triggerBoardAction(action, taskId, groupId);
+          return { notice, error };
+        } finally {
+          snapshot = prevSnap;
+          selection = prevSel;
+          notice = prevNotice;
+          error = prevError;
         }
       },
     };

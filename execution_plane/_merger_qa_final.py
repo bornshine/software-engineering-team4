@@ -882,6 +882,14 @@ class _TotalMergerQaFinalMixin:
                     candidate_commit=head_commit, candidate_tree=head_tree_value,
                     integration_base=head_commit,
                 )
+                self._emit_qa_final_progress(
+                    {
+                        "stage": "release_gate",
+                        "status": "running",
+                        "label": "正在核验发布门禁与历史合流证据",
+                    },
+                    progress_cb=progress_cb,
+                )
                 if not is_mock:
                     try:
                         if context_error is not None:
@@ -915,8 +923,35 @@ class _TotalMergerQaFinalMixin:
                         print(f"[qa-final] release_gate_error={str(release_gate_error)[:4000]}",
                               flush=True)
                 manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
+                self._emit_qa_final_progress(
+                    {
+                        "stage": "scenario_replay",
+                        "status": "running",
+                        "label": "正在运行全工程场景回放与 L1 终检",
+                    },
+                    progress_cb=progress_cb,
+                )
+
+                def _on_l1_progress(current: int, total: int, req_id: str) -> None:
+                    self._emit_qa_final_progress(
+                        {
+                            "stage": "scenario_replay",
+                            "status": "running",
+                            "current": current,
+                            "total": total,
+                            "group_id": "",
+                            "req_id": req_id,
+                            "label": (
+                                f"正在运行全工程场景回放与 L1 终检 "
+                                f"({current}/{total}: {req_id})"
+                            ),
+                        },
+                        progress_cb=progress_cb,
+                    )
+
                 l1_rep = _tm().run_level1_checks(
-                    sess, bund, qa_task, manifest, checkout, [], is_mock_mode=is_mock
+                    sess, bund, qa_task, manifest, checkout, [], is_mock_mode=is_mock,
+                    progress_cb=_on_l1_progress,
                 )
                 reviewed_files = sorted(
                     p.relative_to(checkout).as_posix()
@@ -927,6 +962,14 @@ class _TotalMergerQaFinalMixin:
                     and ".git" not in p.parts
                 )
                 if self.deliverable_auditor is not None:
+                    self._emit_qa_final_progress(
+                        {
+                            "stage": "deliverable_audit",
+                            "status": "running",
+                            "label": "正在执行交付物合规审计",
+                        },
+                        progress_cb=progress_cb,
+                    )
                     try:
                         deliverable_audit = dict(self.deliverable_auditor(sess, checkout) or {})
                     except Exception as exc:
@@ -1499,4 +1542,3 @@ class _TotalMergerQaFinalMixin:
                      stable_json_sha256(qa_snapshot) if qa_snapshot else None)},
             )
             return self._snapshot(project_id, spec_version)
-

@@ -5,7 +5,7 @@ import re
 import struct
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import yaml
 
 from .check_registry import (
@@ -208,6 +208,7 @@ def run_level1_checks(
     run_integ_replay: bool = True,
     run_external_replay: Optional[bool] = None,
     numeric_grounding_mode: Optional[str] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Level1Report:
     """
     §8.2 L1 确定性脚本检查（零模型调用，必过）+ 27 项注册表证据输出：
@@ -1070,29 +1071,39 @@ def run_level1_checks(
         qa_replay_entries: List[Dict[str, Any]] = []
         qa_replay_errs: List[str] = []
         qa_modes: Set[str] = set()
-        for t in sorted(session.tasks.values(), key=lambda x: x.task_id):
-            if t.kind == TaskKind.SYS and t.req_id:
-                qa_sys_tasks.append(t.task_id)
-                scenarios = load_scenarios_from_dir(workdir, t.req_id)
-                ok_replay, errs, rev = run_scenarios_replay_with_evidence(
-                    scenarios,
-                    workdir,
-                    t.req_id,
-                    replay_cmd=replay_cmd,
-                    is_mock_mode=is_mock_mode,
-                )
-                tauto = find_tautological_scenarios(scenarios)
-                if tauto:
-                    ok_replay = False
-                    errs = [*tauto, *errs]
-                    rev["tautology_errors"] = tauto
-                    rev["errors"] = [*tauto, *(rev.get("errors") or [])]
-                qa_modes.add(rev.get("run_mode", "MOCK"))
-                qa_replay_entries.append(rev)
-                if not ok_replay:
-                    prefixed = [f"[终验全量] {e}" for e in errs]
-                    failed.extend(prefixed)
-                    qa_replay_errs.extend(prefixed)
+        qa_sys_task_objs = [
+            t
+            for t in sorted(session.tasks.values(), key=lambda x: x.task_id)
+            if t.kind == TaskKind.SYS and t.req_id
+        ]
+        qa_sys_total = len(qa_sys_task_objs)
+        for qa_sys_idx, t in enumerate(qa_sys_task_objs, 1):
+            if callable(progress_cb):
+                try:
+                    progress_cb(qa_sys_idx, qa_sys_total, t.req_id)
+                except Exception:
+                    pass
+            qa_sys_tasks.append(t.task_id)
+            scenarios = load_scenarios_from_dir(workdir, t.req_id)
+            ok_replay, errs, rev = run_scenarios_replay_with_evidence(
+                scenarios,
+                workdir,
+                t.req_id,
+                replay_cmd=replay_cmd,
+                is_mock_mode=is_mock_mode,
+            )
+            tauto = find_tautological_scenarios(scenarios)
+            if tauto:
+                ok_replay = False
+                errs = [*tauto, *errs]
+                rev["tautology_errors"] = tauto
+                rev["errors"] = [*tauto, *(rev.get("errors") or [])]
+            qa_modes.add(rev.get("run_mode", "MOCK"))
+            qa_replay_entries.append(rev)
+            if not ok_replay:
+                prefixed = [f"[终验全量] {e}" for e in errs]
+                failed.extend(prefixed)
+                qa_replay_errs.extend(prefixed)
 
         details["qa_final_replay"] = qa_replay_entries
         if not qa_sys_tasks:

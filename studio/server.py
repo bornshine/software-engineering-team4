@@ -1250,7 +1250,39 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "max_workers": int(body.get("max_workers") or 2),
                 "reset_retries": True,
             }
+            project_paused = False
             if srv.execution_runtime is not None:
+                try:
+                    rt = srv.execution_runtime
+                    getter = getattr(rt, "get_snapshot", None)
+                    if not callable(getter):
+                        getter = getattr(rt, "get_live_status_snapshot", None)
+                    if callable(getter):
+                        snap = getter(project_id)
+                        project_paused = bool(
+                            isinstance(snap, dict) and snap.get("paused") is True
+                        )
+                except Exception as exc:
+                    logger.debug("failover paused check skipped: %s", exc)
+            elif srv.execution_url:
+                try:
+                    live = _fetch_l3_json(
+                        srv.execution_url,
+                        f"/execution/api/projects/{quote(project_id, safe='')}/live-status",
+                        timeout=5.0,
+                    )
+                    project_paused = bool(
+                        isinstance(live, dict) and live.get("paused") is True
+                    )
+                except Exception as exc:
+                    logger.debug("failover paused check over HTTP skipped: %s", exc)
+            if project_paused:
+                autorun_res = {
+                    "accepted": False,
+                    "reason": "paused",
+                    "message": "已切换健康模型，但项目处于暂停态，请先点击「▶ 恢复执行」后继续。",
+                }
+            elif srv.execution_runtime is not None:
                 try:
                     jobs = (
                         getattr(srv.execution_runtime, "autorun_jobs", None)

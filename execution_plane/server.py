@@ -46,7 +46,7 @@ from se_contracts.schemas import (
     TaskStatus,
     TechProfile,
 )
-from se_contracts.write_scope import get_scenario_dir
+from se_contracts.write_scope import get_scenario_dir, is_path_allowed
 
 from ._merger_qa_final import (
     reset_qa_final_progress_callback,
@@ -66,6 +66,9 @@ _AUTORUN_LOCK_REGISTRY_GUARD = threading.Lock()
 # 人工激活门或 L2 交接边界，TECH_REJECTED 是失败终态，均不可配置为可继续终态。
 _AUTORUN_CHAIN_TERMINAL_STATUSES = ("MILESTONE_ACTIVE",)
 _AUTORUN_CHAIN_REPLAY_LIMIT = 64
+_AUTORUN_PAUSED_STOP_DETAIL = (
+    "当前项目处于暂停态（paused），请先点击「▶ 恢复执行」后再推进或返工。"
+)
 
 # ---- Customer-level diagnostic & model-override security helpers ----------
 
@@ -474,8 +477,205 @@ def _infer_rework_target_task_ids(
     for tid in eligible:
         if f"[{tid}]" in reason_text:
             _add(tid)
+    if not inferred:
+        ev_dict = ev if isinstance(ev, dict) else {}
+        for tid in _resolve_rework_findings_target_ids(
+            eligible,
+            items_map,
+            cand_items,
+            ev_dict,
+            proposed_evidence=pr.get("proposed_evidence"),
+        ):
+            _add(tid)
 
     return inferred if inferred else sorted(eligible)
+
+
+_REWORK_REF_LINE_RE = re.compile(r":\d+(?::\d+)?$")
+
+
+def _normalize_rework_evidence_path(value: Any) -> str:
+    """Normalize finding paths: res:// -> game/, strip ./ ::symbol and :line suffixes."""
+    text = str(value or "").strip().strip("`'\"")
+    if not text:
+        return ""
+    had_res = text.lower().startswith("res://")
+    if had_res:
+        text = text[6:]
+    text = text.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    if "::" in text:
+        text = text.split("::", 1)[0]
+    text = _REWORK_REF_LINE_RE.sub("", text)
+    text = text.strip()
+    if had_res and text and not text.startswith("game/"):
+        text = "game/" + text
+    return text
+
+
+def _rework_item_scope_entries(item: Any, candidate_item: Any) -> List[str]:
+    scopes: List[str] = []
+    for source in (item, candidate_item):
+        if not isinstance(source, dict):
+            continue
+        for key in ("write_scope", "writable_paths", "authorized_write_scope"):
+            raw = source.get(key)
+            if isinstance(raw, str) and raw.strip():
+                vals = [raw]
+            elif isinstance(raw, (list, tuple, set)):
+                vals = [str(v) for v in raw if isinstance(v, str) and v.strip()]
+            elif isinstance(raw, dict):
+                vals = [str(k) for k in raw if str(k).strip()]
+            else:
+                vals = []
+            for val in vals:
+                normalized = val.replace("\\", "/").strip()
+                if normalized and normalized not in scopes:
+                    scopes.append(normalized)
+    return scopes
+
+
+def _rework_collect_known_files(raw: Any, out: set[str]) -> None:
+    if isinstance(raw, dict):
+        for key in raw:
+            norm = _normalize_rework_evidence_path(key)
+            if norm:
+                out.add(norm)
+    elif isinstance(raw, (list, tuple, set)):
+        for entry in raw:
+            if isinstance(entry, str):
+                norm = _normalize_rework_evidence_path(entry)
+            elif isinstance(entry, dict):
+                norm = _normalize_rework_evidence_path(
+                    entry.get("path") or entry.get("file") or entry.get("file_path") or ""
+                )
+            else:
+                norm = ""
+            if norm:
+                out.add(norm)
+
+
+def _rework_item_known_files(item: Any, candidate_item: Any) -> set[str]:
+    files: set[str] = set()
+    if isinstance(item, dict):
+        _rework_collect_known_files(item.get("files"), files)
+        for version in item.get("versions") or []:
+            if isinstance(version, dict):
+                _rework_collect_known_files(version.get("files"), files)
+                _rework_collect_known_files(version.get("tree_files"), files)
+    if isinstance(candidate_item, dict):
+        _rework_collect_known_files(candidate_item.get("files"), files)
+        _rework_collect_known_files(candidate_item.get("tree_files"), files)
+    return files
+
+
+def _rework_scope_prefix_score(path: str, scopes: List[str]) -> int:
+    best = 0
+    for raw_scope in scopes:
+        scope = raw_scope.replace("\\", "/").strip()
+        if not scope:
+            continue
+        if scope.lower().startswith("res://"):
+            scope = _normalize_rework_evidence_path(scope)
+        while scope.startswith("./"):
+            scope = scope[2:]
+        scope = scope.lstrip("/")
+        if not scope:
+            continue
+        try:
+            allowed = is_path_allowed(path, [scope])
+        except Exception:
+            allowed = False
+        if not allowed:
+            continue
+        score = len(scope.rstrip("/")) * 2 + (1 if scope.endswith("/") else 2)
+        if score > best:
+            best = score
+    return best
+
+
+def _resolve_rework_findings_target_ids(
+    eligible: List[str],
+    items_map: Dict[str, Any],
+    cand_items: Dict[str, Any],
+    evidence: Dict[str, Any],
+    proposed_evidence: Any = None,
+) -> List[str]:
+    """Match failure findings' paths to group items via write_scope / known files."""
+    if not isinstance(evidence, dict):
+        evidence = {}
+    containers: List[Any] = [evidence.get("findings"), evidence.get("l2_findings")]
+    if isinstance(proposed_evidence, dict):
+        containers.extend(
+            [proposed_evidence.get("findings"), proposed_evidence.get("l2_findings")]
+        )
+    findings: List[Dict[str, Any]] = []
+    seen_findings: set[int] = set()
+    for raw in containers:
+        if not isinstance(raw, list):
+            continue
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            marker = id(entry)
+            if marker in seen_findings:
+                continue
+            seen_findings.add(marker)
+            findings.append(entry)
+    eligible_set = set(eligible)
+    matched: List[str] = []
+
+    def _add(tid: str) -> None:
+        if tid in eligible_set and tid not in matched:
+            matched.append(tid)
+
+    for finding in findings:
+        if str(finding.get("result") or "").strip().upper() in {"PASS", "PASSED", "OK"}:
+            continue
+        explicit_hit = False
+        for key in ("task_id", "item_id", "target_task_id"):
+            raw_tid = finding.get(key)
+            if isinstance(raw_tid, str) and raw_tid in eligible_set:
+                _add(raw_tid)
+                explicit_hit = True
+        if explicit_hit:
+            continue
+        norm_paths: List[str] = []
+        for raw_path in (
+            finding.get("failing_symbol_or_path"),
+            finding.get("path"),
+            finding.get("file"),
+            finding.get("file_path"),
+        ):
+            norm = _normalize_rework_evidence_path(raw_path)
+            if norm and norm not in norm_paths:
+                norm_paths.append(norm)
+        for norm_path in norm_paths:
+            file_hits: List[str] = []
+            scope_scores: List[tuple[int, str]] = []
+            for tid in eligible:
+                item = items_map.get(tid) if isinstance(items_map, dict) else None
+                cand_item = cand_items.get(tid) if isinstance(cand_items, dict) else None
+                if norm_path in _rework_item_known_files(item, cand_item):
+                    file_hits.append(tid)
+                score = _rework_scope_prefix_score(
+                    norm_path, _rework_item_scope_entries(item, cand_item)
+                )
+                if score > 0:
+                    scope_scores.append((score, tid))
+            chosen: List[str] = []
+            if file_hits:
+                chosen = file_hits
+            elif scope_scores:
+                best_score = max(score for score, _tid in scope_scores)
+                chosen = [tid for score, tid in scope_scores if score == best_score]
+            for tid in chosen:
+                _add(tid)
+            if chosen:
+                break
+    return matched
 
 
 def _autorun_chain_clock() -> float:
@@ -3449,6 +3649,7 @@ class StandaloneExecutionRuntime:
                 "paused_for_human": False,
                 "stop_category": "noop",
                 "stopped_reason": "paused",
+                "stop_detail": _AUTORUN_PAUSED_STOP_DETAIL,
                 "waiting_disposition_groups": wait_groups,
                 "waiting_disposition_items": wait_items,
                 "snapshot": snap,
@@ -4248,6 +4449,7 @@ class StandaloneExecutionRuntime:
                 "paused_for_human": False,
                 "stop_category": "noop",
                 "stopped_reason": "paused",
+                "stop_detail": _AUTORUN_PAUSED_STOP_DETAIL,
             }
         spec_version = snap["spec_version"]
         target_gid = group_id
@@ -7125,6 +7327,18 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun", path)
             if m:
+                try:
+                    _paused_snap = rt.get_snapshot(m.group(1))
+                except Exception:
+                    _paused_snap = None
+                if isinstance(_paused_snap, dict) and _paused_snap.get("paused") is True:
+                    self._send_error_json(
+                        409,
+                        "ERR_EXEC_PAUSED",
+                        "当前项目处于暂停态，请先点击「▶ 恢复执行」后再继续。",
+                        {"reason": "paused"},
+                    )
+                    return
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
                 raw_gid = body.get("group_id")
                 gid_str = str(raw_gid).strip() if raw_gid else ""
@@ -7147,6 +7361,18 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun_wave", path)
             if m:
+                try:
+                    _paused_snap = rt.get_snapshot(m.group(1))
+                except Exception:
+                    _paused_snap = None
+                if isinstance(_paused_snap, dict) and _paused_snap.get("paused") is True:
+                    self._send_error_json(
+                        409,
+                        "ERR_EXEC_PAUSED",
+                        "当前项目处于暂停态，请先点击「▶ 恢复执行」后再继续。",
+                        {"reason": "paused"},
+                    )
+                    return
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
                 status, res = self.server.autorun_jobs.submit(
                     rt.autorun_wave,
@@ -7166,6 +7392,18 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun_chain", path)
             if m:
+                try:
+                    _paused_snap = rt.get_snapshot(m.group(1))
+                except Exception:
+                    _paused_snap = None
+                if isinstance(_paused_snap, dict) and _paused_snap.get("paused") is True:
+                    self._send_error_json(
+                        409,
+                        "ERR_EXEC_PAUSED",
+                        "当前项目处于暂停态，请先点击「▶ 恢复执行」后再继续。",
+                        {"reason": "paused"},
+                    )
+                    return
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
                 status, res = self.server.autorun_jobs.submit(
                     rt.autorun_chain,
