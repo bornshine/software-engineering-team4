@@ -9,12 +9,12 @@ import os
 import time
 from contextlib import closing
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from se_contracts.hashing import canonical_content_bytes, stable_json_sha256
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError
+from se_contracts.state_owner import safe_temp_dir as _safe_temp_dir
 from se_contracts.write_scope import is_path_allowed
 
 from .integ_runtime import (
@@ -1925,7 +1925,7 @@ class _ServiceReviewMixin:
                 task_id=task.task_id, attempt=new_version,
                 files=[ArtifactFile(path=path, sha256=sha)
                        for path, sha in declared.items()])
-            with TemporaryDirectory(prefix="se-exec-restore-") as directory:
+            with _safe_temp_dir(prefix="se-exec-restore-") as directory:
                 root = Path(directory)
                 for entry in files:
                     target = root / entry["path"]

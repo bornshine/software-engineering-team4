@@ -47,6 +47,7 @@ from .schemas import (
     StateEventsContract,
     SystemDeliverable,
 )
+from .state_owner import safe_temp_dir
 from .write_scope import get_scenario_dir, get_seam_scenario_dir
 from se_llm import (
     DEFAULT_MAGPIE_API_BASE,
@@ -1415,7 +1416,7 @@ def _author_scenarios_via_llm(
                     cli_payload["revision_note"] = f"{force_revision_note}{repair_hint}"
                 cli_raw_text = ""
                 try:
-                    with tempfile.TemporaryDirectory(prefix="se-scen-cli-") as cli_cwd:
+                    with safe_temp_dir(prefix="se-scen-cli-") as cli_cwd:
                         cli_res = cli_client.invoke(
                             "scenario_author",
                             sys_prompt,
@@ -3551,7 +3552,7 @@ def _author_one_seam_scenario_via_llm(
                 api_key_env=api_key_env,
                 api_key=api_key or None,
             )
-            with tempfile.TemporaryDirectory(prefix="se-seam-cli-") as cli_cwd:
+            with safe_temp_dir(prefix="se-seam-cli-") as cli_cwd:
                 cli_res = cli_client.invoke(
                     "seam_scenario_author",
                     sys_prompt,

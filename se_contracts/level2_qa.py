@@ -9,7 +9,6 @@ import logging
 import mimetypes
 import os
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -33,6 +32,7 @@ from .contract_checks import (
 from . import integ_runtime_contract as _integ_contract
 from .model_pool import normalize_model_bare_name
 from .numeric_grounding import NumericGroundingConfig, extract_numbers
+from .state_owner import safe_temp_dir
 from .schemas import (
     FAILURE_CATEGORY_VALUES,
     HandoffBundle,
@@ -661,7 +661,7 @@ def _call_l2_qa_cli_model(
     last_error = ""
     for attempt_index in range(total_attempts):
         requests_made += 1
-        with tempfile.TemporaryDirectory(prefix="se-l2-qa-cli-") as cli_cwd:
+        with safe_temp_dir(prefix="se-l2-qa-cli-") as cli_cwd:
             res = client.invoke(
                 "l2_qa",
                 system_prompt,

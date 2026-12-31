@@ -14,12 +14,12 @@ import wave
 import xml.etree.ElementTree as ET
 from contextlib import closing
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
 
 from se_contracts.context import BOOTSTRAP_SKELETON_REVIEW_SCOPE
 from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError, TaskKind
+from se_contracts.state_owner import safe_temp_dir as _safe_temp_dir
 from se_contracts.tech_scaffold import (
     build_deterministic_web_tech_scaffold,
     supports_deterministic_web_tech,
@@ -256,13 +256,13 @@ def _extract_total_rejection_feedback(
     for inner, outer in bs_candidates:
         for key in ("error", "stderr", "stdout"):
             value = inner.get(key) if inner.get(key) not in (None, "") else outer.get(key)
-            text = _clip_feedback_text(value, limit=520, max_lines=8)
+            text = _clip_feedback_text(value, limit=2000, max_lines=8)
             if text:
                 build_parts.append(f"{key}: {text}")
     if not build_parts:
         bs_detail = str((bs or {}).get("detail") or "").strip() if isinstance(bs, dict) else ""
         if bs_detail:
-            build_parts.append(bs_detail[:520])
+            build_parts.append(bs_detail[:2000])
     if build_parts:
         lines.append("构建冒烟失败输出：" + " | ".join(dict.fromkeys(build_parts)))
 
@@ -1280,7 +1280,7 @@ class _ServiceProduceMixin:
         input_normalizations = []
         sys_prompt = ""
         prev_fb = []
-        with TemporaryDirectory(prefix="se-exec-") as directory:
+        with _safe_temp_dir(prefix="se-exec-") as directory:
             root = Path(directory)
             if item.get("derived"):
                 source = group["items"][item["source_task_id"]]["versions"][-1]
@@ -1925,7 +1925,7 @@ class _ServiceProduceMixin:
             def _run_repair_checks(candidate_files):
                 """在修复后的候选文件上重跑 L1、清单/联调静态门与复审（等价于一次完整审查）。"""
                 candidate_declared = {entry["path"]: entry["sha256"] for entry in candidate_files}
-                with TemporaryDirectory(prefix="se-exec-repair-") as repair_dir:
+                with _safe_temp_dir(prefix="se-exec-repair-") as repair_dir:
                     repair_root = Path(repair_dir)
                     for entry in candidate_files:
                         target = repair_root / entry["path"]

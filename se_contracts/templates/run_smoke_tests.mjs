@@ -17,6 +17,16 @@ function emit(payload) {
   );
 }
 
+function clipTestOutput(text, limit = 2000) {
+  const raw = String(text || "").trim();
+  if (raw.length <= limit) return raw;
+  const marker = "\n...\n";
+  const budget = Math.max(0, limit - marker.length);
+  const head = Math.floor(budget / 3);
+  const tail = budget - head;
+  return raw.slice(0, head) + marker + raw.slice(raw.length - tail);
+}
+
 function mustExist(relPath) {
   if (!fs.existsSync(path.join(root, relPath))) errors.push(`缺少 ${relPath}`);
 }
@@ -458,7 +468,7 @@ for (const item of testSources) {
   const exitCode = proc.status === null ? null : proc.status;
   const ok = exitCode === 0 && !proc.error;
   if (!ok) {
-    const detail = String(proc.error ? proc.error.message : (proc.stderr || proc.stdout || "")).trim().slice(0, 400);
+    const detail = clipTestOutput(proc.error ? proc.error.message : (proc.stderr || proc.stdout || ""), 2000);
     errors.push(`${rel(item.file)}: 测试执行失败 (exit=${exitCode === null ? "null" : exitCode})${detail ? " " + detail : ""}`);
   }
   testResults.push({

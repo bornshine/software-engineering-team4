@@ -36,7 +36,7 @@ from se_contracts.model_pool import (
     normalize_mode,
     normalize_model_bare_name,
 )
-from se_contracts.state_owner import atomic_write_text
+from se_contracts.state_owner import atomic_write_text, safe_temp_dir
 from se_llm import CliLlmClient, HttpLlmClient, detect_local_runtimes
 from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
@@ -155,10 +155,9 @@ class CliArchitectClient:
     ) -> tuple[Any, int, int, float]:
         # temperature / max_tokens / extra attempts are not exposed by CLI runtimes;
         # the planner still applies its own repair loop on top of this single call.
-        from tempfile import TemporaryDirectory
         from se_contracts.schemas import OrchestratorError
 
-        with TemporaryDirectory(prefix="se-arch-cli-") as cli_cwd:
+        with safe_temp_dir(prefix="se-arch-cli-") as cli_cwd:
             res = self._cli.invoke(
                 "arch_plan",
                 system_prompt,

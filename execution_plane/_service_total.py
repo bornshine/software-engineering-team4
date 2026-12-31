@@ -1618,7 +1618,7 @@ class _ServiceTotalMixin:
             scope, task_id = None, None
             evidence = mapped[0][0] if mapped else (refs[0] if refs else code or None)
             confidence = 0.4
-        reason = (failure.get("detail") or code or "总合流验证未通过").strip()[:2000]
+        reason = (failure.get("detail") or code or "总合流验证未通过").strip()[:4096]
         return {
             "expected_revision": group["state_revision"],
             "reason": reason or "总合流验证未通过",

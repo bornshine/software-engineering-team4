@@ -28,7 +28,6 @@ import re
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from subprocess import TimeoutExpired
-from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from typing import Literal
 from urllib.error import HTTPError, URLError
@@ -39,6 +38,7 @@ from pydantic import ConfigDict, Field, ValidationError, field_validator, model_
 
 from se_contracts.budget import BudgetGuard
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
+from se_contracts.state_owner import safe_temp_dir as _safe_temp_dir
 from se_contracts.model_pool import (
     BANNED_MODELS,
     ERR_MOCK_NOT_EXPLICIT,
@@ -3014,7 +3014,7 @@ class Calls:
             timed_out_exc = False
             try:
                 hb_handle = _start_nonstream_heartbeat(self.heartbeat)
-                with TemporaryDirectory(prefix="se-exec-cli-") as folder:
+                with _safe_temp_dir(prefix="se-exec-cli-") as folder:
                     try:
                         result = worker.invoke(
                             "execution",

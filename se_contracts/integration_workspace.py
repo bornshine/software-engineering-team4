@@ -78,12 +78,21 @@ def _format_smoke_failure_summary(
     returncode: Optional[int],
     stdout: str,
     stderr: str,
-    limit: int = 900,
+    limit: int = 4000,
 ) -> str:
     """Build a concise smoke/build failure summary that strips Node warning noise
     and preserves exact failing lines (plus tail context) within ``limit`` chars."""
     prefix = f"{label} exit={returncode}: "
     body_budget = max(80, int(limit) - len(prefix))
+
+    def _clip_keep_edges(line: str, cap: int) -> str:
+        if len(line) <= cap:
+            return line
+        marker = "..."
+        budget = max(0, cap - len(marker))
+        head = budget // 3
+        tail = budget - head
+        return line[:head] + marker + (line[-tail:] if tail > 0 else "")
 
     raw_lines: List[str] = []
     for chunk in (stderr or "", stdout or ""):
@@ -111,32 +120,37 @@ def _format_smoke_failure_summary(
 
     parts: List[str] = []
     used = 0
+    included_idx: set[int] = set()
     if signal_lines:
         sig_budget = body_budget if len(tail_lines) == 0 else int(body_budget * 0.68)
-        for ln in signal_lines:
+        signal_indices = sorted(seen_signal_idx)
+        for idx, ln in zip(signal_indices, signal_lines):
             # Avoid duplicating huge lines that blow out the entire budget
-            piece = ln if len(ln) <= 320 else ln[:317] + "..."
+            piece = _clip_keep_edges(ln, max(80, min(3800, sig_budget)))
             add_len = len(piece) + (1 if parts else 0)
             if used + add_len > sig_budget:
                 break
             parts.append(piece)
+            included_idx.add(idx)
             used += add_len
 
     # Append tail lines not already included (preserve tail over noisy head)
-    existing = set(parts)
+    tail_indices = list(range(max(0, len(raw_lines) - len(tail_lines)), len(raw_lines)))
     tail_add: List[str] = []
     rem = body_budget - used - (5 if parts else 0)
     if rem > 40:
-        for ln in reversed(tail_lines):
-            if ln in existing:
+        for idx in reversed(tail_indices):
+            if idx in included_idx:
                 continue
-            piece = ln if len(ln) <= 280 else ln[:277] + "..."
+            ln = raw_lines[idx]
+            piece = _clip_keep_edges(ln, min(2000, max(280, body_budget)))
             add_len = len(piece) + (1 if tail_add else 0)
             if add_len > rem:
                 if not tail_add and rem > 30:
                     tail_add.append(piece[-rem:])
                 break
             tail_add.append(piece)
+            included_idx.add(idx)
             rem -= add_len
         tail_add.reverse()
 
@@ -578,7 +592,7 @@ class WorkspaceManager:
                         proc.returncode,
                         proc.stdout or "",
                         proc.stderr or "",
-                        limit=900,
+                        limit=4000,
                     )
                     break
                 if "godot" in cmd.lower():

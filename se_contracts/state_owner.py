@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import logging
 import os
 from pathlib import Path
 import shutil
 import stat
 import tempfile
 import time
+from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 
 def utc_now_iso() -> str:
@@ -71,6 +75,53 @@ def force_rmtree(path: Path) -> None:
         except OSError:
             time.sleep(0.05)
     shutil.rmtree(path, ignore_errors=True)
+
+
+_TEMP_CLEANUP_RETRY_DELAYS = (0.05, 0.1, 0.2)
+
+
+def cleanup_temp_dir(path, *, delay_sec: float = 0.05, retries: int = 3) -> bool:
+    """Best-effort temp-dir cleanup that never raises on transient Windows locks.
+
+    Windows may still hold a handle on a CLI working directory for a few moments
+    after the child process exits (WinError 32).  A cleanup failure must never
+    destroy an already successful CLI AI result, so retry a few times with
+    exponential delays, clear read-only attributes, then downgrade the final
+    failure to a warning log.
+    """
+    target = Path(path)
+    if not target.exists():
+        return True
+    delays = _TEMP_CLEANUP_RETRY_DELAYS[: max(1, int(retries))]
+    last_exc: Optional[BaseException] = None
+    for idx, backoff in enumerate(delays):
+        try:
+            shutil.rmtree(target, onerror=_handle_remove_readonly)
+            return True
+        except OSError as exc:
+            last_exc = exc
+            if idx < len(delays) - 1:
+                time.sleep(max(delay_sec, backoff))
+    logger.warning(
+        "临时目录清理失败（已忽略，不中断已完成的调用）: %s (%s)",
+        target,
+        last_exc,
+    )
+    return False
+
+
+@contextmanager
+def safe_temp_dir(prefix: str = "se-tmp-", *, dir: Optional[str] = None):
+    """Create a temporary directory whose cleanup is fault-tolerant.
+
+    Yields the directory path as ``str`` just like ``TemporaryDirectory``;
+    cleanup errors (e.g. Windows WinError 32) are logged and swallowed.
+    """
+    folder = Path(tempfile.mkdtemp(prefix=prefix, dir=dir))
+    try:
+        yield str(folder)
+    finally:
+        cleanup_temp_dir(folder)
 
 
 @contextmanager
