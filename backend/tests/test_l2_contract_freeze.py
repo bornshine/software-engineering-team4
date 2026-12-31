@@ -142,10 +142,10 @@ async def test_rev05_frozen_slice_contract_schema_digest_and_dispatch_package(
     assert_valid_contract(_node(after, "grp_foundation").slice_contract)
 
 
-async def test_rev05_slice_contract_extracts_copy_keys_and_numeric_constants(
+async def test_rev05_slice_contract_freezes_registered_copy_and_numeric_constants(
     tmp_path: Path,
 ) -> None:
-    """[REV-05] copy_keys (ui_hints + explicit markers) and numeric constants with sources are frozen into the contract and re-verifiable by digest."""
+    """[REV-05] Freeze finalized copy and numbers without promoting prose or event IDs."""
     pid, eng, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
     _, l1, _, _ = projects.load_all(pid)
     bundle = l1.frozen_bundle
@@ -155,7 +155,7 @@ async def test_rev05_slice_contract_extracts_copy_keys_and_numeric_constants(
         if r.req_id == "REQ_SYS_01":
             r = r.model_copy(
                 update={
-                    "description": r.description + "；文案键：start_cta，结算按钮使用 `retry_cta` 与 wave_banner 文案，连击 combo_count >= 5",
+                    "description": r.description + "；文案键：start_cta，内部事件 `retry_event`，临时标签：文案键：not_registered，连击 combo_count >= 5",
                     "acceptance_criteria": r.acceptance_criteria + " 且 combo_count >= 5",
                 }
             )
@@ -165,7 +165,7 @@ async def test_rev05_slice_contract_extracts_copy_keys_and_numeric_constants(
             "system_requirements": new_reqs,
             "copywriting": CopywritingPack(
                 narration_briefing="欢迎来到星尘弹珠。",
-                ui_hints=[{"key": "wave_banner", "text": "第 X 波"}],
+                interaction_copy=[{"key": "start_cta", "text": "开始"}, {"key": "wave_banner", "text": "第 X 波"}],
             ),
         }
     )
@@ -179,9 +179,9 @@ async def test_rev05_slice_contract_extracts_copy_keys_and_numeric_constants(
     assert_valid_contract(contract)
 
     copy_keys = {e["key"]: e["referenced_by"] for e in contract["copy_keys"]}
-    assert {"start_cta", "retry_cta", "wave_banner"}.issubset(set(copy_keys))
-    for key in ("start_cta", "retry_cta", "wave_banner"):
-        assert copy_keys[key], key
+    assert set(copy_keys) == {"start_cta", "wave_banner"}
+    assert all(copy_keys.values())
+    assert {e["key"]: e["text"] for e in contract["copy_keys"]} == {"start_cta": "开始", "wave_banner": "第 X 波"}
     numeric = {(c["name"], c["value"]) for c in contract["numeric_constants"]}
     assert ("combo_count", "5") in numeric
     assert ("score", "10") in numeric

@@ -32,7 +32,7 @@ function isEditingOutsideAttention(active: EventTarget | null): boolean {
 }
 
 /**
- * Single global centered blocking modal handling all 7 attention kinds.
+ * Single global centered blocking modal for project attention items.
  * Strictly obeys anti-interrupt discipline: never steals focus while
  * Model/Engine panel is open or user is actively typing in an input/textarea.
  */
@@ -54,6 +54,7 @@ export function AttentionModal() {
     refreshL3,
     runAction,
     pushToast,
+    isBusy,
   } = useWorkspace();
 
   const [typingPaused, setTypingPaused] = useState(false);
@@ -174,7 +175,12 @@ export function AttentionModal() {
 
   const item = activeAttentionItem;
   const payload = item.payload || {};
-  const isDanger = item.kind === "model_failure" || item.kind === "l2_adjudication";
+  const technicalBlock = item.kind === "l3_technical_block";
+  const isDanger = item.kind === "model_failure" || item.kind === "l2_adjudication" || technicalBlock;
+  const blockedGroup = technicalBlock && typeof payload.group_id === "string" ? payload.group_id : "";
+  const failedChecks = Array.isArray(payload.failed_checks)
+    ? payload.failed_checks.filter((check): check is string => typeof check === "string")
+    : [];
 
   const afterAction = async () => {
     await Promise.all([
@@ -274,7 +280,7 @@ export function AttentionModal() {
       >
         <div className="studio-attn-head">
           <div className="studio-attn-title">
-            <span className="chip gold">关键决策截断</span>
+            <span className="chip gold">{technicalBlock ? "技术阻塞" : "关键决策截断"}</span>
             <span className="chip">{item.layer.toUpperCase()}</span>
             <span>{item.title}</span>
           </div>
@@ -291,6 +297,38 @@ export function AttentionModal() {
           <div className="studio-attn-item">
             <div style={{ color: "var(--text-sub)", lineHeight: 1.65 }}>{item.summary}</div>
           </div>
+
+          {technicalBlock && (
+            <div className="studio-attn-item">
+              <div className="studio-attn-checklist">
+                {(failedChecks.length ? failedChecks : [String(payload.error_summary ?? "")])
+                  .filter(Boolean)
+                  .map((check, index) => <div key={index} className="panel-sub">{check}</div>)}
+              </div>
+              {payload.retry_available !== true && (
+                <p className="panel-sub">请先恢复排程或处理当前门禁，再重试此切片。</p>
+              )}
+              <div className="studio-attn-actions">
+                <button
+                  type="button"
+                  className="studio-btn primary"
+                  disabled={isBusy || !blockedGroup || payload.retry_available !== true}
+                  onClick={async () => {
+                    const next = await runAction(
+                      () => apiClient.rerunL3Group(selectedProjectId, blockedGroup, {
+                        expected_revision: l3State?.revision,
+                      }),
+                      "重试切片失败",
+                    );
+                    if (next) setL3State(next);
+                    await afterAction();
+                  }}
+                >
+                  重试此切片
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* 1. gate_engine */}
           {item.kind === "gate_engine" && (

@@ -1743,6 +1743,7 @@ async def test_real_art_and_narrative_writers_follow_canonical_naming_and_regist
 
     from app.models.l3 import TaskExecutionRecord
     from app.services.l3_engine import (
+        GeneratedNarrativeContent,
         GeneratedNarrativeOutput,
         GeneratedSvgOutput,
         L3Engine,
@@ -1816,6 +1817,25 @@ async def test_real_art_and_narrative_writers_follow_canonical_naming_and_regist
     assert manifest["assets"]["copy_t_copy"]["path"] == copy_rel
     assert (sandbox / copy_rel).is_file()
 
+    pkg.spec_version = "v1.0.0"
+    pkg.source_revision_id = ""
+    pkg.slice_contract = _make_frozen_slice_contract(
+        group_id=pkg.group_id,
+        copy_keys=[{"key": "resume_hint", "text": " 继续游戏 ", "referenced_by": copy_spec.task_id}],
+    )
+    engine.llm_client = _LLM(
+        GeneratedNarrativeContent(file_path=copy_rel, title="新标题", hud_hints={"score": "得分"})
+    )
+    await engine._produce_task_real(
+        project_id="pid", engine_id="html5_web", sandbox_dir=sandbox, pkg=pkg,
+        spec=copy_spec, rec=TaskExecutionRecord(task_id="t_copy", group_id=pkg.group_id, discipline="narrative", title="文案"),
+        project_name="通用测试", idea_text="回合制谜题", attempt_feedback="", prior_contents={}, is_rework=False,
+    )
+    assert "interaction_copy" not in engine.llm_client.calls[0]["schema"].model_fields
+    narrative = json.loads((sandbox / copy_rel).read_text(encoding="utf-8"))
+    assert narrative["title"] == "新标题" and narrative["hud_hints"] == {"score": "得分"}
+    assert narrative["interaction_copy"] == {"resume_hint": " 继续游戏 "}
+
 
 def test_manifest_allows_only_planned_svg_path_sharing() -> None:
     from app.services.l3_engine import merge_asset_manifest_data
@@ -1858,8 +1878,9 @@ def test_interaction_copy_key_contract_prompt_publishes_system_keys_and_naming_r
     copy_rel = "assets/data/mod_night_log/grp_feature_slice_1_narrative.json"
     (sandbox / sys_rel).parent.mkdir(parents=True, exist_ok=True)
     (sandbox / sys_rel).write_text(
-        'const copyKeys = { fireRate: "shop_buy_firerate", damage: "buy_damage", '
-        'coreRepair: "buy_core_repair", insufficient: "shop_buy_firerate_insufficient" };\n',
+        'readInteractionCopy("shop_buy_firerate"); readInteractionCopy("buy_damage");\n'
+        'readInteractionCopy("buy_core_repair"); readInteractionCopy("shop_buy_firerate_insufficient");\n'
+        'emit("internal_action");\n',
         encoding="utf-8",
     )
     (sandbox / copy_rel).parent.mkdir(parents=True, exist_ok=True)
@@ -1886,9 +1907,8 @@ def test_interaction_copy_key_contract_prompt_publishes_system_keys_and_naming_r
         pkg, sandbox, discipline="narrative"
     )
     assert "小写 snake_case" in narrative_prompt
-    assert "fire_rate" in narrative_prompt and "firerate" in narrative_prompt
-    assert "shop_panel_title" in narrative_prompt
-    assert "buy_<对象>_insufficient" in narrative_prompt
+    assert "readInteractionCopy" in narrative_prompt
+    assert "internal_action" not in narrative_prompt
     assert "系统模块实际引用的交互文案键" in narrative_prompt
     for key in ("shop_buy_firerate", "buy_damage", "buy_core_repair", "shop_buy_firerate_insufficient"):
         assert key in narrative_prompt
@@ -1954,11 +1974,11 @@ def test_interaction_copy_key_closure_gate_blocks_prefix_drift_and_missing_keys(
             platform_paths=["asset_manifest.json"],
             execution_mode="real",
         )
-        return next(c for c in checks if c.name == "interaction_copy_key_closure")
+        return next(c for c in checks if c.name == "slice_contract_copy_keys")
 
     # 复现真实故障：系统用 shop_buy_firerate（shop_ 前缀 + firerate 连写），narrative 用 shop_buy_fire_rate
     (sandbox / sys_rel).write_text(
-        'const copyKeys = { fireRate: "shop_buy_firerate", insufficient: "shop_buy_firerate_insufficient" };\n',
+        'readInteractionCopy("shop_buy_firerate"); readInteractionCopy("shop_buy_firerate_insufficient");\n',
         encoding="utf-8",
     )
     (sandbox / copy_rel).write_text(
@@ -1975,7 +1995,7 @@ def test_interaction_copy_key_closure_gate_blocks_prefix_drift_and_missing_keys(
 
     # 非 snake_case 键名（大小写混写）直接判命名违规
     (sandbox / sys_rel).write_text(
-        'const copyKeys = { fireRate: "buy_FireRate" };\n',
+        'readInteractionCopy("buy_FireRate");\n',
         encoding="utf-8",
     )
     (sandbox / copy_rel).write_text(
@@ -1988,7 +2008,7 @@ def test_interaction_copy_key_closure_gate_blocks_prefix_drift_and_missing_keys(
 
     # 合理的 shop_ 标签键（如 shop_panel_title）不得被误杀
     (sandbox / sys_rel).write_text(
-        'const copyKeys = { panelTitle: "shop_panel_title", coinLabel: "shop_coin_label" };\n',
+        'readInteractionCopy("shop_panel_title"); readInteractionCopy("shop_coin_label");\n',
         encoding="utf-8",
     )
     (sandbox / copy_rel).write_text(
@@ -2003,7 +2023,7 @@ def test_interaction_copy_key_closure_gate_blocks_prefix_drift_and_missing_keys(
 
     # 按命名契约修正：snake_case、无 shop_ 前缀、narrative 逐字提供系统引用的键
     (sandbox / sys_rel).write_text(
-        'const copyKeys = { fireRate: "buy_fire_rate", insufficient: "buy_fire_rate_insufficient", damage: "buy_damage" };\n',
+        'readInteractionCopy("buy_fire_rate"); readInteractionCopy("buy_fire_rate_insufficient"); readInteractionCopy("buy_damage");\n',
         encoding="utf-8",
     )
     (sandbox / copy_rel).write_text(
@@ -2015,7 +2035,7 @@ def test_interaction_copy_key_closure_gate_blocks_prefix_drift_and_missing_keys(
     )
     missing = copy_check()
     assert missing.passed is False
-    assert "未定义的文案键 buy_damage" in missing.detail
+    assert "未定义的文案键 'buy_damage'" in missing.detail
 
     (sandbox / copy_rel).write_text(
         json.dumps({"interaction_copy": {
@@ -2213,78 +2233,41 @@ def test_art_display_state_prompt_injects_wave_and_shop_tables(tmp_path: Path) -
     assert "core_repair 价格 = 5；到第 5 波前累计可得击杀金币 = 94" in system_prompt
     assert "当前满足" in system_prompt
     assert "禁止 coin_subsidy" in system_prompt
-    assert "INTERACTION_COPY_KEYS" in system_prompt
+    assert "readInteractionCopy" in system_prompt
 
 
-def test_mechanical_gate_interaction_copy_keys_declaration_coverage(tmp_path: Path) -> None:
-    """[CON-02][命名契约] 系统模块顶部 INTERACTION_COPY_KEYS 必须覆盖全部实际引用的文案键。"""
-    import json
-    from types import SimpleNamespace
+def test_interaction_copy_reads_in_js_and_gdscript() -> None:
+    from app.services.interaction_copy import CopyRead, find_copy_reads
 
-    sandbox = tmp_path / "sandbox"
-    sys_rel = "src/modules/mod_night_log/sys_req_001.js"
-    copy_rel = "assets/data/mod_night_log/grp_feature_slice_1_narrative.json"
-    (sandbox / sys_rel).parent.mkdir(parents=True, exist_ok=True)
-    (sandbox / copy_rel).parent.mkdir(parents=True, exist_ok=True)
-    sys_spec = SimpleNamespace(
-        task_id="t_sys", discipline="system", title="程序", asset_ids=[],
-        write_scopes=[sys_rel],
-    )
-    copy_spec = SimpleNamespace(
-        task_id="t_copy", discipline="narrative", title="文案", asset_ids=[],
-        write_scopes=[copy_rel],
-    )
-    pkg = SimpleNamespace(
-        write_scopes=["src/**", "assets/**"], tasks=[sys_spec, copy_spec], audio_contract=[]
-    )
-    (sandbox / copy_rel).write_text(
-        json.dumps({"interaction_copy": {
-            "buy_fire_rate": "升级射速",
-            "buy_damage": "升级伤害",
-        }}, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    engine = object.__new__(L3Engine)
+    js = """// readInteractionCopy("in_comment");
+const INTERACTION_COPY_KEYS = ["in_declaration"];
+function readInteractionCopy(key) { return narrative.interaction_copy[key]; }
+const event = { id: "action_started", hint: "readInteractionCopy('in_string')" };
+emit("action_started");
+render(readInteractionCopy("action_started"));
+render(narrative.interaction_copy?.["tutorial"]);
+render(narrative["interaction_copy"].panel_title);
+narrative.interaction_copy["write_only"] = "";
+render(narrative.interaction_copy[keyFromEvent]);
+render(`<p>${readInteractionCopy("in_template")}</p>`);
+const pattern = /readInteractionCopy("in_regex")/;
+const copyText = key => narrative.interaction_copy[key];
+render(copyText("arrow_reader"));
+"""
+    assert find_copy_reads(js) == [
+        CopyRead(6, "action_started"), CopyRead(7, "tutorial"), CopyRead(8, "panel_title"),
+        CopyRead(10, None), CopyRead(11, "in_template"), CopyRead(14, "arrow_reader"),
+    ]
 
-    def decl_check():
-        checks = engine._run_mechanical_checks(
-            sandbox_dir=sandbox,
-            changed_files=[sys_rel],
-            pkg=pkg,
-            platform_paths=[],
-            execution_mode="real",
-        )
-        return next(c for c in checks if c.name == "interaction_copy_key_declaration")
-
-    # 引用了 buy_fire_rate 与 buy_damage，但顶部只声明了 buy_fire_rate。
-    (sandbox / sys_rel).write_text(
-        "var INTERACTION_COPY_KEYS = ['buy_fire_rate'];\n"
-        "function hint(coins) { return coins >= 5 ? 'buy_fire_rate' : 'buy_damage'; }\n",
-        encoding="utf-8",
-    )
-    missing = decl_check()
-    assert missing.passed is False
-    assert "INTERACTION_COPY_KEYS 声明漏掉了实际引用的文案键" in missing.detail
-    assert "buy_damage" in missing.detail
-
-    # 未声明 INTERACTION_COPY_KEYS。
-    (sandbox / sys_rel).write_text(
-        "function hint(coins) { return coins >= 5 ? 'buy_fire_rate' : 'buy_damage'; }\n",
-        encoding="utf-8",
-    )
-    absent = decl_check()
-    assert absent.passed is False
-    assert "未在文件顶部以 INTERACTION_COPY_KEYS 声明" in absent.detail
-    assert "buy_fire_rate" in absent.detail and "buy_damage" in absent.detail
-
-    # 顶部以对象形式声明全部实际引用的键后通过。
-    (sandbox / sys_rel).write_text(
-        "var INTERACTION_COPY_KEYS = { fireRate: 'buy_fire_rate', damage: 'buy_damage' };\n"
-        "function hint(coins) { return coins >= 5 ? 'buy_fire_rate' : 'buy_damage'; }\n",
-        encoding="utf-8",
-    )
-    ok = decl_check()
-    assert ok.passed is True, ok.detail
+    gd = """# read_interaction_copy("in_comment")
+func read_interaction_copy(key: String) -> String:
+    return narrative.interaction_copy.get(key, "")
+func interact():
+    emit_signal("action_started")
+    label.text = read_interaction_copy("panel_title")
+    hint.text = narrative.interaction_copy.get("tutorial", "")
+"""
+    assert find_copy_reads(gd, gdscript=True) == [CopyRead(6, "panel_title"), CopyRead(7, "tutorial")]
 
 
 def test_mechanical_gate_svg_wave_enemy_numbers_match_system_table(tmp_path: Path) -> None:
@@ -2690,8 +2673,7 @@ def _build_unified_contract_fixture(
     (sandbox / system_rel).parent.mkdir(parents=True, exist_ok=True)
     (sandbox / system_rel).write_text(
         f"const {const_name} = [3, 5, 8];\n"
-        f"const INTERACTION_COPY_KEYS = ['{copy_key}'];\n"
-        f"function label() {{ return '{copy_key}'; }}\n",
+        f"function label() {{ return readInteractionCopy('{copy_key}'); }}\n",
         encoding="utf-8",
     )
     (sandbox / copy_rel).parent.mkdir(parents=True, exist_ok=True)
@@ -2807,7 +2789,7 @@ def test_unified_naming_contract_rows_cover_copy_keys_and_constants_for_every_di
         assert "demo_label | copy_key |" in prompt
         assert "DEMO_TABLE | constant | src/modules/mod_demo/sys_demo.js" in prompt
         assert "module:t_sys | module | src/modules/mod_demo/sys_demo.js" in prompt
-        assert "表外名字一律判失败" in prompt
+        assert "交互文案读取由机械门校验" in prompt
 
 
 def test_unified_naming_contract_is_derived_from_package_not_project_specific(
@@ -2872,7 +2854,7 @@ def test_unified_naming_contract_mechanical_gate_blocks_copy_key_and_wav_row_dri
     (sandbox / "assets/audio/mod_demo/demo_cue.wav").unlink()
     engine = object.__new__(L3Engine)
 
-    def naming_check():
+    def naming_check(name="asset_naming_contract"):
         checks = engine._run_mechanical_checks(
             sandbox_dir=sandbox,
             changed_files=[
@@ -2884,7 +2866,7 @@ def test_unified_naming_contract_mechanical_gate_blocks_copy_key_and_wav_row_dri
             platform_paths=["asset_manifest.json"],
             execution_mode="real",
         )
-        return next(c for c in checks if c.name == "asset_naming_contract")
+        return next(c for c in checks if c.name == name)
 
     missing_wav = naming_check()
     assert missing_wav.passed is False
@@ -2915,29 +2897,26 @@ def test_unified_naming_contract_mechanical_gate_blocks_copy_key_and_wav_row_dri
     # system references a copy key the narrative never defined -> row-level failure
     (sandbox / "src/modules/mod_demo/sys_demo.js").write_text(
         "const DEMO_TABLE = [3, 5, 8];\n"
-        "const INTERACTION_COPY_KEYS = ['demo_label', 'demo_missing'];\n"
-        "function label() { return 'demo_missing'; }\n",
+        "function label() { return readInteractionCopy('demo_missing'); }\n",
         encoding="utf-8",
     )
-    missing_key = naming_check()
+    missing_key = naming_check("slice_contract_copy_keys")
     assert missing_key.passed is False
-    assert "行 copy_key:demo_missing" in missing_key.detail
-    assert "未定义该行" in missing_key.detail
+    assert "未定义的文案键 'demo_missing'" in missing_key.detail
 
     # non-snake_case copy key is rejected as a naming violation
     (sandbox / "src/modules/mod_demo/sys_demo.js").write_text(
         "const DEMO_TABLE = [3, 5, 8];\n"
-        "const INTERACTION_COPY_KEYS = ['demoLabel'];\n"
-        "function label() { return 'demoLabel'; }\n",
+        "function label() { return readInteractionCopy('demoLabel'); }\n",
         encoding="utf-8",
     )
     (sandbox / "assets/data/mod_demo/demo_copy.json").write_text(
         json.dumps({"title": "演示", "interaction_copy": {"demoLabel": "演示文案"}}, ensure_ascii=False),
         encoding="utf-8",
     )
-    bad_case = naming_check()
+    bad_case = naming_check("slice_contract_copy_keys")
     assert bad_case.passed is False
-    assert "行 copy_key:demoLabel 违反命名规则" in bad_case.detail
+    assert "demoLabel" in bad_case.detail
     assert "必须为小写 snake_case" in bad_case.detail
 
 
@@ -3406,8 +3385,8 @@ def _seed_mechanical_sandbox(
             for aid in ("sfx_collect", "sfx_hit", "sfx_click")
         ],
         copy_keys=[
-            {"key": "hud_title", "referenced_by": "task_pilot_sys"},
-            {"key": "hud_hint", "referenced_by": "task_pilot_sys"},
+            {"key": "hud_title", "referenced_by": "task_pilot_sys", "text": "夜海灯塔"},
+            {"key": "hud_hint", "referenced_by": "task_pilot_sys", "text": "收集星核"},
         ],
         numeric_constants=[
             {"name": "CORE_HP", "value": "100", "unit": "点", "source": "task_pilot_sys"}
@@ -3430,8 +3409,8 @@ def _seed_mechanical_sandbox(
     core_rel = "src/modules/core_game.js"
     (sandbox / core_rel).write_text(
         'const CORE_HP = 100;\n'
-        'const INTERACTION_COPY_KEYS = ["hud_title", "hud_hint"];\n'
-        'window.GAME = { hp: CORE_HP, sfx: ["sfx_collect"], keys: INTERACTION_COPY_KEYS };\n',
+        'function title(narrative) { return narrative.interaction_copy.hud_title; }\n'
+        'window.GAME = { hp: CORE_HP, sfx: ["sfx_collect"], title };\n',
         encoding="utf-8",
     )
     (sandbox / narrative_rel).write_text(
@@ -3517,16 +3496,31 @@ def test_twk04_twk06_con07_frozen_slice_contract_mechanical_gates_are_determinis
     assert "sfx_ghost" in checks["slice_contract_audio_registry"].detail
     core_path.write_text(original_core, encoding="utf-8")
 
-    # 2) 叙事资源缺少冻结契约声明的文案键。
+    # 2) 叙事资源缺键、多键和改写原文都归给叙事。
     nar_path = sandbox / fx["narrative_rel"]
     original_nar = nar_path.read_text(encoding="utf-8")
     nar_path.write_text(
-        json.dumps({"interaction_copy": {"hud_title": "夜海灯塔"}}, ensure_ascii=False),
+        json.dumps({"title": "保留标题", "interaction_copy": {"hud_title": "改写", "action_started": "表外"}}, ensure_ascii=False),
         encoding="utf-8",
     )
     checks = run()
     assert checks["slice_contract_copy_keys"].passed is False
-    assert "hud_hint" in checks["slice_contract_copy_keys"].detail
+    assert all(key in checks["slice_contract_copy_keys"].detail for key in ("hud_hint", "hud_title", "action_started"))
+    core_path.write_text(original_core + 'emit("action_started");\nreadInteractionCopy("action_started");\n', encoding="utf-8")
+    defects = l3._collect_copy_defects(pkg, sandbox, pkg.slice_contract)
+    projection, reading = defects
+    assert projection["kind"] == "copy_projection"
+    assert reading["kind"] == "unregistered_copy_key"
+    assert reading["owner_task_id"] == "task_pilot_sys"
+    assert "action_started" in reading["evidence"]
+    projection["owner_task_ids"] = [projection["owner_task_id"]]
+    _, repaired = l3._apply_naming_autorepairs(sandbox_dir=sandbox, pkg=pkg, rows=defects)
+    assert repaired == [projection]
+    assert json.loads(nar_path.read_text(encoding="utf-8")) == {
+        "title": "保留标题",
+        "interaction_copy": json.loads(original_nar)["interaction_copy"],
+    }
+    assert [row["kind"] for row in l3._collect_copy_defects(pkg, sandbox, pkg.slice_contract)] == ["unregistered_copy_key"]
     nar_path.write_text(original_nar, encoding="utf-8")
 
     # 3) 跨越工种共享的数值常量被改写。
@@ -3544,8 +3538,8 @@ def test_twk04_twk06_con07_frozen_slice_contract_mechanical_gates_are_determinis
             for aid in ("sfx_collect", "sfx_hit", "sfx_click")
         ],
         copy_keys=[
-            {"key": "hud_title", "referenced_by": "task_pilot_sys"},
-            {"key": "hud_hint", "referenced_by": "task_pilot_sys"},
+            {"key": "hud_title", "referenced_by": "task_pilot_sys", "text": "夜海灯塔"},
+            {"key": "hud_hint", "referenced_by": "task_pilot_sys", "text": "收集星核"},
         ],
         numeric_constants=[
             {"name": "CORE_HP", "value": "100", "unit": "点", "source": "task_pilot_sys"}
@@ -3778,6 +3772,70 @@ async def test_twk04_con07_naming_only_defect_gets_repair_list_without_human_adj
     assert len(system_prompts) == 2
     assert "命名修复清单" in system_prompts[1]
     assert "sfx_ghost" in system_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_technical_copy_block_is_visible_and_cleared_by_explicit_retry(tmp_path: Path) -> None:
+    from app.services.l2_engine import L2Engine
+    from app.services.l3_engine import GeneratedCodeOutput, QAReviewOutput
+    from test_l3_pipeline import FakeLLMResult
+
+    fixed = False
+
+    async def handler(slot: str, **kwargs: Any) -> Any:
+        if slot == "system_code":
+            code = (
+                'window.GAME = { started: true, action: "internal_action" };'
+                if fixed else 'window.GAME = { title: narrative.interaction_copy.internal_action };'
+            )
+            assert "readInteractionCopy" in kwargs["user_prompt"]
+            return FakeLLMResult(
+                GeneratedCodeOutput(file_path="src/modules/core_game.js", code=code),
+                model_id="coder-test", family="family_c",
+            )
+        if slot == "independent_qa":
+            return FakeLLMResult(
+                QAReviewOutput(passed=True, summary="通过"), model_id="qa-test", family="family_q",
+            )
+        raise AssertionError(slot)
+
+    settings, projects, _, llm, fake_l2, l3, pid = _build_env(
+        tmp_path, execution_mode="real", llm_handler=handler,
+    )
+    scheduler = L2Engine(
+        settings, l3.db, l3.event_bus, l3.locks, projects, llm, None, l3.plugins, None,
+    )
+    fake_l2.ingest_l3_receipt = scheduler.ingest_l3_receipt
+    _, _, l2, _ = projects.load_all(pid)
+    l2.budget.unlimited_authorized = True
+    l2.slice_inspect_mode = "direct_passthrough"
+    l2.nodes[0].status = "merged"
+    pilot = next(node for node in l2.nodes if node.is_pilot_slice)
+    pilot.status = "ready"
+    pilot.tasks = [task for task in pilot.tasks if task.discipline == "system"]
+    pilot.slice_contract = _make_frozen_slice_contract()
+    projects.save_l2(pid, l2)
+
+    blocked = await l3.rerun_group(pid, pilot.node_id, L3RerunGroupRequest())
+    assert blocked.status == "BLOCKED"
+    assert blocked.receipts[-1].technical_block == "naming_repair_exhausted"
+    assert blocked.receipts[-1].model_copy(update={"technical_block": ""}).is_technical_block
+    assert not blocked.receipts[-1].circuit_breaker_tripped
+    assert _nodes(projects, pid)[pilot.node_id].status == "blocked"
+    assert pilot.node_id not in {pkg.group_id for pkg in scheduler.next_ready_wave_packages(pid)}
+    overview = projects.get_overview(pid)
+    assert not overview.is_running
+    (attention,) = overview.attention_items
+    assert attention.kind == "l3_technical_block"
+    assert attention.payload["group_id"] == pilot.node_id
+    assert attention.payload["retry_available"] is True
+    assert any("internal_action" in check for check in attention.payload["failed_checks"])
+
+    fixed = True
+    recovered = await l3.rerun_group(pid, pilot.node_id, L3RerunGroupRequest())
+    assert recovered.receipts[-1].merged
+    assert _nodes(projects, pid)[pilot.node_id].status == "merged"
+    assert all(item.kind != "l3_technical_block" for item in projects.get_overview(pid).attention_items)
 
 
 @pytest.mark.asyncio

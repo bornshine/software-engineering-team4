@@ -130,6 +130,7 @@ export function L3View() {
     refreshOverview,
     refreshL2,
     refreshL3,
+    reopenAllAttentionItems,
     runAction,
     isBusy,
     pushToast,
@@ -218,6 +219,7 @@ export function L3View() {
   const projectName = overview?.project_name || selectedProjectId;
   const executionStatus = overview?.l3_status ?? l3State.status;
   const canRetry = executionStatus === "BLOCKED" && l2State?.status === "RUNNING";
+  const technicalBlock = overview?.attention_items.some((item) => item.kind === "l3_technical_block");
   const interruption = canRetry ? recentEvents.find(
     (event) => event.layer === "l3" &&
       ["l3_group_interrupted", "model_failure", "l3_circuit_breaker"].includes(event.kind)
@@ -461,7 +463,7 @@ export function L3View() {
             <div>
               <h1>执行产出</h1>
               <div className="sub">
-                {projectName} · {canRetry ? L3_STATUS_LABELS.BLOCKED : L3_STATUS_LABELS[l3State.status]}
+                {projectName} · {technicalBlock ? "技术阻塞" : canRetry ? L3_STATUS_LABELS.BLOCKED : L3_STATUS_LABELS[l3State.status]}
                 {l3State.engine_id ? ` · 引擎 ${l3State.engine_id}` : ""}
                 {` · 修订 r${l3State.revision}`}
                 {l3State.released_at
@@ -501,9 +503,9 @@ export function L3View() {
               type="button"
               className="primary-btn btn-xs"
               disabled={isBusy}
-              onClick={() => void handleRunWaves()}
+              onClick={technicalBlock ? reopenAllAttentionItems : () => void handleRunWaves()}
             >
-              {canRetry ? "重试未完成波次" : "运行就绪波次"}
+              {technicalBlock ? "查看阻塞与重试" : canRetry ? "重试未完成波次" : "运行就绪波次"}
             </button>
             <button
               type="button"

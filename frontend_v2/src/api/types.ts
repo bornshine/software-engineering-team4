@@ -11,6 +11,7 @@ export type AttentionKind =
   | "l2_adjudication"
   | "model_failure"
   | "l3_manual_review"
+  | "l3_technical_block"
   | "gate_release";
 
 export interface ErrorEnvelope {
@@ -1517,6 +1518,7 @@ export interface MergeAndVerifyReceipt {
   preview_ready: boolean;
   preview_url: string;
   circuit_breaker_tripped: boolean;
+  technical_block?: "" | "naming_repair_exhausted";
   error_summary: string;
   completed_at: string;
   artifact_version?: number;

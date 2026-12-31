@@ -67,6 +67,7 @@ from app.services.audio_contract import (
     format_audio_contract_for_prompt,
 )
 from app.services.governance import project_budget_blocked
+from app.services.interaction_copy import COPY_KEY, COPY_READ_INSTRUCTIONS, find_copy_reads
 from app.services.locks import LockManager
 from app.services.projects import ProjectService, safe_rmtree
 from app.services.runtime_acceptance import plan_wave_replay
@@ -214,14 +215,17 @@ class GeneratedSvgOutput(BaseModel):
     label: str = ""
 
 
-class GeneratedNarrativeOutput(BaseModel):
+class GeneratedNarrativeContent(BaseModel):
     file_path: str = Field(..., min_length=1)
     title: str = ""
     characters: list[dict[str, Any]] = Field(default_factory=list)
     briefings: list[str] = Field(default_factory=list)
     hud_hints: dict[str, str] = Field(default_factory=dict)
-    interaction_copy: dict[str, str] = Field(default_factory=dict)
     ending_copy: dict[str, str] = Field(default_factory=dict)
+
+
+class GeneratedNarrativeOutput(GeneratedNarrativeContent):
+    interaction_copy: dict[str, str] = Field(default_factory=dict)
 
 
 class QADefectItem(BaseModel):
@@ -5237,7 +5241,6 @@ class L3Engine:
                 producer_families: set[str] = set()
                 retry_task_ids: set[str] | None = None
                 naming_only = False
-                naming_repair_exhausted = False
                 last_naming_repair_list: list[str] = []
                 frozen_contract = self._resolve_slice_contract(pkg)
 
@@ -5575,7 +5578,6 @@ class L3Engine:
                     naming_exhausted = naming_only and not circuit_tripped
                     retry_exhausted = not circuit_tripped and not naming_exhausted
                     if naming_exhausted:
-                        naming_repair_exhausted = True
                         for _, rec, is_targeted in active_tasks:
                             if is_targeted or not force_rework:
                                 if rec.status in ("running", "rework", "blocked"):
@@ -5585,10 +5587,10 @@ class L3Engine:
                             layer="l3",
                             kind="l3_naming_repair_exhausted",
                             actor="命名修复守卫",
-                            title=f"命名修复清单未完成 · {pkg.title}",
+                            title=f"切片技术阻塞 · {pkg.title}",
                             message=(
                                 f"本轮命名类问题经 {MAX_REWORK_ATTEMPTS + 2} 次定向修复与自动补齐后仍未通过；"
-                                "不升级人工裁决（命名类问题不属于预算/需求取舍），已保留最后完整版本并停止合流。"
+                                "已保留最后完整版本并停止合流，可在工作台重试该切片。"
                                 f"最近命名修复清单：{'；'.join(last_naming_repair_list)[:300]}"
                             ),
                             payload={
@@ -5634,6 +5636,9 @@ class L3Engine:
                         preview_ready=l3.preview_ready,
                         preview_url=l3.preview_url,
                         circuit_breaker_tripped=circuit_tripped,
+                        technical_block="naming_repair_exhausted" if naming_exhausted else "",
+                        source_spec_version=pkg.spec_version,
+                        source_revision_id=pkg.source_revision_id,
                         error_summary=error_summary,
                         completed_at=utc_now_iso(),
                     )
@@ -6841,6 +6846,9 @@ class L3Engine:
             "冻结文案键（必须逐字存在于 narrative.interaction_copy，程序只能引用以下键）："
             + (", ".join(keys) if keys else "（无）")
         )
+        lines.append(COPY_READ_INSTRUCTIONS)
+        if discipline in ("narrative", "independent_qa"):
+            lines.append("interaction_copy 由工作台按冻结契约写入，键和值逐字一致。叙事只负责其他字段。")
         lines.append("冻结数值常量契约（跨工种同一约束的数值必须一致，不得自行改写）：")
         constants = contract.get("numeric_constants") or []
         if constants:
@@ -6885,22 +6893,6 @@ class L3Engine:
                 lines.append(f"- {path} <= {ids}")
         return "\n".join(lines)
 
-    def _resolve_task_minimal_context(
-        self,
-        pkg: WaveTaskPackage,
-        spec: Any,
-        contract: dict[str, Any] | None,
-    ) -> dict[str, Any]:
-        existing = getattr(spec, "minimal_context", None)
-        if isinstance(existing, dict) and existing:
-            if contract is None or str(existing.get("digest") or "") == str(
-                contract.get("digest") or ""
-            ):
-                return existing
-        if contract is not None:
-            return build_task_minimal_context(contract, spec)
-        return {}
-
     def _format_task_minimal_context_prompt(
         self,
         pkg: WaveTaskPackage,
@@ -6913,7 +6905,7 @@ class L3Engine:
         and whole-slice independent QA. Worker prompts receive their own clauses
         plus the referenced asset/copy-key/constant entries only.
         """
-        context = self._resolve_task_minimal_context(pkg, spec, contract)
+        context = build_task_minimal_context(contract, spec) if contract is not None else {}
         lines = ["【本任务最小上下文（树形裁剪 · 切片契约摘要）】"]
         if context:
             lines.append(
@@ -6955,12 +6947,14 @@ class L3Engine:
             copy_lines = []
             for item in copy_entries:
                 k = str(item.get("key"))
-                frozen_text = str(item.get("text") or "").strip()
+                frozen_text = item.get("text")
                 copy_lines.append(f"{k}={frozen_text}" if frozen_text else k)
             lines.append(
-                "冻结文案键（key=冻结文本，必须逐字复用，不得自创新键）："
+                "冻结文案键（key=冻结原文，读取时逐字使用这些键）："
                 + (", ".join(copy_lines) if copy_lines else "（无）")
             )
+            if spec.discipline in ("system", "foundation"):
+                lines.append(COPY_READ_INSTRUCTIONS)
             constants = context.get("numeric_constants") or []
             lines.append("冻结数值常量：")
             if constants:
@@ -7186,8 +7180,8 @@ class L3Engine:
             lines.append("（暂无已登记资产，按下述规则首次登记）")
         lines.append(
             "本表由切片任务包与 asset_manifest.json 确定性生成，一行一个规范名字（资产ID/模块/交互文案键/数值常量），"
-            "全工种（程序/美术/音频/文案/独立审校）共用同一张表、同一行ID；落盘与合流前由 asset_naming_contract、"
-            "interaction_copy_key_closure、interaction_copy_key_declaration 机械门逐行校验，表外名字一律判失败，"
+            "全工种（程序/美术/音频/文案/独立审校）共用同一张表、同一行ID。"
+            "资产命名和交互文案读取由机械门校验，"
             "不依赖任何项目、模型或机器特有的硬编码名单。"
         )
         task_targets: dict[str, list[str]] = {}
@@ -7217,10 +7211,8 @@ class L3Engine:
             "3. 新资产首次落盘后必须按上表 asset_id 与 path 登记到 asset_manifest.json；已登记路径优先复用，不得在新写域重复生成。",
             "4. 美术一个 SVG 承载多个 asset_ids 时，全部登记为同一规范路径并在同一 SVG 内分组；文案 JSON 必须写入其规范路径并登记。",
             "5. 若模型返回的 file_path 与规范路径不同，系统会按规范路径落盘与登记；不得据此另建别名文件。",
-            "6. 交互文案键（narrative.interaction_copy）一律小写 snake_case，单词之间必须用下划线分隔（如 buy_fire_rate、shop_panel_title）；禁止把多词连写成 firerate、corehealth 这类拼法，英文词必须分开（fire_rate、core_health）。",
-            "7. 升级/购买类文案键统一为 buy_<对象> 与 buy_<对象>_insufficient（对象如 fire_rate、damage、core_repair）；其余商店面板/标签/推荐/描述类文案可用 shop_<名称>（如 shop_panel_title、shop_price_label、shop_recommend_label、shop_upgrade_fire_rate_desc）。程序模块必须在文件顶部以 INTERACTION_COPY_KEYS（对象或数组）集中声明本切片引用的全部交互文案键；narrative 必须逐字复制系统注入的键表到 interaction_copy，不得改拼写、漏键或多键。",
+            "6. 交互文案键采用小写 snake_case。" + COPY_READ_INSTRUCTIONS,
             "8. 程序模块必须把所有影响玩法的数值集中声明在文件顶层的命名常量（如 WAVE_ENEMY_TABLE、ELITE_WAVE_INDEX、ELITE_COUNT、CORE_MAX_HP、UPGRADE_DEFS、KILL_COIN_TABLE）；WAVE_ENEMY_TABLE 的第 N 项是第 N 波敌人总数（含精英），ELITE_COUNT 是其中精英数量且不得超过该波总数。美术卡面数字、文案简报/提示中的敌人数与波数、升级价格、核心血量、击杀金币必须逐字引用这些常量，不得自行编造、换算或叠加。",
-            "9. 程序模块的 INTERACTION_COPY_KEYS 只能逐字取自本任务最小上下文的冻结文案键表；禁止发明表外键或别名；表内没有语义完全对应的键时，必须从表内选择最接近的键复用并在代码中保持同一含义。",
         ])
         if discipline == "narrative":
             lines.extend(
@@ -7229,11 +7221,11 @@ class L3Engine:
                     "- hud_hints、interaction_copy、ending_copy 必须是扁平的 {键: 单行字符串} 对象；每个值只能是字符串，禁止对象、数组或数字。",
                     "- characters 必须是对象数组；briefings 必须是字符串数组。",
                     "- 任务摘要中的界面提示条目仅供文案参考，必须转写为 hud_hints 中的一行字符串值，不得把 location/text/note 对象直接作为值。",
-                    "- interaction_copy 的键集合必须与本任务最小上下文的冻结文案键表完全一致（不增不减不改拼写）；每个值必须使用冻结文本原文，不得自行改写或造通用兜底文案。",
+                    "- 兼容旧切片：为实际界面文案读取提供对应的小写 snake_case 键和原文。",
                 ]
             )
         if discipline in ("narrative", "independent_qa"):
-            system_copy_keys = self._extract_system_copy_keys(pkg, sandbox_dir)
+            system_copy_keys = sorted({key for keys in self._system_copy_key_refs(pkg, sandbox_dir).values() for key in keys})
             if system_copy_keys:
                 lines.append(
                     "系统模块实际引用的交互文案键（narrative.interaction_copy 必须逐字提供以下全部键，不得改拼写）："
@@ -7265,102 +7257,37 @@ class L3Engine:
                 lines.append(f"- {path} <= {ids}")
         return "\n".join(lines)
 
-    _COPY_KEY_CANDIDATE_RE = re.compile(r"""["']([a-z][a-z0-9]*(?:_[a-z0-9]+)+)["']""")
-    _COPY_KEY_EXCLUDE_PREFIXES = (
-        "sfx_", "amb_", "bgm_", "bg_", "vo_", "music_", "mod_", "asset_", "runtime_",
-        "grp_", "task_", "proj_", "spec_", "cand_", "rcpt_", "tx_", "adj_", "cond_",
-        "seq_", "node_", "edge_",
-    )
-    _COPY_KEY_NON_COPY_TOKENS = {
-        "fire_rate", "damage", "core_repair", "core_hp", "core_max_hp",
-        "night_log", "shop", "upgrade",
-    }
-
     def _system_copy_key_refs(self, pkg: WaveTaskPackage, sandbox_dir: Path) -> dict[str, list[str]]:
-        """Map system/foundation module file -> interaction copy keys it references.
-
-        The system module is the consumer side: every lowercase snake_case string
-        literal it uses for player-facing copy (and declares in
-        INTERACTION_COPY_KEYS) must exist verbatim in the slice narrative JSON.
-        Asset IDs, module ids and upgrade ids are excluded.
-        """
-        manifest = read_json_safe(sandbox_dir / "asset_manifest.json") or {}
-        assets = manifest.get("assets") if isinstance(manifest, dict) else {}
-        excluded: set[str] = set()
-        if getattr(pkg, "group_id", None):
-            excluded.add(str(pkg.group_id))
-        # Module IDs are structural identifiers (e.g. visual_audio_mood), not
-        # interaction copy keys. System modules legitimately emit/register
-        # them as string literals; do not require narrative copy for them.
-        for iface in list(getattr(pkg, "adjacent_interfaces", None) or []):
-            module_id = str(getattr(iface, "module_id", "") or "").strip()
-            if module_id:
-                excluded.add(module_id)
-        for spec in list(pkg.tasks or []):
-            excluded.add(str(getattr(spec, "task_id", "") or ""))
-            excluded.add(str(getattr(spec, "group_id", "") or ""))
-            excluded.update(getattr(spec, "asset_ids", []) or [])
-        if isinstance(assets, dict):
-            for aid, entry in assets.items():
-                excluded.add(str(aid))
-                if isinstance(entry, dict):
-                    excluded.update(str(k) for k in entry.keys())
         refs: dict[str, list[str]] = {}
-        for spec in list(pkg.tasks or []):
-            if spec.discipline not in ("system", "foundation"):
+        for rel, code in self._system_module_sources(pkg, sandbox_dir):
+            if Path(rel).suffix.lower() not in (".js", ".mjs", ".cjs", ".ts", ".gd"):
                 continue
-            rel = self._canonical_task_path(spec)
-            if not rel:
-                continue
-            fp = sandbox_dir / rel
-            if not fp.is_file():
-                continue
-            try:
-                text = fp.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            upgrade_ids: set[str] = set(self._COPY_KEY_NON_COPY_TOKENS)
-            for arr in re.findall(r"UPGRADE_ORDER\s*=\s*\[([^\]]*)\]", text):
-                upgrade_ids.update(re.findall(r"""["']([a-zA-Z0-9_]+)["']""", arr))
-            for block in re.findall(r"UPGRADE_DEFS\s*=\s*\{([\s\S]{0,2000}?)\n\s*\};", text):
-                upgrade_ids.update(re.findall(r"(?:^|[,{\s])['\"]?([a-z][a-z0-9_]*)['\"]?\s*:\s*\{", block))
-            keys = {
-                key
-                for key in self._COPY_KEY_CANDIDATE_RE.findall(text)
-                if key not in excluded
-                and key not in upgrade_ids
-                and not key.startswith(self._COPY_KEY_EXCLUDE_PREFIXES)
-            }
+            reads = find_copy_reads(code, gdscript=rel.lower().endswith(".gd"))
+            keys = sorted({read.key for read in reads if read.key is not None})
             if keys:
-                refs[rel] = sorted(keys)
+                refs[rel] = keys
         return refs
 
-    def _extract_system_copy_keys(self, pkg: WaveTaskPackage, sandbox_dir: Path) -> list[str]:
-        refs = self._system_copy_key_refs(pkg, sandbox_dir)
-        return sorted({key for keys in refs.values() for key in keys})
+    @staticmethod
+    def _frozen_copy_texts(contract: dict[str, Any]) -> dict[str, str | None]:
+        return {
+            row["key"]: row.get("text")
+            for row in contract.get("copy_keys") or []
+            if isinstance(row, dict) and isinstance(row.get("key"), str)
+        }
 
-    def _declared_interaction_copy_keys(self, module_text: str) -> tuple[bool, set[str]]:
-        """Return (declaration_present, keys declared in INTERACTION_COPY_KEYS)."""
-        m = re.search(r"\bINTERACTION_COPY_KEYS\s*=\s*", module_text)
-        if not m:
-            return False, set()
-        start = m.end()
-        probe = module_text[start:start + 80].lstrip()
-        if probe.startswith("Object.freeze"):
-            brace = module_text.find("{", start)
-            bracket = module_text.find("[", start)
-            idxs = [i for i in (brace, bracket) if i >= 0]
-            if not idxs:
-                return True, set()
-            start = min(idxs)
-            body = self._js_balanced_block(module_text, start)
-        elif probe[:1] in "{[":
-            start = module_text.index(probe[0], start)
-            body = self._js_balanced_block(module_text, start)
-        else:
-            return True, set()
-        keys = set(re.findall(r"""["']([a-z][a-z0-9]*(?:_[a-z0-9]+)*)["']""", body))
-        return True, keys
+    def _narrative_copy_projection(
+        self, pkg: WaveTaskPackage, spec: Any, contract: dict[str, Any]
+    ) -> dict[str, str]:
+        # A slice has one runtime table. Additional narrative files can hold
+        # their own briefings/hints, but do not define alternative copy keys.
+        owner = next((task for task in pkg.tasks if task.discipline == "narrative"), None)
+        if owner is None or owner.task_id != spec.task_id:
+            return {}
+        return {
+            key: text for key, text in self._frozen_copy_texts(contract).items()
+            if isinstance(text, str) and text.strip()
+        }
 
     _SVG_WAVE_ENEMY_RE = re.compile(
         r"第\s*(\d+)\s*波[^。；;\n<]{0,20}?敌(?:人数?|军)?\s*[:：]?\s*(\d+)"
@@ -7865,7 +7792,11 @@ class L3Engine:
                 else int(max(prices))
             )
             full_coins = int(sum(prices))
-            copy = self._narrative_interaction_copy_keys(pkg, sandbox_dir)
+            frozen = self._resolve_slice_contract(pkg)
+            copy = (
+                self._frozen_copy_texts(frozen) if frozen is not None
+                else self._narrative_interaction_copy_keys(pkg, sandbox_dir)
+            )
             lines.append("【商店面板显示状态表（用于验证样式的示例，正式界面由运行时填充）】")
             for label, coins in (
                 (f"金币={sample_coins}（示例：既有可负担又有不可负担项）", sample_coins),
@@ -7951,8 +7882,6 @@ class L3Engine:
             "金币只能来自击杀奖励（WAVE_ENEMY_TABLE × KILL_COIN_TABLE）；禁止在运行时向 state.coins 补贴/补足差额："
             "禁止 coin_subsidy；禁止在 ensureEliteWaveRepairAffordable 等可负担性检查/修复函数里直接增加或改写 coins 余额；"
             "可负担性只能由当前金币余额与 UPGRADE_DEFS 价格表比较得出。",
-            "每个 emit 或引用到的交互文案键必须在文件顶部以 INTERACTION_COPY_KEYS（对象或数组）集中声明；"
-            "漏声明会被机械门直接判失败并精确列出缺键。",
         ])
         return lines
 
@@ -8368,14 +8297,19 @@ class L3Engine:
         )
         manifest = read_json_safe(sandbox_dir / "asset_manifest.json")
         available_assets = (manifest.get("assets") or {}) if isinstance(manifest, dict) else {}
+        copy_contract = self._resolve_slice_contract(pkg)
+        copy_instruction = (
+            "interaction_copy 由切片冻结契约写入，无需生成该字段。"
+            if copy_contract is not None
+            else "为本切片实际需要的交互提示提供 interaction_copy。"
+        )
         user_prompt = (
             f"项目：{project_name}\n想法：{idea_text}\n任务：{spec.title}\n"
             f"需求：{spec.requirement_summary}\n允许写域：{spec.write_scopes}\n"
             f"本工种验收条款：{spec.acceptance_clauses}\n"
             f"可引用的登记资产 ID：{list(available_assets)}\n"
             f"{audio_contract_section}\n"
-            "对于本切片中的实体交互、采购、升级、修复等操作，在 interaction_copy 中提供玩家可读文案。"
-                "有按阶段变化的内容时，按运行时使用的索引逐项提供，程序需要逐项读取。"
+            f"{copy_instruction}\n"
             "角色头像等可选资源仅可引用已登记的逻辑资产 ID，缺失时采用纯文本条目。"
             f"\n\n{naming_contract_section}"
             f"{rework_section}"
@@ -8383,12 +8317,19 @@ class L3Engine:
         data, model_id, family = await self._call_llm_structured(
             project_id=project_id,
             slot="content_design",
-            schema=GeneratedNarrativeOutput,
+            schema=GeneratedNarrativeContent if copy_contract is not None else GeneratedNarrativeOutput,
             system_prompt=sys_prompt,
             user_prompt=user_prompt,
             preferred_model_id=str(getattr(spec, "routed_model_id", "") or ""),
         )
-        payload = GeneratedNarrativeOutput.model_validate(data)
+        if copy_contract is None:
+            payload = GeneratedNarrativeOutput.model_validate(data)
+        else:
+            content = GeneratedNarrativeContent.model_validate(data)
+            payload = GeneratedNarrativeOutput(
+                **content.model_dump(exclude={"interaction_copy"}),
+                interaction_copy=self._narrative_copy_projection(pkg, spec, copy_contract),
+            )
         payload_rel = _normalize_rel_posix(payload.file_path)
         canonical_path = self._canonical_task_path(spec)
         rel_path = (
@@ -8556,6 +8497,8 @@ class L3Engine:
         default_name = "data/narrative/pilot_copy.json" if pkg.is_pilot_slice else f"data/narrative/{re.sub(r'[^a-zA-Z0-9_]', '_', pkg.group_id.lower())}.json"
         rel_path = self._canonical_task_path(spec) or self._pick_scoped_path(spec.write_scopes, default_name, ".json")
         payload = _mock_narrative_json(project_name, idea_text, pkg.is_pilot_slice)
+        if (copy_contract := self._resolve_slice_contract(pkg)) is not None:
+            payload["interaction_copy"] = self._narrative_copy_projection(pkg, spec, copy_contract)
         if is_rework and attempt_feedback:
             payload["rework_note"] = f"v{rec.rework_count}: {attempt_feedback[:120]}"
         atomic_write_text(sandbox_dir / rel_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
@@ -8567,8 +8510,6 @@ class L3Engine:
     # ---- Frozen slice contract + structured deterministic defects ---------
     _NAMING_MECH_CHECK_NAMES = frozenset({
         "asset_naming_contract",
-        "interaction_copy_key_closure",
-        "interaction_copy_key_declaration",
         "slice_contract_copy_keys",
         "slice_contract_audio_registry",
         "slice_contract_svg_registry",
@@ -8675,8 +8616,15 @@ class L3Engine:
             evidence = str(row.get("evidence") or row.get("text") or "")
             hint = ""
             if kind == "missing_copy_key":
-                key = str(row.get("asset_id") or "")
-                hint = f"；定向修复：在 narrative.interaction_copy 增加键 {key}（缺口可用自动兜底写入）"
+                hint = "；由叙事任务补齐旧切片所需的对应文案"
+            elif kind == "copy_projection":
+                hint = "；文案表由工作台依据冻结契约重新写入"
+            elif kind == "unregistered_copy_key":
+                hint = "；修正该读取点：使用语义匹配的冻结键。如果必须新增文案，请先修订上游契约"
+            elif kind == "unresolved_copy_key":
+                hint = "；用显式分支分别读取字面量键"
+            elif kind == "frozen_copy_text_missing":
+                hint = "；请通过上游修订补齐原文并重新冻结"
             elif kind == "unregistered_audio_id":
                 hint = "；定向修复：把程序中未登记的音频ID替换为冻结契约/清单已登记的ID，不要新增别名"
             elif kind == "unregistered_wav":
@@ -8685,8 +8633,6 @@ class L3Engine:
                 hint = "；定向修复：按命名契约规范路径登记/改写 SVG，禁止另起别名"
             elif kind == "invalid_copy_key_name":
                 hint = "；定向修复：文案键改为小写 snake_case"
-            elif kind == "copy_key_declaration":
-                hint = "；定向修复：在文件顶部 INTERACTION_COPY_KEYS 补齐声明"
             elif kind in ("audio_registration", "svg_registration", "narrative_registration"):
                 hint = "；定向修复：按命名契约规范路径更新 asset_manifest.json 登记与写入路径（只动命名，不改业务内容）"
             owner = ",".join(row.get("owner_task_ids") or []) or str(row.get("owner_task_id") or "-")
@@ -8702,71 +8648,31 @@ class L3Engine:
         pkg: WaveTaskPackage,
         rows: list[dict[str, Any]],
     ) -> tuple[list[str], list[dict[str, Any]]]:
-        """Deterministically repair naming-only gaps that need no LLM call.
-
-        Currently repairs missing narrative copy keys (the key literally
-        required by the frozen contract / referenced by system). Returns
-        (messages, repaired_rows). Business logic is never touched.
-        """
+        """Restore frozen copy in the responsible task's narrative JSON."""
+        contract = self._resolve_slice_contract(pkg)
+        if contract is None:
+            return [], []
         messages: list[str] = []
         repaired: list[dict[str, Any]] = []
-        tasks = list(getattr(pkg, "tasks", None) or [])
-        narrative_spec = next(
-            (s for s in tasks if getattr(s, "discipline", "") == "narrative"), None
-        )
-        if narrative_spec is None:
-            return messages, repaired
-        narrative_rel = self._canonical_task_path(narrative_spec)
-        if not narrative_rel:
-            return messages, repaired
-        narrative_path = sandbox_dir / narrative_rel
-        data: dict[str, Any] = {}
-        if narrative_path.is_file():
-            try:
-                loaded = json.loads(narrative_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                loaded = None
-            if not isinstance(loaded, dict):
-                # Do not overwrite a corrupt/unparseable narrative file here;
-                # let the responsible task regenerate it with the list.
-                return messages, repaired
-            data = loaded
-        interaction_copy = data.get("interaction_copy")
-        if interaction_copy is None:
-            interaction_copy = {}
-        if not isinstance(interaction_copy, dict):
-            return messages, repaired
-        contract = self._resolve_slice_contract(pkg)
-        frozen_texts = {
-            str(item.get("key")): str(item.get("text") or "").strip()
-            for item in (contract.get("copy_keys") or [])
-            if isinstance(item, dict) and item.get("key")
-        }
-        changed = False
-        for row in rows:
-            if row.get("kind") != "missing_copy_key":
+        for spec in pkg.tasks:
+            if spec.discipline != "narrative":
                 continue
-            key = str(row.get("asset_id") or "").strip()
-            if not key or key in interaction_copy:
+            rel = self._canonical_task_path(spec)
+            matching = [
+                row for row in rows
+                if row.get("kind") == "copy_projection" and row.get("file") == rel
+                and spec.task_id in (row.get("owner_task_ids") or [])
+            ]
+            if not rel or not matching:
                 continue
-            # Only repair keys that belong to the frozen contract table; an
-            # invented system key must be fixed by the owning system module,
-            # never silently backfilled into narrative as a new alias.
-            if key not in frozen_texts:
+            path = sandbox_dir / rel
+            data = read_json_safe(path)
+            if not isinstance(data, dict) or not path.is_file():
                 continue
-            interaction_copy[key] = (
-                frozen_texts.get(key) or key.replace("_", " ").strip() or key
-            )
-            changed = True
-            repaired.append(row)
-            messages.append(f"已按冻结文案补齐 narrative.interaction_copy.{key}")
-        if changed:
-            data["interaction_copy"] = interaction_copy
-            narrative_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(
-                narrative_path,
-                json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            )
+            data["interaction_copy"] = self._narrative_copy_projection(pkg, spec, contract)
+            atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            messages.append(f"已按冻结契约恢复 {rel} 的 interaction_copy")
+            repaired.extend(matching)
         return messages, repaired
 
     def _defect_owner(
@@ -8848,6 +8754,93 @@ class L3Engine:
             **({"asset_id": asset_id} if asset_id else {}),
         }
 
+    def _collect_copy_defects(
+        self, pkg: WaveTaskPackage, sandbox_dir: Path, frozen: dict[str, Any] | None,
+        changed_files: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        defects: list[dict[str, Any]] = []
+        narrative_specs = [task for task in pkg.tasks if task.discipline == "narrative"]
+
+        def _report(kind: str, file: str, evidence: str, **kwargs: Any) -> None:
+            defects.append(self._make_defect(
+                pkg, requirement_id="contract:copy_keys", kind=kind, file=file,
+                evidence=evidence, naming_repairable=True, **kwargs,
+            ))
+
+        if frozen is None:
+            # Older packages without a frozen contract keep their existing authoring flow.
+            narrative = self._narrative_interaction_copy_keys(pkg, sandbox_dir)
+            allowed = set(narrative)
+            owner = next(iter(narrative_specs), None)
+            for key in sorted(allowed):
+                if not COPY_KEY.fullmatch(key):
+                    _report("invalid_copy_key_name", self._canonical_task_path(owner),
+                            f"文案键 {key} 必须为小写 snake_case", owner_spec=owner, asset_id=key)
+        else:
+            frozen_texts = self._frozen_copy_texts(frozen)
+            allowed = set(frozen_texts)
+            for key, value in frozen_texts.items():
+                if not isinstance(value, str) or not value.strip() or not COPY_KEY.fullmatch(key):
+                    _report("frozen_copy_text_missing", "",
+                            f"冻结文案键 {key} 缺少有效键名或原文，需要修订上游契约后重新冻结", asset_id=key)
+            if allowed and not narrative_specs:
+                _report("frozen_copy_text_missing", "", "冻结契约包含文案键，但未指定叙事产物")
+            for spec in narrative_specs:
+                rel = self._canonical_task_path(spec)
+                if not rel:
+                    continue  # The narrative file registration gate reports the missing path.
+                data = read_json_safe(sandbox_dir / rel)
+                actual = data.get("interaction_copy") if isinstance(data, dict) else None
+                expected = self._narrative_copy_projection(pkg, spec, frozen)
+                if actual == expected:
+                    continue
+                actual_map = actual if isinstance(actual, dict) else {}
+                missing = sorted(expected.keys() - actual_map.keys())
+                extra = sorted(actual_map.keys() - expected.keys())
+                changed = sorted(key for key in expected.keys() & actual_map.keys() if actual_map[key] != expected[key])
+                differences = [
+                    f"{label} {', '.join(keys)}"
+                    for label, keys in (("缺少", missing), ("表外", extra), ("原文不同", changed))
+                    if keys
+                ]
+                _report("copy_projection", rel,
+                        f"interaction_copy 与冻结契约不同（{'；'.join(differences) or '缺少文案对象'}）",
+                        owner_spec=spec, discipline="narrative")
+
+        module_sources = dict(self._system_module_sources(pkg, sandbox_dir))
+        program_specs = [task for task in pkg.tasks if task.discipline in ("system", "foundation")]
+        for rel in changed_files or []:
+            if rel in module_sources or not _is_safe_rel_path(rel):
+                continue
+            path = sandbox_dir / rel
+            if path.suffix.lower() not in (".js", ".mjs", ".cjs", ".ts", ".gd"):
+                continue
+            if not any(self._file_belongs_to_task(rel, spec) for spec in program_specs):
+                continue
+            if path.is_file():
+                try:
+                    module_sources[rel] = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+        for rel, code in module_sources.items():
+            if Path(rel).suffix.lower() not in (".js", ".mjs", ".cjs", ".ts", ".gd"):
+                continue
+            for read in find_copy_reads(code, gdscript=rel.lower().endswith(".gd")):
+                key = read.key
+                if key is None:
+                    _report("unresolved_copy_key", rel, f"第 {read.line} 行文案读取未指定字面量键")
+                elif frozen is not None and key not in allowed:
+                    _report("unregistered_copy_key", rel,
+                            f"第 {read.line} 行读取的文案键 {key!r} 不在冻结契约中", asset_id=key)
+                elif not COPY_KEY.fullmatch(key):
+                    _report("invalid_copy_key_name", rel,
+                            f"第 {read.line} 行读取的文案键 {key!r} 必须为小写 snake_case", asset_id=key)
+                elif frozen is None and key not in allowed:
+                    owner = next(iter(narrative_specs), None)
+                    _report("missing_copy_key", self._canonical_task_path(owner) if owner else rel,
+                            f"{rel} 第 {read.line} 行读取了未定义的文案键 {key!r}", owner_spec=owner, asset_id=key)
+        return defects
+
     def _collect_deterministic_defects(
         self,
         *,
@@ -8872,104 +8865,10 @@ class L3Engine:
         assets = manifest.get("assets") if isinstance(manifest, dict) else {}
         if not isinstance(assets, dict):
             assets = {}
-        narrative_spec = next((s for s in tasks if getattr(s, "discipline", "") == "narrative"), None)
-        narrative_path = self._canonical_task_path(narrative_spec) if narrative_spec is not None else ""
-        narrative_keys = self._narrative_interaction_copy_keys(pkg, sandbox_dir)
-        copy_refs = self._system_copy_key_refs(pkg, sandbox_dir)
+        defects.extend(self._collect_copy_defects(pkg, sandbox_dir, frozen, changed_norm))
 
         def _add(**kwargs: Any) -> None:
             defects.append(self._make_defect(pkg, **kwargs))
-
-        # ---- copy keys: closure, snake_case and declaration ----
-        contract_keys: set[str] = set()
-        if frozen is not None:
-            contract_keys = {
-                str(item.get("key")).strip()
-                for item in frozen.get("copy_keys") or []
-                if isinstance(item, dict) and item.get("key")
-            }
-        snake_re = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
-        for key in sorted(contract_keys - set(narrative_keys)):
-            _add(
-                requirement_id="contract:copy_keys",
-                evidence=f"narrative.interaction_copy 缺少冻结契约文案键: {key}",
-                file=narrative_path,
-                kind="missing_copy_key",
-                naming_repairable=True,
-                asset_id=key,
-                discipline="narrative",
-                owner_spec=narrative_spec,
-            )
-        for rel, keys in sorted(copy_refs.items()):
-            for key in keys:
-                if key in narrative_keys:
-                    if frozen is not None and key not in contract_keys:
-                        _add(
-                            requirement_id="contract:copy_keys",
-                            evidence=f"{rel} 引用文案键 {key} 不在冻结契约 copy_keys 中（命名漂移）",
-                            file=rel,
-                            kind="unregistered_copy_key",
-                            naming_repairable=True,
-                        )
-                    continue
-                if frozen is not None and key in contract_keys:
-                    # Already reported as narrative missing (owner narrative).
-                    continue
-                owner = narrative_spec or self._defect_owner(pkg, file=rel)
-                _add(
-                    requirement_id="contract:copy_keys",
-                    evidence=(
-                        f"{rel} 引用了 narrative.interaction_copy 未定义的文案键 {key}"
-                        + ("（不在冻结契约中）" if frozen is not None else "")
-                    ),
-                    file=self._canonical_task_path(owner) if owner is narrative_spec and narrative_path else rel,
-                    kind="missing_copy_key",
-                    naming_repairable=True,
-                    asset_id=key,
-                    owner_spec=owner,
-                )
-        for key in sorted(set(narrative_keys) | {k for keys in copy_refs.values() for k in keys}):
-            if snake_re.match(key):
-                continue
-            if key in narrative_keys:
-                _add(
-                    requirement_id="contract:copy_keys",
-                    evidence=f"文案键 {key} 违反命名规则：必须为小写 snake_case",
-                    file=narrative_path,
-                    kind="invalid_copy_key_name",
-                    naming_repairable=True,
-                    asset_id=key,
-                    owner_spec=narrative_spec,
-                    discipline="narrative",
-                )
-            else:
-                source_rel = next((rel for rel, keys in copy_refs.items() if key in keys), "")
-                _add(
-                    requirement_id="contract:copy_keys",
-                    evidence=f"文案键 {key} 违反命名规则：必须为小写 snake_case",
-                    file=source_rel,
-                    kind="invalid_copy_key_name",
-                    naming_repairable=True,
-                    asset_id=key,
-                )
-        for rel, module_text in self._system_module_sources(pkg, sandbox_dir):
-            declared_present, declared = self._declared_interaction_copy_keys(module_text)
-            refs = set(copy_refs.get(rel, []))
-            missing_decl = sorted(refs - declared)
-            if not missing_decl:
-                continue
-            evidence = (
-                f"{rel} 未在文件顶部以 INTERACTION_COPY_KEYS 声明交互文案键（漏声明 {len(missing_decl)} 个实际引用的键：{', '.join(missing_decl)}）"
-                if not declared_present
-                else f"{rel} 的 INTERACTION_COPY_KEYS 声明漏掉了实际引用的文案键：{', '.join(missing_decl)}"
-            )
-            _add(
-                requirement_id="contract:copy_keys",
-                evidence=evidence,
-                file=rel,
-                kind="copy_key_declaration",
-                naming_repairable=True,
-            )
 
         # ---- audio registry: contract items, registered WAVs, referenced ids ----
         enforce_audio = bool(frozen is not None) or (
@@ -9373,7 +9272,7 @@ class L3Engine:
         _by_requirement(
             "slice_contract_copy_keys",
             "contract:copy_keys",
-            "冻结契约文案键闭合：契约要求的键与系统引用键均由 narrative.interaction_copy 逐字提供。",
+            "交互文案校验通过。程序实际读取的键已登记，冻结切片的文案与契约原文一致。",
         )
         _by_requirement(
             "slice_contract_audio_registry",
@@ -9709,27 +9608,6 @@ class L3Engine:
                     naming_errors.append(
                         f"文案规范路径 {canonical} 未产出（任务 {spec.task_id}）"
                     )
-        # Same-table rows: interaction copy keys (owner narrative, consumer
-        # system modules) and WAV assets must follow their contract row.
-        naming_copy_refs = self._system_copy_key_refs(pkg, sandbox_dir)
-        naming_narrative_copy = self._narrative_interaction_copy_keys(pkg, sandbox_dir)
-        naming_snake_re = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
-        for key in sorted(
-            {k for keys in naming_copy_refs.values() for k in keys}
-            | set(naming_narrative_copy)
-        ):
-            if not naming_snake_re.match(key):
-                naming_errors.append(
-                    f"行 copy_key:{key} 违反命名规则：必须为小写 snake_case，单词之间用下划线分隔"
-                )
-        for key in sorted(
-            {k for keys in naming_copy_refs.values() for k in keys}
-            - set(naming_narrative_copy)
-        ):
-            sources = [rel for rel, keys in naming_copy_refs.items() if key in keys]
-            naming_errors.append(
-                f"行 copy_key:{key} 被 {', '.join(sources)} 引用，但 narrative.interaction_copy 未定义该行"
-            )
         for spec in list(pkg.tasks or []):
             if spec.discipline != "audio":
                 continue
@@ -9753,74 +9631,6 @@ class L3Engine:
                     "；".join(naming_errors)
                     if naming_errors
                     else "全工种资产命名契约对齐：美术 SVG、文案 JSON、音频 WAV 与模块文件均以 asset_manifest.json 登记路径落盘，资产 ID 与规范路径一致。"
-                ),
-            )
-        )
-
-        # 5.6 Cross-discipline interaction copy key contract: the narrative
-        # JSON's interaction_copy is the single source of player-facing copy
-        # keys, and the system module must reference those keys verbatim.
-        # Keys must be lowercase snake_case; the "shop_" prefix and joined
-        # spellings such as "firerate" are naming drift and are rejected
-        # before spending an independent review call.
-        copy_key_errors: list[str] = []
-        copy_key_refs = self._system_copy_key_refs(pkg, sandbox_dir)
-        narrative_copy_keys = self._narrative_interaction_copy_keys(pkg, sandbox_dir)
-        snake_case_re = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
-        for key in sorted(
-            {k for keys in copy_key_refs.values() for k in keys} | set(narrative_copy_keys)
-        ):
-            if not snake_case_re.match(key):
-                copy_key_errors.append(
-                    f"文案键 {key} 违反命名契约：必须为小写 snake_case，单词之间用下划线分隔"
-                )
-        for key in sorted(
-            {k for keys in copy_key_refs.values() for k in keys} - set(narrative_copy_keys)
-        ):
-            sources = [rel for rel, keys in copy_key_refs.items() if key in keys]
-            copy_key_errors.append(
-                f"{', '.join(sources)} 引用了 narrative.interaction_copy 未定义的文案键 {key}"
-                "（narrative 必须逐字提供系统模块实际引用的全部交互文案键）"
-            )
-        checks.append(
-            MechanicalCheckItem(
-                name="interaction_copy_key_closure",
-                passed=len(copy_key_errors) == 0,
-                detail=(
-                    "；".join(copy_key_errors)
-                    if copy_key_errors
-                    else "交互文案键闭合：系统模块引用的全部文案键均由 narrative.interaction_copy 逐字提供，命名统一为小写 snake_case。"
-                ),
-            )
-        )
-
-        # 5.7 Deterministic declaration coverage + coin-source integrity +
-        # SVG wave/enemy numeric consistency. These mechanical gates catch
-        # defects before an independent reviewer burns tokens.
-        declaration_errors: list[str] = []
-        for rel, module_text in self._system_module_sources(pkg, sandbox_dir):
-            declared_present, declared = self._declared_interaction_copy_keys(module_text)
-            refs = set(copy_key_refs.get(rel, []))
-            missing_decl = sorted(refs - declared)
-            if missing_decl:
-                if not declared_present:
-                    declaration_errors.append(
-                        f"{rel} 未在文件顶部以 INTERACTION_COPY_KEYS 声明交互文案键"
-                        f"（漏声明 {len(missing_decl)} 个实际引用的键：{', '.join(missing_decl)}）"
-                    )
-                else:
-                    declaration_errors.append(
-                        f"{rel} 的 INTERACTION_COPY_KEYS 声明漏掉了实际引用的文案键："
-                        f"{', '.join(missing_decl)}"
-                    )
-        checks.append(
-            MechanicalCheckItem(
-                name="interaction_copy_key_declaration",
-                passed=len(declaration_errors) == 0,
-                detail=(
-                    "；".join(declaration_errors)
-                    if declaration_errors
-                    else "INTERACTION_COPY_KEYS 声明覆盖：系统/基础模块实际引用的全部交互文案键均在文件顶部声明。"
                 ),
             )
         )
@@ -10092,8 +9902,7 @@ class L3Engine:
                 "复用的已登记文件可以只出现在指标和清单中。报告具体缺失、错误引用或可验证的实现缺陷。"
                 "所有工种（程序/美术/音频/文案）都必须遵守项目资产命名契约表：落盘路径必须等于规范路径，"
                 "引用的资产 ID 必须逐字来自契约表；发现改名、换目录、未登记 SVG/文案或虚构别名一律判缺陷。"
-                "交互文案键也必须遵守命名契约：小写 snake_case、单词之间用下划线分隔（fire_rate 不得写成 firerate）；"
-                "系统模块引用的文案键必须逐字存在于 narrative.interaction_copy。"
+                "只将界面文案读取当作文案键使用。已冻结切片以 copy_keys 为准，内部事件和动作 ID 无需登记。"
                 "每个缺陷必须按文件归因到唯一责任工种；程序任务只对其自身写域和本任务验收条款负责，"
                 "不要因为程序未实现其他工种内部条款而判其缺陷（跨工种接口缺失请归因到对应文件的责任工种或接缝）。"
                 "【结构化缺陷】defects 优先输出对象数组，每个对象字段："

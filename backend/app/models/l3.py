@@ -112,6 +112,7 @@ class MergeAndVerifyReceipt(BaseModel):
     preview_ready: bool = False
     preview_url: str = ""
     circuit_breaker_tripped: bool = False
+    technical_block: Literal["", "naming_repair_exhausted"] = ""
     error_summary: str = ""
     artifact_version: int = 0
     workspace_fingerprint: str = ""
@@ -131,6 +132,14 @@ class MergeAndVerifyReceipt(BaseModel):
     evidence_binding: Literal["native", "backfilled"] = "native"
     backfilled_at: str = ""
     backfill_basis: str = ""
+
+    @property
+    def is_technical_block(self) -> bool:
+        return not self.merged and not self.circuit_breaker_tripped and (
+            self.technical_block == "naming_repair_exhausted"
+            # Existing receipts used the repair heading instead of a field.
+            or self.error_summary.startswith("【命名修复清单（")
+        )
 
 
 class ArtifactEntry(BaseModel):

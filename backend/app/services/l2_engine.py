@@ -49,7 +49,6 @@ from app.models.l3 import MergeAndVerifyReceipt
 from app.services.audio_contract import (
     audio_kind_for_id,
     build_audio_contract,
-    is_audio_asset_id,
 )
 from app.services.governance import (
     authorize_budget,
@@ -3101,7 +3100,6 @@ class L2Engine:
                 )
         else:
             node.status = "dirty"
-            self._recompute_schedule(l2, time_budget)
             # ST-05: a failed/rejected slice is a real modification: propagate
             # staleness to downstream dependents and invalidate their old
             # human approvals / quality conclusions.
@@ -3112,6 +3110,10 @@ class L2Engine:
                 seed_node_ids={node.node_id},
                 reason=f"切片「{node.title}」未通过合流校验，需返工：{receipt.error_summary or '未通过自动校验'}",
             )
+            if receipt.is_technical_block:
+                # The scheduler must not pick this up as ordinary dirty work.
+                node.status = "blocked"
+            self._recompute_schedule(l2, time_budget)
             sync_budget_ledger(
                 l2, time_budget, event_kind="checkpoint", source=f"receipt_failed:{node.node_id}"
             )
@@ -3120,9 +3122,9 @@ class L2Engine:
             self.event_bus.emit_event(
                 project_id=project_id,
                 layer="l2",
-                kind="receipt_rework_needed",
+                kind="receipt_technical_block" if receipt.is_technical_block else "receipt_rework_needed",
                 actor="L2 调度中心",
-                title=f"切片待返工：{node.title}",
+                title=f"切片技术阻塞：{node.title}" if receipt.is_technical_block else f"切片待返工：{node.title}",
                 message=receipt.error_summary or "未通过本轮合流校验，已标记待返工。",
                 payload={"group_id": node.node_id},
             )
@@ -3866,9 +3868,8 @@ class L2Engine:
                 "你要在程序契约之后、代码生成之前，定稿本切片全部玩家可见 UI 文案表 interaction_copy："
                 "[{key,text,context}]。必须遵守："
                 "1）逐字保留 l1_seed_interaction_copy 中的全部 key（不得删除或改名；文案可做一致润色）；"
-                "2）补齐本切片程序实际需要的全部玩家可见文本键，尤其检查这些 UI 状态：启动/开始/订约确认、"
-                "蓄力、未命中或失误提示、点亮成功、回声/特殊窗口、回应/沉默/挑战、晋升与切换、进度/复盘、"
-                "等待重试（如 retry_wait）、流程结束/完成（如 run_finished）、暂停恢复、错误/无操作提示、重开/返回；"
+                "2）根据本切片需求和界面状态补齐玩家能看到的按钮文字、引导、操作反馈和错误提示。"
+                "只有实际显示文字的场景才需要文案键，内部动作、状态及事件标识不进入文案表；"
                 "3）每个 key 必须是小写 snake_case 且唯一，text 为可直接展示的最终中文文案（不得占位/TODO/待定），"
                 "context 写明触发界面/状态/所属模块；"
                 "4）这些 key 与 text 将随切片契约冻结，后续程序模块只能逐字引用本表，禁止再发明新文案键。"
@@ -5618,10 +5619,6 @@ class L2Engine:
         r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\s*(>=|<=|==|!=|>|<|≥|≤)\s*"
         r"(-?\d+(?:\.\d+)?)\s*(分钟|秒|毫秒|次|个|颗|张|条|波|星|%|分|帧|像素|px|ms|s)?"
     )
-    _CONTRACT_COPY_MARKER_RE = re.compile(
-        r"(?:文案键|文案\s*key|copy[_ ]?key)\s*[:：=]\s*`?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`?"
-    )
-    _CONTRACT_BACKTICK_RE = re.compile(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`")
     _CONTRACT_SNAKE_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
 
     @classmethod
@@ -5716,9 +5713,7 @@ class L2Engine:
 
         audio_assets: list[dict[str, str]] = []
         file_assets: list[dict[str, str]] = []
-        all_asset_ids: set[str] = set()
         for task in ordered_tasks:
-            all_asset_ids.update(task.asset_ids or [])
             if task.discipline == "audio":
                 ids = list(dict.fromkeys(task.asset_ids or []))
                 for idx, aid in enumerate(ids):
@@ -5758,11 +5753,6 @@ class L2Engine:
                     )
         audio_assets.sort(key=lambda e: (e["asset_id"], e["path"]))
         file_assets.sort(key=lambda e: (e["asset_id"], e["path"]))
-        all_asset_ids.update(e["asset_id"] for e in audio_assets)
-        all_asset_ids.update(e["asset_id"] for e in file_assets)
-        for r in reqs:
-            all_asset_ids.update(getattr(r, "asset_ids", []) or [])
-
         numeric_seen: set[tuple[str, str, str]] = set()
         numeric: list[dict[str, str]] = []
 
@@ -5807,109 +5797,26 @@ class L2Engine:
                 ]
             )
         numeric.sort(key=lambda e: (e["name"], e["value"], e["source"]))
-        numeric_names = {e["name"] for e in numeric}
-
-        copy_keys: dict[str, str] = {}
-        copy_texts: dict[str, str] = {}
-        copy_frozen_sources: set[str] = set()
-
-        def _maybe_add_copy_key(key: str, text: str = "") -> None:
-            k = (key or "").strip()
-            if not k or not self._CONTRACT_SNAKE_RE.match(k):
-                return
-            if k in numeric_names or k in all_asset_ids or is_audio_asset_id(k):
-                return
-            if k in copy_keys:
-                if text and not copy_texts.get(k):
-                    copy_texts[k] = text
-                return
-            copy_keys[k] = self._copy_key_referrers(k, ordered_tasks)
-            if text:
-                copy_texts[k] = text
-
-        # A copy key belongs to a slice only when this slice's requirements or
-        # tasks actually reference it.  Global ui_hints are NOT blindly copied
-        # into every contract: the frozen contract is an acceptance oracle for
-        # the slice, and every listed key must be produced by the slice's
-        # narrative deliverable.
-        slice_text = " ".join(
-            [
-                *(
-                    " ".join(
-                        str(getattr(r, fld, "") or "")
-                        for fld in ("title", "description", "acceptance_criteria")
-                    )
-                    for r in reqs
-                ),
-                *(
-                    " ".join(
-                        [t.title or "", t.requirement_summary or "", *(t.acceptance_clauses or [])]
-                    )
-                    for t in ordered_tasks
-                ),
-            ]
-        )
-        copywriting = (
-            getattr(bundle, "copywriting", None) if bundle is not None else None
-        )
-        node_ui_copy = list(
-            getattr(node, "ui_interaction_copy", None) or []
-        )
-        frozen_interaction_copy = [
-            item
-            for item in (
-                node_ui_copy
-                if node_ui_copy
-                else list(getattr(copywriting, "interaction_copy", None) or [])
-            )
-            if isinstance(item, dict)
-        ]
-        has_narrative_task = any(
-            getattr(task, "discipline", "") == "narrative"
-            for task in ordered_tasks
-        )
-        if frozen_interaction_copy and has_narrative_task:
-            for item in frozen_interaction_copy:
-                key = str(item.get("key") or item.get("id") or "").strip()
-                text = str(item.get("text") or "").strip()
-                if not key:
+        # Only finalized player-facing copy enters the frozen registry.
+        # Requirements can also mention internal actions and event IDs.
+        copywriting = getattr(bundle, "copywriting", None)
+        table = node.ui_interaction_copy or getattr(copywriting, "interaction_copy", None) or []
+        copy_by_key: dict[str, str] = {}
+        if any(task.discipline == "narrative" for task in ordered_tasks):
+            for item in table:
+                if not isinstance(item, dict):
                     continue
-                _maybe_add_copy_key(key, text)
-                if key in copy_keys:
-                    copy_frozen_sources.add(key)
-                    if not copy_keys[key]:
-                        copy_keys[key] = "frozen_l1:interaction_copy"
-        for hint in getattr(copywriting, "ui_hints", None) or []:
-            if isinstance(hint, dict):
-                key = str(hint.get("key") or hint.get("id") or "").strip()
-                if key and re.search(
-                    rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])", slice_text
-                ):
-                    _maybe_add_copy_key(key)
-        for r in reqs:
-            rtext = " ".join(
-                str(getattr(r, fld, "") or "")
-                for fld in ("title", "description", "acceptance_criteria")
-            )
-            for m in self._CONTRACT_COPY_MARKER_RE.finditer(rtext):
-                _maybe_add_copy_key(m.group(1))
-            for m in self._CONTRACT_BACKTICK_RE.finditer(rtext):
-                _maybe_add_copy_key(m.group(1))
-        for task in ordered_tasks:
-            ttext = " ".join(
-                [task.requirement_summary or "", *(task.acceptance_clauses or [])]
-            )
-            for m in self._CONTRACT_COPY_MARKER_RE.finditer(ttext):
-                _maybe_add_copy_key(m.group(1))
-            for m in self._CONTRACT_BACKTICK_RE.finditer(ttext):
-                _maybe_add_copy_key(m.group(1))
+                key = str(item.get("key") or item.get("id") or "").strip()
+                text = item.get("text")
+                if self._CONTRACT_SNAKE_RE.fullmatch(key) and isinstance(text, str) and text.strip():
+                    copy_by_key.setdefault(key, text)
         copy_entries = [
             {
-                "key": k,
-                "referenced_by": copy_keys[k] or "frozen_l1:interaction_copy",
-                **({"text": copy_texts[k]} if k in copy_texts else {}),
+                "key": key,
+                "referenced_by": self._copy_key_referrers(key, ordered_tasks),
+                "text": copy_by_key[key],
             }
-            for k in sorted(copy_keys)
+            for key in sorted(copy_by_key)
         ]
 
         clauses: list[dict[str, str]] = []

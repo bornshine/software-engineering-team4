@@ -18,6 +18,7 @@ export function StudioLiveStrip() {
   if (!selectedProjectId || !overview) return null;
 
   const attentionCount = overview.attention_items.length;
+  const technicalBlock = overview.attention_items.some((item) => item.kind === "l3_technical_block");
   const isRunning = overview.is_running === true;
   const interrupted = !isRunning && overview.l3_status === "BLOCKED";
   const groups = (l2State?.nodes ?? []).filter((node) => node.status !== "cut");
@@ -25,7 +26,7 @@ export function StudioLiveStrip() {
   if (activeLayer === "l1" && attentionCount === 0 && !isRunning && !interrupted) return null;
 
   const stateCls = attentionCount > 0 || interrupted ? "attention" : isRunning ? "working" : "idle";
-  const stateLabel = interrupted ? "执行已中断" : attentionCount > 0 ? "待处理" : isRunning ? "运行中" : "空闲待命";
+  const stateLabel = technicalBlock ? "技术阻塞" : interrupted ? "执行已中断" : attentionCount > 0 ? "待处理" : isRunning ? "运行中" : "空闲待命";
   const pct = Math.min(100, Math.max(0, overview.progress_percent));
 
   return (
@@ -67,7 +68,7 @@ export function StudioLiveStrip() {
       <div className="sls-actions">
         {attentionCount > 0 && (
           <button type="button" className="sls-cta-attn" onClick={reopenAllAttentionItems}>
-            处理待办
+            {technicalBlock ? "查看阻塞与重试" : "处理待办"}
           </button>
         )}
         {activeLayer === "l1" && (

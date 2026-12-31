@@ -235,6 +235,8 @@ class ProjectService:
         l1: L1State,
         l2: L2State,
         l3: L3State,
+        *,
+        is_running: bool,
     ) -> list[AttentionItem]:
         now = row["updated_at"]
         persisted_raw = json.loads(row.get("attention_items_json") or "[]")
@@ -323,6 +325,43 @@ class ProjectService:
                     )
                 )
 
+        if not is_running:
+            latest_receipts = {
+                receipt.group_id: receipt
+                for receipt in l3.receipts
+                if receipt.receipt_kind != "placeholder"
+            }
+            for node in l2.nodes:
+                receipt = latest_receipts.get(node.node_id)
+                if node.status not in ("dirty", "blocked") or receipt is None or not receipt.is_technical_block:
+                    continue
+                if receipt.source_spec_version and receipt.source_spec_version != l2.spec_version:
+                    continue
+                if receipt.source_revision_id and receipt.source_revision_id != l2.current_revision_id:
+                    continue
+                recovery_pending = (
+                    l3.recovery is not None and l3.recovery.status in ("interrupted", "recovering")
+                    and l3.recovery.requires_human_choice
+                )
+                allow_retry = l2.status == "RUNNING" and not recovery_pending
+                projected.append(
+                    AttentionItem(
+                        item_id=f"technical_block:{node.node_id}:{receipt.completed_at}",
+                        kind="l3_technical_block",
+                        layer="l3",
+                        blocking=True,
+                        title=f"切片技术阻塞 · {node.title}",
+                        summary="自动返工已耗尽，切片停止合流。请查看失败原因后重试。",
+                        payload={
+                            "group_id": node.node_id,
+                            "retry_available": allow_retry,
+                            "failed_checks": [item.detail for item in receipt.mechanical_checks if not item.passed],
+                            "error_summary": receipt.error_summary,
+                        },
+                        created_at=receipt.completed_at,
+                    )
+                )
+
         if l3.status == "AWAITING_MANUAL_REVIEW":
             for task in l3.tasks.values():
                 if task.status == "awaiting_manual_review":
@@ -403,7 +442,7 @@ class ProjectService:
             if active_job
             else None
         )
-        attention_items = self._project_attention_items(row, l1, l2, l3)
+        attention_items = self._project_attention_items(row, l1, l2, l3, is_running=active_job is not None)
         verdict_truth = l3.final_report.verdict_truth if l3.final_report else "none"
 
         return ProjectOverview(

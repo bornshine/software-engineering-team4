@@ -13,6 +13,7 @@ AttentionKind = Literal[
     "l2_adjudication",
     "model_failure",
     "l3_manual_review",
+    "l3_technical_block",
     "gate_release",
 ]
 

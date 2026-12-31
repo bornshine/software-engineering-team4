@@ -208,7 +208,8 @@ export function L2View() {
     (l2State?.slice_inspect_mode ?? "dock_on_highlight") === "dock_on_highlight"
       ? "亮点切片停靠"
       : "免检直通";
-  const executionLabel = executionRunning ? "执行中" : executionBlocked ? "执行已中断" : "待执行";
+  const technicalBlock = overview?.attention_items.some((item) => item.kind === "l3_technical_block");
+  const executionLabel = executionRunning ? "执行中" : technicalBlock ? "技术阻塞" : executionBlocked ? "执行已中断" : "待执行";
   const statePillLabel = status === "RUNNING"
     ? executionLabel
     : l2State ? l2StatusLabelOf(status) : "待启动";

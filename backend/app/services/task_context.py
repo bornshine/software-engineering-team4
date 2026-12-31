@@ -152,8 +152,8 @@ def build_task_minimal_context(
             )
         if keep:
             entry = {"key": key, "referenced_by": referenced_by}
-            frozen_text = str(item.get("text") or "").strip()
-            if frozen_text:
+            frozen_text = item.get("text")
+            if isinstance(frozen_text, str) and frozen_text.strip():
                 entry["text"] = frozen_text
             copy_keys.append(entry)
 

@@ -31,6 +31,17 @@
     "stream_idle_timeout_sec": "流式输出间隔上限，未设置时采用运输层默认值",
     "reasoning_effort": "OpenAI 兼容接口的可选思考档位，未设置时沿用岗位或端点默认值"
   },
+  "l3_technical_block": {
+    "receipt.technical_block": ["", "naming_repair_exhausted"],
+    "overview.attention_items.kind": "l3_technical_block",
+    "attention_payload": {
+      "group_id": "string",
+      "retry_available": "boolean",
+      "failed_checks": "string[]",
+      "error_summary": "string"
+    },
+    "retry_route": "/api/v1/projects/{project_id}/l3/groups/{group_id}/rerun"
+  },
   "routes": [
     { "group": "system", "method": "GET", "path": "/api/v1/health", "summary": "系统健康检查" },
     { "group": "system", "method": "GET", "path": "/api/v1/error-catalog", "summary": "统一中文错误目录" },
