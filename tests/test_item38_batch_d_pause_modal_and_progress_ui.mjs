@@ -760,10 +760,28 @@ function loadExecutionApp({ fetchImpl = null, toasts = [] } = {}) {
  * 5. 缓存版本号递增校验
  * ================================================================== */
 {
+  const semverGte = (ver, min) => {
+    const a = ver.map(Number);
+    const b = min.map(Number);
+    for (let i = 0; i < 3; i += 1) {
+      if (a[i] !== b[i]) return a[i] > b[i];
+    }
+    return true;
+  };
   const studioHtml = fs.readFileSync(path.join(REPO_ROOT, "studio_frontend", "index.html"), "utf8");
   const execIndexHtml = fs.readFileSync(path.join(REPO_ROOT, "frontend", "index.html"), "utf8");
-  assert.ok(studioHtml.includes("app.js?v=7.6.26"), "studio_frontend/index.html 应递增 app.js 缓存版本号至 7.6.26");
-  assert.ok(execIndexHtml.includes("execution.js?v=7.6.22"), "frontend/index.html 应递增 execution.js 缓存版本号至 7.6.22");
+  const appVer = studioHtml.match(/app\.js\?v=(\d+)\.(\d+)\.(\d+)/);
+  assert.ok(appVer, "studio_frontend/index.html 必须包含 app.js?v=x.y.z");
+  assert.ok(
+    semverGte(appVer.slice(1, 4), [7, 6, 26]),
+    `studio_frontend/index.html app.js 缓存版本号应 >= 7.6.26，实际：${appVer[0]}`
+  );
+  const execVer = execIndexHtml.match(/execution\.js\?v=(\d+)\.(\d+)\.(\d+)/);
+  assert.ok(execVer, "frontend/index.html 必须包含 execution.js?v=x.y.z");
+  assert.ok(
+    semverGte(execVer.slice(1, 4), [7, 6, 22]),
+    `frontend/index.html execution.js 缓存版本号应 >= 7.6.22，实际：${execVer[0]}`
+  );
 }
 
 console.log("PASS test_item38_batch_d_pause_modal_and_progress_ui.mjs");

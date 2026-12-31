@@ -200,6 +200,22 @@ class StateStore:
                     events.append(item)
             return events
 
+    def delete_project(self, project_id: str) -> Dict[str, Any]:
+        """安全删除整个项目状态目录（幂等；不存在返回 deleted=False）。"""
+        target = self.project_dir(project_id)
+        existed = target.exists()
+        warnings: List[str] = []
+        if existed:
+            try:
+                force_rmtree(target)
+            except Exception as exc:
+                warnings.append(f"清理目录失败 {target.as_posix()}: {exc}")
+            if target.exists():
+                warnings.append(f"目录仍残留，可能被占用: {target.as_posix()}")
+        with self._lock:
+            self._seq_cache.pop(project_id, None)
+        return {"deleted": existed, "warnings": warnings}
+
     def reset_project(self, project_id: str) -> None:
         """清理项目持久化状态（force_new_project 重载时使用）。
 

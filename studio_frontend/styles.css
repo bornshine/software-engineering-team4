@@ -489,6 +489,20 @@ html, body {
   flex-wrap: wrap;
 }
 
+.studio-btn.link-delete-btn {
+  margin-left: auto;
+  color: rgba(228, 151, 134, 0.82);
+  border-color: rgba(196, 90, 69, 0.28);
+  background: rgba(196, 90, 69, 0.06);
+}
+
+.studio-btn.link-delete-btn:hover:not(:disabled),
+.studio-btn.link-delete-btn:focus-visible:not(:disabled) {
+  color: #f6c6bc;
+  border-color: rgba(196, 90, 69, 0.58);
+  background: rgba(196, 90, 69, 0.16);
+}
+
 .studio-stage {
   position: relative;
   flex: 1 1 auto;

@@ -577,6 +577,35 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
 
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
+        try:
+            if not is_local_operator(self):
+                self.close_connection = True
+                self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源请求删除项目。")
+                return
+            path = unquote(parsed.path)
+            m = re.fullmatch(r"/api/projects/(.+)", path)
+            if not m:
+                self._send_error_json(404, "ERR_NOT_FOUND", f"未找到编排器接口: {path}")
+                return
+            project_id = m.group(1)
+            if "\\" in project_id or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", project_id) or ".." in project_id:
+                self._send_error_json(400, "ERR_SCHEMA_INVALID", f"非法 project_id: {project_id!r}")
+                return
+            self._send_json(200, engine.delete_project(project_id))
+        except OrchestratorError as exc:
+            if exc.code == "ERR_REQUEST_TOO_LARGE":
+                status = 413
+            elif exc.code == "ERR_PATH_NOT_ALLOWED":
+                status = 403
+            else:
+                status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 409 if exc.code in ("ERR_EXEC_CONFLICT", "ERR_JOB_CONFLICT") else 400
+            self._send_error_json(status, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]

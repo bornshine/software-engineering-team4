@@ -5,6 +5,9 @@ import copy
 import json
 import logging
 import mimetypes
+import os
+import re
+import shutil
 import socket
 import sys
 import threading
@@ -40,6 +43,7 @@ _EXECUTION_LONG_PROXY_TIMEOUT_SEC = 240.0
 _L3_LINK_CACHE_TTL_SEC = 15.0
 _L3_LINK_CACHE_LOCK = threading.Lock()
 _L3_LINK_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+_PROJECT_DELETE_BUSY_MESSAGE = "该项目当前有任务正在运行，请先停止或暂停后再删除。"
 _EXECUTION_LONG_ACTION_SUFFIXES = (
     "/execution/autorun",
     "/execution/autorun_chain",
@@ -266,6 +270,56 @@ def _first_sync_error(last_sync: Optional[Dict[str, Any]]) -> Optional[str]:
     if isinstance(first, dict):
         return str(first.get("reason") or first.get("file") or first)
     return str(first)
+
+
+def _valid_project_id(value: Any) -> bool:
+    pid = str(value or "")
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", pid)) and ".." not in pid
+
+
+def _delete_status_for_error(exc: Any) -> int:
+    code = str(getattr(exc, "code", "") or "")
+    if code in ("ERR_PROJECT_NOT_FOUND", "ERR_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND"):
+        return 404
+    if code in ("ERR_EXEC_CONFLICT", "ERR_JOB_CONFLICT", "ERR_AUTORUN_BUSY"):
+        return 409
+    if code in ("ERR_FORBIDDEN", "ERR_PATH_NOT_ALLOWED", "ERR_AUTH_REQUIRED"):
+        return 403
+    return 400
+
+
+def _force_rmtree(path: Path) -> None:
+    if not path.exists():
+        return
+
+    def _on_exc(func: Any, target: str, exc: BaseException) -> None:
+        try:
+            os.chmod(target, 0o700)
+            func(target)
+        except Exception:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_exc)
+    else:
+        shutil.rmtree(path, onerror=lambda func, target, exc_info: _on_exc(func, target, exc_info[1]))
+
+
+def _safe_delete_dir_within(root: Path, target: Path, warnings: List[str]) -> bool:
+    root_resolved = Path(root).resolve()
+    target_resolved = Path(target).resolve()
+    if target_resolved == root_resolved or not target_resolved.is_relative_to(root_resolved):
+        warnings.append(f"跳过越界删除路径: {target_resolved.as_posix()}")
+        return False
+    if not target_resolved.exists():
+        return False
+    try:
+        _force_rmtree(target_resolved)
+    except Exception as exc:
+        warnings.append(f"清理目录失败 {target_resolved.as_posix()}: {exc}")
+    if target_resolved.exists():
+        warnings.append(f"目录仍残留，可能被文件占用: {target_resolved.as_posix()}")
+    return True
 
 
 class StudioHTTPServer(ThreadingHTTPServer):
@@ -2263,6 +2317,167 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             default_render=str(body.get("default_render") or "2d"),
         )
 
+    def _delete_execution_project_over_http(
+        self, execution_url: str, project_id: str, *, timeout: float = 30.0
+    ) -> Dict[str, Any]:
+        conn, origin = _open_exec_connection(execution_url, timeout=timeout)
+        try:
+            conn.request(
+                "DELETE",
+                f"/api/projects/{project_id}",
+                headers={"Origin": origin, "Accept": "application/json"},
+            )
+            resp = conn.getresponse()
+            raw = read_body(resp, timeout, MAX_BRIDGE_BYTES)
+        finally:
+            conn.close()
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if resp.status == 200:
+            return data
+        if resp.status == 404:
+            return {
+                "ok": True,
+                "project_id": project_id,
+                "deleted": False,
+                "warnings": [],
+            }
+        if resp.status == 409:
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT",
+                str(data.get("message") or _PROJECT_DELETE_BUSY_MESSAGE),
+                data.get("details") if isinstance(data.get("details"), dict) else {"project_id": project_id},
+            )
+        if resp.status == 400:
+            raise OrchestratorError(
+                "ERR_SCHEMA_INVALID",
+                str(data.get("message") or f"执行层拒绝非法 project_id: {project_id!r}"),
+                data.get("details") if isinstance(data.get("details"), dict) else {"project_id": project_id},
+            )
+        if resp.status == 403:
+            raise OrchestratorError(
+                "ERR_FORBIDDEN",
+                str(data.get("message") or "执行层拒绝该删除请求。"),
+                data.get("details") if isinstance(data.get("details"), dict) else {},
+            )
+        detail = str(data.get("message") or data.get("error_code") or "").strip()
+        raise RuntimeError(f"执行层删除项目失败: HTTP {resp.status}" + (f" {detail}" if detail else ""))
+
+    def _invalidate_project_caches(self, project_id: str) -> None:
+        with _L3_LINK_CACHE_LOCK:
+            for key in [k for k in _L3_LINK_CACHE if len(k) > 1 and k[1] == project_id]:
+                _L3_LINK_CACHE.pop(key, None)
+
+    def _handle_delete_project(self, project_id: str) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        o_eng = srv.orchestrator_engine
+        warnings: List[str] = []
+        deleted: Dict[str, bool] = {
+            "deliberation": False,
+            "orchestrator": False,
+            "execution": False,
+            "handoff": False,
+        }
+
+        # 先做 L2 运行态预检，避免删除 L3 后才发现 L2 忙而留下半删现场。
+        l2_busy_fn = getattr(o_eng, "is_project_busy", None)
+        if callable(l2_busy_fn) and l2_busy_fn(project_id):
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT",
+                _PROJECT_DELETE_BUSY_MESSAGE,
+                {"project_id": project_id, "layer": "orchestrator"},
+            )
+
+        # 1) L3 最先执行删除：其内部先做 busy 检查（409 直接中止，L1/L2 数据不动）。
+        if srv.execution_runtime is not None:
+            rt = srv.execution_runtime
+            delete_fn = getattr(rt, "delete_project", None)
+            if callable(delete_fn):
+                res = delete_fn(project_id)
+                if isinstance(res, dict):
+                    deleted["execution"] = bool(res.get("deleted"))
+                    warnings.extend(str(w) for w in (res.get("warnings") or []))
+            else:
+                busy = False
+                busy_fn = getattr(rt, "active_autoruns_for", None)
+                if callable(busy_fn) and busy_fn(project_id):
+                    busy = True
+                live_fn = getattr(rt, "get_live_status_snapshot", None)
+                if not busy and callable(live_fn):
+                    try:
+                        live_snap = live_fn(project_id)
+                        if isinstance(live_snap, dict) and live_snap.get("busy") is True:
+                            busy = True
+                    except Exception:
+                        pass
+                if busy:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT",
+                        _PROJECT_DELETE_BUSY_MESSAGE,
+                        {"project_id": project_id, "layer": "execution"},
+                    )
+                warnings.append("执行层运行时未实现项目删除接口，已跳过。")
+        elif srv.execution_url:
+            try:
+                res = self._delete_execution_project_over_http(srv.execution_url, project_id)
+                deleted["execution"] = bool(res.get("deleted"))
+                warnings.extend(str(w) for w in (res.get("warnings") or []))
+            except OrchestratorError:
+                raise
+            except Exception as exc:
+                warnings.append(f"执行层项目删除失败，已跳过: {exc}")
+
+        # 2) L2 编排层删除
+        l2_result = o_eng.delete_project(project_id)
+        if isinstance(l2_result, dict):
+            deleted["orchestrator"] = bool(l2_result.get("deleted"))
+            warnings.extend(str(w) for w in (l2_result.get("warnings") or []))
+
+        # 3) L1 策划层删除
+        l1_result = d_eng.delete_project(project_id)
+        if isinstance(l1_result, dict):
+            deleted["deliberation"] = bool(l1_result.get("deleted"))
+            warnings.extend(str(w) for w in (l1_result.get("warnings") or []))
+
+        # 4) handoff/{project_id} 安全删除（校验在 handoff 根目录内）
+        handoff_roots: List[Path] = []
+        cfg = o_eng.config if isinstance(o_eng.config, dict) else {}
+        for raw_root in (cfg.get("handoff_root", "handoff/"), getattr(d_eng, "handoff_root", None)):
+            if not raw_root:
+                continue
+            try:
+                root_path = Path(raw_root).expanduser()
+                if not root_path.is_absolute():
+                    root_path = o_eng.base_dir / root_path
+                resolved = root_path.resolve()
+                if resolved not in handoff_roots:
+                    handoff_roots.append(resolved)
+            except Exception as exc:
+                warnings.append(f"无法解析 handoff 根目录 {raw_root!r}: {exc}")
+        for root in handoff_roots:
+            target = root / project_id
+            if _safe_delete_dir_within(root, target, warnings):
+                deleted["handoff"] = True
+
+        if not any(deleted.values()):
+            raise OrchestratorError(
+                "ERR_PROJECT_NOT_FOUND",
+                f"未找到项目: {project_id}",
+                {"project_id": project_id},
+            )
+        self._invalidate_project_caches(project_id)
+        return {
+            "ok": True,
+            "project_id": project_id,
+            "deleted": deleted,
+            "warnings": warnings,
+        }
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -2341,6 +2556,47 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
 
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+
+        try:
+            if not is_local_operator(self):
+                self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源请求删除项目。")
+                return
+            if path.startswith("/deliberation/"):
+                self._delegate(
+                    DeliberationRequestHandler,
+                    "do_DELETE",
+                    "/deliberation",
+                    srv.deliberation_engine,
+                    srv.deliberation_frontend_dir,
+                )
+                return
+            if path.startswith("/orchestrator/"):
+                self._delegate(
+                    OrchestratorRequestHandler,
+                    "do_DELETE",
+                    "/orchestrator",
+                    srv.orchestrator_engine,
+                    srv.orchestrator_frontend_dir,
+                )
+                return
+            m = re.fullmatch(r"/api/studio/projects/(.+)", path)
+            if not m:
+                self._send_error_json(404, "ERR_NOT_FOUND", f"未找到路由: {path}")
+                return
+            project_id = m.group(1)
+            if not _valid_project_id(project_id):
+                self._send_error_json(400, "ERR_SCHEMA_INVALID", f"非法 project_id: {project_id!r}")
+                return
+            self._send_json(200, self._handle_delete_project(project_id))
+        except (DeliberationError, OrchestratorError, PluginValidationError) as exc:
+            self._send_error_json(_delete_status_for_error(exc), exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -2372,6 +2628,22 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     srv.orchestrator_engine,
                     srv.orchestrator_frontend_dir,
                 )
+                return
+
+            m_delete = re.fullmatch(r"/api/studio/projects/(.+)/delete", path)
+            if m_delete:
+                self._drain_small_body()
+                if not is_local_operator(self):
+                    self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源请求删除项目。")
+                    return
+                project_id = m_delete.group(1)
+                if not _valid_project_id(project_id):
+                    self._send_error_json(400, "ERR_SCHEMA_INVALID", f"非法 project_id: {project_id!r}")
+                    return
+                try:
+                    self._send_json(200, self._handle_delete_project(project_id))
+                except (DeliberationError, OrchestratorError, PluginValidationError) as exc:
+                    self._send_error_json(_delete_status_for_error(exc), exc.code, exc.message, exc.details)
                 return
 
             body = self._read_json()

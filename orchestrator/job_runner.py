@@ -251,5 +251,23 @@ class OrchestrationJobRunner:
             ev.wait(timeout=timeout)
         return self.get_job(project_id, job_id)
 
+    def active_jobs_for(self, project_id: str) -> List[Dict[str, Any]]:
+        """进行中（PENDING/RUNNING）的控制作业摘要。"""
+        with self._lock:
+            return [
+                dict(j)
+                for j in self._jobs.values()
+                if j.get("project_id") == project_id and j.get("status") in ("PENDING", "RUNNING")
+            ]
+
+    def purge_project(self, project_id: str) -> int:
+        """删除项目的终态作业内存记录（调用方需先确认无进行中作业）。"""
+        with self._lock:
+            ids = [jid for jid, j in self._jobs.items() if j.get("project_id") == project_id]
+            for jid in ids:
+                self._jobs.pop(jid, None)
+                self._events.pop(jid, None)
+            return len(ids)
+
     def shutdown(self) -> None:
         self._pool.shutdown(wait=False)

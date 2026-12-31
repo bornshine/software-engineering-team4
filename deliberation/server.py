@@ -17,6 +17,7 @@ from .engine import DeliberationEngine
 from .schemas import DeliberationError, DeltaRfcInput, Step0FormInput
 
 _MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 STATIC_FILES = {
     "/": "index.html",
@@ -24,6 +25,20 @@ STATIC_FILES = {
     "/styles.css": "styles.css",
     "/app.js": "app.js",
 }
+
+
+def _is_local_operator(handler: BaseHTTPRequestHandler) -> bool:
+    client = handler.client_address[0] if handler.client_address else ""
+    if client not in _LOCAL_HOSTS:
+        return False
+    origin = handler.headers.get("Origin")
+    if origin:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(origin)
+        if parsed.scheme != "http" or parsed.hostname not in _LOCAL_HOSTS:
+            return False
+    return True
 
 
 class DeliberationHTTPServer(ThreadingHTTPServer):
@@ -294,6 +309,35 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
         except DeliberationError as exc:
             status_code = int(exc.details.get("http_status", 400)) if isinstance(exc.details, dict) else 400
             self._send_error_json(status_code, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
+        try:
+            if not _is_local_operator(self):
+                self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源请求删除项目。")
+                return
+            path = unquote(parsed.path)
+            m = re.fullmatch(r"/api/projects/(.+)", path)
+            if not m:
+                self._send_error_json(404, "ERR_NOT_FOUND", f"未知路径: {path}")
+                return
+            project_id = m.group(1)
+            if "\\" in project_id or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", project_id) or ".." in project_id:
+                self._send_error_json(400, "ERR_SCHEMA_INVALID", f"非法 project_id: {project_id!r}")
+                return
+            self._send_json(200, engine.delete_project(project_id))
+        except DeliberationError as exc:
+            status = 400
+            if exc.code == "ERR_PROJECT_NOT_FOUND":
+                status = 404
+            elif exc.code == "ERR_EXEC_CONFLICT":
+                status = 409
+            elif exc.code == "ERR_FORBIDDEN":
+                status = 403
+            self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
 

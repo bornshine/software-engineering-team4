@@ -590,6 +590,39 @@ class DeliberationEngine:
             raise DeliberationError("ERR_PROJECT_NOT_FOUND", f"未找到讨论层项目 '{project_id}'。")
         return sess
 
+    def delete_project(self, project_id: str) -> Dict[str, Any]:
+        """安全删除单层项目状态（幂等；不存在返回 deleted=False）。"""
+        pid = str(project_id or "")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", pid) or ".." in pid:
+            raise DeliberationError(
+                "ERR_SCHEMA_INVALID",
+                f"非法 project_id: {project_id!r}",
+                {"project_id": pid, "http_status": 400},
+            )
+        cache_existed = False
+        with self._lock:
+            with self._prefetch_lock:
+                entry = self._prefetch_cache.pop(pid, None)
+                if entry is not None:
+                    cache_existed = True
+                    try:
+                        entry[1].cancel()
+                    except Exception:
+                        pass
+            if self._pending_delta_reasons.pop(pid, None) is not None:
+                cache_existed = True
+            with self._step3_progress_lock:
+                if self._step3_progress.pop(pid, None) is not None:
+                    cache_existed = True
+                self._step3_threads.pop(pid, None)
+        result = self.store.delete_project(pid)
+        return {
+            "ok": True,
+            "project_id": pid,
+            "deleted": bool(result.get("deleted") or cache_existed),
+            "warnings": list(result.get("warnings") or []),
+        }
+
     def _make_live_emitter(
         self,
         *,

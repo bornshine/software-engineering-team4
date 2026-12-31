@@ -1306,6 +1306,12 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
         with self._locks_guard:
             return self._locks.setdefault(key, threading.RLock())
 
+    def forget_project(self, project_id: str) -> None:
+        """清理项目级内存锁缓存（SQLite 行与磁盘目录由服务/运行时删除）。"""
+        with self._locks_guard:
+            for key in [k for k in self._locks if isinstance(k, tuple) and k and k[0] == project_id]:
+                self._locks.pop(key, None)
+
     def _base_dir(self, project_id: str, spec_version: str) -> Path:
         return self.total_root / project_id / spec_version
 

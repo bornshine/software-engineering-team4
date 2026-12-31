@@ -477,9 +477,27 @@ class DeliverableDraft(BaseModel):
     deliverable_spec: str = ""
     acceptance_criteria: List[str] = Field(default_factory=list)
 
+    @field_validator(
+        "inputs",
+        "business_rules",
+        "edge_cases",
+        "exposed_state_ids",
+        "emitted_event_ids",
+        "linked_state_ids",
+        "trigger_event_ids",
+        "canon_refs",
+        "acceptance_criteria",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
     @field_validator("acceptance_criteria", mode="before")
     @classmethod
     def _normalize_acceptance_criteria(cls, value: Any) -> Any:
+        if value is None:
+            return []
         if not isinstance(value, (list, tuple)):
             return value
         normalized: List[str] = []
@@ -542,6 +560,11 @@ class SystemNodeFill(BaseModel):
     system_deliverable: DeliverableDraft
     common_deliverables: List[DeliverableDraft] = Field(default_factory=list)
 
+    @field_validator("common_deliverables", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class WorldSceneFill(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -555,6 +578,11 @@ class WorldSceneFill(BaseModel):
     deliverables: List[DeliverableDraft] = Field(default_factory=list)
     skipped_disciplines: Dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("linked_gdd_refs", "emotion_beats", "deliverables", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class SystemInteractionRuleDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -563,12 +591,22 @@ class SystemInteractionRuleDraft(BaseModel):
     concurrent_trigger: str
     resolution_rule: str
 
+    @field_validator("pair", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class UnderstandingEchoDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     summary: str
     anti_examples: List[str] = Field(default_factory=list)
+
+    @field_validator("anti_examples", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
 
 
 class Step3State(BaseModel):
@@ -582,6 +620,11 @@ class Step3State(BaseModel):
     reduced_master_gdd_md: str = ""
     reduced_gdd_index: Dict[str, Any] = Field(default_factory=dict)
     reduced_requirements: Dict[DisciplineName, Dict[str, Any]] = Field(default_factory=dict)
+
+    @field_validator("system_interaction_matrix", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
 
 
 # ---------------------------------------------------------------------------

@@ -1032,3 +1032,157 @@ class ExecutionService(
                 self.guard.record_usage(session.budget, calls=calls, cost=cost)
             ok, _ = self.guard.can_dispatch(effective.budget)
             return ok
+
+    # ------------------------------------------------------------------
+    # 项目删除（L3 执行面）：SQLite 精准清理 + 内存缓存清理
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _quote_sql_ident(name: str) -> str:
+        return '"' + str(name).replace('"', '""') + '"'
+
+    @staticmethod
+    def _valid_delete_project_id(project_id: str) -> bool:
+        return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", project_id or "")) and ".." not in (project_id or "")
+
+    def _project_db_paths(self) -> list[Path]:
+        paths: list[Path] = []
+        try:
+            paths.append(Path(self.database))
+        except Exception:
+            pass
+        merger = getattr(self, "_total_merger", None)
+        store = getattr(merger, "store", None) if merger is not None else None
+        db_path = getattr(store, "db_path", None) if store is not None else None
+        if db_path is not None:
+            paths.append(Path(db_path))
+        unique: list[Path] = []
+        seen: set[str] = set()
+        for path in paths:
+            key = str(path.resolve())
+            if key not in seen:
+                seen.add(key)
+                unique.append(path)
+        return unique
+
+    @staticmethod
+    def _collect_plan_tags(plan: Any) -> set[str]:
+        tags: set[str] = set()
+        if not isinstance(plan, dict):
+            return tags
+        for tid in (plan.get("tasks") or {}):
+            tags.add(str(tid))
+        for gid, group in (plan.get("dispatched") or {}).items():
+            tags.add(str(gid))
+            if isinstance(group, dict):
+                for tid in (group.get("items") or {}):
+                    tags.add(str(tid))
+        for gid, group in (plan.get("groups") or {}).items():
+            tags.add(str(gid))
+            if isinstance(group, dict):
+                for tid in (group.get("task_ids") or []):
+                    tags.add(str(tid))
+        return tags
+
+    def _delete_project_sqlite_rows(self, project_id: str) -> Tuple[dict, set[str]]:
+        """只读核查所有含 project_id 列的表，在事务内按 project_id 精准删除。"""
+        counts: dict = {}
+        tags: set[str] = set()
+        for db_path in self._project_db_paths():
+            resolved = db_path.resolve()
+            if not resolved.is_file():
+                continue
+            conn = sqlite3.connect(str(resolved), timeout=30.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("BEGIN IMMEDIATE")
+                tables = [
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    ).fetchall()
+                ]
+                for table in tables:
+                    cols = [
+                        str(row[1])
+                        for row in conn.execute(
+                            f"PRAGMA table_info({self._quote_sql_ident(table)})"
+                        ).fetchall()
+                    ]
+                    if "project_id" not in cols:
+                        continue
+                    if table == "execution_plans":
+                        try:
+                            for (raw_state,) in conn.execute(
+                                "SELECT state FROM execution_plans WHERE project_id=?",
+                                (project_id,),
+                            ).fetchall():
+                                tags.update(self._collect_plan_tags(json.loads(raw_state)))
+                        except Exception:
+                            pass
+                    cur = conn.execute(
+                        f"DELETE FROM {self._quote_sql_ident(table)} WHERE project_id=?",
+                        (project_id,),
+                    )
+                    deleted_n = max(0, int(cur.rowcount or 0))
+                    if deleted_n:
+                        counts[f"{resolved.name}:{table}"] = deleted_n
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        return counts, tags
+
+    def delete_project(self, project_id: str, *, project_tags: Optional[set[str]] = None) -> dict:
+        """删除 L3 项目持久化与内存缓存（幂等；SQLite 只删除含 project_id 列的行）。"""
+        pid = str(project_id or "")
+        if not self._valid_delete_project_id(pid):
+            raise OrchestratorError(
+                "ERR_SCHEMA_INVALID",
+                f"非法 project_id: {project_id!r}",
+                {"project_id": pid},
+            )
+        row_counts, db_tags = self._delete_project_sqlite_rows(pid)
+        total_rows = sum(int(v or 0) for v in row_counts.values())
+        tags = {str(t) for t in (project_tags or set()) if str(t or "").strip()} | db_tags
+        for attr in ("_plan_usage_cache", "_save_gens", "_schedule_pressure_sent"):
+            cache = getattr(self, attr, None)
+            if isinstance(cache, dict):
+                for key in list(cache.keys()):
+                    if key == pid or (isinstance(key, tuple) and key and key[0] == pid):
+                        cache.pop(key, None)
+        pending = getattr(self, "_pending_rework_invalidations", None)
+        if isinstance(pending, list):
+            self._pending_rework_invalidations = [
+                item
+                for item in pending
+                if not (
+                    isinstance(item, tuple)
+                    and item
+                    and isinstance(item[0], tuple)
+                    and item[0]
+                    and item[0][0] == pid
+                )
+            ]
+        ai_runner = getattr(self, "ai_runner", None)
+        if ai_runner is not None and hasattr(ai_runner, "forget_project"):
+            ai_runner.forget_project(pid)
+        merger = getattr(self, "_total_merger", None)
+        if merger is not None and hasattr(merger, "forget_project"):
+            merger.forget_project(pid)
+        if tags:
+            try:
+                from .ai import _SHARED_CIRCUIT_BREAKER
+
+                if hasattr(_SHARED_CIRCUIT_BREAKER, "discard_task_keys"):
+                    _SHARED_CIRCUIT_BREAKER.discard_task_keys(tags)
+            except Exception:
+                pass
+        return {
+            "deleted_rows": row_counts,
+            "total_rows_deleted": total_rows,
+            "existed_in_db": total_rows > 0,
+            "databases": [str(p.resolve()) for p in self._project_db_paths()],
+            "warnings": [],
+        }

@@ -145,7 +145,7 @@ from .integration_contract import (
 from .job_runner import OrchestrationJobRunner
 from .pilot_profile import PILOT_WAITING, evaluate_pilot_gate
 from .project_fsm import transition_project_state
-from .state_store import StateStore
+from .state_store import StateStore, force_rmtree
 from .verifier.level2_qa import run_level2_qa, should_require_spot_check
 from .verifier.qa_client import QaModelRegistry
 from .workspace_manager import WorkspaceManager
@@ -769,6 +769,108 @@ class OrchestratorEngine(
     def get_session(self, project_id: str) -> SessionState:
         with self._lock:
             return self._load_session(project_id)
+
+    def is_project_busy(self, project_id: str) -> bool:
+        """项目是否存在运行中的控制作业 / 活跃操作 / 架构规划。"""
+        pid = str(project_id or "")
+        with self._lock:
+            if self._active_operations.get(pid):
+                return True
+            run = self._arch_runs.get(pid) or {}
+            if str(run.get("status") or "") == "planning":
+                return True
+        job_runner = getattr(self, "job_runner", None)
+        if job_runner is not None and hasattr(job_runner, "active_jobs_for"):
+            if job_runner.active_jobs_for(pid):
+                return True
+        return False
+
+    def delete_project(self, project_id: str) -> Dict[str, Any]:
+        """安全删除 L2 编排层项目状态、会话缓存与工作区（幂等）。"""
+        pid = str(project_id or "")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", pid) or ".." in pid:
+            raise OrchestratorError(
+                "ERR_SCHEMA_INVALID",
+                f"非法 project_id: {project_id!r}",
+                {"project_id": pid},
+            )
+        with self._lock:
+            if self.is_project_busy(pid):
+                details: Dict[str, Any] = {"project_id": pid}
+                active = self._active_operations.get(pid)
+                if active:
+                    details["active_operation"] = active
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    "该项目当前有任务正在运行，请先停止或暂停后再删除。",
+                    details,
+                )
+            store_dir = self.store.project_dir(pid)
+            workspace_dir = None
+            try:
+                workspace_dir = self.workspace_mgr.main_workspace(pid) if self.workspace_mgr is not None else None
+            except Exception:
+                workspace_dir = None
+            job_root = getattr(getattr(self, "job_runner", None), "_jobs_root", None)
+            job_dir = (Path(job_root) / pid) if job_root is not None else None
+            cache_existed = (
+                any(str(k).startswith(f"{pid}@") for k in self._bundles)
+                or pid in self._runtime_status
+                or pid in self._arch_runs
+                or pid in self._target_dev_hours
+                or bool(self._active_operations.get(pid))
+            )
+            existed = (
+                store_dir.exists()
+                or cache_existed
+                or bool(workspace_dir is not None and workspace_dir.exists())
+                or bool(job_dir is not None and job_dir.exists())
+            )
+            for key in [k for k in self._bundles if str(k).startswith(f"{pid}@")]:
+                self._bundles.pop(key, None)
+            self._runtime_status.pop(pid, None)
+            self._arch_runs.pop(pid, None)
+            self._target_dev_hours.pop(pid, None)
+            self._active_operations.pop(pid, None)
+            with self._scenario_author_locks_guard:
+                self._scenario_author_locks.pop(pid, None)
+            self.store._seq_cache.pop(pid, None)
+            jr = getattr(self, "job_runner", None)
+            if jr is not None and hasattr(jr, "purge_project"):
+                jr.purge_project(pid)
+        warnings: List[str] = []
+        state_result = self.store.delete_project(pid)
+        warnings.extend(state_result.get("warnings") or [])
+        if job_dir is not None and job_root is not None and job_dir.exists():
+            job_root_resolved = Path(job_root).resolve()
+            target = job_dir.resolve()
+            if target != job_root_resolved and target.is_relative_to(job_root_resolved):
+                try:
+                    force_rmtree(target)
+                except Exception as exc:
+                    warnings.append(f"清理作业目录失败: {exc}")
+                if target.exists():
+                    warnings.append(f"作业目录仍残留: {target.as_posix()}")
+            else:
+                warnings.append(f"跳过越界作业目录: {target.as_posix()}")
+        if workspace_dir is not None and workspace_dir.exists() and self.workspace_mgr is not None:
+            ws_root = self.workspace_mgr.workspace_root.resolve()
+            target = workspace_dir.resolve()
+            if target != ws_root and target.is_relative_to(ws_root):
+                try:
+                    force_rmtree(target)
+                except Exception as exc:
+                    warnings.append(f"清理工作区失败: {exc}")
+                if target.exists():
+                    warnings.append(f"工作区仍残留: {target.as_posix()}")
+            else:
+                warnings.append(f"跳过越界工作区: {target.as_posix()}")
+        return {
+            "ok": True,
+            "project_id": pid,
+            "deleted": bool(existed),
+            "warnings": warnings,
+        }
 
     def _get_bundle(self, session: SessionState) -> HandoffBundle:
         key = f"{session.project_id}@{session.spec_version}:{session.canonical_sha256}"

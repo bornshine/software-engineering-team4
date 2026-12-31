@@ -13,6 +13,7 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import sys
 import threading
@@ -1035,6 +1036,40 @@ def is_local_operator(handler: BaseHTTPRequestHandler) -> bool:
         parsed = urlsplit(origin)
         if parsed.scheme != "http" or parsed.hostname not in LOCAL_HOSTS:
             return False
+    return True
+
+
+def _force_rmtree(path: Path) -> None:
+    """Windows 下先清只读位再安全递归删除（兼容 Python 3.11/3.12+）。"""
+    if path.exists():
+        def _on_exc(func: Any, target: str, exc: BaseException) -> None:
+            try:
+                os.chmod(target, 0o700)
+                func(target)
+            except Exception:
+                pass
+
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_on_exc)
+        else:
+            shutil.rmtree(path, onerror=lambda func, target, exc_info: _on_exc(func, target, exc_info[1]))
+
+
+def _safe_delete_dir_within(root: Path, target: Path, warnings: List[str]) -> bool:
+    """删除前强制校验目标在 root 内；文件占用等失败写入 warnings 不抛异常。"""
+    root_resolved = Path(root).resolve()
+    target_resolved = Path(target).resolve()
+    if target_resolved == root_resolved or not target_resolved.is_relative_to(root_resolved):
+        warnings.append(f"跳过越界删除路径: {target_resolved.as_posix()}")
+        return False
+    if not target_resolved.exists():
+        return False
+    try:
+        _force_rmtree(target_resolved)
+    except Exception as exc:
+        warnings.append(f"清理目录失败 {target_resolved.as_posix()}: {exc}")
+    if target_resolved.exists():
+        warnings.append(f"目录仍残留，可能被文件占用: {target_resolved.as_posix()}")
     return True
 
 
@@ -2307,6 +2342,171 @@ class StandaloneExecutionRuntime:
     def list_projects(self) -> List[str]:
         with self._lock:
             return sorted(self._sessions.keys())
+
+    def project_busy_state(self, project_id: str) -> Dict[str, Any]:
+        """汇总 L3 运行态（active_autoruns / 在途 EXECUTING / AI 在途预留）。"""
+        self._ensure_snapshot_cache_state()
+        with self._snapshot_cache_lock:
+            active_count = int(self._active_autoruns.get(project_id, 0) or 0)
+        active_runs = self.active_autoruns_for(project_id)
+        executing: List[Dict[str, Any]] = []
+        db_path = Path(self.service.database)
+        if db_path.is_file():
+            try:
+                with closing(self.service._connect()) as db:
+                    try:
+                        rows = db.execute(
+                            "SELECT spec_version, state FROM execution_plans WHERE project_id=?",
+                            (project_id,),
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        rows = []
+                    for spec_version, raw_state in rows:
+                        try:
+                            plan = json.loads(raw_state)
+                        except Exception:
+                            continue
+                        if not isinstance(plan, dict):
+                            continue
+                        for gid, group in (plan.get("dispatched") or {}).items():
+                            if not isinstance(group, dict):
+                                continue
+                            for tid, item in (group.get("items") or {}).items():
+                                if isinstance(item, dict) and str(item.get("state") or "") == "EXECUTING":
+                                    executing.append(
+                                        {
+                                            "spec_version": spec_version,
+                                            "group_id": gid,
+                                            "task_id": tid,
+                                            "state": "EXECUTING",
+                                        }
+                                    )
+            except Exception as exc:
+                logger.debug("project_busy_state DB scan failed [project=%s]: %s", project_id, exc)
+        ai_inflight: List[Dict[str, Any]] = []
+        ai_runner = getattr(self.service, "ai_runner", None)
+        if ai_runner is not None and hasattr(ai_runner, "_lock"):
+            with ai_runner._lock:
+                for key in list(getattr(ai_runner, "_inflight", {}).keys()):
+                    if isinstance(key, tuple) and key and key[0] == project_id:
+                        ai_inflight.append(
+                            {
+                                "action": key[1] if len(key) > 1 else None,
+                                "group_id": key[2] if len(key) > 2 else None,
+                                "task_id": key[3] if len(key) > 3 else None,
+                            }
+                        )
+        return {
+            "busy": bool(active_count > 0 or active_runs or executing or ai_inflight),
+            "active_autorun_count": active_count,
+            "active_autoruns": active_runs,
+            "executing": executing,
+            "ai_inflight": ai_inflight,
+        }
+
+    def is_project_busy(self, project_id: str) -> bool:
+        return bool(self.project_busy_state(project_id).get("busy"))
+
+    def _remove_loaded_project_entry(self, project_id: str, warnings: List[str]) -> bool:
+        try:
+            path = Path(self._loaded_projects_path)
+            if not path.is_file():
+                return False
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or project_id not in data:
+                return False
+            data.pop(project_id, None)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(path)
+            return True
+        except Exception as exc:
+            warnings.append(f"更新已加载项目索引失败: {exc}")
+            return False
+
+    def delete_project(self, project_id: str) -> Dict[str, Any]:
+        """安全删除 L3 项目：运行态保护 → SQLite/内存清理 → 目录清理（幂等）。"""
+        pid = str(project_id or "")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", pid) or ".." in pid:
+            raise OrchestratorError(
+                "ERR_SCHEMA_INVALID",
+                f"非法 project_id: {project_id!r}",
+                {"project_id": pid},
+            )
+        busy = self.project_busy_state(pid)
+        if busy.get("busy"):
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT",
+                "该项目当前有任务正在运行，请先停止或暂停后再删除。",
+                {"project_id": pid, **busy},
+            )
+        warnings: List[str] = []
+        with self._lock:
+            session = self._sessions.get(pid)
+            project_tags = set(session.tasks.keys()) if session is not None else set()
+            state_dir = Path(self.state_root) / pid
+            total_root = Path(self.state_root) / "total_integration"
+            total_dir = total_root / pid
+            loaded_entry = False
+            try:
+                path = Path(self._loaded_projects_path)
+                if path.is_file():
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    loaded_entry = isinstance(data, dict) and pid in data
+            except Exception:
+                loaded_entry = False
+            existed = bool(
+                pid in self._sessions
+                or pid in self._bundles
+                or loaded_entry
+                or state_dir.exists()
+                or total_dir.exists()
+            )
+            service_result = self.service.delete_project(pid, project_tags=project_tags)
+            existed = bool(existed or service_result.get("existed_in_db"))
+            self._sessions.pop(pid, None)
+            self._bundles.pop(pid, None)
+            self.invalidate_snapshot_cache(pid)
+            self._ensure_snapshot_cache_state()
+            with self._snapshot_cache_lock:
+                self._snapshot_mutation_gen.pop(pid, None)
+                for key in [k for k in self._snapshot_flight_locks if k[0] == pid]:
+                    self._snapshot_flight_locks.pop(key, None)
+                self._active_autoruns.pop(pid, None)
+                self._active_autorun_meta.pop(pid, None)
+            for attr in (
+                "_autorun_locks",
+                "_total_merge_locks",
+                "_dispatch_locks",
+            ):
+                mapping = getattr(self, attr, None)
+                if isinstance(mapping, dict):
+                    mapping.pop(pid, None)
+            for attr in ("_autorun_group_locks", "_wave_discipline_sems"):
+                mapping = getattr(self, attr, None)
+                if isinstance(mapping, dict):
+                    for key in [k for k in mapping if isinstance(k, tuple) and k and k[0] == pid]:
+                        mapping.pop(key, None)
+            chain_cache = getattr(self, "_autorun_chain_replays", None)
+            if isinstance(chain_cache, dict):
+                for key in [k for k in chain_cache if isinstance(k, tuple) and k and k[0] == pid]:
+                    chain_cache.pop(key, None)
+            jobs_reg = getattr(self, "autorun_jobs", None)
+            if jobs_reg is not None and hasattr(jobs_reg, "purge_project"):
+                jobs_reg.purge_project(pid)
+            if self._remove_loaded_project_entry(pid, warnings):
+                existed = True
+            if _safe_delete_dir_within(Path(self.state_root), state_dir, warnings):
+                existed = True
+            if _safe_delete_dir_within(total_root, total_dir, warnings):
+                existed = True
+            return {
+                "ok": True,
+                "project_id": pid,
+                "deleted": bool(existed),
+                "warnings": warnings,
+                "deleted_rows": service_result.get("deleted_rows", {}),
+            }
 
     def list_project_items(self) -> List[Dict[str, str]]:
         with self._lock:
@@ -7512,6 +7712,39 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到执行层接口: {raw_path}")
+        except OrchestratorError as exc:
+            status = (
+                404 if exc.code == "ERR_PROJECT_NOT_FOUND"
+                else 409 if exc.code == "ERR_EXEC_CONFLICT"
+                else 413 if exc.code in ("ERR_REQUEST_TOO_LARGE", "ERR_PAYLOAD_TOO_LARGE")
+                else 403 if exc.code in ("ERR_PATH_NOT_ALLOWED", "ERR_FORBIDDEN")
+                else 400
+            )
+            self._send_error_json(status, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        raw_path = unquote(parsed.path)
+        rt: StandaloneExecutionRuntime = self.server.runtime  # type: ignore[attr-defined]
+        try:
+            if raw_path == "/screen" or raw_path.startswith("/screen/"):
+                self._send_error_json(405, "ERR_READ_ONLY", "执行大屏为只读入口。")
+                return
+            if not is_local_operator(self):
+                self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源请求删除项目。")
+                return
+            path, _ = self._strip_prefix(raw_path)
+            m = re.fullmatch(r"/api/projects/(.+)", path)
+            if not m:
+                self._send_error_json(404, "ERR_NOT_FOUND", f"未找到执行层接口: {raw_path}")
+                return
+            project_id = m.group(1)
+            if "\\" in project_id or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", project_id) or ".." in project_id:
+                self._send_error_json(400, "ERR_SCHEMA_INVALID", f"非法 project_id: {project_id!r}")
+                return
+            self._send_json(200, rt.delete_project(project_id))
         except OrchestratorError as exc:
             status = (
                 404 if exc.code == "ERR_PROJECT_NOT_FOUND"

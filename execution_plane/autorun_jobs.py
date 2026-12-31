@@ -68,6 +68,18 @@ class AutorunJobs:
                 })
         return out
 
+    def purge_project(self, project_id: str) -> int:
+        """清理项目终态任务的内存缓存（调用方需先确认无 queued/running 任务）。"""
+        with self.lock:
+            ids = [
+                jid
+                for jid, job in self.jobs.items()
+                if job.get("project_id") == project_id and job.get("status") not in ("queued", "running")
+            ]
+            for jid in ids:
+                self.jobs.pop(jid, None)
+            return len(ids)
+
     def submit(self, run, project, **kwargs):
         job_kind = str(kwargs.pop("_job_kind", "project") or "project")
         job_group_id = kwargs.pop("_job_group_id", None)

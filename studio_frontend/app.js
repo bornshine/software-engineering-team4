@@ -86,6 +86,7 @@
     l3: null,
     studioStatus: null,
     linksOpen: false,
+    deletingProjects: {},
     // 项目验收真实性摘要（从 L2 /evidence 与 /session 读取，接口缺省时优雅降级为“未知”）
     projectEvidence: {},
     evidenceInFlight: {},
@@ -1201,6 +1202,42 @@
     if (state.activeOverlay === "models") void openModelsPanel({ refresh: false });
   }
 
+  function clearActiveProject({ broadcast = true, persist = true, switchToDeliberation = true } = {}) {
+    state.activeProjectId = "";
+    state.l1 = null;
+    state.l2 = null;
+    state.l3 = null;
+    state.liveStatus = null;
+    state.liveStatusPid = "";
+    state._liveDagSigPid = "";
+    state._liveDagSig = "";
+    state.optimisticBusy = null;
+    cancelStudioJobPoller();
+    state.continuousRunPid = "";
+    state.poolProjectId = "";
+    state.lastTruthView = null;
+    if (state.blockerModalOpen) closeBlockerDetailsModal();
+    if (state.attentionOpen) {
+      state.attentionOpen = false;
+      renderAttentionModal();
+    }
+    if (persist) {
+      safeWriteStorage(STUDIO_PROJECT_KEY, "");
+    }
+    if (switchToDeliberation) {
+      switchLayer("deliberation", { silentHash: !persist });
+    } else if (persist) {
+      updateStudioHash(state.activeLayer, "");
+    }
+    if (broadcast) {
+      postToFrame("frame-deliberation", { type: "studio:new-project" });
+    }
+    renderHeader();
+    renderVerificationBanner();
+    renderStudioLiveStrip();
+    if (state.linksOpen) renderLinksPopover();
+  }
+
   function truthForLink(item) {
     const pid = item?.project_id || "";
     if (!pid) return buildProjectTruthView("", "", null, null, null, null);
@@ -1252,7 +1289,7 @@
   }
 
   function shouldPollL2ForProject(pid) {
-    if (!pid) return false;
+    if (!pid || state.deletingProjects[pid]) return false;
     const links = Array.isArray(state.studioStatus?.links) ? state.studioStatus.links : null;
     const link = links ? links.find((x) => x && x.project_id === pid) || null : null;
     if (link) {
@@ -1265,7 +1302,7 @@
   }
 
   function shouldPollL3ForProject(pid) {
-    if (!pid) return false;
+    if (!pid || state.deletingProjects[pid]) return false;
     const links = Array.isArray(state.studioStatus?.links) ? state.studioStatus.links : null;
     const link = links ? links.find((x) => x && x.project_id === pid) || null : null;
     const execProjects = Array.isArray(state.studioStatus?.execution?.projects)
@@ -1542,6 +1579,22 @@
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.message || `请求失败 (${res.status})`);
+      err.status = res.status;
+      err.code = data.error_code || data.code || "";
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  async function apiDelete(url) {
+    const res = await fetch(url, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -1872,6 +1925,8 @@
           : item.l2_state === "RELEASED"
             ? `<div class="link-verification" style="font-size:11px; color:var(--text-muted);">尚未读取到终检报告</div>`
             : "";
+        const isDeleting = Boolean(state.deletingProjects[item.project_id]);
+        const isBusy = _isProjectKnownBusy(item, item.project_id);
         return `
           <div class="link-row${isActive ? " is-active" : ""}" data-project-row="${esc(item.project_id)}">
             <div class="link-row-top link-row-switch" role="button" tabindex="0" data-switch-project="${esc(item.project_id)}" title="点击切换到此项目（保持当前页面）">
@@ -1891,10 +1946,11 @@
             </div>
             ${verifyLine}
             <div class="link-actions">
-              ${item.l1_stage ? `<button class="studio-btn btn-xs" data-open-l1="${esc(item.project_id)}">策划构思</button>` : ""}
-              ${canPush ? `<button class="studio-btn btn-xs gold-outline" data-push-l2="${esc(item.project_id)}" data-push-dir="${esc(item.l1_frozen_dir)}">${pushLabel}</button>` : ""}
-              ${item.l2_state ? `<button class="studio-btn btn-xs" data-open-l2="${esc(item.project_id)}">制作排程</button>` : ""}
-              ${(item.l2_state || itemInL3) ? `<button class="studio-btn btn-xs" data-open-l3="${esc(item.project_id)}">执行产出</button>` : ""}
+              ${item.l1_stage ? `<button type="button" class="studio-btn btn-xs" data-open-l1="${esc(item.project_id)}">策划构思</button>` : ""}
+              ${canPush ? `<button type="button" class="studio-btn btn-xs gold-outline" data-push-l2="${esc(item.project_id)}" data-push-dir="${esc(item.l1_frozen_dir)}">${pushLabel}</button>` : ""}
+              ${item.l2_state ? `<button type="button" class="studio-btn btn-xs" data-open-l2="${esc(item.project_id)}">制作排程</button>` : ""}
+              ${(item.l2_state || itemInL3) ? `<button type="button" class="studio-btn btn-xs" data-open-l3="${esc(item.project_id)}">执行产出</button>` : ""}
+              <button type="button" class="studio-btn btn-xs link-delete-btn" data-project-delete="${esc(item.project_id)}" data-project-name="${esc(item.project_name || item.project_id)}"${isDeleting ? " disabled" : ""}${isBusy ? ' data-project-busy="1" title="该项目当前有任务运行中，请先停止或暂停后再删除"' : ' title="彻底删除该项目全部数据"'}>${isDeleting ? "删除中…" : "删除"}</button>
             </div>
           </div>`;
       })
@@ -1988,8 +2044,8 @@
     }
   }
 
-  async function refreshStudioStatus() {
-    if (typeof document !== "undefined" && document.hidden) return;
+  async function refreshStudioStatus({ force = false, skipSidePolls = false } = {}) {
+    if (!force && typeof document !== "undefined" && document.hidden) return false;
     try {
       state.studioStatus = await apiGet("/api/studio/status");
       const engEl = $("studio-active-engine");
@@ -2015,18 +2071,147 @@
           defId;
       }
       renderHeader();
-      refreshActiveProjectEvidence(false);
-      renderVerificationBanner();
-      void pollActiveProjectLive();
+      if (!skipSidePolls) {
+        refreshActiveProjectEvidence(false);
+        renderVerificationBanner();
+        void pollActiveProjectLive();
+      }
       if (state.linksOpen) {
         renderLinksPopover();
-        loadLinkEvidenceForLinks();
+        if (!skipSidePolls) loadLinkEvidenceForLinks();
       }
+      return true;
     } catch (_) {
       /* ignore transient, but still surface "unknown" mode instead of stale/blank */
       updateModeIndicator(state.studioStatus);
       renderVerificationBanner();
+      return false;
     }
+  }
+
+  function _isProjectKnownBusy(item, pid) {
+    if (item && (item.l3_busy === true || Number(item.l3_executing || 0) > 0)) return true;
+    if (state.optimisticBusy && state.optimisticBusy.projectId === pid) return true;
+    if (
+      state.liveStatus &&
+      state.liveStatus.project_id === pid &&
+      (state.liveStatus.busy === true ||
+        (Array.isArray(state.liveStatus.active_autoruns) && state.liveStatus.active_autoruns.length > 0) ||
+        (Array.isArray(state.liveStatus.executing) && state.liveStatus.executing.length > 0))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  async function deleteProject(projectId, { projectName = "", triggerBtn = null } = {}) {
+    const pid = String(projectId || "").trim();
+    if (!pid) return { ok: false, cancelled: true };
+    if (state.deletingProjects[pid]) return { ok: false, busy: true };
+
+    const link = (state.studioStatus?.links || []).find((x) => x && x.project_id === pid) || null;
+    const name = String(link?.project_name || projectName || pid).trim() || pid;
+    const confirmMsg = `确认彻底删除项目「${name}」（${pid}）？\n将永久清除策划构思、制作排程、执行产出与交接包数据，且不可恢复。`;
+    const confirmFn =
+      typeof window !== "undefined" && typeof window.confirm === "function"
+        ? (msg) => window.confirm(msg)
+        : typeof globalThis !== "undefined" && typeof globalThis.confirm === "function"
+          ? (msg) => globalThis.confirm(msg)
+          : null;
+    if (!confirmFn || !confirmFn(confirmMsg)) {
+      return { ok: false, cancelled: true };
+    }
+
+    state.deletingProjects[pid] = true;
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "删除中…";
+    }
+    if (state.linksOpen) renderLinksPopover();
+
+    let res;
+    try {
+      res = await apiDelete(`/api/studio/projects/${encodeURIComponent(pid)}`);
+    } catch (err) {
+      delete state.deletingProjects[pid];
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = "删除";
+      }
+      if (state.linksOpen) renderLinksPopover();
+      const fallbackMsg =
+        err?.status === 409
+          ? "该项目当前有任务正在运行，请先停止或暂停后再删除。"
+          : "删除项目失败，请稍后重试。";
+      toast(err?.message || fallbackMsg, "err");
+      return { ok: false, error: err };
+    }
+
+    delete state.deletingProjects[pid];
+    const wasActive = Boolean(state.activeProjectId === pid || findActiveProjectId() === pid);
+
+    // 立即清理被删项目的本地缓存与运行态，避免刷新或轮询期间继续向已删除项目发 404 请求
+    delete state.projectEvidence[pid];
+    delete state.evidenceInFlight[pid];
+    if (state.l1 && state.l1.project_id === pid) state.l1 = null;
+    if (state.l2 && state.l2.project_id === pid) state.l2 = null;
+    if (state.l3 && state.l3.project_id === pid) state.l3 = null;
+    if (state.liveStatus && state.liveStatus.project_id === pid) state.liveStatus = null;
+    if (state.liveStatusPid === pid) state.liveStatusPid = "";
+    if (state._liveDagSigPid === pid) {
+      state._liveDagSigPid = "";
+      state._liveDagSig = "";
+    }
+    if (state.optimisticBusy && state.optimisticBusy.projectId === pid) {
+      state.optimisticBusy = null;
+      cancelStudioJobPoller();
+    }
+    if (state.continuousRunPid === pid) state.continuousRunPid = "";
+    if (state.poolProjectId === pid) state.poolProjectId = "";
+    if (state.lastTruthView && state.lastTruthView.project_id === pid) {
+      state.lastTruthView = null;
+      if (state.blockerModalOpen) closeBlockerDetailsModal();
+    }
+    if (wasActive) {
+      state.activeProjectId = "";
+      safeWriteStorage(STUDIO_PROJECT_KEY, "");
+      if (state.attentionOpen) {
+        state.attentionOpen = false;
+        renderAttentionModal();
+      }
+    }
+    if (state.studioStatus && Array.isArray(state.studioStatus.links)) {
+      state.studioStatus = {
+        ...state.studioStatus,
+        links: state.studioStatus.links.filter((x) => x && x.project_id !== pid),
+      };
+    }
+
+    const warnings = Array.isArray(res?.warnings)
+      ? res.warnings.map((w) => String(w || "").trim()).filter(Boolean)
+      : [];
+    const warnSuffix = warnings.length
+      ? `（提示：${warnings.slice(0, 2).join("；")}${warnings.length > 2 ? ` 等 ${warnings.length} 项` : ""}）`
+      : "";
+    toast(`已删除项目「${name}」${warnSuffix}`, "ok");
+
+    const refreshed = await refreshStudioStatus({ force: true, skipSidePolls: wasActive });
+    if (!refreshed && !wasActive) {
+      renderHeader();
+      if (state.linksOpen) renderLinksPopover();
+    }
+
+    if (wasActive) {
+      const remaining = (state.studioStatus?.links || []).filter((x) => x && x.project_id && x.project_id !== pid);
+      if (remaining.length > 0) {
+        setActiveProject(remaining[0].project_id, { sourceLayer: "studio", broadcast: true, persist: true });
+        if (state.linksOpen) renderLinksPopover();
+      } else {
+        clearActiveProject({ broadcast: true, persist: true, switchToDeliberation: true });
+      }
+    }
+
+    return { ok: true, project_id: pid, response: res };
   }
 
   async function pushProjectToOrchestrator(projectId, handoffDir, { autoStart = true } = {}) {
@@ -3305,6 +3490,25 @@
         setLinksOpen(false);
         switchLayer("deliberation");
         postToFrame("frame-deliberation", { type: "studio:new-project" });
+      });
+    }
+    const linksListEl = $("links-list");
+    if (linksListEl) {
+      linksListEl.addEventListener("click", (ev) => {
+        const target = ev?.target;
+        const btn =
+          target && typeof target.closest === "function"
+            ? target.closest("[data-project-delete]")
+            : target && (target.dataset?.projectDelete || target.getAttribute?.("data-project-delete"))
+              ? target
+              : null;
+        if (!btn) return;
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (btn.disabled) return;
+        const pid = btn.dataset?.projectDelete || btn.getAttribute?.("data-project-delete") || "";
+        const pname = btn.dataset?.projectName || btn.getAttribute?.("data-project-name") || "";
+        if (!pid) return;
+        void deleteProject(pid, { projectName: pname, triggerBtn: btn });
       });
     }
 
@@ -4713,7 +4917,7 @@
   async function pollActiveProjectLive() {
     if (typeof document !== "undefined" && document.hidden) return;
     const pid = resolveLiveProjectId();
-    if (!pid) {
+    if (!pid || state.deletingProjects[pid]) {
       renderStudioLiveStrip();
       return;
     }
@@ -5406,6 +5610,11 @@
     liveStatusDagSignature: _liveStatusDagSignature,
     collectVerificationExtra,
     setActiveProject,
+    clearActiveProject,
+    deleteProject,
+    renderLinksPopover,
+    refreshStudioStatus,
+    setLinksOpen,
     switchLayer,
     toast,
     dismissAllToasts: dismissAllStudioToasts,

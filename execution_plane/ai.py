@@ -1477,6 +1477,21 @@ class ModelCircuitBreaker:
         with self._lock:
             self._states.clear()
 
+    def discard_task_keys(self, tags) -> int:
+        """清理指定任务/组键对应的熔断状态（项目删除时使用）。"""
+        wanted = {str(tag) for tag in (tags or []) if str(tag or "").strip()}
+        if not wanted:
+            return 0
+        with self._lock:
+            keys = [
+                key
+                for key in self._states
+                if isinstance(key, tuple) and key and str(key[0]) in wanted
+            ]
+            for key in keys:
+                self._states.pop(key, None)
+            return len(keys)
+
 
 #: 进程内共享的默认熔断器；Calls 可用 circuit_breaker 字段注入独立实例（测试隔离）。
 _SHARED_CIRCUIT_BREAKER = ModelCircuitBreaker()
@@ -3143,6 +3158,16 @@ class ProjectWorkers:
         with self._lock:
             return self._role_locks.setdefault((project, role), Lock())
 
+    def drop_project(self, project) -> None:
+        """清理项目级 AI 并发锁与轮转缓存（项目删除时使用）。"""
+        with self._lock:
+            for key in [k for k in self._producer_locks if isinstance(k, tuple) and k and k[0] == project]:
+                self._producer_locks.pop(key, None)
+            for key in [k for k in self._role_locks if isinstance(k, tuple) and k and k[0] == project]:
+                self._role_locks.pop(key, None)
+            for key in [k for k in self._last_producer if isinstance(k, tuple) and k and k[0] == project]:
+                self._last_producer.pop(key, None)
+
 
 _BINARY_ARTIFACT_SUFFIXES = frozenset(
     {
@@ -3922,6 +3947,15 @@ class ExecutionAiRunner:
         execute_command 的 finally 调用，重复释放无副作用。"""
         with self._lock:
             self._inflight.pop(key, None)
+
+    def forget_project(self, project_id: str) -> None:
+        """清理项目维度的在途预留与并发锁缓存（项目删除时使用）。"""
+        with self._lock:
+            for key in [k for k in self._inflight if isinstance(k, tuple) and k and k[0] == project_id]:
+                self._inflight.pop(key, None)
+        workers = getattr(self, "workers", None)
+        if workers is not None and hasattr(workers, "drop_project"):
+            workers.drop_project(project_id)
 
     def run_prepared(self, produce_fn, session, bundle, action: str, prepared: dict, calls: Calls) -> dict:
         roster: Roster = prepared["roster"]
