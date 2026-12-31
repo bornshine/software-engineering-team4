@@ -375,7 +375,15 @@ class TestFailedRedispatchDualGroupRecovery(unittest.TestCase):
         session.tasks[INTEG_TASK].state = TaskStatus.FAILED
         pair.save_state(session, state)
 
-        result = pair.engine.sync_execution(PROJECT)
+        # R-02 pilot expansion gate must not deadlock legal rework re-auth.
+        blocked_gate = {
+            "allowed": False,
+            "status": "waiting_pilot",
+            "reason": "EC-SLICE-PREREQ 未满足: TECH-001",
+            "blocked_groups": [INTEG],
+        }
+        with patch.object(pair.engine, "_pilot_gate_snapshot", return_value=blocked_gate):
+            result = pair.engine.sync_execution(PROJECT)
         redispatched = result.get("rework_redispatched") or {}
         for gid in (BOOT, INTEG):
             out = redispatched.get(gid) or {}

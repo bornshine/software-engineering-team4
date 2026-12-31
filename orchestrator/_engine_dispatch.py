@@ -650,7 +650,28 @@ class _EngineDispatchMixin:
                 # Failed tasks block their entire group for this invocation only.
                 if any("failure" in authored.get(tid, {}) for tid in entry["task_ids"]):
                     continue
-                if gid in pilot_blocked_gids:
+                cur = state["dispatched"].get(gid)
+                cur_rework = (
+                    cur.get("rework")
+                    if isinstance(cur, dict) and isinstance(cur.get("rework"), dict)
+                    else {}
+                )
+                is_rework_reauth = bool(
+                    isinstance(cur, dict)
+                    and (
+                        is_l3_reject_total_rework(cur)
+                        or (
+                            str(cur.get("status") or "") in (
+                                "REWORK_REQUESTED", "DISPATCH_REJECTED",
+                            )
+                            and bool(cur.get("rework_task_ids"))
+                        )
+                    )
+                )
+                if gid in pilot_blocked_gids and not is_rework_reauth:
+                    # R-02 expansion gate guards new expansion grants only: a
+                    # legal rework re-authorization of an already approved
+                    # group must not deadlock behind pilot tasks being reworked.
                     blockers[gid] = {"stage": "pilot", "reason": pilot_gate.get("reason")}
                     # 扩面组在切片通过前不获得授权（不是隐藏：返回明确状态/停因）。
                     continue
@@ -660,17 +681,11 @@ class _EngineDispatchMixin:
                     # carried_merge_receipt 后才置 MILESTONE_ACTIVE，不走普通 LLM 预算。
                     candidates.append(entry)
                     continue
-                cur = state["dispatched"].get(gid)
                 if cur and cur.get("status") not in (
                     "TECH_REJECTED", "REWORK_REQUESTED", "DISPATCH_REJECTED",
                 ):
                     continue
                 rework_ids = set(cur.get("rework_task_ids") or []) if cur else set()
-                cur_rework = (
-                    cur.get("rework")
-                    if isinstance(cur, dict) and isinstance(cur.get("rework"), dict)
-                    else {}
-                )
                 replaces_inflight = bool(
                     cur and (
                         cur.get("criteria_change_id")
