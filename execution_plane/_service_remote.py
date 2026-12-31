@@ -729,13 +729,31 @@ class _ServiceRemoteMixin:
             acceptance = (published or {}).get("acceptance") or {}
             if (acceptance.get("acceptance_basis") or {}).get("acceptance_contract"):
                 from se_contracts.acceptance_contract import contract_context
+                from se_contracts.context import filter_compile_warnings_for_task
 
                 contexts = attachment.get("task_contexts") or {}
                 for tid in entry["task_ids"]:
                     ctx = contexts.get(tid) or {}
                     expected = contract_context(published, tid)
-                    require(all(ctx.get(k) == v for k, v in expected.items()),
-                            f"E1 验收契约与发布计划不符: {tid}")
+                    task_ref = session.tasks.get(tid) if isinstance(getattr(session, "tasks", None), dict) else None
+                    req_id = getattr(task_ref, "req_id", None) or ctx.get("req_id")
+                    for field_name, value in expected.items():
+                        if field_name == "acceptance_contract_compile_warnings":
+                            # L2 packs task contexts with compile warnings filtered to
+                            # current-task + global scope; compare against the same
+                            # filtered view (or the unfiltered contract warnings) while
+                            # every other acceptance contract field stays strict.
+                            filtered = filter_compile_warnings_for_task(
+                                value, task_id=tid, req_id=req_id,
+                            )
+                            observed_warnings = ctx.get(field_name)
+                            require(
+                                observed_warnings == filtered or observed_warnings == value,
+                                f"E1 验收契约与发布计划不符: {tid}",
+                            )
+                        else:
+                            require(ctx.get(field_name) == value,
+                                    f"E1 验收契约与发布计划不符: {tid}")
                 group["acceptance_binding"] = {
                     "plan_sha256": published["plan_sha256"],
                     "acceptance_basis_sha256": acceptance["acceptance_basis_sha256"],

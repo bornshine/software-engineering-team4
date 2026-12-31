@@ -1027,6 +1027,30 @@ class _EngineDispatchMixin:
                 task_contexts: Dict[str, Any] = {}
                 write_scopes: Dict[str, List[str]] = {}
                 prev_rec = state["dispatched"].get(entry["group_id"]) or {}
+                prev_status = str(prev_rec.get("status") or "")
+                accepted_authorization_id = (
+                    prev_rec.get("accepted_authorization_id")
+                    or prev_rec.get("rework_previous_authorization_id")
+                )
+                if prev_rec.get("authorization_id") and prev_status != "DISPATCH_REJECTED":
+                    # A converted failed greenfield re-dispatch may still carry
+                    # the rejected auth in authorization_id; prefer the explicit
+                    # L3-accepted auth recorded from the revocation receipt.
+                    if not (
+                        prev_status == "REWORK_REQUESTED"
+                        and prev_rec.get("rework_previous_authorization_id")
+                        and accepted_authorization_id
+                    ):
+                        accepted_authorization_id = prev_rec["authorization_id"]
+                last_delivery_meta = (
+                    prev_rec.get("last_delivery_meta")
+                    or prev_rec.get("delivery_meta")
+                )
+                last_delivery_meta = (
+                    deepcopy(last_delivery_meta)
+                    if isinstance(last_delivery_meta, dict) and last_delivery_meta
+                    else None
+                )
                 rework_ids = set(prev_rec.get("rework_task_ids") or [])
                 prev_l2_reports = _eng()._l2_reports_from_receipt(prev_rec.get("receipt"))
                 if not prev_l2_reports:
@@ -1125,12 +1149,29 @@ class _EngineDispatchMixin:
                             or {}
                         ),
                     }
-                    if (prev_rec.get("rework") or {}).get("release_rework_id"):
-                        e1_payload["rework_directive"].update(
-                            release_rework_id=prev_rec["rework"]["release_rework_id"],
-                            previous_authorization_id=prev_rec["authorization_id"],
-                            rework_generation=prev_rec["rework"]["rework_generation"],
+                    prev_rework = (
+                        prev_rec.get("rework")
+                        if isinstance(prev_rec.get("rework"), dict)
+                        else {}
+                    )
+                    if prev_rework.get("release_rework_id"):
+                        # previous_authorization_id must be the authorization L3
+                        # actually accepted (receipt-bound), never a failed
+                        # DISPATCH_REJECTED authorization_id.
+                        previous_auth = (
+                            prev_rec.get("rework_previous_authorization_id")
+                            or prev_rework.get("previous_authorization_id")
+                            or accepted_authorization_id
                         )
+                        if not previous_auth and prev_status != "DISPATCH_REJECTED":
+                            previous_auth = prev_rec.get("authorization_id")
+                        directive = {
+                            "release_rework_id": prev_rework["release_rework_id"],
+                            "rework_generation": prev_rework.get("rework_generation"),
+                        }
+                        if previous_auth:
+                            directive["previous_authorization_id"] = previous_auth
+                        e1_payload["rework_directive"].update(directive)
                     if prev_rec.get("criteria_change_id"):
                         e1_payload["rework_directive"]["criteria_change_id"] = prev_rec["criteria_change_id"]
                 tech_commit = None if entry.get("group_kind") == "bootstrap" else (
@@ -1216,6 +1257,14 @@ class _EngineDispatchMixin:
                     },
                     "baseline": attachment["baseline"],
                     "task_ids": list(entry["task_ids"]),
+                    **(
+                        {"accepted_authorization_id": accepted_authorization_id}
+                        if accepted_authorization_id else {}
+                    ),
+                    **(
+                        {"last_delivery_meta": last_delivery_meta}
+                        if last_delivery_meta else {}
+                    ),
                     **({"reused_task_ids": sorted(reused_tids)} if reused_tids else {}),
                     **(
                         {"carried_baseline": True, "carried_from_spec": carried_from_spec}

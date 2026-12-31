@@ -313,14 +313,72 @@ def apply_l3_rework_sync(
         scope = (grp.get("release_rework_receipt") if binding else grp.get("rework_scope")) or {}
         if not isinstance(scope, dict):
             continue
-        if binding and (any(scope.get(k) != v for k, v in binding.items())
-                        or scope.get("authorization_id") != rec.get("authorization_id")
-                        or scope.get("rework_generation") != generation
-                        or not scope.get("rework_id")
-                        or not scope.get("revoked_package_sha256")
-                        or scope.get("revoked_package_sha256") !=
-                            (rec.get("delivery_meta") or {}).get("package_sha256")):
-            continue
+        previous = str(rec.get("status") or "")
+        is_rejected_resend = bool(binding) and previous == "DISPATCH_REJECTED"
+        if binding:
+            if any(scope.get(k) != v for k, v in binding.items()):
+                continue
+            if not str(scope.get("rework_id") or "").strip():
+                continue
+            scope_gen = scope.get("rework_generation")
+            if type(scope_gen) is not int:
+                continue
+            if generation is not None and scope_gen != generation:
+                continue
+            last_meta = (
+                rec.get("last_delivery_meta")
+                if isinstance(rec.get("last_delivery_meta"), dict)
+                else {}
+            )
+            delivery_meta = (
+                rec.get("delivery_meta")
+                if isinstance(rec.get("delivery_meta"), dict)
+                else {}
+            )
+            scope_auth = str(scope.get("authorization_id") or "")
+            if is_rejected_resend:
+                # A failed re-dispatch never landed at L3, so L2 overwrote its
+                # authorization_id with the rejected one while L3 still holds the
+                # revocation receipt for the previously accepted auth.  The
+                # receipt is bound to the current plan/basis + valid rework id
+                # and generation, so accept it and remember which auth L3 honors.
+                if not scope_auth:
+                    continue
+                accepted_refs = {
+                    str(v) for v in (
+                        rec.get("accepted_authorization_id"),
+                        rec.get("rework_previous_authorization_id"),
+                        last_meta.get("authorization_id"),
+                    ) if v
+                }
+                if accepted_refs and scope_auth not in accepted_refs:
+                    continue
+                meta_pkg = (
+                    last_meta.get("package_sha256")
+                    or delivery_meta.get("package_sha256")
+                )
+                revoked_pkg = scope.get("revoked_package_sha256")
+                if meta_pkg and revoked_pkg and meta_pkg != revoked_pkg:
+                    continue
+            else:
+                allowed_auths = {
+                    str(v) for v in (
+                        rec.get("authorization_id"),
+                        rec.get("accepted_authorization_id"),
+                        rec.get("rework_previous_authorization_id"),
+                        last_meta.get("authorization_id"),
+                    ) if v
+                }
+                if scope_auth not in allowed_auths:
+                    continue
+                if not scope.get("revoked_package_sha256"):
+                    continue
+                meta_pkg = (
+                    delivery_meta.get("package_sha256")
+                    or last_meta.get("package_sha256")
+                )
+                if scope.get("revoked_package_sha256") != meta_pkg:
+                    continue
         blockers = [str(b) for b in (grp.get("blockers") or []) if str(b)]
         scope_ids = [str(t) for t in (scope.get("task_ids") or []) if str(t)]
         task_ids = [t for t in scope_ids if t in blockers]
@@ -328,8 +386,7 @@ def apply_l3_rework_sync(
             continue
         if binding and not set(task_ids) <= set(rec.get("task_ids") or []):
             continue
-        previous = str(rec.get("status") or "")
-        if previous not in REWORK_SYNC_SOURCE_STATUSES:
+        if not is_rejected_resend and previous not in REWORK_SYNC_SOURCE_STATUSES:
             continue
         synced_generation = rec.get("rework_synced_generation")
         if generation is not None and type(synced_generation) is int \
@@ -338,7 +395,7 @@ def apply_l3_rework_sync(
         rec["status"] = "REWORK_REQUESTED"
         rec["rework_task_ids"] = task_ids
         rec.pop("pending_event", None)
-        rec["rework"] = {
+        rework_entry = {
             "source": "l3_reject_total",
             "integration_state": integration_state,
             "rework_generation": generation,
@@ -347,6 +404,13 @@ def apply_l3_rework_sync(
             "synced_at": synced_at,
             **({"release_rework_id": scope["rework_id"]} if binding else {}),
         }
+        if binding and str(scope.get("authorization_id") or ""):
+            # Remember the authorization L3 actually accepted (the revocation
+            # receipt binds it) so the next E1 rework_directive carries the
+            # previous_authorization_id L3 validates.
+            rework_entry["previous_authorization_id"] = scope["authorization_id"]
+            rec["rework_previous_authorization_id"] = scope["authorization_id"]
+        rec["rework"] = rework_entry
         if generation is not None:
             rec["rework_synced_generation"] = generation
         transitions.append({

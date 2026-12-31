@@ -131,6 +131,11 @@ class TestItem31PoolModelFailover(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="se-item31-fo-")
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
+        # Dispatch/merge coordination is deterministic 0-token under lean mode;
+        # keep this test hermetic without requiring a live model gateway.
+        self._lean_env = patch.dict(os.environ, {"SE_EXEC_LEAN_VERIFY": "1"})
+        self._lean_env.start()
+        self.addCleanup(self._lean_env.stop)
 
     def _new_runtime(self) -> tuple[StandaloneExecutionRuntime, str]:
         cfg = {
