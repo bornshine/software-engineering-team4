@@ -1545,6 +1545,8 @@ def test_mechanical_gate_enforces_engine_plugin_code_convention(tmp_path: Path) 
 
     target.write_text(
         "(function (global) { 'use strict'; global.init_demo = function () {}; "
+        "window.GAMECRAFT_REGISTER_MODULE({ module_id: 'demo', "
+        "init: function () {}, update: function () {}, render: function () {} }); "
         "})(window);\n",
         encoding="utf-8",
     )
@@ -2787,7 +2789,7 @@ def test_unified_naming_contract_rows_cover_copy_keys_and_constants_for_every_di
     assert by_id["demo_label"]["discipline"] == "narrative"
     assert by_id["demo_label"]["task_id"] == "t_copy"
     assert by_id["demo_label"]["required"] == "True"
-    assert "^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$" == by_id["demo_label"]["pattern"]
+    assert "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$" == by_id["demo_label"]["pattern"]
     assert "src/modules/mod_demo/sys_demo.js" in by_id["demo_label"]["referenced_by"]
     assert by_id["DEMO_TABLE"]["kind"] == "constant"
     assert by_id["DEMO_TABLE"]["discipline"] == "system"

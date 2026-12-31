@@ -111,7 +111,7 @@ DEFAULT_PLATFORM_MANAGED_PATHS: dict[str, list[str]] = {
 }
 
 SVG_PRIMITIVE_TAGS: frozenset[str] = frozenset(
-    {"path", "circle", "ellipse", "rect", "polygon", "polyline", "line"}
+    {"path", "circle", "ellipse", "rect", "polygon", "polyline", "line", "text"}
 )
 
 
@@ -3401,7 +3401,32 @@ class L3Engine:
                 await self._ingest_receipt(project_id, receipt)
                 return l3
             if pkg.kind == "final_release":
-                return await self._do_final_verify(project_id)
+                l3 = await self._do_final_verify(project_id)
+                final_ok = bool(l3.final_report and l3.final_report.release_ready)
+                receipt = MergeAndVerifyReceipt(
+                    group_id=pkg.group_id,
+                    wave_index=pkg.wave_index,
+                    merged=final_ok,
+                    actual_minutes=0.2,
+                    snapshot_version=1,
+                    mechanical_checks=(
+                        l3.final_report.build_checks if l3.final_report else []
+                    ),
+                    preview_ready=l3.preview_ready,
+                    preview_url=l3.preview_url,
+                    error_summary=(
+                        ""
+                        if final_ok
+                        else "; ".join(
+                            l3.final_report.blocking_issues if l3.final_report else []
+                        )
+                    ),
+                    completed_at=utc_now_iso(),
+                )
+                l3.receipts.append(receipt)
+                l3 = self.projects.save_l3(project_id, l3)
+                await self._ingest_receipt(project_id, receipt)
+                return self.projects.load_all(project_id)[3]
 
             has_prior_history = any(
                 (t.rework_count > 0 or bool(t.last_feedback.strip()) or t.current_version > 0)
@@ -6165,6 +6190,31 @@ class L3Engine:
                             rec.stale_since = ""
                             if rec.review_status == "stale":
                                 rec.review_status = "none"
+                    elif (
+                        is_targeted
+                        and rec.status in ("pending", "running")
+                        and (rec.candidate_id or rec.history_versions)
+                    ):
+                        # Targeted group rework may regenerate only some tasks;
+                        # unchanged tasks (e.g. deterministic audio or art that
+                        # only touches asset_manifest.json) produce no candidate
+                        # diff entry. They still belong to this merged group and
+                        # their candidate/files are valid, so accept them
+                        # alongside the rest of the group (otherwise final
+                        # evidence integrity reports a false pending task).
+                        prior_files = list(rec.files_written or [])
+                        if not prior_files or all(
+                            (candidate_dir / rel).is_file()
+                            or (workspace / rel).is_file()
+                            for rel in prior_files
+                        ):
+                            rec.status = "merged"
+                            rec.accepted_artifact_version = target_version
+                            rec.stale = False
+                            rec.stale_reason = ""
+                            rec.stale_since = ""
+                            if rec.review_status == "stale":
+                                rec.review_status = "none"
 
                 l3_now.preview_ready = preview.ready
                 l3_now.preview_url = preview.preview_url or (
@@ -7048,7 +7098,7 @@ class L3Engine:
         # narrative; consumer: system modules). They are derived from what the
         # produced module declares/references and what narrative provides, so
         # no key name or prefix is hardcoded.
-        snake_pattern = r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$"
+        snake_pattern = r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$"
         system_refs = self._system_copy_key_refs(pkg, sandbox_dir)
         narrative_copy = self._narrative_interaction_copy_keys(pkg, sandbox_dir)
         narrative_tasks: dict[str, Any] = {}
@@ -7239,6 +7289,13 @@ class L3Engine:
         excluded: set[str] = set()
         if getattr(pkg, "group_id", None):
             excluded.add(str(pkg.group_id))
+        # Module IDs are structural identifiers (e.g. visual_audio_mood), not
+        # interaction copy keys. System modules legitimately emit/register
+        # them as string literals; do not require narrative copy for them.
+        for iface in list(getattr(pkg, "adjacent_interfaces", None) or []):
+            module_id = str(getattr(iface, "module_id", "") or "").strip()
+            if module_id:
+                excluded.add(module_id)
         for spec in list(pkg.tasks or []):
             excluded.add(str(getattr(spec, "task_id", "") or ""))
             excluded.add(str(getattr(spec, "group_id", "") or ""))
@@ -7302,7 +7359,7 @@ class L3Engine:
             body = self._js_balanced_block(module_text, start)
         else:
             return True, set()
-        keys = set(re.findall(r"""["']([a-z][a-z0-9]*(?:_[a-z0-9]+)+)["']""", body))
+        keys = set(re.findall(r"""["']([a-z][a-z0-9]*(?:_[a-z0-9]+)*)["']""", body))
         return True, keys
 
     _SVG_WAVE_ENEMY_RE = re.compile(
@@ -9477,6 +9534,15 @@ class L3Engine:
                             f"{rel}:{line_no} 使用了 ES Module import/export 语法，"
                             "与引擎插件约定 classic_global 冲突（需经典 IIFE + window 全局注册）"
                         )
+                    if (
+                        rel.startswith("src/modules/")
+                        and "GAMECRAFT_REGISTER_MODULE" not in text
+                        and "GAMECRAFT_MODULES" not in text
+                    ):
+                        convention_errors.append(
+                            f"{rel} 未按引擎契约调用 window.GAMECRAFT_REGISTER_MODULE "
+                            "注册到动态运行时（模块不会进入 update/render 循环）"
+                        )
                 detail = (
                     "；".join(convention_errors[:6])
                     if convention_errors
@@ -9700,7 +9766,7 @@ class L3Engine:
         copy_key_errors: list[str] = []
         copy_key_refs = self._system_copy_key_refs(pkg, sandbox_dir)
         narrative_copy_keys = self._narrative_interaction_copy_keys(pkg, sandbox_dir)
-        snake_case_re = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+        snake_case_re = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
         for key in sorted(
             {k for keys in copy_key_refs.values() for k in keys} | set(narrative_copy_keys)
         ):
@@ -10286,6 +10352,40 @@ class L3Engine:
             )
         return coverage
 
+    def _reconcile_merged_group_tasks(self, l3: L3State, workspace: Path) -> None:
+        """Promote bookkeeping-pending tasks whose group already merged.
+
+        Targeted rework only produces candidate diffs for regenerated tasks;
+        unchanged tasks can be left pending even though their group/candidate
+        merged successfully. Repair that state before evidence binding instead
+        of misreporting delivery evidence as incomplete.
+        """
+        merged_groups = {
+            r.group_id
+            for r in l3.receipts
+            if r.merged and r.receipt_id and int(r.artifact_version or 0) > 0
+        }
+        for task in l3.tasks.values():
+            if task.status in ("merged", "passed"):
+                continue
+            if task.status not in ("pending", "running"):
+                continue
+            if task.group_id not in merged_groups:
+                continue
+            if not (task.candidate_id or task.history_versions):
+                continue
+            files = list(task.files_written or [])
+            if files and not all((workspace / rel).is_file() for rel in files):
+                continue
+            task.status = "merged"
+            if int(task.accepted_artifact_version or 0) <= 0:
+                task.accepted_artifact_version = int(l3.artifact_version)
+            task.stale = False
+            task.stale_reason = ""
+            task.stale_since = ""
+            if task.review_status == "stale":
+                task.review_status = "none"
+
     async def _do_final_verify(self, project_id: str) -> L3State:
         row, _, l2, l3 = self.projects.load_all(project_id)
         execution_mode = str(row.get("execution_mode") or "real")
@@ -10322,6 +10422,7 @@ class L3Engine:
                 blocking_issues.append(f"[{chk.name}] {chk.detail}")
 
         # 1B. Bind final verification to concrete accepted artifacts.
+        self._reconcile_merged_group_tasks(l3, workspace)
         evidence_issues: list[str] = []
         if l2.status in (
             "IDLE",

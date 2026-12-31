@@ -306,7 +306,7 @@ class _SeatReviewLLMOutput(BaseModel):
     tickets: list[_SeatTicketRaw] = Field(default_factory=list)
 
 
-_COPY_KEY_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+_COPY_KEY_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
 
 
 class _SystemDetailLLMOutput(BaseModel):

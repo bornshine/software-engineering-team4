@@ -5622,7 +5622,7 @@ class L2Engine:
         r"(?:文案键|文案\s*key|copy[_ ]?key)\s*[:：=]\s*`?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`?"
     )
     _CONTRACT_BACKTICK_RE = re.compile(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`")
-    _CONTRACT_SNAKE_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+    _CONTRACT_SNAKE_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
 
     @classmethod
     def _contract_numeric_entries(cls, text: str, source: str) -> list[dict[str, str]]:

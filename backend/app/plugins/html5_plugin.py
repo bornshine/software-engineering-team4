@@ -243,6 +243,35 @@ _ENGINE_LOOP_JS = """(function () {
     player_x: 0,
     player_y: 0,
   });
+  if (!telemetry.runtime_mode) telemetry.runtime_mode = "booting";
+  if (typeof telemetry.module_count !== "number") telemetry.module_count = 0;
+  if (!Array.isArray(telemetry.module_ids)) telemetry.module_ids = [];
+  if (typeof telemetry.module_updates !== "number") telemetry.module_updates = 0;
+  if (typeof telemetry.module_renders !== "number") telemetry.module_renders = 0;
+
+  // Thin runtime module contract: generated game modules register themselves
+  // here; the runtime boots them, owns the RAF loop and forwards input.
+  const gameModules = (window.GAMECRAFT_MODULES = window.GAMECRAFT_MODULES || []);
+  let gameContext = null;
+  window.GAMECRAFT_REGISTER_MODULE = function (mod) {
+    if (!mod || typeof mod !== "object") return false;
+    if (gameModules.indexOf(mod) !== -1) return true;
+    gameModules.push(mod);
+    telemetry.module_count = gameModules.length;
+    telemetry.module_ids = gameModules.map(function (m, i) {
+      return String((m && (m.module_id || m.id || m.name)) || ("module_" + (i + 1)));
+    });
+    return true;
+  };
+
+  function dispatchInput(action, payload) {
+    if (!gameContext) return;
+    for (const mod of gameModules) {
+      if (!mod || typeof mod !== "object") continue;
+      const fn = mod.handleInput || mod.onInput;
+      if (typeof fn === "function") fn(action, payload, gameContext);
+    }
+  }
 
   let rafId = 0;
   let lastTs = 0;
@@ -253,6 +282,7 @@ _ENGINE_LOOP_JS = """(function () {
   function onKeyDown(ev) {
     keys.add(ev.code || ev.key);
     telemetry.input_events += 1;
+    dispatchInput("keydown", { code: ev.code || ev.key || "", key: ev.key || "" });
   }
 
   function onKeyUp(ev) {
@@ -268,6 +298,11 @@ _ENGINE_LOOP_JS = """(function () {
       pointer.down = true;
       pointer.clicks += 1;
       telemetry.input_events += 1;
+      dispatchInput("pointerdown", {
+        x: pointer.x,
+        y: pointer.y,
+        clicks: pointer.clicks,
+      });
     });
     canvas.addEventListener("pointermove", (ev) => {
       const rect = canvas.getBoundingClientRect();
@@ -407,10 +442,135 @@ _ENGINE_LOOP_JS = """(function () {
     telemetry,
   };
 
+  function bootRegisteredModules() {
+    const canvas =
+      document.getElementById("game-canvas") || document.querySelector("canvas");
+    const ctx = canvas ? canvas.getContext("2d") : null;
+    const scoreEl = document.getElementById("hud-score");
+    const statusEl = document.getElementById("hud-status");
+    const framesEl = document.getElementById("hud-frames");
+    if (!canvas || !ctx) {
+      telemetry.runtime_mode = "modules_no_canvas";
+      console.error("GAMECRAFT_MODULES 已注册，但页面未找到可用画布。");
+      return false;
+    }
+    attachCanvasPointer(canvas);
+    gameContext = {
+      canvas: canvas,
+      ctx: ctx,
+      width: canvas.width,
+      height: canvas.height,
+      keys: keys,
+      pointer: pointer,
+      telemetry: telemetry,
+      shared: {},
+      assets: window.AssetLoader || null,
+      engine: window.EngineLoop || null,
+      setScore: function (value) {
+        const n = Number(value);
+        telemetry.score = Number.isFinite(n) ? n : 0;
+        if (scoreEl) scoreEl.textContent = String(telemetry.score);
+      },
+      setState: function (value) {
+        telemetry.state = String(value);
+      },
+      setHud: function (scoreText, statusText) {
+        if (scoreEl && scoreText !== undefined && scoreText !== null) {
+          scoreEl.textContent = String(scoreText);
+        }
+        if (statusEl && statusText !== undefined && statusText !== null) {
+          statusEl.textContent = String(statusText);
+        }
+      },
+      emit: function (eventName, detail) {
+        if (typeof window !== "undefined" && window.dispatchEvent) {
+          window.dispatchEvent(new CustomEvent(eventName, { detail: detail }));
+        }
+      },
+    };
+    const valid = [];
+    for (const mod of gameModules) {
+      if (mod && typeof mod === "object" && valid.indexOf(mod) === -1) valid.push(mod);
+    }
+    if (!valid.length) {
+      telemetry.runtime_mode = "modules_missing";
+      telemetry.module_count = 0;
+      telemetry.module_ids = [];
+      console.error("游戏模块未按引擎契约注册到 window.GAMECRAFT_MODULES。");
+      return false;
+    }
+    telemetry.runtime_mode = "modules";
+    telemetry.module_count = valid.length;
+    telemetry.module_ids = valid.map(function (m, i) {
+      return String(m.module_id || m.id || m.name || ("module_" + (i + 1)));
+    });
+    for (const mod of valid) {
+      const initFn = mod.init || mod.initialize;
+      if (typeof initFn === "function") initFn(gameContext);
+    }
+    start(
+      function (dt) {
+        telemetry.module_updates += 1;
+        for (const mod of valid) {
+          const fn = mod.update || mod.tick;
+          if (typeof fn === "function") fn(dt, gameContext);
+        }
+      },
+      function (dt) {
+        telemetry.module_renders += 1;
+        for (const mod of valid) {
+          const fn = mod.render || mod.draw;
+          if (typeof fn === "function") fn(gameContext, dt);
+        }
+        if (framesEl) framesEl.textContent = String(telemetry.frames);
+      }
+    );
+    return true;
+  }
+
   window.addEventListener("DOMContentLoaded", () => {
     if (window.AssetLoader && typeof window.AssetLoader.loadManifest === "function") {
       window.AssetLoader.loadManifest().catch(() => {});
     }
+    const moduleScripts = Array.from(document.scripts || []).filter(function (s) {
+      const src = s.getAttribute("src") || "";
+      return src.indexOf("src/modules/") !== -1;
+    });
+    if (gameModules.length > 0) {
+      if (!running && !window.__GAMECRAFT_CUSTOM_LOOP__) {
+        bootRegisteredModules();
+      }
+      return;
+    }
+    if (window.__GAMECRAFT_CUSTOM_LOOP__) {
+      // Legacy/custom game modules that own the RAF loop themselves.
+      telemetry.runtime_mode = "legacy_custom_loop";
+      if (window.__GAMECRAFT_TEST__) {
+        window.__GAMECRAFT_TEST__.runtime_mode = "legacy_custom_loop";
+      }
+      return;
+    }
+    if (window.__GAMECRAFT_WAVE_REPLAY__) {
+      // Legacy wave-replay test harness (used by historical acceptance tests).
+      telemetry.runtime_mode = "legacy_wave_replay";
+      if (window.__GAMECRAFT_TEST__) {
+        window.__GAMECRAFT_TEST__.runtime_mode = "legacy_wave_replay";
+      }
+      if (!running) {
+        defaultBootstrap();
+      }
+      return;
+    }
+    if (moduleScripts.length > 0) {
+      telemetry.runtime_mode = "modules_missing";
+      telemetry.module_count = 0;
+      telemetry.module_ids = [];
+      console.error(
+        "检测到游戏模块脚本，但没有任何模块注册到运行时（window.GAMECRAFT_REGISTER_MODULE）"
+      );
+      return;
+    }
+    telemetry.runtime_mode = "default_bootstrap";
     if (!running && !window.__GAMECRAFT_CUSTOM_LOOP__) {
       defaultBootstrap();
     }
@@ -1351,6 +1511,65 @@ class Html5CanvasPlugin(GameEnginePlugin):
         checks.append(BuildVerifyCheck(name="numeric_integrity", passed=c7, detail=c7_detail))
         if not c7:
             errors.append(c7_detail)
+
+        # 8. project_modules_active: when the workspace contains project game
+        # modules, the runtime must be driven by their registered update/render
+        # loop, never silently by the generic default bootstrap shell.
+        module_js = (
+            sorted((workspace / "src" / "modules").rglob("*.js"))
+            if (workspace / "src" / "modules").is_dir()
+            else []
+        )
+        index_file = workspace / "index.html"
+        index_text = (
+            index_file.read_text(encoding="utf-8", errors="replace")
+            if index_file.is_file()
+            else ""
+        )
+        has_project_modules = bool(module_js) or "src/modules/" in index_text
+        if has_project_modules:
+            after_tel_map = after_tel if isinstance(after_tel, dict) else {}
+            runtime_mode = str(after_tel_map.get("runtime_mode") or "")
+            module_count = int(after_tel_map.get("module_count") or 0)
+            module_updates = int(after_tel_map.get("module_updates") or 0)
+            module_renders = int(after_tel_map.get("module_renders") or 0)
+            if runtime_mode == "modules":
+                c8 = (
+                    module_count >= 1
+                    and module_updates >= 2
+                    and module_renders >= 2
+                )
+            elif runtime_mode == "legacy_custom_loop":
+                c8 = True
+            elif runtime_mode == "legacy_wave_replay" and replay_mode:
+                c8 = True
+            else:
+                c8 = False
+            if c8:
+                c8_detail = (
+                    f"项目模块已驱动运行时（runtime_mode=modules，modules={module_count}，"
+                    f"updates={module_updates}，renders={module_renders}）。"
+                )
+                if runtime_mode != "modules":
+                    c8_detail = (
+                        f"项目模块已接管运行时（runtime_mode={runtime_mode}）。"
+                    )
+            else:
+                c8_detail = (
+                    "项目模块未驱动运行时："
+                    f"runtime_mode={runtime_mode or 'missing'}，module_count={module_count}，"
+                    f"module_updates={module_updates}，module_renders={module_renders}；"
+                    "禁止用通用默认底座冒充可玩游戏。"
+                )
+            checks.append(
+                BuildVerifyCheck(
+                    name="project_modules_active",
+                    passed=c8,
+                    detail=c8_detail,
+                )
+            )
+            if not c8:
+                errors.append(c8_detail)
 
         for result in gate_data.get("wave_replay_results", []):
             check = BuildVerifyCheck.model_validate(result)

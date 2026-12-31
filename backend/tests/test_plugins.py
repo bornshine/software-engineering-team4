@@ -258,6 +258,8 @@ def test_builtin_engine_manifests_declare_thin_code_convention_contract() -> Non
     conv = html5.program_code_convention_text()
     assert "禁止任何顶层 import/export" in conv
     assert "window." in conv
+    assert "GAMECRAFT_REGISTER_MODULE" in conv
+    assert "update: function(dt, game)" in conv
     assert "禁止 type=\"module\"" in conv
     assert "runtime/asset_loader.js" in conv
 
@@ -353,6 +355,76 @@ def test_html5_scaffold_scopes_preview_and_real_headless_gate(tmp_path: Path) ->
         assert name in check_map, f"missing check {name}"
         assert check_map[name].passed is True, f"{name} failed: {check_map[name].detail}"
     assert result.passed is True, result.errors
+
+
+def test_html5_hard_gate_requires_registered_project_modules_and_rejects_default_shell(
+    tmp_path: Path,
+) -> None:
+    plugin = Html5CanvasPlugin()
+    ws = tmp_path / "html5_registered"
+    plugin.scaffold_project(ws, {"title": "动态装配测试"})
+    app = ws / "src" / "modules" / "demo" / "app.js"
+    app.parent.mkdir(parents=True, exist_ok=True)
+    app.write_text(
+        "(function (global) {\n"
+        "  'use strict';\n"
+        "  var state = { ticks: 0 };\n"
+        "  window.GAMECRAFT_REGISTER_MODULE({\n"
+        "    module_id: 'demo_module',\n"
+        "    init: function (game) { game.setState('demo_ready'); },\n"
+        "    update: function (dt, game) { state.ticks += 1; },\n"
+        "    render: function (game) {\n"
+        "      var c = game.ctx;\n"
+        "      c.fillStyle = '#081426';\n"
+        "      c.fillRect(0, 0, game.canvas.width, game.canvas.height);\n"
+        "      c.fillStyle = '#f5c96a';\n"
+        "      c.beginPath();\n"
+        "      c.arc(120 + (state.ticks % 100), 120, 26, 0, Math.PI * 2);\n"
+        "      c.fill();\n"
+        "      game.setHud(String(state.ticks), '灯塔测试运行中');\n"
+        "    }\n"
+        "  });\n"
+        "})(window);\n",
+        encoding="utf-8",
+    )
+    index = ws / "index.html"
+    index.write_text(
+        index.read_text(encoding="utf-8").replace(
+            "</body>",
+            '  <script src="src/modules/demo/app.js"></script>\n</body>',
+        ),
+        encoding="utf-8",
+    )
+    result = plugin.verify_build_and_replay(ws, scenarios=[{"keys": ["Space"]}])
+    check_map = {c.name: c for c in result.checks}
+    assert check_map["project_modules_active"].passed is True, check_map[
+        "project_modules_active"
+    ].detail
+    assert result.passed is True, result.errors
+
+    # A module script that never registers must fail the dynamic runtime gate
+    # instead of silently passing on the plugin's default bootstrap shell.
+    broken_ws = tmp_path / "html5_unregistered"
+    plugin.scaffold_project(broken_ws, {"title": "未注册模块"})
+    broken_app = broken_ws / "src" / "modules" / "demo" / "app.js"
+    broken_app.parent.mkdir(parents=True, exist_ok=True)
+    broken_app.write_text(
+        "(function (global) { 'use strict'; global.init_demo = function () {}; })(window);\n",
+        encoding="utf-8",
+    )
+    broken_index = broken_ws / "index.html"
+    broken_index.write_text(
+        broken_index.read_text(encoding="utf-8").replace(
+            "</body>",
+            '  <script src="src/modules/demo/app.js"></script>\n</body>',
+        ),
+        encoding="utf-8",
+    )
+    broken = plugin.verify_build_and_replay(broken_ws, scenarios=[])
+    broken_checks = {c.name: c for c in broken.checks}
+    assert broken.passed is False
+    assert broken_checks["project_modules_active"].passed is False
+    assert "默认底座" in broken_checks["project_modules_active"].detail
 
 
 def test_html5_real_headless_gate_rejects_broken_page(tmp_path: Path) -> None:

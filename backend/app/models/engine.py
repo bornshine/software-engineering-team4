@@ -30,10 +30,15 @@ class EngineManifest(BaseModel):
             entry = self.entry_script or "runtime/engine_loop.js"
             loader = self.asset_loader_script or "runtime/asset_loader.js"
             return (
-                "引擎插件约定 classic_global（经典脚本 + 全局注册）："
+                "引擎插件约定 classic_global（经典脚本 + 动态模块注册）："
                 "禁止任何顶层 import/export 语法（模块脚本不是 ES Module）；"
-                "每个程序模块必须用 IIFE 包裹并把接口导出函数挂到 window（如 window.init_<module_id>、"
-                "window.update_<module_id>、window.render_<module_id>），保留模块内常量表；"
+                "每个程序模块必须用 IIFE 包裹，并在文件末尾调用 "
+                "window.GAMECRAFT_REGISTER_MODULE({ module_id: '<module_id>', "
+                "init: function(game){...}, update: function(dt, game){...}, "
+                "render: function(game){...}, handleInput: function(action, payload, game){...} "
+                "}) 注册到运行时；模块必须实现 init/update/render 并在 render 中通过 game.ctx/game.canvas "
+                "绘制实际玩法画面（禁止只显示默认底座），可通过 game.shared 共享跨模块状态、"
+                "game.setHud(scoreText, statusText)/game.setScore(n) 更新 HUD，保留模块内常量表；"
                 "index.html 用普通 <script src=\"...\"> 按顺序加载模块，禁止 type=\"module\"；"
                 f"运行入口为 {entry}；资源通过 {loader} 的 asset_id 间接加载。"
             )
