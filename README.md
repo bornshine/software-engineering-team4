@@ -1,6 +1,8 @@
-# 多智能体游戏生成系统（软件工程实践第四组）
+# TYCHE · 多智能体游戏生成系统（软件工程实践第四组）
 
-> 输入一个游戏想法，经 **策划构思（L1）→ 制作排程与验收控制（L2）→ 独立执行与合流（L3）** 三层多智能体协作，自动产出一个**人能直接上手游玩、通过真实引擎入口验收**的 **HTML5 / Godot 4** 游戏。
+![TYCHE](docs/assets/brand/tyche-readme-header.png)
+
+> 输入一个游戏想法，经 **策划构思（L1）→ 制作排程与验收控制（L2）→ 独立执行与合流（L3）** 三层多智能体协作，自动产出一个**人能直接上手游玩、通过真实引擎入口验收**的 **HTML5 / Godot 4** 游戏。TYCHE 取自古希腊命运与机运女神之名，呼应讨论层以离散角度抽卡发散创意、再由三层协作把机运收束成可玩成品的设计。
 
 [![Tag](https://img.shields.io/badge/release-1.0.0-brightgreen)](https://github.com/bornshine/software-engineering-team4/releases/tag/1.0.0)
 [![L0 Gate](https://img.shields.io/badge/L0%20gate-179%2F179%20PASS-success)](#三常用命令与测试门禁)
