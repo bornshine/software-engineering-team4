@@ -14,9 +14,10 @@ Covers:
 - ``body_too_large`` / ``wire_limit_exceeded`` classify as machine failures
   (NO_VERDICT, not semantic REJECT) and ``calls.last_error["attempts"]``
   records the real attempt count instead of ``spec.max_attempts``.
-- Retry rounds inject verified thinking-disable capability (DeepSeek official
-  API ``thinking: {"type": "disabled"}``) while first rounds keep the existing
-  contract; 400 rejection auto-strips the field and caches the capability.
+- First and retry rounds inject verified thinking-disable capability
+  (DeepSeek official API ``thinking: {"type": "disabled"}``) when the slot did
+  not explicitly configure ``reasoning_effort``; 400 rejection auto-strips the
+  field and caches the capability.
 """
 
 from __future__ import annotations
@@ -485,7 +486,7 @@ class ThinkingRetryCapabilityTests(unittest.TestCase):
             max_attempts=max_attempts,
         )
 
-    def test_retry_injects_verified_thinking_disable_and_first_round_keeps_contract(self) -> None:
+    def test_first_and_retry_rounds_inject_verified_thinking_disable(self) -> None:
         first = SseResponse([reasoning_line("thinking..."), b"data: [DONE]\n"])
         second = SseResponse(
             [
@@ -504,11 +505,12 @@ class ThinkingRetryCapabilityTests(unittest.TestCase):
         payloads = [json.loads(call.args[0].data) for call in opener.open.call_args_list]
         first_text = json.dumps(payloads[0], ensure_ascii=False)
         second_text = json.dumps(payloads[1], ensure_ascii=False)
-        # First round keeps existing contract: no thinking field, no effort field, no hint.
-        self.assertNotIn("thinking", payloads[0])
+        # First round already disables thinking for the verified DeepSeek official endpoint
+        # (slot reasoning_effort is empty), preventing the reasoning-runaway first call.
+        self.assertEqual(payloads[0].get("thinking"), {"type": "disabled"})
         self.assertNotIn("reasoning_effort", payloads[0])
         self.assertNotIn(REASONING_RETRY_HINT_MARKER, first_text)
-        # Retry round injects the verified thinking-disable parameter + compact hint.
+        # Retry round keeps the verified thinking-disable parameter + adds the compact hint.
         self.assertEqual(payloads[1].get("thinking"), {"type": "disabled"})
         self.assertNotIn("reasoning_effort", payloads[1])
         self.assertIn(REASONING_RETRY_HINT_MARKER, second_text)
@@ -543,7 +545,7 @@ class ThinkingRetryCapabilityTests(unittest.TestCase):
             result = client.call(self._deepseek_spec(2), "Return JSON.", {})
         self.assertEqual(result, {"ping": "ok"})
         self.assertEqual(len(payloads), 3)
-        self.assertNotIn("thinking", payloads[0])
+        self.assertEqual(payloads[0].get("thinking"), {"type": "disabled"})
         self.assertEqual(payloads[1].get("thinking"), {"type": "disabled"})
         self.assertIn(REASONING_RETRY_HINT_MARKER, json.dumps(payloads[1], ensure_ascii=False))
         self.assertNotIn("thinking", payloads[2])
@@ -562,6 +564,7 @@ class ThinkingRetryCapabilityTests(unittest.TestCase):
             result2 = client2.call(self._deepseek_spec(2), "Return JSON.", {})
         self.assertEqual(result2, {"ping": "ok"})
         self.assertEqual(len(payloads), 2)
+        # Cached negative capability from the first call suppresses the field on all rounds.
         self.assertNotIn("thinking", payloads[0])
         self.assertNotIn("thinking", payloads[1])
         self.assertIn(REASONING_RETRY_HINT_MARKER, json.dumps(payloads[1], ensure_ascii=False))

@@ -532,7 +532,8 @@ def _lowered_reasoning_effort(
 #: 经步骤 0 实测验证原生支持思考关闭参数的端点（DeepSeek 官方 API：
 #: ``thinking: {"type": "disabled"}`` 返回 HTTP 200、reasoning_content=0、
 #: 正常输出 JSON；``reasoning_effort: "none"`` 同样可用）。只对已验证端点
-#: 在「推理重试轮次」注入，绝不向未验证提供商盲注未知字段。
+#: 在未显式配置槽位 ``reasoning_effort`` 时首轮默认注入（并在推理重试轮次兜底），
+#: 绝不向未验证提供商盲注未知字段。
 _VERIFIED_THINKING_DISABLE_PROVIDERS = frozenset({"deepseek"})
 _VERIFIED_THINKING_DISABLE_HOSTS = frozenset({"api.deepseek.com"})
 
@@ -543,7 +544,7 @@ def _verified_thinking_disable_param(
     model: str = "",
     caps: dict | None = None,
 ) -> dict | None:
-    """Return a verified thinking-disable payload for retry rounds, else None."""
+    """Return a verified thinking-disable payload for verified endpoints, else None."""
     caps = caps if isinstance(caps, dict) else {}
     if caps.get("no_thinking_param") or caps.get("no_thinking"):
         return None
@@ -1579,8 +1580,17 @@ class Calls:
             return build_opener(ProxyHandler({}), NoRedirect())
         return build_opener(NoRedirect())
 
-    def call(self, spec: Model, instructions: str, context: dict) -> dict:
+    def call(
+        self,
+        spec: Model,
+        instructions: str,
+        context: dict,
+        *,
+        call_role: str = "",
+        discipline: str = "",
+    ) -> dict:
         spec.check_ready()
+        requested_model = spec.model or spec.provider
         instructions = _dedupe_integ_acceptance_instructions(instructions, context)
         if isinstance(context, dict):
             # pack_task_context 写入 tech_profile_excerpt；兼容旧键 tech_profile。
@@ -1604,8 +1614,8 @@ class Calls:
         self.last_error = None
         self.last_used_fallback = False
         self.last_circuit_fallback = ""
-        self.last_model_used = spec.model or spec.provider
-        self.last_requested_model = spec.model or spec.provider
+        self.last_model_used = requested_model
+        self.last_requested_model = requested_model
         self.last_served_model = ""
         self.last_upstream_status = None
         # ---- §8.6 任务级模型熔断：同一任务/角色连续失败达阈值后切同档替代 ----
@@ -1656,6 +1666,13 @@ class Calls:
         try:
             result = self._call_with_configured_fallback(spec, instructions, context)
         except OrchestratorError as exc:
+            self._annotate_call_failure(
+                exc,
+                spec,
+                requested_model=requested_model,
+                call_role=call_role,
+                discipline=discipline,
+            )
             # 响应格式/截断类错误属于模型输出质量问题，由同任务重试与审校处理；
             # 不计入服务可用性熔断，避免把单个任务的内容错误污染共享熔断状态。
             if (
@@ -1689,6 +1706,13 @@ class Calls:
                 try:
                     result = self._call_with_configured_fallback(orig_spec, instructions, context)
                 except OrchestratorError as orig_exc:
+                    self._annotate_call_failure(
+                        orig_exc,
+                        orig_spec,
+                        requested_model=requested_model,
+                        call_role=call_role,
+                        discipline=discipline,
+                    )
                     if breaker is not None and _circuit_failure_counts(orig_exc):
                         orig_reason = str((orig_exc.details or {}).get("reason") or orig_exc.code or "")
                         orig_event = breaker.record_failure(orig_circuit_key, reason=orig_reason)
@@ -1718,6 +1742,66 @@ class Calls:
                     event, circuit_key[0], spec.model,
                 )
         return result
+
+    def _annotate_call_failure(
+        self,
+        exc: OrchestratorError,
+        spec: Model,
+        *,
+        requested_model: str,
+        call_role: str,
+        discipline: str,
+    ) -> None:
+        """Record actual failing model/role/provider on the exception and ``last_error``.
+
+        生产/审校/分派共用 ``Calls``：失败事件必须能区分「哪个槽位、实际请求/失败模型、
+        上游 provider」，否则审校失败会被误读成已切换后的生产者失败。
+        """
+        if not isinstance(exc, OrchestratorError):
+            return
+        if not isinstance(exc.details, dict):
+            exc.details = {}
+        details = exc.details
+        actual_model = str(details.get("model") or getattr(spec, "model", "") or "").strip()
+        provider = str(details.get("provider") or getattr(spec, "provider", "") or "").strip()
+        role = str(call_role or "").strip()
+        disc = str(discipline or "").strip()
+        req_model = str(requested_model or "").strip()
+        if role:
+            details.setdefault("call_role", role)
+        if disc:
+            details.setdefault("discipline", disc)
+        if actual_model:
+            details.setdefault("model", actual_model)
+        if req_model:
+            details.setdefault("requested_model", req_model)
+        if provider:
+            details.setdefault("provider", provider)
+        last = self.last_error if isinstance(self.last_error, dict) else None
+        if last is None:
+            return
+        if role:
+            last.setdefault("call_role", role)
+        if disc:
+            last.setdefault("discipline", disc)
+        if actual_model:
+            last["model"] = actual_model
+        if req_model:
+            last.setdefault("requested_model", req_model)
+        if provider:
+            last.setdefault("provider", provider)
+        last_details = last.get("details")
+        if isinstance(last_details, dict):
+            if role:
+                last_details.setdefault("call_role", role)
+            if disc:
+                last_details.setdefault("discipline", disc)
+            if actual_model:
+                last_details.setdefault("model", actual_model)
+            if req_model:
+                last_details.setdefault("requested_model", req_model)
+            if provider:
+                last_details.setdefault("provider", provider)
 
     def _record_circuit_event(self, event: str, key: tuple, spec: Model, *, alternate_model: str = "") -> None:
         self.circuit_events.append({
@@ -2003,6 +2087,7 @@ class Calls:
         include_temp: bool,
         include_rf: bool,
         stream: bool,
+        thinking_disable_param: dict | None = None,
     ) -> dict | None:
         """单次整包（非流式）请求，仅用于流式响应 JSON 损坏时的回退。失败返回 None。"""
         native_provider = spec.provider in ("google", "anthropic")
@@ -2015,10 +2100,14 @@ class Calls:
                 include_temperature=include_temp,
                 max_tokens=(max_tokens if max_tokens > 0 and native_provider else None),
             )
-            if protocol == "openai_compat" and (effort or max_tokens > 0 or stream):
+            if protocol == "openai_compat" and (
+                effort or max_tokens > 0 or stream or thinking_disable_param
+            ):
                 payload = json.loads(request.data)
                 if effort:
                     payload["reasoning_effort"] = effort
+                if thinking_disable_param:
+                    payload.update(thinking_disable_param)
                 if max_tokens > 0:
                     payload["max_tokens"] = max_tokens
                 if stream:
@@ -2129,10 +2218,16 @@ class Calls:
         truncated_retried = False
         used_stream = False
         cached_max_tokens_cap: int | None = None
-        #: 仅重试轮次使用的已实测思考关闭参数（首轮保持既有契约不变）。
+        #: 已验证端点（DeepSeek 官方）的思考关闭参数：槽位未显式配置 reasoning_effort 时
+        #: 首轮即注入（修复首轮仅推理触发 reasoning_runaway）；显式槽位配置由配置接管；
+        #: 400 拒绝时剥离并缓存负能力；重试轮仍可在缺失时补注以打破推理失控。
         thinking_disable_param: dict | None = None
         thinking_param_rejected = False
         attempt_thinking_applied = False
+        if not explicit_effort:
+            thinking_disable_param = _verified_thinking_disable_param(
+                provider, stream_options_base or base or "", spec.model, caps
+            )
 
         def _apply_reasoning_retry_mitigation(reason: str) -> None:
             """Break identical reasoning-only/runaway retries (prompt + safe effort/budget)."""
@@ -2284,6 +2379,7 @@ class Calls:
                                     "reasoning_stalled": outcome.reasoning_stalled,
                                     "reasoning_loop_detected": outcome.reasoning_loop_detected,
                                     "reasoning_effort": effort or None,
+                                    "thinking_disable_applied": bool(attempt_thinking_applied),
                                     "max_tokens": max_tokens or None,
                                     **_stream_trace_details(outcome),
                                 }
@@ -2429,6 +2525,7 @@ class Calls:
                                     **_stream_trace_details(outcome),
                                     "finish_reason": finish or None,
                                     "reasoning_effort": effort or None,
+                                    "thinking_disable_applied": bool(attempt_thinking_applied),
                                     "max_tokens": max_tokens or None,
                                 }
                                 if finish == "length":
@@ -2929,6 +3026,7 @@ class Calls:
                     include_temp=include_temp,
                     include_rf=include_rf,
                     stream=False,
+                    thinking_disable_param=thinking_disable_param,
                 )
                 if fallback is not None:
                     self.count += 1
@@ -2953,6 +3051,13 @@ class Calls:
                         retry_text = client.extract_content(fallback, protocol) or ""
                         retry_result = parse_model_json(retry_text)
                         if isinstance(retry_result, dict):
+                            if thinking_disable_param is not None:
+                                update_endpoint_param_caps(
+                                    provider,
+                                    stream_options_base,
+                                    spec.model,
+                                    thinking_disable_supported=True,
+                                )
                             return retry_result
                     except (ValueError, KeyError, IndexError, AttributeError, TypeError):
                         pass
@@ -4116,6 +4221,8 @@ class ExecutionAiRunner:
                             "groups": prepared["groups"],
                             "producers": [{"id": agent.id, "discipline": agent.discipline} for agent in roster.producers],
                         },
+                        call_role="dispatch",
+                        discipline="dispatch",
                     )
             group_id = result.get("group_id")
             chosen = next((group for group in prepared["groups"] if group_id == group["group_id"]), None)

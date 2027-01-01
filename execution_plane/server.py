@@ -4497,6 +4497,9 @@ class StandaloneExecutionRuntime:
         persisted SQLite ``execution_ai_settings`` to verify the target slot actually switched.
         Refuses any candidate colliding (same normalized provider+model or same model family) with
         the same-discipline reviewer or ``total_qa``, or matching the failed/current model.
+        Also refuses to rotate the producer slot when the failing call was not a producer call
+        (reviewer/dispatch/merge failures are recorded with ``call_role``) or when the failed
+        model/provider does not match the current producer slot.
         """
         service = getattr(self, "service", None)
         if not allow_live or service is None or getattr(service, "force_mock", False):
@@ -4549,6 +4552,19 @@ class StandaloneExecutionRuntime:
 
         disc = effective_discipline(discipline or "system")
         details = getattr(exc, "details", None) if isinstance(getattr(exc, "details", None), dict) else {}
+        call_role = str(details.get("call_role") or "").strip().lower()
+        if call_role not in {"", "producer", "producer_repair", "repair_producer", "producer_escalated"}:
+            logger.warning(
+                "L3 auto model failover skipped: failing call role=%s is not the producer slot "
+                "[project=%s group=%s task=%s disc=%s failed_model=%s]",
+                call_role,
+                project_id,
+                group_id,
+                task_id,
+                disc,
+                str(details.get("model") or "-"),
+            )
+            return False
 
         try:
             from model_library import ModelPoolStore, _to_execution_model_spec, resolve_all_layer_routing
@@ -4599,6 +4615,39 @@ class StandaloneExecutionRuntime:
 
             failed_bare = normalize_model_bare_name(failed_model)
             cur_prod_bare = normalize_model_bare_name(cur_prod_model)
+            if cur_prod_bare and failed_bare and failed_bare != cur_prod_bare:
+                logger.warning(
+                    "L3 auto model failover skipped: failed model does not match current producer slot "
+                    "[project=%s group=%s task=%s disc=%s failed=%s/%s slot=%s/%s]",
+                    project_id,
+                    group_id,
+                    task_id,
+                    disc,
+                    failed_provider or cur_prod_provider,
+                    failed_model,
+                    cur_prod_provider,
+                    cur_prod_model,
+                )
+                return False
+            if (
+                details.get("provider")
+                and cur_prod_provider
+                and failed_provider
+                and failed_provider != cur_prod_provider
+            ):
+                logger.warning(
+                    "L3 auto model failover skipped: failed provider does not match current producer slot "
+                    "[project=%s group=%s task=%s disc=%s failed=%s/%s slot=%s/%s]",
+                    project_id,
+                    group_id,
+                    task_id,
+                    disc,
+                    failed_provider,
+                    failed_model,
+                    cur_prod_provider,
+                    cur_prod_model,
+                )
+                return False
 
             try:
                 roster_obj = Roster.model_validate(cur_ro)
@@ -4827,6 +4876,8 @@ class StandaloneExecutionRuntime:
                 "action": "auto_model_failover",
                 "task_id": task_id,
                 "discipline": disc,
+                "slot": f"producer:{disc}",
+                "call_role": call_role or "producer",
                 "from_provider": failed_provider or cur_prod_provider,
                 "from_model": failed_model,
                 "to_provider": v_slot.get("provider"),

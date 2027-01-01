@@ -76,6 +76,23 @@ from ._service_prompts import (
 
 logger = logging.getLogger("execution_plane.service")
 
+
+def _call_model_with_role(calls, spec, instructions, context, *, call_role: str, discipline: str):
+    """Call ``calls.call`` with role metadata when supported (legacy test doubles keep 3 args)."""
+    fn = getattr(calls, "call", None)
+    try:
+        params = inspect.signature(fn).parameters if fn is not None else {}
+    except (TypeError, ValueError):
+        params = {}
+    accepts_kwargs = any(
+        getattr(param, "kind", None) == inspect.Parameter.VAR_KEYWORD
+        for param in params.values()
+    )
+    if fn is not None and ("call_role" in params or accepts_kwargs):
+        return fn(spec, instructions, context, call_role=call_role, discipline=discipline)
+    return fn(spec, instructions, context)
+
+
 #: Zero-token, in-memory stage progress callback for long-running submit/receive
 #: phases. Mirrors the ``run_qa_final`` contextvar callback design: it never
 #: persists business events, never invokes an LLM, and is a no-op when unbound.
@@ -1426,8 +1443,11 @@ class _ServiceProduceMixin:
                     _emit_stage("producing_ai", f"正在调用模型生成产物 · {getattr(agent, 'model', '') or '默认模型'}")
                 else:
                     _emit_stage("producing_ai", "正在调用模型生成产物 · Mock")
-                landing = ({"implementation_notes": calls.note(calls.call(
-                    agent, '编写运行时索引接入说明。返回 {"summary":"..."}，仅使用给定文件与摘要。', ctx
+                landing = ({"implementation_notes": calls.note(_call_model_with_role(
+                    calls, agent,
+                    '编写运行时索引接入说明。返回 {"summary":"..."}，仅使用给定文件与摘要。',
+                    ctx,
+                    call_role="producer", discipline=str(item.get("discipline") or ""),
                 ).get("summary"))} if live_producer else {})
                 path = f'{item["write_scope"][0]}index.json'
                 file = root / path
@@ -1697,7 +1717,8 @@ class _ServiceProduceMixin:
                                 "（如需显式删除旧文件可附加 \"delete_paths\":[\"...\"]），"
                                 "严禁整包重抄未改动文件以免触发输出长度截断。"
                             )
-                        result = calls.call(agent,
+                        result = _call_model_with_role(
+                            calls, agent,
                             '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                             '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
                             '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
@@ -1724,7 +1745,10 @@ class _ServiceProduceMixin:
                             + _svc()._audio_prompt(ctx)
                             + ("若覆盖总工程中的现有文件，files 条目必须明确声明从 "
                                "total_write_scope_base_sha256 读取的 base_sha256。"
-                               if ctx.get("total_write_scope_base_sha256") else ""), ctx)
+                               if ctx.get("total_write_scope_base_sha256") else ""),
+                            ctx,
+                            call_role="producer",
+                            discipline=str(item.get("discipline") or ""))
                         # 通用返工增量合并（覆盖 INTEG-RUNTIME 及多文件 SYS / ART 非 rebuild 返工）：
                         # 允许 AI 只输出需修改的文件，未改动写域文件自动继承，合并后仍过完整校验门。
                         if incremental_rework and isinstance(result, dict):
@@ -1929,7 +1953,8 @@ class _ServiceProduceMixin:
                 reviewer_fallback_used = False
             else:
                 with review_lock:
-                    review = calls.call(
+                    review = _call_model_with_role(
+                        calls,
                         reviewer,
                         (BOOTSTRAP_REVIEW_INSTRUCTIONS if is_bootstrap_tech
                          else REVIEW_INSTRUCTIONS + _integ_review_note(
@@ -1953,6 +1978,8 @@ class _ServiceProduceMixin:
                             if checklist_text else ""
                         ),
                         review_input,
+                        call_role="reviewer",
+                        discipline=str(item.get("discipline") or ""),
                     )
                     live_review_calls += 1
                 reviewer_model_used = getattr(calls, "last_model_used", "") or reviewer.model
@@ -2257,7 +2284,14 @@ class _ServiceProduceMixin:
                     "repairing",
                     f"正在执行第 {record['round']}/{repair_policy['max_rounds']} 轮自动修复",
                 )
-                repair_result = calls.call(agent, REPAIR_INSTRUCTIONS + sys_prompt, repair_input)
+                repair_result = _call_model_with_role(
+                    calls,
+                    agent,
+                    REPAIR_INSTRUCTIONS + sys_prompt,
+                    repair_input,
+                    call_role="repair_producer",
+                    discipline=str(item.get("discipline") or ""),
+                )
                 repair_calls += 1
                 record["model"] = getattr(calls, "last_served_model", "") or getattr(calls, "last_model_used", "") or agent.model
                 record["requested_model"] = getattr(calls, "last_model_used", "") or agent.model
@@ -2337,7 +2371,14 @@ class _ServiceProduceMixin:
                             "repairing",
                             f"正在执行第 {record['round']}/{repair_policy['max_rounds']} 轮自动修复",
                         )
-                        repair_result = calls.call(agent, correction_prompt, retry_input)
+                        repair_result = _call_model_with_role(
+                            calls,
+                            agent,
+                            correction_prompt,
+                            retry_input,
+                            call_role="repair_producer",
+                            discipline=str(item.get("discipline") or ""),
+                        )
                         repair_calls += 1
                         record["model"] = getattr(calls, "last_served_model", "") or getattr(calls, "last_model_used", "") or agent.model
                         record["requested_model"] = getattr(calls, "last_model_used", "") or agent.model
@@ -2457,6 +2498,25 @@ class _ServiceProduceMixin:
         calls_error = getattr(calls, "last_error", None)
         if isinstance(calls_error, dict):
             calls_error = self.guard.redact_obj(calls_error)
+        actual_model = str(
+            details.get("model")
+            or (calls_error or {}).get("model")
+            or getattr(calls, "last_requested_model", "")
+            or getattr(calls, "last_model_used", "")
+            or ""
+        ).strip()
+        call_role = str(details.get("call_role") or (calls_error or {}).get("call_role") or "").strip()
+        call_discipline = str(
+            details.get("discipline") or (calls_error or {}).get("discipline") or ""
+        ).strip()
+        requested_model = str(
+            details.get("requested_model")
+            or (calls_error or {}).get("requested_model")
+            or actual_model
+        ).strip()
+        actual_provider = str(
+            details.get("provider") or (calls_error or {}).get("provider") or ""
+        ).strip()
         now = _svc().utc_now_iso()
         # NO_VERDICT：传输/限流/超时/5xx/检查器崩溃/本地工种锁临时忙没有产生验收结论，
         # 与语义打回（REJECT）分离——不判失败、不打回生产者、不计返工。
@@ -2488,6 +2548,11 @@ class _ServiceProduceMixin:
             "error_code": error_code,
             "message": message[:1000],
             "details": details,
+            **({"model": actual_model} if actual_model else {}),
+            **({"requested_model": requested_model} if requested_model else {}),
+            **({"provider": actual_provider} if actual_provider else {}),
+            **({"call_role": call_role} if call_role else {}),
+            **({"discipline": call_discipline} if call_discipline else {}),
             "calls_used": int(getattr(calls, "count", 0) or 0),
             "cost": round(float(getattr(calls, "cost", 0.0) or 0.0), 6),
             "retryable": retryable,
