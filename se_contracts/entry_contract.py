@@ -650,6 +650,34 @@ def _tag_with_testid(html: str, testid: str):
     return (match.group(1).lower(), match.group(2)) if match else None
 
 
+_HTML_SCRIPT_BLOCK_RE = re.compile(r"(?is)<script\b[^>]*>.*?</script>")
+
+
+def _static_state_node_info(html: str, testid: str):
+    """Return (attrs, normalized_text) of a statically authored state node.
+
+    Inline ``<script>`` blocks are stripped first so JS-created markup is not
+    mistaken for the static DOM; missing integration is handled by the
+    dynamic-creation checks. Returns ``None`` when no static node exists.
+    """
+    clean = _HTML_SCRIPT_BLOCK_RE.sub("", html or "")
+    match = re.search(
+        r"<([A-Za-z][\w-]*)\b([^>]*\bdata-testid\s*=\s*[\"']"
+        + re.escape(testid) + r"[\"'][^>]*)>",
+        clean,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    tag, attrs = match.group(1), match.group(2)
+    rest = clean[match.end():]
+    close = re.search(r"</" + re.escape(tag) + r"\s*>", rest, re.IGNORECASE)
+    raw_text = rest[:close.start()] if close else ""
+    text = re.sub(r"(?is)<!--.*?-->", "", raw_text)
+    text = re.sub(r"<[^>]+>", "", text)
+    return attrs, " ".join(text.split())
+
+
 def _js_creates_testid(script: str, testid: str) -> bool:
     """脚本是否动态创建带该 testid 的节点（setAttribute/dataset/innerHTML）。"""
     quoted = r"[\"'`]" + re.escape(testid) + r"[\"'`]"
@@ -765,11 +793,18 @@ def check_html_entry_contract(
     files = _collect_files(source)
     errors: List[str] = []
     allow_suffix = not strict_exact_state
-    expected_initial = (
+    explicit_initial = (
         initial_state
         if is_legal_entry_state(initial_state, allow_suffix=False)
-        else _derive_initial_from_source(files, source)
+        else None
     )
+    if explicit_initial is not None:
+        expected_initial = explicit_initial
+        initial_is_determined = True
+    else:
+        expected_initial, initial_is_determined = (
+            _derive_initial_from_source_status(files, source)
+        )
     html_files = {p: t for p, t in files.items()
                   if p.lower().endswith((".html", ".htm"))}
     script_files = {p: t for p, t in files.items()
@@ -825,6 +860,53 @@ def check_html_entry_contract(
             f'加入 <output data-testid="{HTML_STATE_TESTID}" '
             f'{HTML_STATE_ATTRIBUTE}="{expected_initial}"></output>，'
             "状态变化时同步更新该属性；canvas 内部状态发布门观测不到。")
+    # 2b) 静态 index.html 的初值必须与派生初值一致：仅脚本里出现期望字面量不够，
+    # 静态属性/非空显示文本是浏览器加载前及动态接线前的真实入口初值。
+    static_state = (
+        _static_state_node_info(index, HTML_STATE_TESTID)
+        if index and initial_is_determined else None
+    )
+    if static_state is not None:
+        state_attrs, state_text = static_state
+
+        def _matches_initial(value: Optional[str]) -> bool:
+            if value is None:
+                return False
+            value = value.strip()
+            if value == expected_initial:
+                return True
+            return bool(
+                allow_suffix
+                and value.split(":", 1)[0].strip() == expected_initial
+            )
+
+        attr_match = re.search(
+            r"\b" + re.escape(HTML_STATE_ATTRIBUTE) + r"\s*=\s*[\"']([^\"']*)[\"']",
+            state_attrs,
+            re.IGNORECASE,
+        )
+        actual_attr = attr_match.group(1) if attr_match else None
+        if actual_attr is None or not actual_attr.strip():
+            errors.append(
+                f"入口静态初值缺失：game/index.html 的状态节点缺 "
+                f"{HTML_STATE_ATTRIBUTE} 属性，必须静态写入由 SYS 声明 "
+                f"initial_state / state_events 派生的入口初值 {expected_initial!r}"
+                f'（<output data-testid="{HTML_STATE_TESTID}" '
+                f'{HTML_STATE_ATTRIBUTE}="{expected_initial}"></output>）。')
+        elif not _matches_initial(actual_attr):
+            errors.append(
+                f"入口静态初值与契约派生初值不一致：game/index.html 的状态节点静态 "
+                f"{HTML_STATE_ATTRIBUTE}={actual_attr!r}，但由 SYS 声明 "
+                f"initial_state / state_events 派生的入口初值为 {expected_initial!r}；"
+                f"请把 index.html 静态属性改为 "
+                f'{HTML_STATE_ATTRIBUTE}="{expected_initial}"，不得让浏览器从错误'
+                "初值启动后再由脚本覆盖。")
+        if state_text and not _matches_initial(state_text):
+            errors.append(
+                f"入口静态显示文本初值与契约派生初值不一致：game/index.html 的状态节点"
+                f"静态文本为 {state_text!r}，但派生入口初值为 {expected_initial!r}；"
+                f"请把初始显示文本改为 {expected_initial!r} 并与 "
+                f"{HTML_STATE_ATTRIBUTE} 同步。")
     initial_values = re.findall(
         r"data-game-state\s*=\s*[\"']([^\"']*)[\"']", html_all)
     assigned_values = _state_literal_assignments(script_all)
@@ -881,6 +963,18 @@ def check_html_entry_contract(
 
 def _derive_initial_from_source(files: Mapping[str, str], source: Any) -> str:
     """从待检产物/工作区的 state_events 与 SYS 声明派生入口初始状态。"""
+    return _derive_initial_from_source_status(files, source)[0]
+
+
+def _derive_initial_from_source_status(
+    files: Mapping[str, str], source: Any
+) -> tuple[str, bool]:
+    """Return (derived_initial_state, declaration_determined).
+
+    ``declaration_determined`` is True only when a phase state declaration in
+    state_events or a SYS ``initial_state`` actually provides the initial value
+    (not merely the no-declaration fallback default).
+    """
     state_events: Any = None
     declarations: List[str] = []
     for rel, text in files.items():
@@ -916,11 +1010,41 @@ def _derive_initial_from_source(files: Mapping[str, str], source: Any) -> str:
                                 continue
         except (OSError, TypeError, ValueError):
             pass
-    return derive_entry_initial_state(
+    derived = derive_entry_initial_state(
         state_events=state_events,
         system_declarations=declarations or None,
         default=ENTRY_INITIAL_STATE,
     )
+    determined = False
+    for payload in _declaration_payloads(declarations or None):
+        for key in ("initial_state", "initial"):
+            initial = payload.get(key)
+            if isinstance(initial, Mapping) and _mapped_state_from_mapping(initial):
+                determined = True
+                break
+        if determined:
+            break
+    if not determined and state_events is not None:
+        entries = _state_entries(state_events)
+        for entry in entries:
+            sid = str(_entry_attr(entry, "id", "") or "")
+            if _phase_key_rank(sid) >= 9:
+                continue
+            for field in ("default", "initial", "initial_value"):
+                if map_phase_token_to_entry_state(_entry_attr(entry, field)):
+                    determined = True
+                    break
+            if determined:
+                break
+            tokens = enum_tokens_from_value_type(_entry_attr(entry, "value_type"))
+            if not tokens:
+                enum_field = _entry_attr(entry, "enum")
+                if isinstance(enum_field, (list, tuple)):
+                    tokens = [str(t) for t in enum_field]
+            if any(map_phase_token_to_entry_state(tok) for tok in tokens):
+                determined = True
+                break
+    return derived, determined
 
 
 # ---------------------------------------------------------------------------

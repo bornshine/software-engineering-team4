@@ -409,5 +409,150 @@ class RepeatToTerminalContractTextTests(unittest.TestCase):
         self.assertIn("不得硬写", l3_rules)
 
 
+class StaticInitialStateContractTests(unittest.TestCase):
+    STATE_EVENTS_READY = json.dumps({
+        "states": [{
+            "id": "ST_GAME_PHASE",
+            "value_type": "enum(READY|PLAYING|WON|LOST)",
+        }]
+    })
+
+    def _files(self, *, attrs='data-game-state="ready"', text="", main_click="won"):
+        return {
+            "game/index.html": (
+                '<button data-testid="game-start" type="button">开始</button>'
+                f"<output data-testid=\"game-state\" {attrs}>{text}</output>"
+                '<script type="module" src="./src/main.js"></script>'
+            ),
+            "game/src/main.js": (
+                "const s = document.querySelector('[data-testid=\"game-state\"]');"
+                "document.querySelector('[data-testid=\"game-start\"]')"
+                f".addEventListener('click', () => {{ s.dataset.gameState = '{main_click}'; }});"
+            ),
+            "contracts/state_events.json": self.STATE_EVENTS_READY,
+        }
+
+    def test_static_attr_matching_derived_initial_passes(self):
+        errors = entry_contract.check_html_entry_contract(
+            self._files(), strict_exact_state=True
+        )
+        self.assertEqual(errors, [])
+        # Empty initial text is a legal template (filled at runtime); static
+        # attribute matches the derived initial.
+        errors = entry_contract.check_html_entry_contract(
+            self._files(attrs='data-game-state="ready"', text=""),
+            strict_exact_state=True,
+        )
+        self.assertEqual(errors, [])
+
+    def test_static_attr_mismatch_with_derived_initial_rejected(self):
+        errors = entry_contract.check_html_entry_contract(
+            self._files(attrs='data-game-state="playing"', text="playing"),
+            strict_exact_state=True,
+        )
+        joined = "；".join(errors)
+        self.assertIn("入口静态初值与契约派生初值不一致", joined)
+        self.assertIn("'playing'", joined)
+        self.assertIn("'ready'", joined)
+        self.assertIn("入口静态显示文本初值与契约派生初值不一致", joined)
+
+    def test_explicit_initial_state_param_checks_static_dom(self):
+        errors = entry_contract.check_html_entry_contract(
+            {
+                "game/index.html": (
+                    '<button data-testid="game-start" type="button">开始</button>'
+                    '<output data-testid="game-state" data-game-state="playing">playing</output>'
+                    '<script type="module" src="./src/main.js"></script>'
+                ),
+                "game/src/main.js": (
+                    "const s = document.querySelector('[data-testid=\"game-state\"]');"
+                    "document.querySelector('[data-testid=\"game-start\"]')"
+                    ".addEventListener('click', () => { s.dataset.gameState = 'won'; });"
+                ),
+            },
+            strict_exact_state=True,
+            initial_state="ready",
+        )
+        self.assertTrue(
+            any("入口静态初值与契约派生初值不一致" in e for e in errors),
+            errors,
+        )
+
+    def test_dynamic_created_state_node_and_legacy_suffix_not_misflagged(self):
+        # Dynamic JS-created state node (no static node in index): no static-DOM
+        # mismatch error, existing dynamic-creation contract still applies.
+        dynamic_files = {
+            "game/index.html": (
+                '<button data-testid="game-start" type="button">开始</button>'
+                '<script type="module" src="./src/main.js"></script>'
+            ),
+            "game/src/main.js": (
+                "const s = document.createElement('output');"
+                "s.setAttribute('data-testid', 'game-state');"
+                "s.dataset.gameState = 'playing';"
+                "document.body.appendChild(s);"
+                "document.querySelector('[data-testid=\"game-start\"]')"
+                ".addEventListener('click', () => { s.dataset.gameState = 'won'; });"
+            ),
+        }
+        dynamic_errors = entry_contract.check_html_entry_contract(dynamic_files)
+        self.assertFalse(
+            any("入口静态初值" in e for e in dynamic_errors), dynamic_errors
+        )
+        # Legacy suffix on the static attr remains legal (base matches default
+        # derived playing when no declarations exist) and must not add a new
+        # static-mismatch error.
+        suffix_errors = entry_contract.check_html_entry_contract({
+            "game/index.html": (
+                '<button data-testid="game-start" type="button">开始</button>'
+                '<output data-testid="game-state" data-game-state="playing:day1"></output>'
+                '<script type="module" src="./src/main.js"></script>'
+            ),
+            "game/src/main.js": (
+                "const s = document.querySelector('[data-testid=\"game-state\"]');"
+                "document.querySelector('[data-testid=\"game-start\"]')"
+                ".addEventListener('click', () => { s.dataset.gameState = 'won:end'; });"
+            ),
+        })
+        self.assertFalse(
+            any("入口静态初值" in e or "静态显示文本" in e for e in suffix_errors),
+            suffix_errors,
+        )
+
+    def test_integ_static_gate_reports_static_initial_mismatch(self):
+        from execution_plane import integ_runtime
+
+        files = [
+            {
+                "path": "game/index.html",
+                "text": (
+                    '<button data-testid="game-start" type="button">开始</button>'
+                    '<output data-testid="game-state" data-game-state="playing">playing</output>'
+                    '<script type="module" src="./src/main.js"></script>'
+                ),
+            },
+            {"path": "game/src/main.js", "text": "export const x = 1;\n"},
+            {"path": "game/tests/integration/runtime_integration.test.mjs", "text": ""},
+            {"path": "game/tests/integration/main_dom_smoke.test.mjs", "text": ""},
+        ]
+        violations = integ_runtime.static_violations(
+            files,
+            system_declarations=[],
+            existing_declaration_texts={
+                "game/src/systems/sys-001/sys-001_system.json": json.dumps(
+                    {"initial_state": {"ST_GAME_PHASE": "READY"}}
+                ),
+            },
+        )
+        self.assertTrue(
+            any(
+                "入口静态初值与契约派生初值不一致" in v
+                and "'playing'" in v and "'ready'" in v
+                for v in violations
+            ),
+            violations,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
