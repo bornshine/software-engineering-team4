@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import difflib
 import hashlib
 import inspect
 import json
@@ -20,6 +21,10 @@ from typing import Any, Callable, Dict, Optional
 
 from se_contracts.context import BOOTSTRAP_SKELETON_REVIEW_SCOPE
 from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
+from se_contracts.limits import (
+    INTEG_REWORK_DIFF_CHAR_BUDGET,
+    INTEG_REWORK_FULL_FILES_CHAR_BUDGET,
+)
 from se_contracts.rework_ledger import (
     REWORK_LEDGER_KEY,
     render_current_failure_section as _render_ledger_current_failure_section,
@@ -878,6 +883,307 @@ def _apply_integ_reference_budget(
     return result
 
 
+def _sanitize_feedback_for_prompt(prev_fb):
+    """Strip platform-internal worktree paths from the prompt copy of feedback.
+
+    Persisted item feedback may predate output sanitization (e.g. legacy
+    preflight failures with absolute verify-worktree paths). The producer must
+    still see the relative candidate path and failure detail, never the
+    platform's internal worktree location.
+    """
+    def _clean(value):
+        if not isinstance(value, str):
+            return value
+        try:
+            from .total_verify import sanitize_internal_build_paths
+
+            return sanitize_internal_build_paths(value)
+        except Exception:
+            return value
+
+    out = []
+    for entry in prev_fb or []:
+        if isinstance(entry, str):
+            out.append(_clean(entry))
+        elif isinstance(entry, dict):
+            item = dict(entry)
+            for key in ("reason", "detail", "text"):
+                if isinstance(item.get(key), str):
+                    item[key] = _clean(item[key])
+            out.append(item)
+        else:
+            out.append(entry)
+    return out
+
+
+def _decode_candidate_version_files(version, blob_store=None) -> list:
+    """Decode one artifact version's candidate files for rework context/diff."""
+    decoded = []
+    for pf in (version or {}).get("files") or []:
+        if not isinstance(pf, dict) or not isinstance(pf.get("path"), str):
+            continue
+        path = str(pf["path"]).replace("\\", "/").lstrip("./")
+        if not path:
+            continue
+        entry = {
+            "path": path,
+            "sha256": str(pf.get("sha256") or ""),
+            "text": None,
+            "binary": False,
+            "chars": 0,
+        }
+        try:
+            raw = _svc().artifact_bytes(pf, blob_store=blob_store)
+            text = raw.decode("utf-8")
+            if "\x00" in text:
+                raise UnicodeDecodeError("utf-8", raw, 0, 1, "nul")
+            entry["text"] = text
+            entry["chars"] = len(text)
+        except UnicodeDecodeError:
+            entry["binary"] = True
+            entry["chars"] = int(pf.get("bytes") or 0)
+        except Exception:
+            entry["binary"] = True
+            try:
+                entry["chars"] = int(
+                    pf.get("bytes")
+                    or len(_svc().artifact_bytes(pf, blob_store=blob_store))
+                )
+            except Exception:
+                entry["chars"] = 0
+        decoded.append(entry)
+    return decoded
+
+
+def _previous_candidate_failed_files(prev_version, candidate_paths) -> list:
+    """Map previous-version failing checks onto candidate artifact files."""
+    try:
+        from .total_verify import extract_failed_candidate_files, match_failed_candidate_path
+    except Exception:
+        return []
+    found: list = []
+
+    def add_values(value):
+        if isinstance(value, str):
+            mapped = match_failed_candidate_path(value, candidate_paths)
+            if mapped and mapped not in found:
+                found.append(mapped)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                add_values(item)
+
+    def add_text(text):
+        if not isinstance(text, str) or not text.strip():
+            return
+        for mapped in extract_failed_candidate_files(text, candidate_paths):
+            if mapped not in found:
+                found.append(mapped)
+
+    for chk in (prev_version or {}).get("checks") or []:
+        if not isinstance(chk, dict):
+            continue
+        if str(chk.get("result") or "").upper() == "PASS":
+            continue
+        add_values(chk.get("files"))
+        add_values(chk.get("target_files"))
+        evidence = chk.get("evidence")
+        if isinstance(evidence, dict):
+            for key in ("files", "failed_files", "target_files"):
+                add_values(evidence.get(key))
+            add_text(evidence.get("error"))
+            details = evidence.get("details")
+            if isinstance(details, dict):
+                for key in ("files", "failed_files", "target_files"):
+                    add_values(details.get(key))
+        add_text(chk.get("detail"))
+        add_text(_check_failure_reason(chk))
+    return found
+
+
+def _build_previous_rejected_candidate_context(
+    prev_version,
+    prior_version,
+    prev_fb,
+    candidate_paths,
+    *,
+    blob_store=None,
+    base_repo=None,
+    base_ref=None,
+    full_budget=None,
+    diff_budget=None,
+) -> Optional[dict]:
+    """Build a bounded, complete rework context for the previous rejected candidate.
+
+    Failed candidates are emphasized: every file named by the failing checks
+    keeps its complete text regardless of the full-content budget; mentioned
+    files and main entry files are next; remaining files are included in full
+    while the budget allows and otherwise listed in the summary with their diff
+    against the previous round / baseline head. Never includes internal
+    worktree paths or read-only inputs (only files already submitted in the
+    previous candidate version).
+    """
+    if not isinstance(prev_version, dict) or not prev_version.get("files"):
+        return None
+    full_limit = int(
+        full_budget if full_budget is not None else INTEG_REWORK_FULL_FILES_CHAR_BUDGET
+    )
+    diff_limit = int(
+        diff_budget if diff_budget is not None else INTEG_REWORK_DIFF_CHAR_BUDGET
+    )
+    decoded = _decode_candidate_version_files(prev_version, blob_store=blob_store)
+    if not decoded:
+        return None
+    all_paths = [entry["path"] for entry in decoded]
+    known = [
+        str(path).replace("\\", "/").lstrip("./")
+        for path in (candidate_paths or [])
+        if str(path or "").strip()
+    ]
+    known = [path for path in known if path in set(all_paths)] or list(all_paths)
+    failed = _previous_candidate_failed_files(prev_version, known)
+    mentioned = _integ_reference_mentioned_paths(prev_fb, known) - set(failed)
+
+    def _is_main(path: str) -> bool:
+        return path.rsplit("/", 1)[-1].lower() in INTEG_REF_MAIN_ENTRY_BASENAMES
+
+    ordered: list = []
+    added: set = set()
+
+    def _push(entry: dict) -> None:
+        if entry["path"] not in added:
+            ordered.append(entry)
+            added.add(entry["path"])
+
+    for path in failed:
+        for entry in decoded:
+            if entry["path"] == path:
+                _push(entry)
+                break
+    for entry in decoded:
+        if entry["path"] in mentioned:
+            _push(entry)
+    for entry in decoded:
+        if _is_main(entry["path"]):
+            _push(entry)
+    for entry in decoded:
+        _push(entry)
+
+    used = 0
+    full_files: list = []
+    summaries: list = []
+    for entry in ordered:
+        is_failed = entry["path"] in failed
+        summary = {
+            "path": entry["path"],
+            "sha256": entry["sha256"],
+            "chars": int(entry.get("chars") or 0),
+            "included": "binary" if entry["binary"] else "omitted",
+            "failed": is_failed,
+            "mentioned": entry["path"] in mentioned,
+            "main_entry": _is_main(entry["path"]),
+        }
+        if not entry["binary"]:
+            text = entry.get("text") or ""
+            if is_failed or used + len(text) <= full_limit:
+                summary["included"] = "full"
+                full_files.append({
+                    "path": entry["path"],
+                    "sha256": entry["sha256"],
+                    "chars": len(text),
+                    "text": text,
+                })
+                used += len(text)
+        summaries.append(summary)
+
+    prev_text_map = {
+        entry["path"]: entry.get("text") or ""
+        for entry in decoded
+        if not entry["binary"]
+    }
+    base_label = "none"
+    old_text_map: Dict[str, str] = {}
+    base_commit = None
+    previous_version_no = None
+    previous_sha = ""
+    if isinstance(prior_version, dict) and prior_version.get("files"):
+        base_label = "previous_version"
+        previous_version_no = prior_version.get("version")
+        previous_sha = str(prior_version.get("sha256") or "")
+        for entry in _decode_candidate_version_files(prior_version, blob_store=blob_store):
+            if not entry["binary"]:
+                old_text_map[entry["path"]] = entry.get("text") or ""
+    elif base_repo is not None:
+        base_label = "total_head"
+        base_commit = str(base_ref or "") or None
+        for path in prev_text_map:
+            try:
+                fp = Path(base_repo) / path
+                if fp.is_file() and not fp.is_symlink():
+                    old_text_map[path] = fp.read_text(encoding="utf-8")
+            except Exception:
+                continue
+
+    changed_paths: list = []
+    unchanged_paths: list = []
+    diff_chunks: list = []
+    diff_chars = 0
+    diff_truncated = False
+    if base_label != "none":
+        for path in sorted(set(prev_text_map) | set(old_text_map)):
+            new_text = prev_text_map.get(path, "")
+            old_text = old_text_map.get(path, "")
+            if new_text == old_text:
+                unchanged_paths.append(path)
+                continue
+            changed_paths.append(path)
+            chunk = "".join(
+                difflib.unified_diff(
+                    old_text.splitlines(keepends=True),
+                    new_text.splitlines(keepends=True),
+                    fromfile=f"a/{path}",
+                    tofile=f"b/{path}",
+                    n=3,
+                )
+            )
+            if not chunk:
+                continue
+            remaining = diff_limit - diff_chars
+            if remaining <= 0:
+                diff_truncated = True
+                continue
+            if len(chunk) > remaining:
+                marker = "\n...[diff truncated for context budget]...\n"
+                keep = max(0, remaining - len(marker))
+                chunk = chunk[:keep] + marker
+                diff_truncated = True
+            diff_chunks.append(chunk)
+            diff_chars += len(chunk)
+            if diff_truncated and diff_chars >= diff_limit:
+                continue
+
+    return {
+        "version": prev_version.get("version"),
+        "sha256": prev_version.get("sha256"),
+        "generation": prev_version.get("generation"),
+        "failed_files": failed,
+        "files": summaries,
+        "full_files": full_files,
+        "full_files_chars_used": used,
+        "full_files_char_budget": full_limit,
+        "diff_summary": {
+            "base": base_label,
+            "previous_version": previous_version_no,
+            "previous_sha256": previous_sha,
+            "base_commit": base_commit,
+            "changed_paths": changed_paths,
+            "unchanged_paths": unchanged_paths,
+            "diff": "".join(diff_chunks),
+            "diff_chars": diff_chars,
+            "truncated": diff_truncated,
+        },
+    }
+
+
 def _filter_compile_warnings_for_task(ctx, task_id) -> None:
     """Drop compile warnings explicitly attributed to a different task id."""
     if not isinstance(ctx, dict):
@@ -1409,7 +1715,11 @@ class _ServiceProduceMixin:
         if merger is None:
             return None
         try:
-            from .total_verify import run_integ_preflight_build_smoke
+            from .total_verify import (
+                extract_failed_candidate_files,
+                match_failed_candidate_path,
+                run_integ_preflight_build_smoke,
+            )
 
             project_id = session.project_id
             spec_version = session.spec_version
@@ -1474,6 +1784,47 @@ class _ServiceProduceMixin:
                 remove_paths=remove_paths,
             )
             if isinstance(result, dict) and isinstance(result.get("check"), dict):
+                candidate_paths = sorted(
+                    {
+                        str(entry.get("path") or "").replace("\\", "/").lstrip("./")
+                        for entry in candidate_files
+                        if isinstance(entry, dict) and entry.get("path")
+                    }
+                )
+                check = result["check"]
+                evidence = (
+                    check.get("evidence")
+                    if isinstance(check.get("evidence"), dict)
+                    else {}
+                )
+                raw_files: list = []
+                for source in (check.get("files"), check.get("target_files")):
+                    if isinstance(source, (list, tuple)):
+                        raw_files.extend(source)
+                for key in ("failed_files", "files", "target_files"):
+                    source = evidence.get(key)
+                    if isinstance(source, (list, tuple)):
+                        raw_files.extend(source)
+                mapped: list = []
+                for raw_path in raw_files:
+                    matched = match_failed_candidate_path(raw_path, candidate_paths)
+                    if matched and matched not in mapped:
+                        mapped.append(matched)
+                if not mapped and str(check.get("result") or "").upper() != "PASS":
+                    failure_text = "\n".join(
+                        [
+                            str(check.get("detail") or ""),
+                            str(evidence.get("error") or ""),
+                            str((evidence.get("build_smoke") or {}).get("detail") or ""),
+                        ]
+                    )
+                    mapped = extract_failed_candidate_files(failure_text, candidate_paths)
+                if isinstance(check.get("evidence"), dict):
+                    check["evidence"]["files"] = list(mapped)
+                    check["evidence"]["failed_files"] = list(mapped)
+                    check["evidence"]["target_files"] = list(mapped)
+                check["files"] = list(mapped)
+                check["target_files"] = list(mapped)
                 return result["check"]
             return None
         except Exception as exc:
@@ -1582,6 +1933,7 @@ class _ServiceProduceMixin:
                 _filter_compile_warnings_for_task(ctx, task.task_id)
                 prev_fb, rejection = _compose_previous_feedback(
                     item, group, is_integ_runtime=is_integ_runtime)
+                prev_fb = _sanitize_feedback_for_prompt(prev_fb)
                 if is_integ_runtime:
                     enrich_kwargs = {}
                     try:
@@ -1653,6 +2005,31 @@ class _ServiceProduceMixin:
                             ctx["integ_reference"].get("files") or [],
                             prev_fb=prev_fb,
                         )
+                    if item.get("versions"):
+                        prev_ver = item["versions"][-1]
+                        prior_ver = (
+                            item["versions"][-2]
+                            if len(item["versions"]) >= 2
+                            else None
+                        )
+                        prev_candidate_paths = sorted(
+                            {
+                                str(pf.get("path") or "").replace("\\", "/").lstrip("./")
+                                for pf in (prev_ver.get("files") or [])
+                                if isinstance(pf, dict) and pf.get("path")
+                            }
+                        )
+                        prev_candidate_ctx = _build_previous_rejected_candidate_context(
+                            prev_ver,
+                            prior_ver,
+                            prev_fb,
+                            prev_candidate_paths,
+                            blob_store=getattr(self.remote, "blob_store", None),
+                            base_repo=repo,
+                            base_ref=head,
+                        )
+                        if prev_candidate_ctx:
+                            ctx["previous_rejected_candidate"] = prev_candidate_ctx
                 is_godot_sys = (task.kind == TaskKind.SYS and not is_integ_runtime
                                 and getattr(session.tech_profile, "engine_plugin_id", None) == "godot4-2d")
                 if task.kind == TaskKind.SYS and not is_integ_runtime:
@@ -2026,7 +2403,10 @@ class _ServiceProduceMixin:
                 per_file_limit=self.review_excerpt_limit,
                 total_budget=self.review_total_budget,
             )
-            review_task = {k: v for k, v in ctx.items() if k != "previous_feedback"}
+            review_task = {
+                k: v for k, v in ctx.items()
+                if k not in ("previous_feedback", "previous_rejected_candidate")
+            }
             if checklist_text:
                 # QA-FINAL 返工整改清单必须完整进入单组审校上下文，不得裁掉后半段。
                 review_task["qa_final_rework_checklist"] = checklist_text
@@ -2381,7 +2761,10 @@ class _ServiceProduceMixin:
                 authorized_set = set(authorized_files)
                 repair_input = {
                     "task_id": item["task_id"],
-                    "task": {k: v for k, v in ctx.items() if k != "previous_feedback"},
+                    "task": {
+                        k: v for k, v in ctx.items()
+                        if k not in ("previous_feedback", "previous_rejected_candidate")
+                    },
                     "attempt": version,
                     "repair_round": record["round"],
                     "base_artifact_sha256": base_artifact_sha256,

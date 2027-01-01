@@ -777,11 +777,21 @@ def produce_rules_for(
         )
         rework_block = (
             "【返工增量修补模式】integ_reference 中标有 "
-            "source=\"previous_rejected_version\" 的条目即你上一版完整提交"
-            "原文；在上一版原文基础上只改 previous_feedback 点名的问题，"
+            "source=\"previous_rejected_version\" 的条目来自你上一版提交"
+            "（若该条目 truncated=true 则只是截断摘录，不是完整原文）；"
+            "context.previous_rejected_candidate 是上一版被拒候选的完整返工"
+            "上下文：failed_files 列出本轮失败检查定位到的候选文件，"
+            "full_files 给出可直接使用的上一版完整文件原文，files 汇总全部"
+            "候选文件（inclusion 为 full/omitted）及是否失败文件，"
+            "diff_summary 给出上一版相对上一轮版本或基线 head 的差异；"
+            "完整失败详情见 previous_feedback。请先读失败详情并核对失败点"
+            "涉及的实现文件与测试文件（勿只看被点名的测试文件或截断摘录），"
+            "定位根因后在上一版原文基础上只改需要修改的文件，"
             "严禁整包重抄未改动文件以免触发输出长度截断，不得重写/重构/"
-            "改名/删减已通过断言；唯一例外是旧集成测试里的内嵌自造声明，"
-            "必须删除改加载真实声明（无 SYS 时直接删除），其余断言逐字保留。"
+            "改名/删减已通过断言；若失败来自候选自测，按公开契约修复运行时"
+            "根因或修正测试驱动方式使其真实反映时序，禁止靠删除/放宽断言"
+            "让自测变绿；唯一例外是旧集成测试里的内嵌自造声明，必须删除改"
+            "加载真实声明（无 SYS 时直接删除），其余断言逐字保留。"
         )
     else:
         required_block = (

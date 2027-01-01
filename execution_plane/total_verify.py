@@ -48,6 +48,7 @@ import os
 import re
 import shutil
 import subprocess
+from urllib.parse import unquote
 from base64 import b64decode
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1215,6 +1216,119 @@ def _failure_from_error(exc: IntegrationError, outcome: VerifyOutcome) -> Packag
     )
 
 
+_FAILED_FILE_TOKEN_RE = re.compile(
+    r"(?P<path>(?:file:///)?(?:[A-Za-z]:[\\/]|/)?"
+    r"(?:[A-Za-z0-9_.\-@+~]+[\\/])*"
+    r"[A-Za-z0-9_.\-@+~]+\.(?:mjs|cjs|js|jsx|ts|tsx|gd|py|json|ya?ml|html?|"
+    r"css|scss|sh|toml|godot|tscn|tres|vue|svelte|rs|java|cs|go|cpp|cc|c|h|hpp|rb|php|lua))"
+    r"(?![A-Za-z0-9_\-]|\.[A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_INTERNAL_VERIFY_PATH_RE = re.compile(
+    r"(?:file:///)?(?:[A-Za-z]:[\\/]|/)[^\s\"'<>]*?[\\/]verify_worktrees[\\/]"
+    r"[^\s\"'<>/\\]+[\\/](?:[^\s\"'<>]*?[\\/])?candidate[\\/]",
+    re.IGNORECASE,
+)
+_INTERNAL_PREFLIGHT_PATH_RE = re.compile(
+    r"(?:file:///)?(?:[A-Za-z]:[\\/]|/)[^\s\"'<>]*?[\\/]integ-preflight-"
+    r"[^\s\"'<>/\\]+[\\/](?:[^\s\"'<>]*?[\\/])?candidate[\\/]",
+    re.IGNORECASE,
+)
+
+
+def sanitize_internal_build_paths(text: Any, workdir: Optional[Path] = None) -> str:
+    """Strip platform-internal worktree paths from build/test output before feedback."""
+    value = str(text or "")
+    if not value:
+        return value
+    prefixes = []
+    if workdir is not None:
+        try:
+            wd = Path(workdir)
+            for raw in (wd.as_posix(), str(wd), str(wd).replace("\\", "/")):
+                if raw:
+                    prefixes.extend([raw, f"file:///{raw}", f"file://{raw}"])
+        except Exception:
+            prefixes = []
+    for prefix in sorted(set(prefixes), key=len, reverse=True):
+        value = value.replace(prefix + "/", "").replace(prefix + "\\", "").replace(prefix, "")
+    value = _INTERNAL_VERIFY_PATH_RE.sub("", value)
+    value = _INTERNAL_PREFLIGHT_PATH_RE.sub("", value)
+    value = re.sub(r'(?:(?<=[\s"\'(\[])|^)/(?=game/)', "", value)
+    return value
+
+
+def _normalize_failed_path_token(raw: Any) -> str:
+    text = unquote(str(raw or "").strip().strip("`'\"()[]{},"))
+    text = text.replace("\\", "/")
+    low = text.lower()
+    if low.startswith("file:///"):
+        text = unquote(text[8:])
+    elif low.startswith("file://"):
+        text = unquote(text[7:])
+    text = re.sub(r"^[A-Za-z]:/", "", text)
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    text = re.sub(r"/{2,}", "/", text)
+    return text.strip()
+
+
+def match_failed_candidate_path(raw: Any, candidate_paths: Sequence[str]) -> Optional[str]:
+    """Match one raw output path to a candidate artifact path; null when ambiguous/unknown."""
+    normalized = _normalize_failed_path_token(raw)
+    if not normalized:
+        return None
+    known: List[str] = []
+    for path in candidate_paths or []:
+        norm = _normalize_failed_path_token(path)
+        if norm and norm not in known:
+            known.append(norm)
+    known_set = set(known)
+    if normalized in known_set:
+        return normalized
+    hits: List[str] = []
+    for path in known:
+        path_no_game = path[5:] if path.startswith("game/") else None
+        if (
+            normalized.endswith("/" + path)
+            or (path_no_game and (
+                normalized == path_no_game
+                or normalized.endswith("/" + path_no_game)
+            ))
+        ):
+            hits.append(path)
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        longest = max(len(hit) for hit in hits)
+        unique_longest = [hit for hit in hits if len(hit) == longest]
+        if len(unique_longest) == 1:
+            return unique_longest[0]
+        return None
+    if "/" not in normalized:
+        base_hits = [path for path in known if path.rsplit("/", 1)[-1] == normalized]
+        if len(base_hits) == 1:
+            return base_hits[0]
+    return None
+
+
+def extract_failed_candidate_files(
+    output_text: Any, candidate_paths: Sequence[str]
+) -> List[str]:
+    """Extract candidate file paths referenced by Node/pytest/Godot/generic build output."""
+    text = str(output_text or "")
+    if not text.strip():
+        return []
+    scan = re.sub(r"res://", "game/", text, flags=re.IGNORECASE)
+    found: List[str] = []
+    for match in _FAILED_FILE_TOKEN_RE.finditer(scan):
+        mapped = match_failed_candidate_path(match.group("path"), candidate_paths)
+        if mapped and mapped not in found:
+            found.append(mapped)
+    return found
+
+
 def _preflight_candidate_files_digest(artifacts: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
     digest: Dict[str, Dict[str, str]] = {}
     if not isinstance(artifacts, dict):
@@ -1483,24 +1597,58 @@ def run_integ_preflight_build_smoke(
             bs_dump = bs_rec.model_dump(mode="json")
             bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
             bs_dump.setdefault("evidence", dict(bs_rec.evidence))
+            if isinstance(bs_dump.get("detail"), str):
+                bs_dump["detail"] = sanitize_internal_build_paths(bs_dump["detail"], workdir)
+            if isinstance(bs_dump.get("evidence"), dict):
+                for field_name in ("error", "stdout", "stderr"):
+                    if isinstance(bs_dump["evidence"].get(field_name), str):
+                        bs_dump["evidence"][field_name] = sanitize_internal_build_paths(
+                            bs_dump["evidence"][field_name], workdir
+                        )
             ok = bool(bs_ok) and not guard_error
             err_text = ""
             if not bs_ok:
                 err_text = str(
                     bs_rec.evidence.get("error") or bs_rec.detail or bs_rec.result or ""
                 ).strip()
+            err_text = sanitize_internal_build_paths(err_text, workdir)
             if guard_error:
+                guard_error = sanitize_internal_build_paths(guard_error, workdir)
                 err_text = (err_text + "；" if err_text else "") + guard_error
             detail = (
                 "INTEG 联调期 build+smoke 预检通过（与总合流 INTEG.BUILD.SMOKE 同源共享 helper）"
                 if ok
                 else f"INTEG 联调期 build+smoke 预检失败：{err_text or '构建/测试失败'}"
             )
+            candidate_paths = sorted(
+                {
+                    path
+                    for files in files_digest.values()
+                    for path in files
+                }
+            )
+            failure_text = "\n".join(
+                [
+                    str(detail or ""),
+                    str((bs_dump.get("evidence") or {}).get("error") or ""),
+                    str((bs_dump.get("evidence") or {}).get("stdout") or ""),
+                    str((bs_dump.get("evidence") or {}).get("stderr") or ""),
+                    str(guard_error or ""),
+                ]
+            )
+            failed_files = (
+                []
+                if ok
+                else extract_failed_candidate_files(failure_text, candidate_paths)
+            )
             evidence = {
                 "schema": _PREFLIGHT_BUILD_SMOKE_SCHEMA,
                 "preflight_key": key,
                 "integration_base": base,
                 "candidate_files": files_digest,
+                "files": list(failed_files),
+                "failed_files": list(failed_files),
+                "target_files": list(failed_files),
                 "build_smoke": bs_dump,
                 "build_smoke_log_path": bs_log,
                 "build_and_smoke_commands": dict(
@@ -1514,6 +1662,8 @@ def run_integ_preflight_build_smoke(
                 "result": "PASS" if ok else "FAIL",
                 "detail": detail,
                 "evidence": evidence,
+                "files": list(failed_files),
+                "target_files": list(failed_files),
             }
             return {
                 "ok": ok,
@@ -1527,12 +1677,26 @@ def run_integ_preflight_build_smoke(
             if exc.code == ERR_WORKTREE_CREATE:
                 raise
             ev = dict(exc.evidence or {})
-            detail = f"INTEG 联调期 build+smoke 预检失败：{exc}"
+            for ev_key, value in list(ev.items()):
+                if isinstance(value, str):
+                    ev[ev_key] = sanitize_internal_build_paths(value)
+            detail = sanitize_internal_build_paths(
+                f"INTEG 联调期 build+smoke 预检失败：{exc}"
+            )
+            candidate_paths = sorted(
+                {path for files in files_digest.values() for path in files}
+            )
+            failed_files = extract_failed_candidate_files(
+                detail + "\n" + json.dumps(ev, ensure_ascii=False), candidate_paths
+            )
             evidence = {
                 "schema": _PREFLIGHT_BUILD_SMOKE_SCHEMA,
                 "preflight_key": key,
                 "integration_base": base,
                 "candidate_files": files_digest,
+                "files": list(failed_files),
+                "failed_files": list(failed_files),
+                "target_files": list(failed_files),
                 "error": detail,
                 **ev,
             }
@@ -1543,6 +1707,8 @@ def run_integ_preflight_build_smoke(
                     "result": "FAIL",
                     "detail": detail,
                     "evidence": evidence,
+                    "files": list(failed_files),
+                    "target_files": list(failed_files),
                 },
                 "build_smoke": None,
                 "log_path": None,

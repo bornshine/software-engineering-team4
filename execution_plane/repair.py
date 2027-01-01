@@ -255,14 +255,14 @@ def _path_hit(path: str, text: str, *, full: bool) -> bool:
     if not body:
         return False
     pattern = re.compile(
-        r"(?<![A-Za-z0-9_.\-/])" + re.escape(body) + r"(?![A-Za-z0-9_\-]|\.[A-Za-z0-9])"
+        r"(?<![A-Za-z0-9_.\-])" + re.escape(body) + r"(?![A-Za-z0-9_\-]|\.[A-Za-z0-9])"
     )
     return pattern.search(text) is not None
 
 
 def _match_paths(blobs: list[str], known_paths: list[str]) -> list[str]:
     """从失败文本里匹配已知基文件；先整路径匹配，再对全局唯一的 basename 做回退。"""
-    text = "\n".join(blobs)
+    text = "\n".join(blobs).replace("\\", "/")
     if not text.strip():
         return []
     basenames: dict[str, list[str]] = {}
