@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from app.models.governance import (
     CandidateCheckRequest,
@@ -36,6 +36,8 @@ class IndependentQAResult(BaseModel):
     cross_family_verified: bool
     summary: str
     defects: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    review_blocked: str = ""
     # Structured defects: [{file, requirement_id, severity, evidence}].
     # Used for precise ownership attribution of rework (TWK-04).
     defect_items: list[dict[str, str]] = Field(default_factory=list)
@@ -51,6 +53,7 @@ class SeamCheckResult(BaseModel):
 
 
 class TaskExecutionRecord(BaseModel):
+    _patch_error: str = PrivateAttr(default="")
     task_id: str
     group_id: str
     discipline: str
@@ -112,7 +115,10 @@ class MergeAndVerifyReceipt(BaseModel):
     preview_ready: bool = False
     preview_url: str = ""
     circuit_breaker_tripped: bool = False
-    technical_block: Literal["", "naming_repair_exhausted"] = ""
+    technical_block: Literal[
+        "", "naming_repair_exhausted", "retry_exhausted", "acceptance_review_required", "merge_rejected"
+    ] = ""
+    failed_candidate_id: str = ""
     error_summary: str = ""
     artifact_version: int = 0
     workspace_fingerprint: str = ""
@@ -136,7 +142,7 @@ class MergeAndVerifyReceipt(BaseModel):
     @property
     def is_technical_block(self) -> bool:
         return not self.merged and not self.circuit_breaker_tripped and (
-            self.technical_block == "naming_repair_exhausted"
+            bool(self.technical_block)
             # Existing receipts used the repair heading instead of a field.
             or self.error_summary.startswith("【命名修复清单（")
         )

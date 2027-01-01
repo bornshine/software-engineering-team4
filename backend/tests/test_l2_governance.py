@@ -402,7 +402,10 @@ async def test_rev07_revision_failure_rolls_back_and_retry_succeeds(tmp_path: Pa
     assert next(c for c in retried.adjudication_cases if c.case_id == case_id).status == "resolved"
 
 
-async def test_rev07_commit_failure_rolls_back_l1_l2_l3_atomically(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("option", ["B_revise_spec", "C_scope_tradeoff"])
+async def test_rev07_commit_failure_rolls_back_l1_l2_l3_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
     """[REV-07][CON-05] if the cross-layer commit fails, l1/l2/l3 stay on the old version and can be retried."""
     pid, eng, projects, _, _ = await _to_running(tmp_path, mutating_l1=True)
     await _merge_all(eng, pid)
@@ -411,6 +414,7 @@ async def test_rev07_commit_failure_rolls_back_l1_l2_l3_atomically(tmp_path: Pat
 
     original = projects.save_l2_l3_transaction
     _, _, _, l3_before = projects.load_all(pid)
+    decisions_before = {d.decision_id: d.invalidated for d in projects.list_decisions(pid)}
     calls = {"n": 0}
 
     def _fail_first(*args: Any, **kwargs: Any) -> Any:
@@ -425,10 +429,11 @@ async def test_rev07_commit_failure_rolls_back_l1_l2_l3_atomically(tmp_path: Pat
             pid,
             case_id,
             L2AdjudicationDecideRequest(
-                option_id="B_revise_spec",
+                option_id=option,
                 decision_note="星轨障碍支持双拍变速并新增勋章结算验收",
                 director_name="导演",
                 expected_revision=before.revision,
+                client_request_id="retry-after-commit-failure",
             ),
         )
     assert calls["n"] == 1
@@ -441,12 +446,15 @@ async def test_rev07_commit_failure_rolls_back_l1_l2_l3_atomically(tmp_path: Pat
     assert l3_after.spec_version == l3_before.spec_version
     assert l3_after.revision_id == l3_before.revision_id
     assert next(c for c in l2_after.adjudication_cases if c.case_id == case_id).status == "open"
+    assert [n.status for n in l2_after.nodes] == [n.status for n in before.nodes]
+    assert projects.find_decision_by_request(pid, "retry-after-commit-failure") is None
+    assert {d.decision_id: d.invalidated for d in projects.list_decisions(pid)} == decisions_before
 
     retried = await eng.decide_adjudication(
         pid,
         case_id,
         L2AdjudicationDecideRequest(
-            option_id="B_revise_spec",
+            option_id=option,
             decision_note="星轨障碍支持双拍变速并新增勋章结算验收",
             director_name="导演",
             expected_revision=before.revision,

@@ -32,7 +32,10 @@
     "reasoning_effort": "OpenAI 兼容接口的可选思考档位，未设置时沿用岗位或端点默认值"
   },
   "l3_technical_block": {
-    "receipt.technical_block": ["", "naming_repair_exhausted"],
+    "receipt.technical_block": ["", "naming_repair_exhausted", "retry_exhausted", "acceptance_review_required", "merge_rejected"],
+    "receipt.failed_candidate_id": "string",
+    "independent_qa.warnings": "string[]",
+    "independent_qa.review_blocked": "string",
     "overview.attention_items.kind": "l3_technical_block",
     "attention_payload": {
       "group_id": "string",
@@ -42,6 +45,7 @@
     },
     "retry_route": "/api/v1/projects/{project_id}/l3/groups/{group_id}/rerun"
   },
+  "acceptance_scenario_runtime_steps": ["tick", "act", "assert"],
   "routes": [
     { "group": "system", "method": "GET", "path": "/api/v1/health", "summary": "系统健康检查" },
     { "group": "system", "method": "GET", "path": "/api/v1/error-catalog", "summary": "统一中文错误目录" },

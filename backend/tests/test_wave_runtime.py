@@ -8,6 +8,199 @@ from app.services.l3_engine import wire_html5_module_scripts
 from app.services.runtime_acceptance import plan_wave_replay
 
 
+def test_runtime_acceptance_guidance_uses_base_facade_not_second_state_machine() -> None:
+    from app.services.runtime_acceptance import runtime_scenario_prompt
+
+    prompt = runtime_scenario_prompt([{
+        "scenario_id": "SCN-1",
+        "runtime_steps": [{
+            "op": "assert", "path": "skill_wheel.icons_visible",
+            "comparison": "eq", "expected": True,
+        }],
+    }])
+    assert "自动生成" in prompt
+    assert "window.__GAMECRAFT_ACCEPTANCE__" in prompt
+    assert "不要另写一套" in prompt
+    assert "不要自行覆盖" in prompt
+    assert "reset(game)" in prompt
+    assert "snapshot" in prompt
+    assert "module_id" in prompt
+    assert "skill_wheel.icons_visible" in prompt
+
+    convention = Html5CanvasPlugin().manifest().program_code_convention_text()
+    assert "reset: function(game)" in convention
+    assert "snapshot: function(game)" in convention
+    assert "自动生成运行验收门面" in convention
+
+
+def test_frozen_acceptance_observes_action_and_clock_on_candidate_page(tmp_path: Path) -> None:
+    from app.services.runtime_acceptance import frozen_runtime_scenarios, runtime_assertion_ids
+
+    plugin = Html5CanvasPlugin()
+    if not plugin.detect_environment().headless_browser_found:
+        pytest.skip("Headless browser unavailable")
+    plugin.scaffold_project(tmp_path, {"title": "Acceptance fixture"})
+    module = tmp_path / "src/modules/fixture.js"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text("""
+let example;
+window.__GAMECRAFT_ACCEPTANCE__ = {
+  reset() { example = {charges: 2, elapsed: 0}; },
+  act(action) { if (action === "use_charge") example.charges -= 1; },
+  tick(seconds) { example.elapsed += seconds; },
+  snapshot() { return {...example}; }
+};
+""", encoding="utf-8")
+    wire_html5_module_scripts(tmp_path / "index.html", tmp_path)
+    scenarios = frozen_runtime_scenarios({"runtime_scenarios": [{
+        "scenario_id": "charge", "title": "Consume a charge", "target_req_ids": ["REQ_ACTION"],
+        "runtime_steps": [
+            {"op": "act", "action": "use_charge"},
+            {"op": "assert", "requirement_id": "REQ_ACTION", "criterion": "One charge remains",
+             "path": "charges", "comparison": "eq", "expected": 1},
+            {"op": "tick", "seconds": 0.5},
+            {"op": "assert", "requirement_id": "REQ_ACTION", "criterion": "Elapsed time reaches 1 second",
+             "path": "elapsed", "comparison": "gte", "expected": 1},
+        ],
+    }]})
+    report = plugin.verify_build_and_replay(tmp_path, scenarios)
+    results = {check.name: check for check in report.checks if check.name in runtime_assertion_ids(scenarios)}
+    assert results.keys() == runtime_assertion_ids(scenarios)
+    assert results["runtime_scenario:charge:2"].passed
+    assert not results["runtime_scenario:charge:4"].passed
+    assert "elapsed" in results["runtime_scenario:charge:4"].detail
+
+
+def test_base_runtime_builds_acceptance_facade_from_registered_module(tmp_path: Path) -> None:
+    from app.services.runtime_acceptance import frozen_runtime_scenarios, runtime_assertion_ids
+
+    plugin = Html5CanvasPlugin()
+    if not plugin.detect_environment().headless_browser_found:
+        pytest.skip("Headless browser unavailable")
+    plugin.scaffold_project(tmp_path, {"title": "Registered module acceptance fixture"})
+    module = tmp_path / "src/modules/fixture.js"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text("""
+(function () {
+  let state = null;
+  let bootCount = 0;
+  let updateCount = 0;
+  function applyToShared(game) {
+    if (game && game.shared) {
+      game.shared.fixture = state;
+      game.shared.__bootCount = bootCount;
+      game.shared.__updateCount = updateCount;
+    }
+  }
+  function reset(game) {
+    state = {charges: 2, elapsed: 0};
+    applyToShared(game);
+  }
+  function init(game) {
+    bootCount += 1;
+    reset(game);
+  }
+  function update(dt, game) {
+    state.elapsed += dt;
+    updateCount += 1;
+    applyToShared(game);
+  }
+  function handleInput(action, payload, game) {
+    if (action === "use_charge") state.charges -= 1;
+    applyToShared(game);
+  }
+  function snapshot() {
+    return {charges: state.charges, elapsed: state.elapsed};
+  }
+  function render(game) {
+    const ctx = game.ctx;
+    ctx.fillStyle = "#0a1830";
+    ctx.fillRect(0, 0, game.canvas.width, game.canvas.height);
+    ctx.fillStyle = "#f5c96a";
+    ctx.beginPath();
+    ctx.arc(140 + (state.charges * 12), 120, 26, 0, Math.PI * 2);
+    ctx.fill();
+    game.setHud("charges=" + state.charges, "acceptance fixture");
+  }
+  window.GAMECRAFT_REGISTER_MODULE({
+    module_id: "fixture",
+    init: init,
+    update: update,
+    render: render,
+    handleInput: handleInput,
+    reset: reset,
+    snapshot: snapshot
+  });
+})();
+""", encoding="utf-8")
+    wire_html5_module_scripts(tmp_path / "index.html", tmp_path)
+    scenarios = frozen_runtime_scenarios({"runtime_scenarios": [{
+        "scenario_id": "charge", "title": "Consume a charge", "target_req_ids": ["REQ_ACTION"],
+        "runtime_steps": [
+            {"op": "act", "action": "use_charge"},
+            {"op": "assert", "requirement_id": "REQ_ACTION", "criterion": "One charge remains",
+             "path": "fixture.charges", "comparison": "eq", "expected": 1},
+            {"op": "tick", "seconds": 0.5},
+            {"op": "assert", "requirement_id": "REQ_ACTION", "criterion": "Elapsed time reaches 0.5 second",
+             "path": "elapsed", "comparison": "gte", "expected": 0.5},
+        ],
+    }]})
+    report = plugin.verify_build_and_replay(tmp_path, scenarios)
+    checks = {check.name: check for check in report.checks}
+    assert checks["runtime_acceptance_entry"].passed, checks["runtime_acceptance_entry"].detail
+    results = {check.name: check for check in report.checks if check.name in runtime_assertion_ids(scenarios)}
+    assert results.keys() == runtime_assertion_ids(scenarios)
+    assert all(check.passed for check in results.values()), results
+    assert checks["project_modules_active"].passed, checks["project_modules_active"].detail
+    assert report.passed, report.errors
+
+
+def test_base_runtime_acceptance_reports_missing_module_capabilities_once(tmp_path: Path) -> None:
+    from app.services.runtime_acceptance import RUNTIME_ACCEPTANCE_ENTRY_CHECK, frozen_runtime_scenarios
+
+    plugin = Html5CanvasPlugin()
+    if not plugin.detect_environment().headless_browser_found:
+        pytest.skip("Headless browser unavailable")
+    plugin.scaffold_project(tmp_path, {"title": "Incomplete module acceptance fixture"})
+    module = tmp_path / "src/modules/incomplete.js"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text("""
+window.GAMECRAFT_REGISTER_MODULE({
+  module_id: "incomplete",
+  init: function () {},
+  update: function () {},
+  render: function (game) {
+    game.ctx.fillStyle = "#0a1830";
+    game.ctx.fillRect(0, 0, game.canvas.width, game.canvas.height);
+    game.ctx.fillStyle = "#f5c96a";
+    game.ctx.fillRect(120, 120, 80, 80);
+    game.setHud("running", "incomplete fixture");
+  }
+});
+""", encoding="utf-8")
+    wire_html5_module_scripts(tmp_path / "index.html", tmp_path)
+    scenarios = frozen_runtime_scenarios({"runtime_scenarios": [{
+        "scenario_id": "charge", "title": "Consume a charge", "target_req_ids": ["REQ_ACTION"],
+        "runtime_steps": [
+            {"op": "act", "action": "use_charge"},
+            {"op": "assert", "requirement_id": "REQ_ACTION", "criterion": "One charge remains",
+             "path": "charges", "comparison": "eq", "expected": 1},
+            {"op": "tick", "seconds": 1},
+            {"op": "assert", "requirement_id": "REQ_ACTION", "criterion": "Time advanced",
+             "path": "elapsed", "comparison": "gte", "expected": 1},
+        ],
+    }]})
+    report = plugin.verify_build_and_replay(tmp_path, scenarios)
+    entry_checks = [c for c in report.checks if c.name == RUNTIME_ACCEPTANCE_ENTRY_CHECK]
+    scenario_checks = [c for c in report.checks if c.name.startswith("runtime_scenario:charge:")]
+    assert len(entry_checks) == 1
+    assert entry_checks[0].passed is False
+    assert "handleInput" in entry_checks[0].detail
+    assert "snapshot" in entry_checks[0].detail
+    assert scenario_checks == []
+    assert not any(c.name == "runtime_replay_evidence" for c in report.checks)
+
+
 @pytest.mark.parametrize("fault", ["", "repeated_wave", "cosmetic_upgrade", "fake_repair", "detached_game"])
 def test_html5_wave_acceptance_checks_actual_transitions_and_combat(tmp_path: Path, fault: str) -> None:
     task = TaskSpec(

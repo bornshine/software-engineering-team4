@@ -1050,7 +1050,16 @@ export function L3View() {
                           </span>
                         )}
                         {latestReceipt.circuit_breaker_tripped && (
-                          <span className="chip pend">熔断已触发</span>
+                          <span className="chip pend">同错熔断</span>
+                        )}
+                        {latestReceipt.technical_block === "retry_exhausted" && (
+                          <span className="chip pend">返工耗尽</span>
+                        )}
+                        {latestReceipt.technical_block === "acceptance_review_required" && (
+                          <span className="chip pend">待复核</span>
+                        )}
+                        {latestReceipt.technical_block === "merge_rejected" && (
+                          <span className="chip pend">合流前校验未通过</span>
                         )}
                       </div>
                       {latestReceipt.seam_check?.detail && (
@@ -1069,6 +1078,12 @@ export function L3View() {
                         <div className="sub" style={{ color: "#efb1a3" }}>
                           合流错误：{latestReceipt.error_summary}
                         </div>
+                      )}
+                      {latestReceipt.independent_qa?.warnings?.map((warning, index) => (
+                        <div className="sub" key={index}>审校提示 · {warning}</div>
+                      ))}
+                      {latestReceipt.failed_candidate_id && (
+                        <div className="sub">已保存失败候选 {latestReceipt.failed_candidate_id}</div>
                       )}
                     </>
                   )}

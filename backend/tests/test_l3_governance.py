@@ -2270,6 +2270,58 @@ func interact():
     assert find_copy_reads(gd, gdscript=True) == [CopyRead(6, "panel_title"), CopyRead(7, "tutorial")]
 
 
+def test_interaction_copy_traces_wrappers_to_constants_and_reports_the_breakpoint() -> None:
+    from app.services.interaction_copy import find_copy_reads, frozen_replacement_hint
+
+    js = """(function () {
+  const LABELS = Object.freeze({ open: "open_panel", close: "closePanel" });
+  function fetchLabel(game, key) {
+    const table = game.narrative.interaction_copy;
+    return game.readInteractionCopy(key) || table[key];
+  }
+  function show(game, id) { return fetchLabel(game, id); }
+  const present = show;
+  emit("unregistered_event");
+  render(present(game, expanded ? LABELS.open : LABELS["close"]));
+  render(show(game, LABELS.missing));
+  render(show(game, externalKey));
+})();
+"""
+    reads = find_copy_reads(js)
+    assert [(r.line, r.key) for r in reads] == [
+        (10, "open_panel"), (10, "closePanel"), (11, None), (12, None),
+    ]
+    assert "第 5 行读取 readInteractionCopy" in reads[1].trace
+    assert any("第 10 行调用 present" in step for step in reads[1].trace)
+    assert any("LABELS.close" in step for step in reads[1].trace)
+    assert "字段 'missing'" in reads[2].reason
+    assert "externalKey" in reads[3].reason
+    assert "'close_panel'" in frozen_replacement_hint("closePanel", {"close_panel": "关闭面板"})
+    assert "唯一同词候选" in frozen_replacement_hint("panel_close", {"close_panel": "关闭面板"})
+    assert "找不到可确认" in frozen_replacement_hint("other", {"close_panel": "关闭面板"})
+
+    gd = """const LABELS := {"open": "open_panel", "close": "close_panel"}
+func lookup(game, key: String):
+    return game.narrative.interaction_copy.get(key, "")
+func present(game, expanded: bool):
+    return lookup(game, LABELS.open if expanded else LABELS["close"])
+"""
+    assert [(r.line, r.key) for r in find_copy_reads(gd, gdscript=True)] == [
+        (5, "open_panel"), (5, "close_panel"),
+    ]
+
+    methods = """const ui = { caption(key = "menu_open") { return game.readInteractionCopy(key); } };
+const labels = { close: "menu_close" }, index = "close";
+const prefix = "menu";
+render(ui.caption());
+render(ui.caption(labels[index]));
+render(ui.caption(`${prefix}_ready`));
+"""
+    assert [(r.line, r.key) for r in find_copy_reads(methods)] == [
+        (4, "menu_open"), (5, "menu_close"), (6, "menu_ready"),
+    ]
+
+
 def test_mechanical_gate_svg_wave_enemy_numbers_match_system_table(tmp_path: Path) -> None:
     """[数值契约/显示状态] SVG 文本中明确的“第N波 + 敌人数M”必须与 WAVE_ENEMY_TABLE 一致，不误报无标签数字。"""
     from types import SimpleNamespace
@@ -3506,13 +3558,18 @@ def test_twk04_twk06_con07_frozen_slice_contract_mechanical_gates_are_determinis
     checks = run()
     assert checks["slice_contract_copy_keys"].passed is False
     assert all(key in checks["slice_contract_copy_keys"].detail for key in ("hud_hint", "hud_title", "action_started"))
-    core_path.write_text(original_core + 'emit("action_started");\nreadInteractionCopy("action_started");\n', encoding="utf-8")
+    core_path.write_text(original_core + (
+        'emit("action_started");\n'
+        'function caption(game, key) { return game.readInteractionCopy(key); }\n'
+        'caption(game, "hudHint");\n'
+    ), encoding="utf-8")
     defects = l3._collect_copy_defects(pkg, sandbox, pkg.slice_contract)
     projection, reading = defects
     assert projection["kind"] == "copy_projection"
     assert reading["kind"] == "unregistered_copy_key"
     assert reading["owner_task_id"] == "task_pilot_sys"
-    assert "action_started" in reading["evidence"]
+    assert "'hudHint' 改为冻结键 'hud_hint'" in reading["evidence"]
+    assert "第 6 行调用 caption" in reading["evidence"]
     projection["owner_task_ids"] = [projection["owner_task_id"]]
     _, repaired = l3._apply_naming_autorepairs(sandbox_dir=sandbox, pkg=pkg, rows=defects)
     assert repaired == [projection]
@@ -3591,24 +3648,19 @@ async def test_twk04_twk08_structured_qa_defect_only_redoes_responsible_discipli
     from test_l3_pipeline import FakeLLMResult
     from app.services.l3_engine import (
         GeneratedCodeOutput,
+        GeneratedCodePatch,
         QADefectItem,
         QAReviewOutput,
     )
 
-    code_outputs = iter(
-        [
-            "window.GAME = { started: true };\n",
-            "const CORE_HP = 100;\nwindow.GAME = { started: true, hp: CORE_HP };\n",
-        ]
-    )
     qa_calls = {"count": 0}
 
     async def handler(slot: str, **kwargs: Any) -> Any:
         if slot == "system_code":
             return FakeLLMResult(
-                GeneratedCodeOutput(
-                    file_path="src/modules/core_game.js", code=next(code_outputs)
-                ),
+                GeneratedCodePatch(edits=[{"before": "started: true", "after": "started: true, hp: 100"}])
+                if kwargs["schema"] is GeneratedCodePatch
+                else GeneratedCodeOutput(file_path="src/modules/core_game.js", code="window.GAME = { started: true };\n"),
                 model_id="coder-real",
                 family="family_c",
             )
@@ -3625,6 +3677,11 @@ async def test_twk04_twk08_structured_qa_defect_only_redoes_responsible_discipli
                                 requirement_id="ac_task_pilot_sys_1",
                                 severity="error",
                                 evidence="缺少核心玩法循环",
+                                code_excerpt="window.GAME = { started: true };",
+                            ),
+                            QADefectItem(
+                                severity="warning",
+                                evidence="试听待确认，不进入程序返工",
                             )
                         ],
                     ),
@@ -3632,7 +3689,9 @@ async def test_twk04_twk08_structured_qa_defect_only_redoes_responsible_discipli
                     family="family_q",
                 )
             return FakeLLMResult(
-                QAReviewOutput(passed=True, summary="缺陷已修复"),
+                QAReviewOutput(passed=False, summary="只剩试听提示", defects=[
+                    QADefectItem(severity="warning", evidence="音色等待人工试听"),
+                ]),
                 model_id="qa-real",
                 family="family_q",
             )
@@ -3687,6 +3746,8 @@ async def test_twk04_twk08_structured_qa_defect_only_redoes_responsible_discipli
     ]
     assert len(system_prompts) == 2
     assert "缺少核心玩法循环" in system_prompts[1]
+    assert "试听待确认，不进入程序返工" not in system_prompts[1]
+    assert "音色等待人工试听" in state.receipts[-1].independent_qa.warnings
     qa_prompts = [
         kwargs["user_prompt"] for slot, kwargs in llm.calls if slot == "independent_qa"
     ]
@@ -3777,18 +3838,38 @@ async def test_twk04_con07_naming_only_defect_gets_repair_list_without_human_adj
 @pytest.mark.asyncio
 async def test_technical_copy_block_is_visible_and_cleared_by_explicit_retry(tmp_path: Path) -> None:
     from app.services.l2_engine import L2Engine
-    from app.services.l3_engine import GeneratedCodeOutput, QAReviewOutput
+    from app.services.l3_engine import GeneratedCodeOutput, GeneratedCodePatch, QAReviewOutput
     from test_l3_pipeline import FakeLLMResult
 
     fixed = False
+    system_calls = 0
 
     async def handler(slot: str, **kwargs: Any) -> Any:
         if slot == "system_code":
+            nonlocal system_calls
+            system_calls += 1
             code = (
                 'window.GAME = { started: true, action: "internal_action" };'
-                if fixed else 'window.GAME = { title: narrative.interaction_copy.internal_action };'
+                if fixed else (
+                    "\n" * system_calls
+                    + "function caption(game, key) { return game.readInteractionCopy(key); }\n"
+                    + 'window.GAME = { title: caption(game, "internal_action") };'
+                )
             )
             assert "readInteractionCopy" in kwargs["user_prompt"]
+            if kwargs["schema"] is GeneratedCodePatch:
+                before = 'window.GAME = { title: caption(game, "internal_action") };'
+                after = (
+                    'window.GAME = { started: true, action: "internal_action" };'
+                    if fixed else '// 移动调用行号\n' + before
+                )
+                edits = [{"before": before, "after": after}]
+                if fixed:
+                    edits.append({"before": "function caption(game, key) { return game.readInteractionCopy(key); }\n", "after": ""})
+                return FakeLLMResult(
+                    GeneratedCodePatch(edits=edits),
+                    model_id="coder-test", family="family_c",
+                )
             return FakeLLMResult(
                 GeneratedCodeOutput(file_path="src/modules/core_game.js", code=code),
                 model_id="coder-test", family="family_c",
@@ -3830,12 +3911,128 @@ async def test_technical_copy_block_is_visible_and_cleared_by_explicit_retry(tmp
     assert attention.payload["group_id"] == pilot.node_id
     assert attention.payload["retry_available"] is True
     assert any("internal_action" in check for check in attention.payload["failed_checks"])
+    assert any("同一文案读取问题再次出现" in check for check in attention.payload["failed_checks"])
+    assert system_calls == 2
+    saved = settings.history_dir / pid / "rework" / blocked.receipts[-1].failed_candidate_id
+    assert "移动调用行号" in (saved / "files" / "src/modules/core_game.js").read_text(encoding="utf-8")
+    system_prompts = [kwargs["user_prompt"] for slot, kwargs in llm.calls if slot == "system_code"]
+    assert "调用 caption" in system_prompts[-1]
 
     fixed = True
     recovered = await l3.rerun_group(pid, pilot.node_id, L3RerunGroupRequest())
-    assert recovered.receipts[-1].merged
+    assert recovered.receipts[-1].merged, recovered.receipts[-1].error_summary
     assert _nodes(projects, pid)[pilot.node_id].status == "merged"
     assert all(item.kind != "l3_technical_block" for item in projects.get_overview(pid).attention_items)
+
+
+@pytest.mark.asyncio
+async def test_runtime_rework_checks_previously_passing_behavior_on_each_patch(tmp_path: Path) -> None:
+    from app.models.engine import BuildVerifyCheck, BuildVerifyResult
+    from app.services.l3_engine import GeneratedCodeOutput, GeneratedCodePatch, QAReviewOutput
+    from test_l3_pipeline import FakeLLMResult
+
+    rel = "src/modules/core_game.js"
+    observed: list[str] = []
+
+    async def handler(slot: str, **kwargs: Any) -> Any:
+        if slot == "independent_qa":
+            assert len(observed) == 3
+            return FakeLLMResult(QAReviewOutput(passed=True, summary="通过"), model_id="reviewer", family="review")
+        if kwargs["schema"] is GeneratedCodeOutput:
+            data = GeneratedCodeOutput(file_path=rel, code='window.GAME = { state: "baseline" };')
+        elif len(observed) == 1:
+            data = GeneratedCodePatch(edits=[{"before": '"baseline"', "after": '"regressed"'}])
+        else:
+            assert "已通过的运行断言" in kwargs["user_prompt"]
+            assert "持有道具" in kwargs["user_prompt"]
+            data = GeneratedCodePatch(edits=[{"before": '"regressed"', "after": '"fixed"'}])
+        return FakeLLMResult(data, model_id="producer", family="code")
+
+    settings, projects, plugin, _, _, l3, pid = _build_env(tmp_path, execution_mode="real", llm_handler=handler)
+
+    def verify(workspace: Path, scenarios: list[dict[str, Any]]) -> BuildVerifyResult:
+        assert scenarios[0]["kind"] == "acceptance_replay"
+        source = (workspace / rel).read_text(encoding="utf-8")
+        state = next(name for name in ("baseline", "regressed", "fixed") if name in source)
+        observed.append(state)
+        checks = [
+            BuildVerifyCheck(name="runtime_scenario:pickup:1", passed=state != "regressed", detail="持有道具"),
+            BuildVerifyCheck(name="runtime_scenario:pickup:2", passed=state != "baseline", detail="道具可使用"),
+        ]
+        return BuildVerifyResult(plugin_id="html5_web", passed=all(check.passed for check in checks),
+                                 mode="real_headless", checks=checks)
+
+    plugin.verify_build_and_replay = verify
+    _, _, l2, _ = projects.load_all(pid)
+    pilot = next(node for node in l2.nodes if node.is_pilot_slice)
+    pilot.tasks = [task for task in pilot.tasks if task.discipline == "system"]
+    pilot.slice_contract = _make_frozen_slice_contract(runtime_scenarios=[{
+        "scenario_id": "pickup", "title": "道具验收", "target_req_ids": ["REQ_PICKUP"],
+        "runtime_steps": [
+            {"op": "assert", "path": field, "comparison": "eq", "expected": True,
+             "criterion": clause, "requirement_id": "REQ_PICKUP"}
+            for field, clause in (("has_item", "持有道具"), ("can_use", "道具可使用"))
+        ],
+    }])
+    projects.save_l2(pid, l2)
+    result = await l3.rerun_group(pid, pilot.node_id, L3RerunGroupRequest())
+    assert result.receipts[-1].merged, result.receipts[-1].error_summary
+    assert observed == ["baseline", "regressed", "fixed"]
+    retained = list((settings.history_dir / pid / "rework").glob("failed_*/evidence.json"))
+    assert any("runtime_regression" in path.read_text(encoding="utf-8") for path in retained)
+
+
+@pytest.mark.asyncio
+async def test_independent_review_retry_uses_identical_retained_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.l3_engine import GeneratedCodeOutput, QAReviewOutput, _MergeRejected
+    from test_l3_pipeline import FakeLLMResult
+
+    calls = 0
+    independent_available = False
+    code = "window.GAME = { started: true };\n"
+    rel = "src/modules/core_game.js"
+
+    async def handler(slot: str, **kwargs: Any) -> Any:
+        if slot == "system_code":
+            nonlocal calls
+            calls += 1
+            return FakeLLMResult(GeneratedCodeOutput(file_path=rel, code=code), model_id="producer", family="producer")
+        return FakeLLMResult(
+            QAReviewOutput(passed=True, summary="实物审校完成"),
+            model_id="reviewer", family="review" if independent_available else "producer",
+        )
+
+    settings, projects, _, _, _, l3, pid = _build_env(tmp_path, execution_mode="real", llm_handler=handler)
+    _, _, l2, _ = projects.load_all(pid)
+    pilot = next(node for node in l2.nodes if node.is_pilot_slice)
+    pilot.tasks = [task for task in pilot.tasks if task.discipline == "system"]
+    pilot.slice_contract = _make_frozen_slice_contract()
+    projects.save_l2(pid, l2)
+
+    failed = (await l3.rerun_group(pid, pilot.node_id, L3RerunGroupRequest())).receipts[-1]
+    assert failed.technical_block == "acceptance_review_required"
+    assert not failed.circuit_breaker_tripped
+    saved = settings.history_dir / pid / "rework" / failed.failed_candidate_id / "files" / rel
+    assert saved.read_text(encoding="utf-8") == code
+    independent_available = True
+    original_commit = l3._commit_merge_transaction
+
+    async def reject_commit(**kwargs: Any) -> Any:
+        raise _MergeRejected("L3_TEST_REJECTION", "预提交校验拒绝")
+
+    monkeypatch.setattr(l3, "_commit_merge_transaction", reject_commit)
+    rejected = (await l3.rerun_group(pid, pilot.node_id, L3RerunGroupRequest())).receipts[-1]
+    assert rejected.technical_block == "merge_rejected"
+    assert not rejected.circuit_breaker_tripped
+    rejected_file = settings.history_dir / pid / "rework" / rejected.failed_candidate_id / "files" / rel
+    assert rejected_file.read_bytes() == saved.read_bytes()
+    monkeypatch.setattr(l3, "_commit_merge_transaction", original_commit)
+    verified = await l3.rerun_group(pid, pilot.node_id, L3RerunGroupRequest())
+    assert verified.receipts[-1].merged
+    assert calls == 1
+    assert (Path(verified.workspace_dir) / rel).read_bytes() == saved.read_bytes()
 
 
 @pytest.mark.asyncio

@@ -474,10 +474,10 @@ export function L2View() {
     extra?: { authorized_extra_minutes?: number | null; unlimited?: boolean }
   ): Promise<void> => {
     if (!selectedProjectId) return;
-    if (optionId === "B_revise_spec") {
+    if (optionId === "B_revise_spec" || optionId === "C_scope_tradeoff") {
       const ok = await confirmImpact(
         { action: "revision" },
-        `受控改案（方案 B） · ${caseId}`
+        `${optionId === "C_scope_tradeoff" ? "受控改案并裁剪支线（方案 C）" : "受控改案（方案 B）"} · ${caseId}`
       );
       if (!ok) return;
     }
@@ -495,7 +495,7 @@ export function L2View() {
       setL2State(next);
       pushToast(
         `裁决已拍板：${optionId}${
-          optionId === "B_revise_spec" ? `（版本 ${next.spec_version}）` : ""
+          optionId === "B_revise_spec" || optionId === "C_scope_tradeoff" ? `（版本 ${next.spec_version}）` : ""
         }`,
         "ok"
       );

@@ -489,6 +489,8 @@ class Database:
         current_layer: str = "l2",
         expected_l2_revision: int | None = None,
         expected_l3_revision: int | None = None,
+        decision: dict[str, Any] | None = None,
+        decision_invalidations: dict[str, str] | None = None,
     ) -> tuple[int, int]:
         self.ensure_writer(project_id)
         with self.write() as conn:
@@ -522,6 +524,15 @@ class Database:
             ).fetchone()
             if row is None:
                 raise KeyError(project_id)
+            if decision_invalidations:
+                now = utc_now_iso()
+                conn.executemany(
+                    "UPDATE human_decisions SET invalidated = 1, invalidated_reason = ?, invalidated_at = ? "
+                    "WHERE project_id = ? AND decision_id = ? AND invalidated = 0",
+                    [(reason, now, project_id, key) for key, reason in decision_invalidations.items()],
+                )
+            if decision is not None:
+                self._insert_human_decision(conn, decision)
             return int(row["l2_revision"]), int(row["l3_revision"])
 
     # ------------------------------------------------------------------
@@ -531,31 +542,35 @@ class Database:
     def append_human_decision(self, decision: dict[str, Any]) -> None:
         self.ensure_writer(decision["project_id"])
         with self.write() as conn:
-            conn.execute(
-                """
-                INSERT INTO human_decisions (
-                    decision_id, project_id, gate, action, target_kind, target_id,
-                    object_version, object_fingerprint, spec_version, report_verified_at,
-                    note, actor, client_request_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    decision["decision_id"],
-                    decision["project_id"],
-                    decision["gate"],
-                    decision["action"],
-                    decision["target_kind"],
-                    decision["target_id"],
-                    decision.get("object_version", ""),
-                    decision.get("object_fingerprint", ""),
-                    decision.get("spec_version", ""),
-                    decision.get("report_verified_at", ""),
-                    decision.get("note", ""),
-                    decision.get("actor", ""),
-                    decision.get("client_request_id", ""),
-                    decision.get("created_at") or utc_now_iso(),
-                ),
-            )
+            self._insert_human_decision(conn, decision)
+
+    @staticmethod
+    def _insert_human_decision(conn: sqlite3.Connection, decision: dict[str, Any]) -> None:
+        conn.execute(
+            """
+            INSERT INTO human_decisions (
+                decision_id, project_id, gate, action, target_kind, target_id,
+                object_version, object_fingerprint, spec_version, report_verified_at,
+                note, actor, client_request_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                decision["decision_id"],
+                decision["project_id"],
+                decision["gate"],
+                decision["action"],
+                decision["target_kind"],
+                decision["target_id"],
+                decision.get("object_version", ""),
+                decision.get("object_fingerprint", ""),
+                decision.get("spec_version", ""),
+                decision.get("report_verified_at", ""),
+                decision.get("note", ""),
+                decision.get("actor", ""),
+                decision.get("client_request_id", ""),
+                decision.get("created_at") or utc_now_iso(),
+            ),
+        )
 
     def list_human_decisions(self, project_id: str) -> list[dict[str, Any]]:
         with self.read() as conn:

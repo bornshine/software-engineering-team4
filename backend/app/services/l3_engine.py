@@ -67,10 +67,22 @@ from app.services.audio_contract import (
     format_audio_contract_for_prompt,
 )
 from app.services.governance import project_budget_blocked
-from app.services.interaction_copy import COPY_KEY, COPY_READ_INSTRUCTIONS, find_copy_reads
+from app.services.interaction_copy import (
+    COPY_KEY,
+    COPY_READ_INSTRUCTIONS,
+    find_copy_reads,
+    frozen_replacement_hint,
+)
 from app.services.locks import LockManager
 from app.services.projects import ProjectService, safe_rmtree
-from app.services.runtime_acceptance import plan_wave_replay
+from app.services.rework_checkpoint import retain_failed_candidate, restore_failed_candidate
+from app.services.runtime_acceptance import (
+    RUNTIME_ACCEPTANCE_ENTRY_CHECK,
+    frozen_runtime_scenarios,
+    plan_wave_replay,
+    runtime_assertion_ids,
+    runtime_scenario_prompt,
+)
 from app.services.task_context import build_task_minimal_context
 
 logger = logging.getLogger(__name__)
@@ -82,6 +94,7 @@ IGNORE_CACHE_DIRS: frozenset[str] = frozenset(
 
 SAME_ERROR_BREAKER_THRESHOLD = 2
 MAX_REWORK_ATTEMPTS = 3
+MAX_PROGRESS_REWORK_ATTEMPTS = 8
 WAV_SAMPLE_RATE = 22050
 
 
@@ -228,11 +241,34 @@ class GeneratedNarrativeOutput(GeneratedNarrativeContent):
     interaction_copy: dict[str, str] = Field(default_factory=dict)
 
 
+class CodeEdit(BaseModel):
+    before: str = Field(min_length=1)
+    after: str
+
+
+class GeneratedCodePatch(BaseModel):
+    edits: list[CodeEdit] = Field(min_length=1, max_length=16)
+
+    def apply(self, source: str) -> str:
+        result = source
+        for index, edit in enumerate(self.edits, 1):
+            if not edit.before.strip() or result.count(edit.before) != 1:
+                raise ValueError(f"第 {index} 处修改的原文必须在候选中唯一匹配")
+            if edit.before.strip() == result.strip() and len(result.splitlines()) > 4:
+                raise ValueError("返工需保留未涉及代码，修改范围不得覆盖整份模块")
+            result = result.replace(edit.before, edit.after, 1)
+        if result == source:
+            raise ValueError("补丁没有改变候选代码")
+        return result
+
+
 class QADefectItem(BaseModel):
     file: str = ""
     requirement_id: str = ""
     severity: str = "error"
     evidence: str = ""
+    code_excerpt: str = ""
+    runtime_check_id: str = ""
 
 
 class QAReviewOutput(BaseModel):
@@ -296,6 +332,8 @@ def _normalize_qa_defects(
             "severity": severity,
             "evidence": evidence,
             "text": text,
+            "code_excerpt": str(data.get("code_excerpt") or ""),
+            "runtime_check_id": str(data.get("runtime_check_id") or "").strip(),
         })
     return texts, items
 
@@ -555,6 +593,9 @@ def compute_error_fingerprint(
     parts: list[str] = []
     for chk in mechanical_checks:
         if not chk.passed:
+            if chk.name.startswith("runtime_scenario:"):
+                parts.append(f"mech:{chk.name}")
+                continue
             norm_detail = re.sub(r"\s+", " ", chk.detail.strip().lower())
             norm_detail = re.sub(r"run_[a-z0-9]+", "<run>", norm_detail)
             norm_detail = re.sub(r"[a-z]:[/\\][^\s\"']+", "<path>", norm_detail)
@@ -5146,12 +5187,22 @@ class L3Engine:
         micro_order_id = tweak_order.order_id if (tweak_order is not None and tweak_scope_ok) else ""
 
         # Ensure task records exist and apply any explicit rerun feedback
+        previous_receipt = next((
+            receipt for receipt in reversed(l3.receipts)
+            if receipt.group_id == pkg.group_id and receipt.receipt_kind != "placeholder"
+        ), None)
+        changed_contract = previous_receipt is not None and (
+            bool(previous_receipt.source_spec_version) and previous_receipt.source_spec_version != pkg.spec_version
+            or bool(previous_receipt.source_revision_id) and previous_receipt.source_revision_id != pkg.source_revision_id
+        )
         active_tasks = []
         for spec in pkg.tasks:
             rec = self._ensure_task_record(l3, spec)
             is_targeted = (not target_disciplines) or (spec.discipline in target_disciplines)
             if tweak_order is not None and tweak_scope_ok and tweak_order.target_task_ids:
                 is_targeted = spec.task_id in tweak_order.target_task_ids
+            if is_targeted and changed_contract:
+                rec.last_feedback = ""
             effective_spec = spec
             if tweak_order is not None and tweak_scope_ok and is_targeted:
                 # TWK-05: only the ordered assets are regenerated; untouched
@@ -5207,44 +5258,92 @@ class L3Engine:
         async with self.locks.group_lock(project_id, pkg.group_id):
             run_id = uuid.uuid4().hex[:8]
             sandbox_dir = self.settings.sandboxes_dir / project_id / f"{pkg.group_id}_{run_id}"
+            capture_candidate: Callable[..., str] | None = None
+            candidate_ready = False
             try:
                 copy_workspace_to_sandbox(workspace, sandbox_dir)
                 baseline_hashes = snapshot_tree_hashes(sandbox_dir)
 
+                frozen_contract = self._resolve_slice_contract(pkg)
                 replay = plan_wave_replay(pkg)
-                use_replay = execution_mode == "real" and engine_id in ("html5_canvas", "html5_web") and replay.required
+                typed_scenarios = frozen_runtime_scenarios(frozen_contract)
+                runtime_scenarios = list(typed_scenarios)
+                if replay.required:
+                    runtime_scenarios.append(replay.to_scenario())
+                use_replay = execution_mode == "real" and engine_id in ("html5_canvas", "html5_web") and bool(runtime_scenarios)
                 checkpoint = self.settings.history_dir / project_id / "rework" / (
                     hashlib.sha256(pkg.group_id.encode()).hexdigest() + ".json"
                 )
                 binding = {
                     "spec_version": pkg.spec_version,
                     "revision_id": pkg.source_revision_id,
+                    "contract_digest": str((frozen_contract or {}).get("digest") or ""),
                     "workspace": compute_workspace_fingerprint(workspace),
-                } if use_replay else {}
-                previous = read_json_safe(checkpoint) if use_replay else None
-                prior_contents: dict[str, str] = (
-                    previous.get("files", {}) if previous and previous.get("binding") == binding else {}
-                )
-                if use_replay and force_rework and not prior_contents:
-                    for spec, _, is_targeted in active_tasks:
-                        rel = self._canonical_task_path(spec)
-                        path = sandbox_dir / rel
-                        if is_targeted and rel and is_path_allowed(rel, spec.write_scopes) and path.is_file():
-                            with path.open(encoding="utf-8", errors="replace") as previous_file:
-                                prior_contents[rel] = previous_file.read(48_001)
+                }
+                allowed_rework_scopes = [
+                    *platform_paths, *(scope for spec in pkg.tasks for scope in spec.write_scopes),
+                ]
+
+                def allow_rework_path(rel: str) -> bool:
+                    return _is_safe_rel_path(rel) and is_path_allowed(rel, allowed_rework_scopes)
+
+                previous = restore_failed_candidate(checkpoint, sandbox_dir, binding, allow_rework_path)
+                prior_contents = self._rework_texts(sandbox_dir, previous.get("files") or [])
+                if force_rework and not prior_contents:
+                    paths = [
+                        self._canonical_task_path(spec)
+                        for spec, _, is_targeted in active_tasks if is_targeted
+                    ]
+                    prior_contents = self._rework_texts(
+                        sandbox_dir, [rel for rel in paths if rel and allow_rework_path(rel)],
+                    )
                 attempt_feedback = feedback_override
                 last_mech_checks: list[MechanicalCheckItem] = []
                 last_qa: IndependentQAResult | None = None
                 circuit_tripped = False
                 error_summary = ""
                 changed_files: list[str] = []
-                producer_families: set[str] = set()
-                retry_task_ids: set[str] | None = None
+                producer_families: set[str] = set(previous.get("producer_families") or [])
+                previous_targets = set(previous.get("repair_task_ids") or [])
+                active_target_ids = {rec.task_id for _, rec, targeted in active_tasks if targeted}
+                retry_task_ids: set[str] | None = (previous_targets & active_target_ids) or None
+                if target_disciplines or feedback_override:
+                    retry_task_ids = None
+                elif previous.get("review_blocked"):
+                    retry_task_ids = set()
+                previous_feedback = previous.get("feedback_by_task") or {}
+                for _, rec, targeted in active_tasks:
+                    if targeted and rec.task_id in previous_feedback:
+                        rec.last_feedback = previous_feedback[rec.task_id]
+                last_failed_candidate_id = ""
                 naming_only = False
+                seen_copy_errors: set[tuple[str, str, str]] = set()
+                repeated_copy_error = False
                 last_naming_repair_list: list[str] = []
-                frozen_contract = self._resolve_slice_contract(pkg)
+                protected_runtime_checks = set(previous.get("passed_runtime_checks") or [])
+                stalled_attempts = 0
 
-                for attempt in range(MAX_REWORK_ATTEMPTS + 2):
+                def _retain(*, reverify: bool = False, reason: str = "") -> str:
+                    return retain_failed_candidate(
+                        checkpoint, sandbox_dir, changed_files, {
+                            "binding": binding,
+                            "attempt": attempt + 1,
+                            "reason": reason,
+                            "mechanical": [check.model_dump(mode="json") for check in last_mech_checks],
+                            "qa": last_qa.model_dump(mode="json") if last_qa else None,
+                            "review_blocked": reverify,
+                            "producer_families": sorted(producer_families),
+                            "passed_runtime_checks": sorted(protected_runtime_checks),
+                            "repair_task_ids": sorted(retry_task_ids or ()),
+                            "feedback_by_task": {rec.task_id: rec.last_feedback for _, rec, _ in active_tasks},
+                        }, allow_rework_path,
+                    )
+
+                capture_candidate = _retain
+                for attempt in range(MAX_PROGRESS_REWORK_ATTEMPTS):
+                    candidate_ready = False
+                    last_mech_checks = []
+                    last_qa = None
                     # Produce all scheduled tasks in this group concurrently in
                     # isolated per-task staging sandboxes, then merge their
                     # disjoint write scopes back into the group sandbox.
@@ -5256,8 +5355,10 @@ class L3Engine:
                             continue
                         if rec.task_id in {t.task_id for t, _ in run_tasks}:
                             continue
+                        rec._patch_error = ""
                         rec.status = "running"
                         run_tasks.append((spec, rec))
+                    production_feedback = feedback_override if attempt == 0 else ""
                     if run_tasks:
                         l3 = await self._persist_group_tasks(project_id, pkg.group_id, l3)
                     if len(run_tasks) == 1:
@@ -5273,7 +5374,7 @@ class L3Engine:
                             rec=rec,
                             project_name=project_name,
                             idea_text=idea_text,
-                            attempt_feedback=attempt_feedback or rec.last_feedback,
+                            attempt_feedback=production_feedback or rec.last_feedback,
                             prior_contents=prior_contents,
                         )
                         if used_family:
@@ -5289,7 +5390,7 @@ class L3Engine:
                             run_tasks=run_tasks,
                             project_name=project_name,
                             idea_text=idea_text,
-                            attempt_feedback=attempt_feedback,
+                            attempt_feedback=production_feedback,
                             prior_contents=prior_contents,
                         )
                         producer_families.update(used_families)
@@ -5303,6 +5404,7 @@ class L3Engine:
                         path for path, h in after_hashes.items() if baseline_hashes.get(path) != h
                     )
 
+                    candidate_ready = True
                     # Stage 1A: 0-Token Mechanical Checks
                     last_mech_checks = self._run_mechanical_checks(
                         sandbox_dir=sandbox_dir,
@@ -5311,26 +5413,65 @@ class L3Engine:
                         platform_paths=platform_paths,
                         execution_mode=execution_mode,
                     )
+                    patch_defects = [
+                        self._make_defect(
+                            pkg, requirement_id="contract:rework_patch",
+                            file=self._canonical_task_path(spec), owner_spec=spec,
+                            kind="rework_patch", evidence=rec._patch_error,
+                        )
+                        for spec, rec, _ in active_tasks if rec._patch_error
+                    ]
+                    if patch_defects:
+                        last_mech_checks.append(MechanicalCheckItem(
+                            name="rework_patch", passed=False,
+                            detail="；".join(f"{row['file']} · {row['evidence']}" for row in patch_defects),
+                        ))
                     mech_ok = all(c.passed for c in last_mech_checks)
                     runtime_results: list[MechanicalCheckItem] = []
+                    previous_runtime_passes = protected_runtime_checks.copy()
+                    runtime_progress = False
                     if mech_ok and use_replay:
                         result = await asyncio.to_thread(
-                            engine.verify_build_and_replay, sandbox_dir, [replay.to_scenario()]
+                            engine.verify_build_and_replay, sandbox_dir, runtime_scenarios
                         )
                         runtime_results = [
                             MechanicalCheckItem(name=c.name, passed=c.passed, detail=c.detail)
                             for c in result.checks if c.name.startswith("runtime_") or not c.passed
                         ]
-                        expected = (
-                            {"runtime_gameplay_entry"}
+                        expected_assertions = runtime_assertion_ids(typed_scenarios)
+                        expected = expected_assertions | (
+                            ({"runtime_gameplay_entry"} if replay.required else set())
                             | ({"runtime_wave_progression"} if replay.check_progression else set())
                             | {f"runtime_upgrade_{effect}" for effect in replay.upgrade_effects}
                         )
-                        if expected - {c.name for c in runtime_results}:
+                        observed_names = {c.name for c in runtime_results}
+                        entry_failed = any(
+                            c.name == RUNTIME_ACCEPTANCE_ENTRY_CHECK and not c.passed
+                            for c in runtime_results
+                        )
+                        missing_expected = expected - observed_names
+                        # A failed entry preflight already explains every
+                        # per-assertion result. Do not turn one missing/broken
+                        # facade into N duplicate assertion defects.
+                        unexplained_missing = (
+                            missing_expected - expected_assertions
+                            if entry_failed else missing_expected
+                        )
+                        if unexplained_missing:
                             runtime_results.append(MechanicalCheckItem(
                                 name="runtime_replay_evidence", passed=False,
-                                detail="HTML5 运行验收未返回全部所需行为的实测结果。",
+                                detail="HTML5 运行验收未返回所需实测结果：" + "、".join(sorted(unexplained_missing)),
                             ))
+                        observed_passes = {c.name for c in runtime_results if c.passed}
+                        regressed = protected_runtime_checks - observed_passes
+                        newly_passed = (observed_passes & expected) - protected_runtime_checks
+                        runtime_progress = bool(attempt and newly_passed and not regressed)
+                        if regressed and not entry_failed:
+                            runtime_results.append(MechanicalCheckItem(
+                                name="runtime_regression", passed=False,
+                                detail="已通过的运行断言本轮发生回归：" + "、".join(sorted(regressed)),
+                            ))
+                        protected_runtime_checks.update(observed_passes & expected)
                         last_mech_checks.extend(runtime_results)
                         mech_ok = all(c.passed for c in last_mech_checks)
                         self.event_bus.emit_event(
@@ -5343,12 +5484,16 @@ class L3Engine:
                         )
 
                     runtime_failed = bool(runtime_results and any(not c.passed for c in runtime_results))
-                    deterministic_defects = self._collect_deterministic_defects(
-                        sandbox_dir=sandbox_dir,
-                        changed_files=changed_files,
-                        pkg=pkg,
-                        execution_mode=execution_mode,
+                    deterministic_defects = (
+                        self._collect_deterministic_defects(
+                            sandbox_dir=sandbox_dir,
+                            changed_files=changed_files,
+                            pkg=pkg,
+                            execution_mode=execution_mode,
+                        )
+                        if not mech_ok and not runtime_failed else []
                     )
+                    deterministic_defects.extend(patch_defects)
 
                     # Stage 1B: Single Cross-Family Independent QA (ONLY if mechanical checks pass)
                     if mech_ok:
@@ -5381,7 +5526,7 @@ class L3Engine:
                     failed_check_names = [c.name for c in last_mech_checks if not c.passed]
                     failed_msgs = [c.detail for c in last_mech_checks if not c.passed]
                     if last_qa and not last_qa.passed:
-                        failed_msgs.extend(last_qa.defects or [last_qa.summary])
+                        failed_msgs.extend(last_qa.defects or [last_qa.review_blocked or last_qa.summary])
                     structured: list[dict[str, Any]] = []
                     if not mech_ok and not runtime_failed:
                         structured.extend(deterministic_defects)
@@ -5406,7 +5551,19 @@ class L3Engine:
                             for sp, rec, is_targeted in active_tasks
                             if is_targeted and sp.discipline in ("system", "foundation")
                         }
-                        attributed_rows = []
+                        owner = next((sp for sp, rec, _ in active_tasks if rec.task_id in addressed), None)
+                        attributed_rows = [
+                            {
+                                **self._make_defect(
+                                    pkg, requirement_id=check.name, evidence=check.detail,
+                                    file=self._canonical_task_path(owner) if owner else "",
+                                    owner_spec=owner, kind="runtime_assertion",
+                                ),
+                                "owner_task_ids": sorted(addressed),
+                            }
+                            for check in sorted(runtime_results, key=lambda item: item.name not in previous_runtime_passes)
+                            if not check.passed and check.name != "runtime_regression"
+                        ]
                     elif not addressed:
                         # Legacy fallback (plain-text QA defects / non-structured
                         # mechanical failures): attribute by changed-file path
@@ -5442,15 +5599,31 @@ class L3Engine:
                             + attempt_feedback
                         )
                     error_summary = attempt_feedback
+                    copy_errors = {
+                        (row["file"], row["kind"], str(row.get("asset_id") or ""))
+                        for row in attributed_rows if row.get("kind") in {
+                            "unresolved_copy_key", "unregistered_copy_key", "invalid_copy_key_name",
+                        }
+                    }
+                    # Compare the actual defect, independently of changing
+                    # line numbers or other errors reported in this round.
+                    repeated_copy_error = bool(copy_errors & seen_copy_errors)
+                    seen_copy_errors.update(copy_errors)
 
-                    # Capture rejected file contents for next rework attempt
-                    prior_contents = {}
-                    for rel in changed_files:
-                        p = sandbox_dir / rel
-                        if p.exists() and p.is_file() and not rel.endswith(".wav"):
-                            with p.open(encoding="utf-8", errors="replace") as previous:
-                                prior_contents[rel] = previous.read(48_001)
-
+                    # Feedback is scoped by ownership and grounded in the exact
+                    # candidate. Runtime assertions are replayed as a full suite.
+                    prior_contents = self._rework_texts(
+                        sandbox_dir, [rel for rel in changed_files if allow_rework_path(rel)],
+                    )
+                    scoped_feedback: dict[str, list[str]] = {}
+                    for item, detail in zip(attributed_rows, last_naming_repair_list, strict=True):
+                        for owner_id in item["owner_task_ids"]:
+                            scoped_feedback.setdefault(owner_id, []).append(detail)
+                    preserve = (
+                        "\n必须复验已通过的运行断言：" + "、".join(sorted(protected_runtime_checks))
+                        if protected_runtime_checks else ""
+                    )
+                    review_only = bool(last_qa and last_qa.review_blocked and not last_qa.defects)
                     naming_repeat_hit = False
                     for _, rec, is_targeted in active_tasks:
                         if is_targeted or not force_rework:
@@ -5463,22 +5636,47 @@ class L3Engine:
                                 if rec.status in ("running", "rework"):
                                     rec.status = "pending"
                                 continue
-                            rec.rework_count += 1
-                            rec.last_feedback = attempt_feedback
-                            rec.status = "rework"
+                            if not review_only:
+                                rec.rework_count += 1
+                            owned = scoped_feedback.get(rec.task_id)
+                            if owned and frozen_contract is not None and not naming_only:
+                                owned = owned[:1]
+                            rec.last_feedback = (
+                                ("【命名修复清单】\n" if naming_only else "逐项修复以下证据指向的问题：\n") + "\n".join(owned)
+                                if owned else attempt_feedback
+                            ) + preserve
+                            rec.status = "blocked" if review_only else "rework"
                             if fp and fp == rec.last_error_fingerprint:
                                 rec.consecutive_same_error += 1
                             else:
                                 rec.last_error_fingerprint = fp
                                 rec.consecutive_same_error = 1
-                            if rec.consecutive_same_error >= SAME_ERROR_BREAKER_THRESHOLD:
-                                if naming_only:
+                            if not review_only and rec.consecutive_same_error >= SAME_ERROR_BREAKER_THRESHOLD:
+                                if naming_only or repeated_copy_error:
                                     # Naming-class problems are deterministically
                                     # fixable: switch to directed repair instead of
                                     # escalating to human adjudication.
                                     naming_repeat_hit = True
                                 else:
                                     circuit_tripped = True
+
+                    last_failed_candidate_id = _retain(reverify=review_only)
+                    if review_only:
+                        break
+
+                    if repeated_copy_error:
+                        stop_reason = "同一文案读取问题再次出现，自动返工已停止。请按调用链定位键值来源后重试该切片。"
+                        error_summary += "\n" + stop_reason
+                        for _, rec, _ in active_tasks:
+                            if rec.task_id in addressed:
+                                rec.last_feedback = (
+                                    error_summary + "\n本次手动重试先检查失败调用的键值来源。"
+                                    "保留公共封装与原有行为，只改确认证据指向的常量、参数或分支。"
+                                )
+                        for check in last_mech_checks:
+                            if check.name == "slice_contract_copy_keys" and not check.passed:
+                                check.detail += "；" + stop_reason
+                        break
 
                     if circuit_tripped:
                         for _, rec, is_targeted in active_tasks:
@@ -5547,7 +5745,11 @@ class L3Engine:
                                 remaining_owners.update(row.get("owner_task_ids") or [])
                             retry_task_ids = remaining_owners or set()
 
-                    if not naming_only and attempt >= MAX_REWORK_ATTEMPTS - 1:
+                    stalled_attempts = 0 if runtime_progress else stalled_attempts + 1
+                    if (
+                        naming_only and attempt + 1 >= MAX_REWORK_ATTEMPTS + 2
+                        or not naming_only and stalled_attempts >= MAX_REWORK_ATTEMPTS
+                    ):
                         break
 
                     # Remove out-of-scope files from this failed attempt before retry so a fixed attempt is not poisoned
@@ -5566,17 +5768,14 @@ class L3Engine:
 
                 # If failed or circuit breaker tripped -> DO NOT MERGE, report receipt to L2
                 if circuit_tripped or not all(c.passed for c in last_mech_checks) or (last_qa and not last_qa.passed):
-                    if use_replay and prior_contents:
-                        checkpoint.parent.mkdir(parents=True, exist_ok=True)
-                        atomic_write_text(checkpoint, json.dumps({
-                            "binding": binding, "files": prior_contents,
-                        }, ensure_ascii=False))
-                    # Same-error detection alone is not enough: if the model keeps
-                    # producing *different* errors, attempts are still finite
-                    # (MAX_REWORK_ATTEMPTS) and an unmerged receipt must not send
-                    # run_waves back to re-pick the same dirty node forever.
-                    naming_exhausted = naming_only and not circuit_tripped
-                    retry_exhausted = not circuit_tripped and not naming_exhausted
+                    needs_review = bool(last_qa and last_qa.review_blocked and not last_qa.defects)
+                    naming_exhausted = (naming_only or repeated_copy_error) and not circuit_tripped
+                    retry_exhausted = not circuit_tripped and not naming_exhausted and not needs_review
+                    technical_block: Literal["", "naming_repair_exhausted", "retry_exhausted", "acceptance_review_required"] = (
+                        "acceptance_review_required" if needs_review
+                        else "naming_repair_exhausted" if naming_exhausted
+                        else "retry_exhausted" if retry_exhausted else ""
+                    )
                     if naming_exhausted:
                         for _, rec, is_targeted in active_tasks:
                             if is_targeted or not force_rework:
@@ -5589,20 +5788,23 @@ class L3Engine:
                             actor="命名修复守卫",
                             title=f"切片技术阻塞 · {pkg.title}",
                             message=(
-                                f"本轮命名类问题经 {MAX_REWORK_ATTEMPTS + 2} 次定向修复与自动补齐后仍未通过；"
-                                "已保留最后完整版本并停止合流，可在工作台重试该切片。"
+                                ("同一文案读取问题再次出现，工作台已停止重复发送返工请求。"
+                                 if repeated_copy_error else f"本轮命名类问题经 {attempt + 1} 次尝试仍未通过。")
+                                + "已保留最后完整版本并停止合流，可在工作台重试该切片。"
                                 f"最近命名修复清单：{'；'.join(last_naming_repair_list)[:300]}"
                             ),
                             payload={
                                 "group_id": pkg.group_id,
-                                "attempts": MAX_REWORK_ATTEMPTS + 2,
+                                "attempts": attempt + 1,
+                                "repeated_copy_error": repeated_copy_error,
                                 "error_fingerprint": fp,
                                 "error_summary": error_summary,
                                 "repair_list": last_naming_repair_list,
                             },
                         )
                     elif retry_exhausted:
-                        circuit_tripped = True
+                        # Budget exhaustion is a technical stop with a
+                        # retained candidate, not a repeated-error breaker.
                         for _, rec, is_targeted in active_tasks:
                             if is_targeted or not force_rework:
                                 rec.status = "blocked"
@@ -5613,13 +5815,13 @@ class L3Engine:
                             actor="返工预算守卫",
                             title=f"返工轮次耗尽 · {pkg.title}",
                             message=(
-                                f"本轮已用尽 {MAX_REWORK_ATTEMPTS} 次尝试，错误仍在变化，"
-                                "已停止自动重跑并上报 L2 待人工裁决。"
+                                f"本轮已尝试 {attempt + 1} 次，仍有未通过项。"
+                                "已保留失败候选，可手动重试该切片。"
                                 f"最近错误：{(error_summary or '')[:300]}"
                             ),
                             payload={
                                 "group_id": pkg.group_id,
-                                "attempts": MAX_REWORK_ATTEMPTS,
+                                "attempts": attempt + 1,
                                 "error_summary": error_summary,
                             },
                         )
@@ -5636,20 +5838,21 @@ class L3Engine:
                         preview_ready=l3.preview_ready,
                         preview_url=l3.preview_url,
                         circuit_breaker_tripped=circuit_tripped,
-                        technical_block="naming_repair_exhausted" if naming_exhausted else "",
+                        technical_block=technical_block,
+                        failed_candidate_id=last_failed_candidate_id,
                         source_spec_version=pkg.spec_version,
                         source_revision_id=pkg.source_revision_id,
                         error_summary=error_summary,
                         completed_at=utc_now_iso(),
                     )
-                    if circuit_tripped or naming_exhausted:
+                    if circuit_tripped or technical_block:
                         l3.status = "BLOCKED"
                     l3 = await self._persist_group_receipt(
                         project_id,
                         pkg.group_id,
                         l3,
                         receipt,
-                        status="BLOCKED" if (circuit_tripped or naming_exhausted) else None,
+                        status="BLOCKED" if (circuit_tripped or technical_block) else None,
                     )
                     return l3, receipt, False
 
@@ -5719,9 +5922,8 @@ class L3Engine:
                             last_qa=last_qa,
                             elapsed_min=elapsed_min,
                         )
-                    if use_replay:
-                        with contextlib.suppress(OSError):
-                            checkpoint.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        checkpoint.unlink(missing_ok=True)
                     return l3, receipt, False
                 except _MergeRejected as exc:
                     # A deterministic pre-commit rejection is a domain failure:
@@ -5732,6 +5934,7 @@ class L3Engine:
                             rec.status = "blocked"
                             rec.last_feedback = exc.message
                     l3.status = "BLOCKED"
+                    failed_candidate_id = _retain(reverify=True, reason=f"[{exc.code}] {exc.message}")
                     receipt = MergeAndVerifyReceipt(
                         group_id=pkg.group_id,
                         wave_index=pkg.wave_index,
@@ -5743,7 +5946,10 @@ class L3Engine:
                         produced_files=changed_files,
                         preview_ready=l3.preview_ready,
                         preview_url=l3.preview_url,
-                        circuit_breaker_tripped=True,
+                        technical_block="merge_rejected",
+                        failed_candidate_id=failed_candidate_id,
+                        source_spec_version=pkg.spec_version,
+                        source_revision_id=pkg.source_revision_id,
                         error_summary=f"[{exc.code}] {exc.message}",
                         completed_at=utc_now_iso(),
                     )
@@ -5763,6 +5969,12 @@ class L3Engine:
                         await self._ingest_receipt(project_id, receipt)
                     return l3, receipt, False
             except (Exception, asyncio.CancelledError) as exc:
+                retained_id = ""
+                if candidate_ready and capture_candidate is not None:
+                    try:
+                        retained_id = capture_candidate(reverify=True, reason=str(exc))
+                    except OSError:
+                        logger.warning("Could not retain interrupted candidate for %s", pkg.group_id, exc_info=True)
                 # Never overwrite a durable in-flight transaction with the stale
                 # pre-commit L3 snapshot captured before _commit_merge_transaction
                 # started. Doing so would erase active_transaction and strand
@@ -5791,12 +6003,25 @@ class L3Engine:
                         if isinstance(exc, WorkbenchError)
                         else "本轮执行已中断，稍后可重新运行就绪波次。"
                     ),
-                    payload={"group_id": pkg.group_id, "wave_index": pkg.wave_index},
+                    payload={"group_id": pkg.group_id, "wave_index": pkg.wave_index, "failed_candidate_id": retained_id},
                 )
                 raise
             finally:
                 # Always clean up temporary sandbox so zero leftover dirs/handles remain
                 safe_rmtree(sandbox_dir)
+
+    @staticmethod
+    def _rework_texts(sandbox: Path, paths: Iterable[str]) -> dict[str, str]:
+        previous: dict[str, str] = {}
+        for rel in paths:
+            path = sandbox / rel
+            if path.suffix.lower() in (".wav", ".png", ".jpg", ".ogg") or not path.is_file():
+                continue
+            if not path.resolve().is_relative_to(sandbox.resolve()):
+                continue
+            with path.open(encoding="utf-8", errors="replace") as source:
+                previous[rel] = source.read(48_001)
+        return previous
 
     def _file_belongs_to_task(self, rel_path: str, spec: Any) -> bool:
         return is_path_allowed(rel_path, list(spec.write_scopes or []))
@@ -8076,6 +8301,7 @@ class L3Engine:
                 plan_wave_replay(pkg).for_prompt()
                 if engine_id in ("html5_canvas", "html5_web") and spec.discipline == "system" else ""
             )
+            replay_section += runtime_scenario_prompt(frozen_runtime_scenarios(frozen_task_contract))
             upstream_section = (
                 "\n既有已接入模块源码，仅供衔接："
                 + json.dumps(self._replay_dependency_sources(pkg, sandbox_dir), ensure_ascii=False)
@@ -8107,6 +8333,29 @@ class L3Engine:
                 f"{hard_constraints_section}{code_convention_section}{naming_contract_section}\n\n"
                 f"{audio_contract_section}{replay_section}{upstream_section}{rework_section}"
             )
+            patch_path = self._canonical_task_path(spec)
+            if (
+                frozen_task_contract is not None and is_rework and patch_path
+                and patch_path in prior_contents
+                and is_path_allowed(patch_path, list(spec.write_scopes or []))
+            ):
+                target = sandbox_dir / patch_path
+                original = target.read_text(encoding="utf-8")
+                data, model_id, family = await self._call_llm_structured(
+                    project_id=project_id, slot="system_code", schema=GeneratedCodePatch,
+                    system_prompt=sys_prompt + "返工使用 edits，每项提供唯一匹配的 before 原文和 after 替换内容。",
+                    user_prompt=user_prompt + "\n只提交对应失败项的局部替换，保持其余代码不变。",
+                    preferred_model_id=str(getattr(spec, "routed_model_id", "") or ""),
+                )
+                try:
+                    updated = GeneratedCodePatch.model_validate(data).apply(original)
+                except ValueError as exc:
+                    rec._patch_error = f"候选上的局部修改无法应用：{exc}"
+                    return family
+                atomic_write_text(target, updated)
+                rec.model_used = model_id
+                rec.files_written = [patch_path]
+                return family
             data, model_id, family = await self._call_llm_structured(
                 project_id=project_id,
                 slot="system_code",
@@ -8620,9 +8869,9 @@ class L3Engine:
             elif kind == "copy_projection":
                 hint = "；文案表由工作台依据冻结契约重新写入"
             elif kind == "unregistered_copy_key":
-                hint = "；修正该读取点：使用语义匹配的冻结键。如果必须新增文案，请先修订上游契约"
+                hint = "；在调用链所示的值来源修复，公共读取封装继续接收参数"
             elif kind == "unresolved_copy_key":
-                hint = "；用显式分支分别读取字面量键"
+                hint = "；补齐断点处的键值来源。需要动态条件时，在调用侧用明确的冻结键描述各分支"
             elif kind == "frozen_copy_text_missing":
                 hint = "；请通过上游修订补齐原文并重新冻结"
             elif kind == "unregistered_audio_id":
@@ -8767,6 +9016,7 @@ class L3Engine:
                 evidence=evidence, naming_repairable=True, **kwargs,
             ))
 
+        frozen_texts: dict[str, str | None] = {}
         if frozen is None:
             # Older packages without a frozen contract keep their existing authoring flow.
             narrative = self._narrative_interaction_copy_keys(pkg, sandbox_dir)
@@ -8827,11 +9077,15 @@ class L3Engine:
                 continue
             for read in find_copy_reads(code, gdscript=rel.lower().endswith(".gd")):
                 key = read.key
+                path = " → ".join(read.trace)
+                trace = f"。追踪路径：{path}" if path else ""
                 if key is None:
-                    _report("unresolved_copy_key", rel, f"第 {read.line} 行文案读取未指定字面量键")
+                    _report("unresolved_copy_key", rel,
+                            f"第 {read.line} 行关联的文案键无法静态确定{trace}。断点：{read.reason}")
                 elif frozen is not None and key not in allowed:
                     _report("unregistered_copy_key", rel,
-                            f"第 {read.line} 行读取的文案键 {key!r} 不在冻结契约中", asset_id=key)
+                            f"第 {read.line} 行读取的文案键 {key!r} 不在冻结契约中{trace}。"
+                            f"{frozen_replacement_hint(key, frozen_texts)}", asset_id=key)
                 elif not COPY_KEY.fullmatch(key):
                     _report("invalid_copy_key_name", rel,
                             f"第 {read.line} 行读取的文案键 {key!r} 必须为小写 snake_case", asset_id=key)
@@ -9895,6 +10149,9 @@ class L3Engine:
                 "你是独立审校员，只对照实际产出与 L2 验收条款判卷。"
                 "每份文本证据标出是否完整。把证据不足和已确认缺陷分别描述，并指出具体文件与条款。"
                 "已有运行验收的条款，以同一候选实测结果为依据；只有发现实测未覆盖的具体缺陷才打回。"
+                "条款未明确的次数、帧数、容差与试听结论只标 warning，由人工确认；不得自设阈值。"
+                "从代码判定 error 时，必须附上完整关键分支的原样代码片段 code_excerpt，包含相关提前返回和条件。"
+                "如果结论针对现有运行断言，填写其 runtime_check_id。"
                 "使用可观察行为与验收条款匹配，业务状态的内部命名可以不同。不要因实现用词不同额外增加状态或流程。"
                 "静态模板中的空占位由正式程序填充；检查实际程序是否提供对应值及样式。"
                 "根据 WAV 时长、峰值和指纹检查音频文件的差异与相对音量，听感留给人工试听。"
@@ -9938,18 +10195,56 @@ class L3Engine:
             )
             payload = QAReviewOutput.model_validate(data)
             cross_verified = bool(family) and family not in producer_families
-            defect_texts, defect_items = _normalize_qa_defects(
+            _, raw_items = _normalize_qa_defects(
                 [item.model_dump() if isinstance(item, QADefectItem) else item for item in payload.defects]
             )
+            frozen = self._resolve_slice_contract(pkg)
+            clause_ids = {
+                item.get("id") for item in (frozen or {}).get("acceptance_clauses", [])
+                if isinstance(item, dict)
+            }
+            passed_runtime = {item.name for item in runtime_results or [] if item.passed}
+            warnings: list[str] = []
+            if frozen is not None and not runtime_results and any(task.discipline == "system" for task in pkg.tasks):
+                warnings.append("本切片暂无运行断言结果，独立审校的玩法意见依据静态证据。")
+            defect_items: list[dict[str, str]] = []
+            insufficient_evidence = False
+            for item in raw_items:
+                if item["severity"].lower() == "warning":
+                    warnings.append(item["text"])
+                    continue
+                if item.get("runtime_check_id") in passed_runtime:
+                    warnings.append(f"运行断言已通过 · {item['text']}")
+                    continue
+                if frozen is not None:
+                    evidence = excerpts.get(item["file"], {}).get("content", "")
+                    quote = item.get("code_excerpt", "").strip()
+                    if item["requirement_id"] not in clause_ids or not quote or quote not in evidence:
+                        warnings.append(f"待复核证据 · {item['text']}")
+                        insufficient_evidence = True
+                        continue
+                defect_items.append(item)
+            review_blocked = ""
+            if frozen is not None and not cross_verified:
+                review_blocked = "独立审校未取得不同模型家族的结论。请配置独立审校模型，再对同一候选复验。"
+                warnings.extend(f"待独立复核 · {item['text']}" for item in defect_items)
+                defect_items = []
+            elif insufficient_evidence and not payload.passed and not defect_items:
+                review_blocked = "审校未提供可核对的冻结条款和代码证据，请复验或明确条款。"
+            elif not raw_items and not payload.passed and frozen is not None:
+                review_blocked = "审校未说明失败对应的验收条款和证据，请复验。"
+            passed = not defect_items and not review_blocked and (bool(raw_items) or payload.passed)
             return IndependentQAResult(
-                passed=payload.passed,
+                passed=passed,
                 reviewer_model_id=model_id,
                 reviewer_family=family or "unknown",
                 cross_family_verified=cross_verified,
                 summary=payload.summary,
-                defects=defect_texts,
+                defects=[item["text"] for item in defect_items],
+                warnings=warnings,
+                review_blocked=review_blocked,
                 defect_items=defect_items,
-                spec_defect_suspected=payload.spec_defect_suspected,
+                spec_defect_suspected=payload.spec_defect_suspected and bool(defect_items) and not review_blocked,
             )
 
         # Mock mode deterministic QA check against acceptance clauses
@@ -10318,11 +10613,15 @@ class L3Engine:
                 ),
             )
             qa_payload = QAReviewOutput.model_validate(data)
-            qa_passed = bool(qa_payload.passed)
             qa_summary = qa_payload.summary
-            final_defect_texts, _ = _normalize_qa_defects(
+            _, final_findings = _normalize_qa_defects(
                 [item.model_dump() if isinstance(item, QADefectItem) else item for item in qa_payload.defects]
             )
+            final_defect_texts = [item["text"] for item in final_findings if item["severity"].lower() != "warning"]
+            qa_passed = not final_defect_texts and (bool(final_findings) or qa_payload.passed)
+            final_warnings = [item["text"] for item in final_findings if item["severity"].lower() == "warning"]
+            if final_warnings:
+                qa_summary += "\n审校提示：" + "；".join(final_warnings)
             for defect in final_defect_texts:
                 if defect not in blocking_issues:
                     blocking_issues.append(defect)

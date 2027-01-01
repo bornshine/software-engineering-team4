@@ -301,6 +301,7 @@ async def test_real_mode_adjudication_plans_are_generated_by_architect_ai(
     assert by_id["A_workaround"].title == "AI 方案 A · 保工期绕行"
     assert by_id["B_revise_spec"].keeps == "未受影响的已合流切片"
     assert by_id["C_scope_tradeoff"].cut_node_ids == ["grp_feature_ending"]
+    assert "方案 B 的受控修订" in by_id["C_scope_tradeoff"].description
     adjudication_calls = [
         c for c in llm.calls
         if getattr(c.get("schema"), "__name__", "") == "_AdjudicationPlanLLMOutput"

@@ -431,6 +431,92 @@ _ENGINE_LOOP_JS = """(function () {
     rafId = 0;
   }
 
+  function acceptanceModuleId(mod, index) {
+    return String(mod.module_id || mod.id || mod.name || ("module_" + (index + 1)));
+  }
+
+  // Deterministic facade over the REAL registered gameplay modules. Generated
+  // game code should not hand-write a second state machine just to expose a
+  // test adapter: reset/update/handleInput/snapshot below are the actual
+  // gameplay functions already running in the page.
+  function createAcceptanceFacade(modules) {
+    const valid = modules.filter(function (mod) {
+      return mod && typeof mod === "object";
+    });
+    const capabilities = { reset: [], tick: [], act: [], snapshot: [] };
+    valid.forEach(function (mod, index) {
+      const id = acceptanceModuleId(mod, index);
+      if (typeof (mod.reset || mod.initialize || mod.init) === "function") capabilities.reset.push(id);
+      if (typeof (mod.update || mod.tick) === "function") capabilities.tick.push(id);
+      if (typeof (mod.acceptanceAct || mod.handleInput || mod.onInput) === "function") capabilities.act.push(id);
+      if (typeof (mod.snapshot || mod.getSnapshot) === "function") capabilities.snapshot.push(id);
+    });
+    const facade = {
+      reset: async function () {
+        stop();
+        if (gameContext) {
+          if (gameContext.keys && typeof gameContext.keys.clear === "function") gameContext.keys.clear();
+          if (gameContext.pointer) gameContext.pointer.down = false;
+        }
+        for (const mod of valid) {
+          const fn = mod.reset || mod.initialize || mod.init;
+          if (typeof fn === "function") await fn.call(mod, gameContext);
+        }
+      },
+      tick: async function (seconds) {
+        const total = Number(seconds);
+        if (!Number.isFinite(total) || total <= 0) return;
+        // Use equal, binary-exact chunks. Repeatedly subtracting a drifting
+        // remainder made tick(0.5) sum to 0.49999999999999994 and produced
+        // spurious gte/eq failures in real gameplay snapshots.
+        const steps = Math.max(1, Math.ceil((total - 1e-12) / 0.0625));
+        const dt = total / steps;
+        for (let index = 0; index < steps; index += 1) {
+          for (const mod of valid) {
+            const fn = mod.update || mod.tick;
+            if (typeof fn === "function") await fn.call(mod, dt, gameContext);
+          }
+        }
+      },
+      act: async function (action, payload) {
+        let handled = false;
+        for (const mod of valid) {
+          const fn = mod.acceptanceAct || mod.handleInput || mod.onInput;
+          if (typeof fn === "function") {
+            const result = await fn.call(mod, action, payload, gameContext);
+            if (result === true) handled = true;
+          }
+        }
+        return handled;
+      },
+      snapshot: async function () {
+        const result = {};
+        for (let index = 0; index < valid.length; index += 1) {
+          const mod = valid[index];
+          const fn = mod.snapshot || mod.getSnapshot;
+          if (typeof fn !== "function") continue;
+          const raw = await fn.call(mod, gameContext);
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+          for (const key of Object.keys(raw)) {
+            if (!Object.prototype.hasOwnProperty.call(result, key)) result[key] = raw[key];
+          }
+          const id = acceptanceModuleId(mod, index);
+          if (result[id] && typeof result[id] === "object" && !Array.isArray(result[id])) {
+            result[id] = Object.assign({}, result[id], raw);
+          } else {
+            result[id] = raw;
+          }
+        }
+        return result;
+      },
+    };
+    Object.defineProperty(facade, "__gamecraftCapabilities", {
+      value: capabilities,
+      enumerable: false,
+    });
+    return facade;
+  }
+
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("keyup", onKeyUp);
 
@@ -507,6 +593,9 @@ _ENGINE_LOOP_JS = """(function () {
     for (const mod of valid) {
       const initFn = mod.init || mod.initialize;
       if (typeof initFn === "function") initFn(gameContext);
+    }
+    if (window.__GAMECRAFT_ACCEPTANCE__ === undefined || window.__GAMECRAFT_ACCEPTANCE__ === null) {
+      window.__GAMECRAFT_ACCEPTANCE__ = createAcceptanceFacade(valid);
     }
     start(
       function (dt) {
@@ -993,6 +1082,42 @@ async def _run_cdp_gate(
                 if not isinstance(results, list) or not results:
                     raise RuntimeError("浏览器没有返回玩法运行验收结果")
                 wave_replay_results.extend(results)
+            acceptance_plans = [
+                scenario for scenario in scenarios
+                if isinstance(scenario, dict) and scenario.get("kind") == "acceptance_replay"
+            ]
+            if acceptance_plans:
+                source = Path(__file__).with_name("acceptance_replay.js").read_text(encoding="utf-8")
+                preflight = await _eval_js(
+                    f"(() => {{ {source}\n"
+                    "const resolved = resolveAcceptanceAdapter(window);\n"
+                    "window.__GAMECRAFT_ACCEPTANCE_RESOLVED__ = resolved.adapter || null;\n"
+                    "const inspection = inspectAcceptanceAdapter(resolved.adapter);\n"
+                    "return { ok: inspection.ok, code: inspection.code, detail: inspection.detail, origin: resolved.origin }; })()"
+                )
+                if not isinstance(preflight, dict):
+                    raise RuntimeError("浏览器没有返回运行验收入口的预检结果")
+                if not preflight.get("ok"):
+                    wave_replay_results.append({
+                        "name": "runtime_acceptance_entry",
+                        "passed": False,
+                        "detail": str(preflight.get("detail") or "运行验收入口不可用"),
+                    })
+                else:
+                    wave_replay_results.append({
+                        "name": "runtime_acceptance_entry",
+                        "passed": True,
+                        "detail": str(preflight.get("detail") or "运行验收入口就绪。"),
+                    })
+                    for scenario in acceptance_plans:
+                        results = await _eval_js(
+                            f"(async () => {{ {source}\n"
+                            f"return await runAcceptanceReplay({json.dumps(scenario)}, "
+                            "window.__GAMECRAFT_ACCEPTANCE_RESOLVED__); })()"
+                        )
+                        if not isinstance(results, list) or not results:
+                            raise RuntimeError("浏览器没有返回冻结验收场景的实测结果")
+                        wave_replay_results.extend(results)
         finally:
             reader_task.cancel()
             try:

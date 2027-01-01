@@ -801,6 +801,11 @@ async def test_error_fingerprint_stability_and_breaker(tmp_path: Path) -> None:
     )
     assert fp1 == fp2
     assert len(fp1) == 16
+    check = MechanicalCheckItem(name="runtime_scenario:jump:2", passed=False, detail="实测高度 1")
+    same_assertion = check.model_copy(update={"detail": "实测高度 2"})
+    other_assertion = check.model_copy(update={"name": "runtime_scenario:jump:3"})
+    assert compute_error_fingerprint([check]) == compute_error_fingerprint([same_assertion])
+    assert compute_error_fingerprint([check]) != compute_error_fingerprint([other_assertion])
 
 
 # ---------------------------------------------------------------------------
@@ -1165,7 +1170,7 @@ async def test_real_audio_contract_blocks_unregistered_ids_and_recovers_with_fee
 
 
 @pytest.mark.asyncio
-async def test_exhausted_varying_qa_failures_block_and_open_adjudication(
+async def test_exhausted_varying_qa_failures_preserve_candidate_without_same_error_breaker(
     tmp_path: Path,
 ) -> None:
     """Divergent retries must not send run_waves back to the same dirty node forever."""
@@ -1198,7 +1203,11 @@ async def test_exhausted_varying_qa_failures_block_and_open_adjudication(
     settings, projects, plugin, llm, l2, l3, pid = _build_env(
         tmp_path, execution_mode="real", llm_handler=always_different_qa
     )
+    from app.services.l2_engine import L2Engine
+    scheduler = L2Engine(settings, l3.db, l3.event_bus, l3.locks, projects, llm, None, l3.plugins, None)
+    l2.ingest_l3_receipt = scheduler.ingest_l3_receipt
     _, _, l2_state, _ = projects.load_all(pid)
+    l2_state.budget.unlimited_authorized = True
     foundation = next(n for n in l2_state.nodes if n.node_id == "grp_foundation")
     foundation.status = "merged"
     pilot = next(n for n in l2_state.nodes if n.node_id == "grp_pilot")
@@ -1211,11 +1220,16 @@ async def test_exhausted_varying_qa_failures_block_and_open_adjudication(
 
     pilot_receipt = next(r for r in state.receipts if r.group_id == "grp_pilot")
     assert pilot_receipt.merged is False
-    assert pilot_receipt.circuit_breaker_tripped is True
+    assert not pilot_receipt.circuit_breaker_tripped
+    assert pilot_receipt.technical_block == "retry_exhausted"
+    assert pilot_receipt.failed_candidate_id
+    saved = settings.history_dir / pid / "rework" / pilot_receipt.failed_candidate_id
+    assert (saved / "files" / "src/modules/core_game.js").is_file()
     assert state.status == "BLOCKED"
     assert qa_calls["n"] == 3  # exactly MAX_REWORK_ATTEMPTS, no outer-loop spin
     _, _, l2_after, _ = projects.load_all(pid)
-    assert l2_after.status == "AWAITING_ADJUDICATION"
+    assert l2_after.status == "RUNNING"
+    assert not l2_after.adjudication_cases
     assert all(
         rec.status == "blocked"
         for rec in state.tasks.values()

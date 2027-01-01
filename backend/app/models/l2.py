@@ -183,6 +183,26 @@ class WaveTaskPackage(BaseModel):
     slice_contract: dict[str, Any] | None = None
 
 
+class RuntimeTick(BaseModel):
+    op: Literal["tick"]
+    seconds: float = Field(gt=0, le=60)
+
+
+class RuntimeAction(BaseModel):
+    op: Literal["act"]
+    action: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    payload: dict[str, str | int | float | bool | None] = Field(default_factory=dict, max_length=12)
+
+
+class RuntimeAssertion(BaseModel):
+    op: Literal["assert"]
+    requirement_id: str = Field(min_length=1)
+    criterion: str = Field(min_length=1, max_length=1200)
+    path: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*){0,5}$")
+    comparison: Literal["eq", "ne", "gt", "gte", "lt", "lte"]
+    expected: str | int | float | bool | None
+
+
 class AcceptanceScenario(BaseModel):
     scenario_id: str
     title: str
@@ -190,6 +210,7 @@ class AcceptanceScenario(BaseModel):
     steps: list[str] = Field(default_factory=list)
     assertions: list[str] = Field(default_factory=list)
     forbidden_events: list[str] = Field(default_factory=list)
+    runtime_steps: list[RuntimeTick | RuntimeAction | RuntimeAssertion] = Field(default_factory=list, max_length=40)
     self_check_passed: bool = True
     self_check_notes: list[str] = Field(default_factory=list)
 

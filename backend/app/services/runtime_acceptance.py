@@ -1,9 +1,51 @@
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
+from typing import Any
 
-from app.models.l2 import WaveTaskPackage
+from app.models.l2 import AcceptanceScenario, WaveTaskPackage
+
+
+RUNTIME_ACCEPTANCE_ENTRY_CHECK = "runtime_acceptance_entry"
+
+
+def frozen_runtime_scenarios(contract: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if contract is None:
+        return []
+    return [
+        {"kind": "acceptance_replay", **AcceptanceScenario.model_validate(row).model_dump(mode="json")}
+        for row in contract.get("runtime_scenarios") or []
+    ]
+
+
+def runtime_assertion_ids(scenarios: list[dict[str, Any]]) -> set[str]:
+    return {
+        f"runtime_scenario:{scenario['scenario_id']}:{index}"
+        for scenario in scenarios
+        for index, step in enumerate(scenario["runtime_steps"], 1)
+        if step["op"] == "assert"
+    }
+
+
+def runtime_scenario_prompt(scenarios: list[dict[str, Any]]) -> str:
+    if not scenarios:
+        return ""
+    return (
+        "\n【冻结的运行验收】基础运行时会根据通过 window.GAMECRAFT_REGISTER_MODULE 注册的正式模块自动生成 "
+        "window.__GAMECRAFT_ACCEPTANCE__：reset() 停止自主计时并调用模块 reset(game)（缺省回退 init），"
+        "tick(seconds) 小步调用实际 update(dt, game)，act(action,payload) 调用实际 "
+        "handleInput(action,payload,game)，snapshot() 聚合各模块 snapshot(game) 返回的真实状态。"
+        "不要另写一套用于通过验收的状态机，也不要自行覆盖 window.__GAMECRAFT_ACCEPTANCE__。"
+        "模块必须复用实际玩法函数导出 init/update/handleInput/snapshot，并提供 reset(game)（或可重复调用的 init）恢复初值。"
+        "snapshot 返回当前真实状态的普通对象，其顶层字段会直接合并，同时整个快照也会以模块 module_id 为命名空间暴露；"
+        "冻结场景中的每个 path 都必须可按此读取。若 path 使用其它命名空间或别名（例如 skill_wheel），"
+        "请在负责的模块 snapshot 中返回对应的真实字段或对象，不要编造无关数据。"
+        "handleInput 必须接收冻结场景中的 action 并复用真实玩法函数。"
+        "浏览器按以下场景逐步断言，每个场景先重置。保留已经通过的动作、字段和行为。\n"
+        + json.dumps(scenarios, ensure_ascii=False)
+    )
 
 
 @dataclass(frozen=True)

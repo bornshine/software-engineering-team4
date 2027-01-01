@@ -335,23 +335,30 @@ class ProjectService:
                 receipt = latest_receipts.get(node.node_id)
                 if node.status not in ("dirty", "blocked") or receipt is None or not receipt.is_technical_block:
                     continue
-                if receipt.source_spec_version and receipt.source_spec_version != l2.spec_version:
+                if receipt.source_spec_version and receipt.source_spec_version != (node.source_spec_version or l2.spec_version):
                     continue
-                if receipt.source_revision_id and receipt.source_revision_id != l2.current_revision_id:
+                if receipt.source_revision_id and receipt.source_revision_id != (node.source_revision_id or l2.current_revision_id):
                     continue
                 recovery_pending = (
                     l3.recovery is not None and l3.recovery.status in ("interrupted", "recovering")
                     and l3.recovery.requires_human_choice
                 )
                 allow_retry = l2.status == "RUNNING" and not recovery_pending
+                label, summary = {
+                    "retry_exhausted": ("切片返工耗尽", "自动返工已耗尽。可从保留的失败候选继续重试。"),
+                    "acceptance_review_required": (
+                        "切片待复核", "该候选已保留。请根据失败原因准备审校证据，再复验这份候选。",
+                    ),
+                    "merge_rejected": ("合流前校验未通过", "该候选已保留。请查看校验失败原因后重试。"),
+                }.get(receipt.technical_block, ("切片技术阻塞", "自动返工已耗尽，切片停止合流。请查看失败原因后重试。"))
                 projected.append(
                     AttentionItem(
                         item_id=f"technical_block:{node.node_id}:{receipt.completed_at}",
                         kind="l3_technical_block",
                         layer="l3",
                         blocking=True,
-                        title=f"切片技术阻塞 · {node.title}",
-                        summary="自动返工已耗尽，切片停止合流。请查看失败原因后重试。",
+                        title=f"{label} · {node.title}",
+                        summary=summary,
                         payload={
                             "group_id": node.node_id,
                             "retry_available": allow_retry,
@@ -589,6 +596,8 @@ class ProjectService:
         current_layer: str = "l3",
         expected_l2_revision: int | None = None,
         expected_l3_revision: int | None = None,
+        decision: HumanDecision | None = None,
+        decision_invalidations: dict[str, str] | None = None,
     ) -> tuple[L2State, L3State]:
         """Commit L2 and L3 state in one SQLite transaction.
 
@@ -603,6 +612,8 @@ class ProjectService:
                 current_layer=current_layer,
                 expected_l2_revision=expected_l2_revision,
                 expected_l3_revision=expected_l3_revision,
+                decision=decision.model_dump(mode="json") if decision else None,
+                decision_invalidations=decision_invalidations,
             )
         except OptimisticLockError as exc:
             raise WorkbenchError("STATE_CONFLICT", details={"layer": exc.layer, "expected": exc.expected, "actual": exc.actual}) from exc
@@ -630,6 +641,7 @@ class ProjectService:
         note: str = "",
         actor: str = "人类导演",
         client_request_id: str = "",
+        persist: bool = True,
     ) -> HumanDecision:
         from app.models.governance import HumanDecision
 
@@ -664,6 +676,8 @@ class ProjectService:
             client_request_id=client_request_id,
             created_at=utc_now_iso(),
         )
+        if not persist:
+            return decision
         try:
             self.db.append_human_decision(decision.model_dump(mode="json"))
         except sqlite3.IntegrityError:

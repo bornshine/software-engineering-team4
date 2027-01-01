@@ -854,7 +854,7 @@ async def test_adjudication_option_b_transitive_reuse_and_option_c_cut(tmp_path:
     assert set(ledger.reused_node_ids) == {"grp_foundation", "grp_pilot_slice", "grp_feature_slice_2"}
 
     # Option C test in a fresh project: cuts non-core feature slice to protect budget.
-    proj_c, l2_c, _, _, _ = _build_env(tmp_path / "opt_c", time_budget_minutes=60.0)
+    proj_c, l2_c, _, l1_c, _ = _build_env(tmp_path / "opt_c", time_budget_minutes=60.0)
     l2_c.handshake_from_l1(proj_c)
     l2_c.select_engine(proj_c, L2GateEngineRequest(engine_id="html5_canvas"))
     await l2_c.generate_plan(proj_c)
@@ -885,11 +885,45 @@ async def test_adjudication_option_b_transitive_reuse_and_option_c_cut(tmp_path:
     cut_nodes = [n for n in state_c.nodes if n.status == "cut"]
     assert len(cut_nodes) >= 1
     assert any(n.node_id in opt_c.cut_node_ids for n in cut_nodes)
+    assert len(l1_c.received_orders) == 1
+    assert state_c.spec_version == "v1.1.0"
+    assert state_c.adjudication_cases[-1].revision_order.status == "applied"
+    resumed = next(node for node in state_c.nodes if node.node_id == "grp_pilot_slice")
+    assert resumed.slice_contract["spec_version"] == state_c.spec_version
 
 
 # ---------------------------------------------------------------------------
 # 7. Acceptance scenario 0-token self-check (Chapter 7.2C #9)
 # ---------------------------------------------------------------------------
+
+
+async def test_runtime_scenario_requires_threshold_from_frozen_requirement(tmp_path: Path) -> None:
+    project_id, engine, projects, _, _ = _build_env(tmp_path)
+    bundle = projects.load_all(project_id)[1].frozen_bundle
+    requirement = bundle.system_requirements[0]
+    criterion = "充能进度达到 2 点"
+    bundle.system_requirements[0] = requirement.model_copy(update={"acceptance_criteria": criterion})
+
+    class ScenarioLLM:
+        async def invoke_structured(self, **kwargs: Any) -> tuple[Any, None]:
+            return kwargs["schema"].model_validate({"scenarios": [
+                {
+                    "scenario_id": f"energy_{expected}", "title": "充能验收",
+                    "target_req_ids": [requirement.req_id], "steps": ["执行充能动作"],
+                    "assertions": [criterion], "runtime_steps": [{
+                        "op": "assert", "requirement_id": requirement.req_id, "criterion": criterion,
+                        "path": "energy", "comparison": "eq", "expected": expected,
+                    }],
+                } for expected in (2, 4)
+            ]}), None
+
+    engine.llm_client = ScenarioLLM()
+    grounded, unsupported = await engine._generate_acceptance_scenarios(
+        project_id=project_id, execution_mode="real", bundle=bundle,
+    )
+    assert grounded.runtime_steps[0].expected == 2
+    assert not unsupported.runtime_steps
+    assert "比较值" in unsupported.self_check_notes[0]
 
 
 def test_acceptance_scenario_self_check_operators_negations_and_empty_steps() -> None:

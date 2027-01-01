@@ -1140,6 +1140,11 @@ export interface AcceptanceScenario {
   steps: string[];
   assertions: string[];
   forbidden_events: string[];
+  runtime_steps?: Array<
+    | { op: "tick"; seconds: number }
+    | { op: "act"; action: string; payload?: Record<string, string | number | boolean | null> }
+    | { op: "assert"; requirement_id: string; criterion: string; path: string; comparison: "eq" | "ne" | "gt" | "gte" | "lt" | "lte"; expected: string | number | boolean | null }
+  >;
   self_check_passed: boolean;
   self_check_notes: string[];
 }
@@ -1449,6 +1454,8 @@ export interface IndependentQAResult {
   cross_family_verified: boolean;
   summary: string;
   defects: string[];
+  warnings?: string[];
+  review_blocked?: string;
   spec_defect_suspected: boolean;
 }
 
@@ -1518,7 +1525,8 @@ export interface MergeAndVerifyReceipt {
   preview_ready: boolean;
   preview_url: string;
   circuit_breaker_tripped: boolean;
-  technical_block?: "" | "naming_repair_exhausted";
+  technical_block?: "" | "naming_repair_exhausted" | "retry_exhausted" | "acceptance_review_required" | "merge_rejected";
+  failed_candidate_id?: string;
   error_summary: string;
   completed_at: string;
   artifact_version?: number;

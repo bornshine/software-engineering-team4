@@ -508,7 +508,7 @@ def self_check_acceptance_scenarios(
 
     checked: list[AcceptanceScenario] = []
     for scenario in scenarios:
-        notes: list[str] = []
+        notes: list[str] = list(scenario.self_check_notes)
         passed = True
 
         non_empty_steps = [s.strip() for s in scenario.steps if s and s.strip()]
@@ -2071,6 +2071,7 @@ class L2Engine:
         l3_dirty_node_ids: set[str] = set()
         decision_action = req.option_id
         revision_event: dict[str, Any] | None = None
+        decision_invalidations: dict[str, str] = {}
 
         if req.option_id == "A_workaround":
             for nid in option.dirty_node_ids:
@@ -2087,21 +2088,23 @@ class L2Engine:
                 touched_node_ids.add(nid)
                 l3_dirty_node_ids.add(nid)
 
-        elif req.option_id == "C_scope_tradeoff":
-            for nid in option.cut_node_ids:
-                node = node_map.get(nid)
-                if node is None:
-                    continue
-                node.status = "cut"
-                touched_node_ids.add(nid)
-                l3_dirty_node_ids.add(nid)
-            target = node_map.get(case.target_group_id)
-            if target is not None and target.status != "cut":
-                target.status = "dirty"
-                touched_node_ids.add(target.node_id)
-                l3_dirty_node_ids.add(target.node_id)
-
-        elif req.option_id == "B_revise_spec":
+        elif req.option_id in ("B_revise_spec", "C_scope_tradeoff"):
+            revision_note = note
+            if req.option_id == "C_scope_tradeoff":
+                # C authorizes the same controlled revision as B and pays
+                # for it by cutting the listed side slices. Both changes
+                # become visible together after the revision is validated.
+                repair = next((o.description for o in case.options if o.option_id == "B_revise_spec"), "")
+                revision_note = "\n".join(filter(None, [
+                    case.problem_statement, f"采用配套的定向修订：{repair}" if repair else "", note,
+                ]))
+                for nid in option.cut_node_ids:
+                    node = node_map.get(nid)
+                    if node is None:
+                        continue
+                    node.status = "cut"
+                    touched_node_ids.add(nid)
+                    l3_dirty_node_ids.add(nid)
             prev_l1_for_rollback = l1.model_copy(deep=True)
             prev_snapshot_for_rollback = (
                 l1.frozen_bundle.snapshot_dir if l1.frozen_bundle else ""
@@ -2114,6 +2117,8 @@ class L2Engine:
                         affected_req_ids.append(rid)
             if not affected_req_ids:
                 for nid in option.dirty_node_ids:
+                    if nid not in node_map or node_map[nid].status == "cut":
+                        continue
                     node = node_map.get(nid)
                     if node is None:
                         continue
@@ -2142,7 +2147,7 @@ class L2Engine:
                 case=case,
                 target=target,
                 affected_req_ids=affected_req_ids,
-                note=note,
+                note=revision_note,
                 actor=req.director_name,
                 now=now,
             )
@@ -2211,33 +2216,19 @@ class L2Engine:
             if l3_dirty_node_ids:
                 l3.spec_version = new_version
                 l3.revision_id = revision_id
-            invalidated_ids: list[str] = []
-            invalidated_ids.extend(
-                self.projects.invalidate_decisions(
-                    project_id,
-                    reason=f"受控改案升至 {new_version}，历史计划批准失效：{note[:80]}",
-                    gates=["plan_approval"],
-                )
-            )
-            if l3_dirty_node_ids:
-                invalidated_ids.extend(
-                    self.projects.invalidate_decisions(
-                        project_id,
-                        reason=f"受控改案升至 {new_version}：{note[:80]}",
-                        gates=["slice_inspect", "manual_review"],
-                        target_ids=sorted(l3_dirty_node_ids),
-                    )
-                )
-            if l3_dirty_node_ids:
-                # ST-05: a project-scope release approval cannot survive a
-                # revision that dirties slices; invalidate it at project scope.
-                invalidated_ids.extend(
-                    self.projects.invalidate_decisions(
-                        project_id,
-                        reason=f"受控改案升至 {new_version}：{note[:80]}",
-                        gates=["gate_release"],
-                    )
-                )
+            revision_reason = f"受控改案升至 {new_version}：{revision_note[:80]}"
+            for decision in self.projects.list_decisions(project_id):
+                if decision.invalidated:
+                    continue
+                if decision.gate == "plan_approval":
+                    decision_invalidations[decision.decision_id] = f"{revision_reason}，旧排期批准失效"
+                elif (
+                    decision.gate in ("slice_inspect", "manual_review")
+                    and decision.target_id in l3_dirty_node_ids
+                    or decision.gate == "gate_release" and l3_dirty_node_ids
+                ):
+                    decision_invalidations[decision.decision_id] = revision_reason
+            invalidated_ids = list(decision_invalidations)
             saved_minutes = round(sum(node_map[nid].est_minutes for nid in reused_merged_ids if nid in node_map), 2)
             preserved = [n.node_id for n in l2.nodes if n.status == "merged" and n.node_id not in set(dirty_ids)]
             affected_tasks = [t.task_id for nid in dirty_ids if nid in node_map for t in node_map[nid].tasks]
@@ -2254,7 +2245,7 @@ class L2Engine:
                     new_spec_version=new_version,
                     previous_spec_sha256=old_sha,
                     new_spec_sha256=new_sha,
-                    reason=note,
+                    reason=revision_note,
                     diff_summary=diff_summary,
                     affected_req_ids=list(affected_req_ids),
                     affected_node_ids=list(dirty_ids),
@@ -2321,7 +2312,7 @@ class L2Engine:
             req.option_id in ("A_workaround", "B_revise_spec", "C_scope_tradeoff")
             and option.new_authorized_minutes is not None
             and not req.unlimited
-            and not (req.option_id == "B_revise_spec" and not plan_was_approved)
+            and not (revision_event is not None and not plan_was_approved)
         ):
             ledger_now = ensure_budget_ledger(l2, time_budget)
             sync_budget_ledger(l2, time_budget)
@@ -2361,6 +2352,7 @@ class L2Engine:
             note=note,
             actor=req.director_name,
             client_request_id=req.client_request_id,
+            persist=revision_event is None,
         )
         case.decision_id = decision.decision_id
 
@@ -2372,7 +2364,7 @@ class L2Engine:
         budget_blocked = project_budget_blocked(l2, time_budget) and req.option_id != "E_pause_or_stop"
         if req.option_id == "E_pause_or_stop":
             l2.status = "PAUSED"
-        elif req.option_id == "B_revise_spec" and not plan_was_approved:
+        elif revision_event is not None and not plan_was_approved:
             # BUD-06 / ST-02: the revised plan is a new plan. It returns to the
             # plan approval gate (which shows the new projection and confirms
             # the budget as part of approval) instead of stacking another
@@ -2393,7 +2385,7 @@ class L2Engine:
             l2.status = "RUNNING"
 
         decision_summary = f"案件「{case.title}」已按 {req.option_id} 执行。"
-        if req.option_id == "B_revise_spec" and l2.reuse_ledger:
+        if revision_event is not None and l2.reuse_ledger:
             ledger_item = l2.reuse_ledger[-1]
             decision_summary += (
                 f"已受控升版至 {l2.spec_version}，复用 {len(ledger_item.reused_node_ids)} 个已合流切片，"
@@ -2415,7 +2407,7 @@ class L2Engine:
 
         # CON-05: A/B/C cross-layer stale marks (and revision version) are
         # committed together with L2 in one DB transaction.
-        cross_layer = bool(l3_dirty_node_ids) and req.option_id in (
+        cross_layer = revision_event is not None or bool(l3_dirty_node_ids) and req.option_id in (
             "A_workaround",
             "B_revise_spec",
             "C_scope_tradeoff",
@@ -2429,6 +2421,8 @@ class L2Engine:
                     current_layer="l3",
                     expected_l2_revision=base_revision,
                     expected_l3_revision=base_l3_revision,
+                    decision=decision if revision_event is not None else None,
+                    decision_invalidations=decision_invalidations,
                 )
             else:
                 saved_l2 = self.projects.save_l2(
@@ -2437,7 +2431,7 @@ class L2Engine:
         except Exception:
             # REV-07: the final commit failed -> the frozen L1 bundle must not
             # advance ahead of L2; roll it back so the case can be retried.
-            if req.option_id == "B_revise_spec":
+            if revision_event is not None:
                 self._restore_l1_after_failed_revision(
                     project_id, prev_l1_for_rollback, prev_snapshot_for_rollback
                 )
@@ -4756,6 +4750,12 @@ class L2Engine:
                     system_prompt=(
                         "你是游策工作台独立审校官。请基于冻结策划包生成 3-5 条可执行的游戏验收场景，"
                         "每条必须包含非空 steps、可验证的 assertions（支持 >=, <=, >, <）与 forbidden_events。"
+                        "条款明确给出可观测行为时，在 runtime_steps 里以 act、tick、assert 写出输入、时间和结果，"
+                        "场景仅关联同一玩法切片的需求。assert 的 path 对应真实游戏状态，尽量覆盖边界条件。"
+                        "每项 assert 填写 requirement_id 和 acceptance_criteria 中对应的逐字原文 criterion。"
+                        "不同场景从初始状态运行。"
+                        "只编写冻结条款已明确支持的比较值和动作，不猜测次数、阈值或允许误差。"
+                        "含义有歧义或需要主观试听的条款，在人工步骤写清待确认点，runtime_steps 留空。"
                     ),
                     user_prompt=json.dumps(
                         {
@@ -4780,7 +4780,27 @@ class L2Engine:
                     project_id, layer="l2", slot="independent_qa", error=err
                 )
                 raise
-            return self._filter_scenarios_to_bundle(list(payload.scenarios), bundle)
+            scenarios = self._filter_scenarios_to_bundle(list(payload.scenarios), bundle)
+            requirements = self._bundle_reqs_by_id(bundle)
+            for scenario in scenarios:
+                assertions = [step for step in scenario.runtime_steps if step.op == "assert"]
+                if not scenario.runtime_steps:
+                    continue
+                invalid = not assertions or any(
+                    step.requirement_id not in scenario.target_req_ids
+                    or step.requirement_id not in requirements
+                    or " ".join(step.criterion.split()) not in
+                       " ".join(requirements[step.requirement_id].acceptance_criteria.split())
+                    or (type(step.expected) in (int, float) and not any(
+                        float(number) == step.expected
+                        for number in re.findall(r"(?<![\w.])-?\d+(?:\.\d+)?", step.criterion, flags=re.ASCII)
+                    ))
+                    for step in assertions
+                )
+                if invalid:
+                    scenario.runtime_steps = []
+                    scenario.self_check_notes.append("实测断言依据不足，需确认条款与比较值后再转为自动验收。")
+            return scenarios
 
         # Mock mode: deterministic scenarios directly derived from frozen bundle.
         scenarios: list[AcceptanceScenario] = []
@@ -5060,7 +5080,7 @@ class L2Engine:
         system_prompt = (
             "你是游策工作台的 L2 架构师，负责在紧急裁决室中统筹生成 3 套带时间账单的量化方案："
             "A_workaround（保工期绕行，不改冻结策划案）、B_revise_spec（定向修订策划案并受控升版，"
-            "仅标脏受影响切片、未变切片复用）、C_scope_tradeoff（置换减重保总期，采纳修改同时裁剪非核心支线）。"
+            "仅标脏受影响切片、未变切片复用）、C_scope_tradeoff（执行与 B 相同的定向修订，同时裁剪非核心支线）。"
             "必须恰好输出 A_workaround / B_revise_spec / C_scope_tradeoff 各 1 个选项，每项完整填写"
             " title、description、tradeoff_note、keeps、loses，写清预计投入、保住什么、失去或降级什么、是否需要重新验收。"
             "cut_node_ids 只能从 eligible_cut_node_ids 中选择；当存在可裁节点时方案 C 至少选择一个，否则留空。"
@@ -5355,9 +5375,9 @@ class L2Engine:
                 option_id="C_scope_tradeoff",
                 title=(c_text.title.strip() if c_text else "方案 C · 置换减重保总期"),
                 description=(
-                    c_text.description.strip()
-                    if c_text
-                    else "采纳本次调整的同时，裁减非核心支线切片以守住总时间预算。"
+                    "执行方案 B 的受控修订，同时裁剪本方案列出的非核心支线。修订与裁剪将一起提交。"
+                    if cut_node_ids
+                    else "执行方案 B 的受控修订。当前没有可裁剪的非核心支线。"
                 ),
                 delta_minutes=c_delta,
                 dirty_node_ids=sorted(seed_ids),
@@ -5369,7 +5389,7 @@ class L2Engine:
                     else (
                         f"裁剪 {', '.join(cut_node_ids)} 可节省 {cut_saved:.1f} 分钟以保护总工期。"
                         if cut_node_ids
-                        else "当前无更多可裁支线，可按最小改动压减表现细节。"
+                        else "当前无可裁支线，工期按修订后的切片重新估算。"
                     )
                 ),
                 keeps=(
@@ -5383,7 +5403,7 @@ class L2Engine:
                     else (
                         f"裁减非核心范围：{', '.join(cut_node_ids)}"
                         if cut_node_ids
-                        else "压减部分表现细节"
+                        else "需复核受修订影响的方案与产物"
                     )
                 ),
                 requires_reacceptance=True,
@@ -5833,6 +5853,21 @@ class L2Engine:
                     }
                 )
 
+        runtime_scenarios: list[dict[str, Any]] = []
+        if l2.selected_engine in ("html5_canvas", "html5_web") and any(task.discipline == "system" for task in ordered_tasks):
+            existing = node.slice_contract or {}
+            if node.source_spec_version and node.source_spec_version != l2.spec_version and existing:
+                runtime_scenarios = list(existing.get("runtime_scenarios") or [])
+            else:
+                req_ids = {rid for task in ordered_tasks for rid in task.req_ids} | set(node.req_ids)
+                runtime_scenarios = [
+                    scenario.model_dump(mode="json")
+                    for scenario in l2.acceptance_scenarios
+                    if scenario.self_check_passed and scenario.target_req_ids
+                    and set(scenario.target_req_ids).issubset(req_ids)
+                    and any(step.op == "assert" for step in scenario.runtime_steps)
+                ]
+
         return {
             "group_id": node.node_id,
             "spec_version": node.source_spec_version
@@ -5844,6 +5879,7 @@ class L2Engine:
             "numeric_constants": numeric,
             "file_assets": file_assets,
             "acceptance_clauses": clauses,
+            **({"runtime_scenarios": runtime_scenarios} if runtime_scenarios else {}),
         }
 
     def _freeze_slice_contract(

@@ -218,10 +218,10 @@ export function AttentionModal() {
     }
     setSubmittingDecision(true);
     try {
-      if (optionId === "B_revise_spec") {
+      if (optionId === "B_revise_spec" || optionId === "C_scope_tradeoff") {
         const ok = await confirmImpact(
           { action: "revision" },
-          `受控改案（方案 B） · ${adjCase.case_id}`
+          `${optionId === "C_scope_tradeoff" ? "受控改案并裁剪支线（方案 C）" : "受控改案（方案 B）"} · ${adjCase.case_id}`
         );
         if (!ok) return;
       }
