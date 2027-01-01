@@ -30,13 +30,21 @@ from se_contracts.integration import (
     IntegrationSnapshot,
 )
 from se_contracts.protocol import IntegrationError
+from se_contracts.rework_ledger import (
+    append_round as _append_rework_ledger_round,
+    summarize_failure as _summarize_rework_failure,
+)
 from se_contracts.schemas import OrchestratorError
 
 from .integ_runtime import (
     existing_system_declaration_texts as _integ_existing_declaration_texts,
     existing_system_declarations as _integ_existing_declarations,
 )
-from .rework import TOTAL_MERGE_SCOPE, active_freezes
+from .rework import (
+    TOTAL_MERGE_SCOPE,
+    active_freezes,
+    total_rejection_constraint_entry,
+)
 from ._service_helpers import (
     MUTABLE_PROJECT_STATES,
     TOTAL_RAISED_CONFLICT_CODES,
@@ -77,6 +85,9 @@ QA_FINAL_REWORK_CHECKLIST_DETAIL_LIMIT = 1000
 QA_FINAL_REWORK_CHECKLIST_FIX_LIMIT = 700
 QA_FINAL_REWORK_CHECKLIST_PATH_LIMIT = 240
 QA_FINAL_REWORK_CHECKLIST_CATEGORY_LIMIT = 80
+QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_REASON_LIMIT = 240
+QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_DETAIL_LIMIT = 1200
+QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_STEP_LIMIT = 120
 
 
 def _clip_checklist_text(value, limit):
@@ -119,11 +130,64 @@ def _compact_checklist_finding(finding):
     }
 
 
+def _compact_release_gate_error(value):
+    """Compact a QA-FINAL ``release_gate_error`` report field for checklist use."""
+    if isinstance(value, str):
+        text = _clip_checklist_text(value, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_DETAIL_LIMIT)
+        if not text:
+            return None
+        return {
+            "reason": _clip_checklist_text(
+                value, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_REASON_LIMIT
+            ),
+            "detail": text,
+        }
+    if not isinstance(value, dict):
+        return None
+    reason = value.get("reason") or value.get("code") or value.get("error") or ""
+    detail = value.get("detail") or value.get("message") or value.get("error") or ""
+    evidence = value.get("evidence") if isinstance(value.get("evidence"), dict) else {}
+    step = (
+        value.get("failed_step") or value.get("step") or value.get("stage")
+        or evidence.get("failed_step") or evidence.get("stage") or ""
+    )
+    if not (reason or detail or step):
+        return None
+    compact = {
+        "reason": _clip_checklist_text(
+            reason, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_REASON_LIMIT
+        ),
+        "detail": _clip_checklist_text(
+            detail, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_DETAIL_LIMIT
+        ),
+    }
+    if step:
+        compact["step"] = _clip_checklist_text(
+            step, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_STEP_LIMIT
+        )
+    return compact
+
+
 def _render_qa_final_rework_checklist(checklist):
     lines = [
         f"QA-FINAL 终检打回代次：rework_generation={checklist.get('rework_generation')}",
         f"打回原因：{checklist.get('reason') or '（未填写）'}",
     ]
+    release_gate_error = checklist.get("release_gate_error")
+    if isinstance(release_gate_error, dict) and (
+        release_gate_error.get("reason")
+        or release_gate_error.get("detail")
+        or release_gate_error.get("step")
+    ):
+        gate_line = (
+            "终检前置门失败（release_gate/real_entry）：原因="
+            + str(release_gate_error.get("reason") or "未标注")
+        )
+        if release_gate_error.get("step"):
+            gate_line += "；步骤=" + str(release_gate_error.get("step"))
+        if release_gate_error.get("detail"):
+            gate_line += "；详情=" + str(release_gate_error.get("detail"))
+        lines.append(gate_line)
     findings = checklist.get("l2_findings") or []
     if findings:
         lines.append("本组终检整改项（必须逐条同时满足，严禁在单组返修中漏改）：")
@@ -152,6 +216,7 @@ def build_qa_final_rework_checklist(
     findings,
     *,
     limit=QA_FINAL_REWORK_CHECKLIST_LIMIT,
+    release_gate_error=None,
 ):
     """Build one bounded (<= ``limit`` chars JSON) QA-FINAL rework checklist.
 
@@ -172,6 +237,9 @@ def build_qa_final_rework_checklist(
             if isinstance(finding, dict)
         ][:QA_FINAL_REWORK_CHECKLIST_FINDINGS_MAX],
     }
+    compact_gate = _compact_release_gate_error(release_gate_error)
+    if compact_gate:
+        checklist["release_gate_error"] = compact_gate
     checklist["text"] = _render_qa_final_rework_checklist(checklist)
     while len(json.dumps(checklist, ensure_ascii=False)) > limit:
         findings_list = checklist["l2_findings"]
@@ -200,6 +268,18 @@ def build_qa_final_rework_checklist(
             )
             checklist["text"] = _render_qa_final_rework_checklist(checklist)
             continue
+        gate = checklist.get("release_gate_error")
+        if isinstance(gate, dict):
+            shrunk_gate = False
+            for key in ("detail", "reason", "step"):
+                value = str(gate.get(key) or "")
+                if len(value) > 24:
+                    gate[key] = value[: max(16, len(value) // 2)] + "…"
+                    shrunk_gate = True
+                    break
+            if shrunk_gate:
+                checklist["text"] = _render_qa_final_rework_checklist(checklist)
+                continue
         text = str(checklist.get("text") or "")
         overflow = len(json.dumps(checklist, ensure_ascii=False)) - limit
         cut = max(0, len(text) - overflow - 4)
@@ -1548,6 +1628,17 @@ class _ServiceTotalMixin:
         group["last_total_rejection"] = {"status": status, "failure": failure,
                                          "package_sha256": delivery["package_sha256"],
                                          "rejected_at": delivery["rejected_at"]}
+        try:
+            ledger_entry = total_rejection_constraint_entry(failure)
+            _append_rework_ledger_round(group, **ledger_entry)
+            candidate_items = (group.get("candidate") or {}).get("items") or {}
+            if len(candidate_items) == 1:
+                only_tid = next(iter(candidate_items))
+                only_item = (group.get("items") or {}).get(only_tid)
+                if isinstance(only_item, dict):
+                    _append_rework_ledger_round(only_item, **ledger_entry)
+        except Exception:
+            logger.exception("append total rejection constraint ledger failed")
         if EVENT_TOTAL_MERGE_REJECTED not in written:
             self._emit(db, key, group, EVENT_TOTAL_MERGE_REJECTED,
                        {**summary, "code": failure["code"]},
@@ -1685,6 +1776,17 @@ class _ServiceTotalMixin:
         if not qa and isinstance(result, dict) and isinstance(result.get("qa_final"), dict):
             qa = result["qa_final"]
         raw_findings = qa.get("l2_findings") if isinstance(qa.get("l2_findings"), list) else []
+        release_gate_error = qa.get("release_gate_error")
+        if not release_gate_error:
+            qa_report = integration.get("qa_final_report")
+            if isinstance(qa_report, dict):
+                release_gate_error = qa_report.get("release_gate_error")
+        if not release_gate_error and isinstance(result, dict):
+            result_qa = result.get("qa_final")
+            if isinstance(result_qa, dict):
+                release_gate_error = result_qa.get("release_gate_error")
+            if not release_gate_error:
+                release_gate_error = result.get("release_gate_error")
         rework = result.get("rework") if isinstance(result, dict) else None
         rework = rework if isinstance(rework, dict) else {}
         generation = integration.get("rework_generation")
@@ -1741,10 +1843,37 @@ class _ServiceTotalMixin:
             if not targets:
                 continue
             checklist = build_qa_final_rework_checklist(
-                gid, generation, reason, group_findings
+                gid,
+                generation,
+                reason,
+                group_findings,
+                release_gate_error=release_gate_error,
             )
+            qa_summary = _summarize_rework_failure({
+                "code": "QA_FINAL_REJECT",
+                "detail": reason,
+                "evidence": {
+                    "l2_findings": group_findings,
+                    "release_gate_error": release_gate_error,
+                },
+            })
+            ledger_entry = {
+                "kind": "qa_final",
+                "failure_category": qa_summary.get("failure_category")
+                or "QA_FINAL_REJECT",
+                "failed_tests": qa_summary.get("failed_tests") or [],
+                "passed_tests": qa_summary.get("passed_tests") or [],
+                "assertion_summary": (
+                    qa_summary.get("assertion_summary") or reason or ""
+                ),
+            }
             for item in targets:
                 item["qa_final_rework_checklist"] = copy.deepcopy(checklist)
+                _append_rework_ledger_round(
+                    item,
+                    round_no=generation if type(generation) is int else None,
+                    **ledger_entry,
+                )
 
     @staticmethod
     def _clear_qa_final_rework_checklists(plan):

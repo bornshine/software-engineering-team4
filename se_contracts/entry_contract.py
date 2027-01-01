@@ -46,7 +46,9 @@ import copy
 import json
 import re
 from pathlib import Path
-from typing import Dict, List, Mapping, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
+
+from .limits import MAX_BROWSER_STEP_REPEAT
 
 ENTRY_CONTRACT_VERSION = "real-entry/v1"
 
@@ -56,6 +58,67 @@ ENTRY_CONTRACT_VERSION = "real-entry/v1"
 ENTRY_STATES = ("ready", "playing", "paused", "won", "lost")
 ENTRY_INITIAL_STATE = "playing"
 ENTRY_TERMINAL_STATES = ("won", "lost")
+
+#: 入口初始状态单一事实源（跨 TECH 脚手架 / replay 测试 / INTEG AC 提示 /
+#: release html_cases 共用）：从 handoff state_events 与已合入的 SYS 声明
+#: ``initial_state`` 派生。以下别名表是通用状态机阶段词映射，不含任何项目特判。
+_STATE_TOKEN_ALIASES: Dict[str, str] = {
+    "READY": "ready",
+    "IDLE": "ready",
+    "BOOT": "ready",
+    "MENU": "ready",
+    "TITLE": "ready",
+    "START": "ready",
+    "WAITING": "ready",
+    "STANDBY": "ready",
+    "PLAYING": "playing",
+    "ACTIVE": "playing",
+    "RUNNING": "playing",
+    "IN_PROGRESS": "playing",
+    "GAMEPLAY": "playing",
+    "PAUSED": "paused",
+    "PAUSE": "paused",
+    "HOLD": "paused",
+    "WON": "won",
+    "WIN": "won",
+    "WINNER": "won",
+    "VICTORY": "won",
+    "SUCCESS": "won",
+    "SUCCESSFUL": "won",
+    "SUCCEEDED": "won",
+    "CLEAR": "won",
+    "CLEARED": "won",
+    "COMPLETE": "won",
+    "COMPLETED": "won",
+    "FINISH": "won",
+    "FINISHED": "won",
+    "LOST": "lost",
+    "LOSE": "lost",
+    "LOSS": "lost",
+    "DEFEAT": "lost",
+    "DEFEATED": "lost",
+    "FAIL": "lost",
+    "FAILED": "lost",
+    "FAILURE": "lost",
+    "GAME_OVER": "lost",
+    "GAMEOVER": "lost",
+    "DEAD": "lost",
+    "DIED": "lost",
+    "KILLED": "lost",
+}
+ENTRY_PHASE_TOKEN_ALIASES = _STATE_TOKEN_ALIASES
+_EXACT_PHASE_KEYS = frozenset({
+    "entry_state", "entrystate", "st_game_state", "game_state",
+    "st_game_phase", "game_phase", "se_state", "st_phase", "phase", "state",
+})
+_PHASE_SUFFIX_RE = re.compile(r"(?:^|_)(?:PHASE|STATE|STATUS)$", re.IGNORECASE)
+_ENUM_VALUE_TYPE_RE = re.compile(
+    r"^\s*enum\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
+
+#: 派生 HTML 浏览器用例默认最大重复点击次数（统一引用 se_contracts/limits.py）。
+#: 真实多击玩法（先开始 + 连续命中 N 次）需要重复动作；到终局即停，不会向终局后
+#: 继续点击。release_contract.BrowserStep.repeat 上限与之一致。
+HTML_CASE_MAX_REPEAT_CLICKS = MAX_BROWSER_STEP_REPEAT
 
 HTML_START_TESTID = "game-start"
 HTML_STATE_TESTID = "game-state"
@@ -84,7 +147,291 @@ def is_legal_entry_state(value: object, *, allow_suffix: bool = True) -> bool:
     return value in ENTRY_STATES
 
 
-def default_html_cases() -> List[Dict[str, object]]:
+def map_phase_token_to_entry_state(value: object) -> Optional[str]:
+    """把契约/SYS 声明的阶段词映射到入口状态枚举（READY→ready 等）。
+
+    通用别名 + 前缀段匹配（``LOST_BURST`` → ``lost``、``PLAYING:1`` →
+    ``playing``）；无法映射返回 ``None``，绝不猜测项目专有语义。
+    """
+    if not isinstance(value, str):
+        return None
+    token = value.strip().upper()
+    if not token:
+        return None
+    token = token.split(":", 1)[0].strip()
+    if token in _STATE_TOKEN_ALIASES:
+        return _STATE_TOKEN_ALIASES[token]
+    head = re.split(r"[^A-Z0-9]+", token)[0] if token else ""
+    if head in _STATE_TOKEN_ALIASES:
+        return _STATE_TOKEN_ALIASES[head]
+    return None
+
+
+def enum_tokens_from_value_type(value_type: object) -> List[str]:
+    """解析 ``enum(A|B|C)`` 值类型为有序词表（无枚举返回空列表）。"""
+    match = _ENUM_VALUE_TYPE_RE.match(str(value_type or ""))
+    if not match:
+        return []
+    return [part.strip() for part in re.split(r"[|,]", match.group(1)) if part.strip()]
+
+
+def _phase_key_rank(key: object) -> int:
+    low = str(key or "").strip().lower()
+    if not low:
+        return 9
+    if low in _EXACT_PHASE_KEYS:
+        return 0
+    if _PHASE_SUFFIX_RE.search(low):
+        return 1
+    if any(marker in low for marker in ("phase", "state", "status")):
+        return 2
+    if "mode" in low:
+        return 3
+    return 9
+
+
+def _ranked_phase_items(mapping: Mapping) -> List[tuple]:
+    indexed = list(enumerate(mapping.items()))
+    indexed.sort(key=lambda item: (_phase_key_rank(item[1][0]), item[0]))
+    return [pair for _idx, pair in indexed]
+
+
+def _entry_attr(item: Any, key: str, default: Any = None) -> Any:
+    if isinstance(item, Mapping):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def _state_entries(source: Any) -> List[Any]:
+    """把 StateEventsContract / state_events.json / 状态列表统一为条目列表。"""
+    if source is None:
+        return []
+    if hasattr(source, "model_dump"):
+        try:
+            source = source.model_dump(mode="json")
+        except Exception:
+            pass
+    if isinstance(source, Mapping):
+        states = source.get("states")
+        if isinstance(states, (list, tuple)):
+            return list(states)
+        if "id" in source or "value_type" in source:
+            return [source]
+        return []
+    if isinstance(source, (list, tuple)):
+        return [item for item in source if isinstance(item, Mapping) or hasattr(item, "id")]
+    return []
+
+
+def _declaration_payloads(declarations: Any) -> List[Mapping]:
+    """把 SYS 声明（dict / JSON 文本 / 路径 / {路径:文本} 映射）解析成 dict 列表。"""
+    if declarations is None:
+        return []
+    if isinstance(declarations, Mapping):
+        if any(k in declarations for k in (
+                "initial_state", "initial", "transitions", "system_id", "req_id",
+                "schema_version", "states")):
+            items: List[Any] = [declarations]
+        else:
+            items = list(declarations.values())
+    elif isinstance(declarations, (str, bytes, Path)):
+        items = [declarations]
+    else:
+        try:
+            items = list(declarations)
+        except TypeError:
+            items = [declarations]
+    payloads: List[Mapping] = []
+    for item in items:
+        if hasattr(item, "model_dump"):
+            try:
+                item = item.model_dump(mode="json")
+            except Exception:
+                continue
+        if isinstance(item, bytes):
+            item = item.decode("utf-8", errors="replace")
+        if isinstance(item, Path):
+            try:
+                item = item.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+        if isinstance(item, str):
+            text = item.strip()
+            if not text:
+                continue
+            if text.startswith("{") or text.startswith("["):
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    continue
+                item = parsed
+            else:
+                try:
+                    path = Path(text)
+                    if path.is_file():
+                        item = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                    else:
+                        continue
+                except (OSError, ValueError):
+                    continue
+        if isinstance(item, Mapping):
+            payloads.append(item)
+    return payloads
+
+
+def _mapped_state_from_mapping(
+    mapping: Mapping, *, allow_non_phase: bool = False
+) -> Optional[str]:
+    for key, value in _ranked_phase_items(mapping):
+        rank = _phase_key_rank(key)
+        if rank >= 9 and not allow_non_phase:
+            continue
+        mapped = map_phase_token_to_entry_state(value)
+        if mapped:
+            return mapped
+    return None
+
+
+def derive_entry_initial_state(
+    *,
+    state_events: Any = None,
+    system_declarations: Any = None,
+    initial_state_dicts: Optional[Iterable[Mapping]] = None,
+    default: str = ENTRY_INITIAL_STATE,
+) -> str:
+    """派生入口初始 ``data-game-state`` / ``se_state``（单一事实源）。
+
+    优先级（高→低）：
+    1. SYS 声明 ``*_system.json`` 的 ``initial_state``（运行时权威）；
+    2. 冻结场景 ``initial_state`` 等显式状态初值字典；
+    3. handoff ``state_events.json`` 中 phase 类状态的显式默认值/初值；
+    4. handoff ``state_events.json`` 中 phase 类枚举的首个可映射词；
+    5. ``default``（无任何声明时保持现状 ``playing``：与既有脚手架、
+       Godot 入口契约及发布门默认用例兼容，避免在无声明时改动历史行为）。
+    """
+    for payload in _declaration_payloads(system_declarations):
+        for key in ("initial_state", "initial"):
+            initial = payload.get(key)
+            if isinstance(initial, Mapping):
+                mapped = _mapped_state_from_mapping(initial)
+                if mapped:
+                    return mapped
+    for initial in (initial_state_dicts or []):
+        if isinstance(initial, Mapping):
+            mapped = _mapped_state_from_mapping(initial)
+            if mapped:
+                return mapped
+    entries = _state_entries(state_events)
+    ranked_entries = []
+    for index, entry in enumerate(entries):
+        sid = str(_entry_attr(entry, "id", "") or "")
+        ranked_entries.append((_phase_key_rank(sid), index, entry))
+    ranked_entries.sort(key=lambda item: (item[0], item[1]))
+    for rank, _index, entry in ranked_entries:
+        if rank >= 9:
+            continue
+        for field in ("default", "initial", "initial_value"):
+            value = _entry_attr(entry, field)
+            mapped = map_phase_token_to_entry_state(value)
+            if mapped:
+                return mapped
+    for rank, _index, entry in ranked_entries:
+        if rank >= 9:
+            continue
+        tokens = enum_tokens_from_value_type(_entry_attr(entry, "value_type"))
+        if not tokens:
+            enum_field = _entry_attr(entry, "enum")
+            if isinstance(enum_field, (list, tuple)):
+                tokens = [str(t) for t in enum_field]
+        for token in tokens:
+            mapped = map_phase_token_to_entry_state(token)
+            if mapped:
+                return mapped
+    return default if is_legal_entry_state(default, allow_suffix=False) else ENTRY_INITIAL_STATE
+
+
+def derive_entry_terminal_state(
+    *,
+    state_events: Any = None,
+    default: Optional[str] = None,
+) -> Optional[str]:
+    """从 state_events phase 枚举派生入口终局状态（``won``/``lost``）。"""
+    entries = _state_entries(state_events)
+    ranked = []
+    for index, entry in enumerate(entries):
+        sid = str(_entry_attr(entry, "id", "") or "")
+        ranked.append((_phase_key_rank(sid), index, entry))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    tokens: List[str] = []
+    for rank, _index, entry in ranked:
+        if rank >= 9:
+            continue
+        found = enum_tokens_from_value_type(_entry_attr(entry, "value_type"))
+        if not found:
+            enum_field = _entry_attr(entry, "enum")
+            if isinstance(enum_field, (list, tuple)):
+                found = [str(t) for t in enum_field]
+        tokens.extend(found)
+    mapped = [map_phase_token_to_entry_state(token) for token in tokens]
+    for wanted in ("won", "lost"):
+        if wanted in mapped:
+            return wanted
+    return default
+
+
+def derive_entry_states(
+    *,
+    state_events: Any = None,
+    system_declarations: Any = None,
+    initial_state_dicts: Optional[Iterable[Mapping]] = None,
+) -> Dict[str, Optional[str]]:
+    """一次派生入口初值/终局（供发布合同、脚手架与提示词共用）。"""
+    initial = derive_entry_initial_state(
+        state_events=state_events,
+        system_declarations=system_declarations,
+        initial_state_dicts=initial_state_dicts,
+    )
+    terminal = derive_entry_terminal_state(state_events=state_events)
+    if terminal is None and initial in ENTRY_TERMINAL_STATES:
+        terminal = "lost" if initial == "won" else "won"
+    return {"initial": initial, "terminal": terminal}
+
+
+def _html_click_step(
+    step_id: str,
+    before: str,
+    after: str,
+    *,
+    outcome: Optional[str] = None,
+    repeat: int = 1,
+    stop_when_after: bool = False,
+    wait_ms: int = 0,
+) -> Dict[str, object]:
+    step: Dict[str, object] = {
+        "id": step_id,
+        "click": HTML_START_SELECTOR,
+        "selector": HTML_STATE_SELECTOR,
+        "attribute": HTML_STATE_ATTRIBUTE,
+        "before": before,
+        "after": after,
+    }
+    if repeat and int(repeat) > 1:
+        step["repeat"] = int(repeat)
+    if stop_when_after:
+        step["stop_when_after"] = True
+    if wait_ms:
+        step["wait_ms"] = int(wait_ms)
+    if outcome:
+        step["outcome"] = outcome
+    return step
+
+
+def default_html_cases(
+    initial_state: str = ENTRY_INITIAL_STATE,
+    *,
+    terminal_state: str = "won",
+    outcome: str = "win",
+) -> List[Dict[str, object]]:
     """发布合同 ``html_cases`` 的契约对齐默认值（深拷贝，调用方可自由改）。
 
     与契约同源生成，不由产物 DOM 反推：点击 ``game-start`` 入口，
@@ -94,62 +441,131 @@ def default_html_cases() -> List[Dict[str, object]]:
     本函数只生成候选默认值；写入发布合同仍走运营审批，不自动注入
     （自动注入会改变合同 identity 并绕过人工关口）。
     """
+    before = initial_state if is_legal_entry_state(initial_state, allow_suffix=False) else ENTRY_INITIAL_STATE
+    after = terminal_state if terminal_state in ENTRY_TERMINAL_STATES else "won"
+    if after == before:
+        before, after = ENTRY_INITIAL_STATE, ("won" if ENTRY_INITIAL_STATE != "won" else "lost")
     return copy.deepcopy([
         {
             "id": "real-entry-outcome",
             "steps": [
-                {
-                    "id": "click-game-start",
-                    "click": HTML_START_SELECTOR,
-                    "selector": HTML_STATE_SELECTOR,
-                    "attribute": HTML_STATE_ATTRIBUTE,
-                    "before": ENTRY_INITIAL_STATE,
-                    "after": "won",
-                    "outcome": "win",
-                }
+                _html_click_step(
+                    "click-game-start", before, after, outcome=outcome,
+                )
             ],
         }
     ])
 
 
-def html_entry_contract_prompt() -> str:
+def derive_html_entry_cases(
+    *,
+    state_events: Any = None,
+    system_declarations: Any = None,
+    scenario_initial_states: Optional[Iterable[Mapping]] = None,
+    initial_state: Optional[str] = None,
+    terminal_state: Optional[str] = None,
+    intermediate_state: Optional[str] = None,
+    max_clicks: Optional[int] = None,
+) -> List[Dict[str, object]]:
+    """从项目契约/场景派生 HTML 发布入口浏览器用例。
+
+    支持“先开始一次 + 重复点击直至终局”的多步动作序列（``repeat`` +
+    ``stop_when_after``）；无法派生（无明确初值/终局或初值等于终局）时
+    回退旧默认 :func:`default_html_cases`，不放宽任何验收门。
+    """
+    initial = initial_state
+    if not is_legal_entry_state(initial, allow_suffix=False):
+        initial = derive_entry_initial_state(
+            state_events=state_events,
+            system_declarations=system_declarations,
+            initial_state_dicts=scenario_initial_states,
+        )
+    terminal = terminal_state if terminal_state in ENTRY_TERMINAL_STATES else None
+    if terminal is None:
+        terminal = derive_entry_terminal_state(state_events=state_events)
+    if not is_legal_entry_state(initial, allow_suffix=False) or terminal is None:
+        return default_html_cases()
+    if terminal == initial:
+        return default_html_cases()
+    outcome = "win" if terminal == "won" else "loss"
+    clicks = int(max_clicks or HTML_CASE_MAX_REPEAT_CLICKS)
+    clicks = max(1, clicks)
+    steps: List[Dict[str, object]] = []
+    mid = intermediate_state if is_legal_entry_state(intermediate_state, allow_suffix=False) else None
+    if mid and mid not in (initial, terminal):
+        steps.append(_html_click_step(
+            "click-game-start", initial, mid,
+        ))
+        steps.append(_html_click_step(
+            "repeat-game-start-outcome", mid, terminal,
+            outcome=outcome, repeat=clicks, stop_when_after=True,
+        ))
+    else:
+        steps.append(_html_click_step(
+            "click-game-start-outcome", initial, terminal,
+            outcome=outcome, repeat=clicks, stop_when_after=clicks > 1,
+        ))
+    return [{"id": "real-entry-outcome", "steps": steps}]
+
+
+def html_entry_contract_prompt(initial_state: Optional[str] = None) -> str:
     """HTML 生产者（TECH 骨架 / INTEG 联调）强制入口契约提示词。"""
+    expected_initial = (
+        initial_state
+        if is_legal_entry_state(initial_state, allow_suffix=False)
+        else ENTRY_INITIAL_STATE
+    )
     return (
         f"【真实入口契约 {ENTRY_CONTRACT_VERSION}（发布硬门，缺一不可）】"
         f'game/index.html 必须含可点击主入口 <button data-testid="{HTML_START_TESTID}" '
         'type="button">开始</button>（真实可见、有尺寸、玩家可点，禁止隐藏或占位）'
         f'与状态节点 <output data-testid="{HTML_STATE_TESTID}" '
-        f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"></output>；'
+        f'{HTML_STATE_ATTRIBUTE}="{expected_initial}"></output>；'
         f"{HTML_STATE_ATTRIBUTE} 只允许精确取 {'/'.join(ENTRY_STATES)} 这 5 个值"
-        "（禁止拼接 :后缀），初始必须精确为 playing，每次状态变化必须同步更新"
+        f"（禁止拼接 :后缀），初始值必须精确为 {expected_initial}"
+        "（入口初始状态从项目契约派生：SYS 声明 *_system.json 的 initial_state "
+        "或 handoff state_events.json 的 phase 枚举/默认值，READY/IDLE/BOOT→ready、"
+        "PLAYING/ACTIVE→playing、PAUSED→paused、WON→won、LOST→lost；"
+        f"无任何声明时默认 {ENTRY_INITIAL_STATE}），每次状态变化必须同步更新"
         "该属性（如 stateNode.dataset.gameState = nextState），到达终局时必须精确为 "
         f"{'/'.join(ENTRY_TERMINAL_STATES)}。"
         f"严禁把 day/night 等业务阶段名或 :后缀直接写入 {HTML_STATE_ATTRIBUTE}："
         f"业务阶段统一另写 {HTML_PHASE_ATTRIBUTE}（如 "
         f'<output {HTML_PHASE_ATTRIBUTE}="day1">），{HTML_STATE_ATTRIBUTE} 只表达'
-        "上述精确状态；首次渲染后必须保持 playing 直到核心玩法真实推进到新状态。"
+        f"上述精确状态；首次渲染后必须保持 {expected_initial} 直到核心玩法真实推进到新状态。"
+        "状态初始化合并优先级：以 *_system.json 声明 initial_state 为准，"
+        "脚手架/契约注册表默认值不得覆盖 SYS 声明初值。"
         f"点击 {HTML_START_TESTID} 必须驱动真实核心玩法推进（禁止只翻状态造假，"
         "禁止点击处理里不读状态/不调核心逻辑直接硬写终局字面量）；"
         "若核心玩法需多次点击推进，保持该按钮可重复点击并在每次点击后更新状态。"
         f"发布门将用真实浏览器点击 {HTML_START_SELECTOR} 并断言 "
-        f"{HTML_STATE_SELECTOR} 的 {HTML_STATE_ATTRIBUTE} 由 playing 变为 won；"
+        f"{HTML_STATE_SELECTOR} 的 {HTML_STATE_ATTRIBUTE} 由 {expected_initial} 变为 won；"
         "不得改用自创 id/选择器替代上述 testid，联调时也不得删除或改名这两个节点。"
     )
 
 
-def godot_entry_contract_prompt() -> str:
+def godot_entry_contract_prompt(initial_state: Optional[str] = None) -> str:
     """Godot 生产者（TECH 骨架 / INTEG 联调）强制入口契约提示词。"""
+    expected_initial = (
+        initial_state
+        if is_legal_entry_state(initial_state, allow_suffix=False)
+        else ENTRY_INITIAL_STATE
+    )
     return (
         f"【真实入口契约 {ENTRY_CONTRACT_VERSION}（发布硬门，缺一不可）】"
         "主场景根节点脚本必须暴露 var se_state: String（或 func se_get_state() -> String）"
         f"作为当前可观测状态，取值只允许精确为 {'/'.join(ENTRY_STATES)} 这 5 个值"
-        "（禁止拼接 :后缀），初始必须精确为 playing，到达终局时必须精确为 "
+        f"（禁止拼接 :后缀），初始值必须精确为 {expected_initial}"
+        "（由 SYS 声明 initial_state / state_events phase 派生，无声明默认 playing），"
+        "到达终局时必须精确为 "
         f"{'/'.join(ENTRY_TERMINAL_STATES)}；业务阶段（如 day1/night）统一另写 "
         f"var se_phase: String（或 {GODOT_PHASE_MEMBER} 字段），禁止写入 se_state；"
         "并暴露 func se_drive(action: String) -> void 执行命名核心交互，"
         "必须驱动真实玩法逻辑使 se_state 随之变化（禁止只翻状态变量造假）。"
+        "状态初始化合并优先级：以 *_system.json 声明 initial_state 为准，"
+        "脚手架/默认值不得覆盖 SYS 声明初值。"
         "发布门将无头导入工程、实例化主场景、逐步调用 se_drive 并断言 "
-        "se_state 由 playing 变为 won；联调时不得删除或改名 se_state/se_drive。"
+        f"se_state 由 {expected_initial} 变为 won；联调时不得删除或改名 se_state/se_drive。"
     )
 
 
@@ -320,6 +736,7 @@ def check_html_entry_contract(
     *,
     strict_exact_state: bool = False,
     strict_anti_cheat: bool = False,
+    initial_state: Optional[str] = None,
 ) -> List[str]:
     """确定性检查 HTML 产物是否满足真实入口契约；返回错误列表（空=通过）。
 
@@ -332,6 +749,11 @@ def check_html_entry_contract(
     files = _collect_files(source)
     errors: List[str] = []
     allow_suffix = not strict_exact_state
+    expected_initial = (
+        initial_state
+        if is_legal_entry_state(initial_state, allow_suffix=False)
+        else _derive_initial_from_source(files, source)
+    )
     html_files = {p: t for p, t in files.items()
                   if p.lower().endswith((".html", ".htm"))}
     script_files = {p: t for p, t in files.items()
@@ -343,7 +765,7 @@ def check_html_entry_contract(
             "缺真实入口页 game/index.html：发布门从该页进入，"
             f'页面须含 <button data-testid="{HTML_START_TESTID}" type="button"> 与 '
             f'<output data-testid="{HTML_STATE_TESTID}" '
-            f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"></output>。')
+            f'{HTML_STATE_ATTRIBUTE}="{expected_initial}"></output>。')
     html_all = "\n".join(html_files.values())
     # 内联 <script> 与外部脚本同等对待：接线/状态更新可写在任一处。
     script_all = "\n".join([*script_files.values(), html_all])
@@ -385,7 +807,7 @@ def check_html_entry_contract(
         errors.append(
             f'缺状态节点 data-testid="{HTML_STATE_TESTID}"：在 game/index.html '
             f'加入 <output data-testid="{HTML_STATE_TESTID}" '
-            f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"></output>，'
+            f'{HTML_STATE_ATTRIBUTE}="{expected_initial}"></output>，'
             "状态变化时同步更新该属性；canvas 内部状态发布门观测不到。")
     initial_values = re.findall(
         r"data-game-state\s*=\s*[\"']([^\"']*)[\"']", html_all)
@@ -410,16 +832,17 @@ def check_html_entry_contract(
             f"终局写 {'/'.join(ENTRY_TERMINAL_STATES)}；静态属性过不了入口门。")
     literals = set(initial_values) | set(assigned_values)
     if strict_exact_state:
-        playing_evidence = ENTRY_INITIAL_STATE in literals or (
-            dynamic and re.search(r"[\"'`]playing[\"'`]", script_all))
+        playing_evidence = expected_initial in literals or (
+            dynamic and re.search(r"[\"'`]" + re.escape(expected_initial) + r"[\"'`]", script_all))
     else:
-        playing_evidence = ENTRY_INITIAL_STATE in literals or (
-            dynamic and re.search(r"[\"'`]playing(?::[^\"'`]*)?[\"'`]", script_all))
+        playing_evidence = expected_initial in literals or (
+            dynamic and re.search(
+                r"[\"'`]" + re.escape(expected_initial) + r"(?::[^\"'`]*)?[\"'`]", script_all))
     if not playing_evidence:
         errors.append(
-            f"缺初始状态 {ENTRY_INITIAL_STATE!r}：状态节点初始 "
-            f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"，'
-            "发布门点击前先断言该状态。")
+            f"缺初始状态 {expected_initial!r}：状态节点初始 "
+            f"{HTML_STATE_ATTRIBUTE}=\"{expected_initial}\"（由 state_events / SYS 声明 "
+            "initial_state 派生；无声明默认 playing），发布门点击前先断言该状态。")
     if strict_exact_state:
         terminal_evidence = any(v in ENTRY_TERMINAL_STATES for v in literals) or (
             dynamic and re.search(r"[\"'`](?:won|lost)[\"'`]", script_all))
@@ -438,6 +861,50 @@ def check_html_entry_contract(
             "疑似空壳造假：game-start 点击处理未读取任何游戏状态/未调用核心逻辑，"
             "直接硬写 dataset.gameState='won'/'lost'；点击必须驱动真实核心玩法推进。")
     return errors
+
+
+def _derive_initial_from_source(files: Mapping[str, str], source: Any) -> str:
+    """从待检产物/工作区的 state_events 与 SYS 声明派生入口初始状态。"""
+    state_events: Any = None
+    declarations: List[str] = []
+    for rel, text in files.items():
+        norm = rel.replace("\\", "/").lower()
+        if norm.endswith("contracts/state_events.json"):
+            try:
+                state_events = json.loads(text)
+            except ValueError:
+                pass
+        elif norm.endswith("_system.json") and "/systems/" in f"/{norm}":
+            declarations.append(text)
+    if state_events is None:
+        try:
+            root = Path(source) if not isinstance(source, Mapping) else None
+            if root is not None:
+                for base in (root, root / "game"):
+                    candidate = base / "contracts" / "state_events.json"
+                    if candidate.is_file():
+                        try:
+                            state_events = json.loads(candidate.read_text(
+                                encoding="utf-8", errors="replace"))
+                        except (OSError, ValueError):
+                            pass
+                        break
+                if not declarations:
+                    sys_root = root / "game" / "src" / "systems"
+                    if sys_root.is_dir():
+                        for path in sorted(sys_root.glob("*/*_system.json")):
+                            try:
+                                declarations.append(path.read_text(
+                                    encoding="utf-8", errors="replace"))
+                            except OSError:
+                                continue
+        except (OSError, TypeError, ValueError):
+            pass
+    return derive_entry_initial_state(
+        state_events=state_events,
+        system_declarations=declarations or None,
+        default=ENTRY_INITIAL_STATE,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -663,6 +1130,7 @@ def check_godot_entry_contract(
     *,
     strict_exact_state: bool = False,
     strict_anti_cheat: bool = False,
+    initial_state: Optional[str] = None,
 ) -> List[str]:
     """确定性检查 Godot 产物是否暴露 se_state/se_drive；返回错误列表。
 
@@ -684,6 +1152,37 @@ def check_godot_entry_contract(
         if p.lower().endswith(".json")
         and "/tools/" not in f"/{p}" and not p.startswith("tools/")
     ]
+    if is_legal_entry_state(initial_state, allow_suffix=False):
+        expected_initial = str(initial_state)
+    else:
+        state_events_payload: Any = None
+        for rel, text in files.items():
+            norm = rel.replace("\\", "/").lower()
+            if norm.endswith("contracts/state_events.json"):
+                try:
+                    state_events_payload = json.loads(text)
+                except ValueError:
+                    pass
+        if state_events_payload is None:
+            try:
+                root = Path(source) if not isinstance(source, Mapping) else None
+                if root is not None:
+                    for base in (root, root / "game"):
+                        candidate = base / "contracts" / "state_events.json"
+                        if candidate.is_file():
+                            try:
+                                state_events_payload = json.loads(candidate.read_text(
+                                    encoding="utf-8", errors="replace"))
+                            except (OSError, ValueError):
+                                pass
+                            break
+            except (OSError, TypeError, ValueError):
+                pass
+        expected_initial = derive_entry_initial_state(
+            state_events=state_events_payload,
+            system_declarations=declaration_json or None,
+            default=ENTRY_INITIAL_STATE,
+        )
 
     has_state = bool(
         re.search(r"^\s*(?:@export\s+)?var\s+se_state\b", script_all, re.MULTILINE)
@@ -716,12 +1215,14 @@ def check_godot_entry_contract(
                     f"se_state 状态值不合法：{value!r}，只能取 "
                     f"{'/'.join(ENTRY_STATES)}（可带 :后缀如 playing:1）。")
     if strict_exact_state:
-        playing_pattern = r"[\"'`]playing[\"'`]"
+        playing_pattern = r"[\"'`]" + re.escape(expected_initial) + r"[\"'`]"
     else:
-        playing_pattern = r"[\"'`]playing(?::[^\"'`]*)?[\"'`]"
+        playing_pattern = (
+            r"[\"'`]" + re.escape(expected_initial) + r"(?::[^\"'`]*)?[\"'`]")
     if has_state and not re.search(playing_pattern, script_all):
         errors.append(
-            '缺初始状态 "playing"：se_state 初始必须为 "playing"，'
+            f'缺初始状态 "{expected_initial}"：se_state 初始必须为 "{expected_initial}"'
+            "（由 SYS 声明 initial_state / state_events phase 派生，无声明默认 playing），"
             "发布门驱动前先断言该状态。")
     terminal_evidence = _gd_terminal_literal_evidence(script_all) or (
         _se_state_derived_from_shared(script_all)

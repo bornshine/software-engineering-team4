@@ -4730,6 +4730,8 @@
         const rp = entry.data;
         const isReq = rp.status === "SUSPENDED_REQ_DEFECT";
         const isReworkingThis = state.attentionBusy && state.attentionBusyAction === "rework-group" && state.attentionBusyGroup === rp.group_id;
+        const pkgGuidanceKey = `pkg:${rp.group_id}`;
+        const pkgGuidance = state.attentionFeedbacks[pkgGuidanceKey] || "";
         const reqDefects = Array.isArray(rp.requirement_defects) ? rp.requirement_defects.filter(Boolean) : [];
         const reqDefectsHtml = isReq && reqDefects.length
           ? `<ul style="margin:6px 0;padding-left:18px;font-size:12px;color:#ffd3c9;line-height:1.5;">${reqDefects.slice(0, 5).map((d) => {
@@ -4748,12 +4750,16 @@
         const actionHtml = isReq
           ? `<button type="button" class="sls-cta-attn" data-attn-act="open-req-defect-cr" data-group="${esc(rp.group_id)}">✦ 前往需求变更（回流 01 改策划）→</button>
              <button type="button" class="studio-btn" data-attn-act="goto-l2">查看 02 制作排程</button>`
-          : `<button type="button" class="sls-cta-attn ${isReworkingThis ? "is-busy-btn" : ""}" data-attn-act="rework-group" data-group="${esc(rp.group_id)}" ${state.attentionBusy || isPaused ? "disabled" : ""} ${isPaused ? 'title="请先点击上方「▶ 恢复执行」再继续"' : ""}>${isReworkingThis ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在返工执行中…` : `↻ 让 AI 自动返工重修`}</button>${pausedAutorunHintHtml}`;
+          : `<button type="button" class="sls-cta-attn ${isReworkingThis ? "is-busy-btn" : ""}" data-attn-act="rework-group" data-group="${esc(rp.group_id)}" ${state.attentionBusy || isPaused ? "disabled" : ""} ${isPaused ? 'title="请先点击上方「▶ 恢复执行」再继续"' : ""}>${isReworkingThis ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在返工执行中…` : `↻ 让 AI 自动返工重修`}</button><button type="button" class="studio-btn" data-attn-act="goto-exec" data-group="${esc(rp.group_id)}">前往 03 查看日志/换模 →</button>${pausedAutorunHintHtml}`;
         return `<div class="studio-attn-item" data-pkg-status="${esc(rp.status || "")}">
           <div style="font-size:14px;font-weight:600;color:${isReq ? "#ffb4a4" : "var(--gold-bright)"};">${isReq ? "需求缺陷挂起" : "自动检查未通过"}：${esc(rp.title)}</div>
           <div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${esc(msg)}${rp.finding_count ? `（共 ${rp.finding_count} 条机器意见）` : ""}</div>
           ${reqDefectsHtml}
           ${rp.raw_detail ? `<details style="font-size:11.5px;color:var(--text-muted);"><summary style="cursor:pointer;">查看技术细节（仅工程排查用）</summary><pre style="white-space:pre-wrap;max-height:150px;overflow:auto;margin-top:6px;padding:8px;border-radius:6px;background:rgba(0,0,0,0.35);font-size:11px;">${esc(rp.raw_detail)}</pre></details>` : ""}
+          ${!isReq ? `<div style="margin:6px 0 2px;">
+            <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:3px;">补充指导（选填，将随「让 AI 自动返工重修」带给 AI）</label>
+            <input class="studio-attn-input" type="text" data-attn-fb="${esc(pkgGuidanceKey)}" data-attn-pkg-guidance="1" maxlength="2000" value="${esc(pkgGuidance)}" placeholder="选填：告诉 AI 这轮返工重点修什么…" ${state.attentionBusy || isPaused ? "disabled" : ""} />
+          </div>` : ""}
           <div class="studio-attn-actions">${actionHtml}</div>
         </div>`;
       }
@@ -5572,6 +5578,9 @@
         return;
       }
       const isRework = action === "rework-group";
+      const reworkGuidance = isRework
+        ? String(state.attentionFeedbacks[`pkg:${groupId}`] || "").trim().slice(0, 2000)
+        : "";
       state.attentionBusy = true;
       state.attentionBusyAction = action;
       state.attentionBusyGroup = groupId;
@@ -5588,6 +5597,7 @@
               force_rework_pending: true,
               reset_retries: true,
               max_workers: 2,
+              ...(reworkGuidance ? { guidance: reworkGuidance } : {}),
             }
           : {
               group_id: groupId,

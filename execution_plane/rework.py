@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from se_contracts.rework_ledger import summarize_failure as _summarize_ledger_failure
+
 CONFIDENCE_THRESHOLD = 0.6
 WARNING_LEVELS = {3: 1, 5: 2, 7: 3}
 
@@ -178,6 +180,19 @@ NO_VERDICT_MAX_MACHINE_RETRIES = 3
 #: 同错误指纹 / 产物哈希无变化的收敛硬闸阈值：连续达到即硬停车挂起待人工。
 CONVERGENCE_FINGERPRINT_THRESHOLD = 2
 
+#: 2-cycle 震荡（A→B→A→B）检测窗口：至少 4 条失败记录。
+CONVERGENCE_OSCILLATION_WINDOW = 4
+
+#: 必须人工裁决、禁止自动 retryround 重开的挂起 kind 集合。
+#: server.py 现有 `_HARD_PARKED_KINDS` 应在合流阶段改为引用本共享常量。
+HARD_PARKED_KINDS = (
+    "convergence_gate",
+    "no_verdict",
+    "retry_exhausted",
+    "internal_error",
+    "total_rework_exhausted",
+)
+
 _MACHINE_REASONS = frozenset({
     "rate_limit", "rate_limited", "too_many_requests", "quota",
     "timeout", "timed_out", "deadline_exceeded",
@@ -344,12 +359,33 @@ def effective_convergence_threshold(
 def convergence_gate(history, *, threshold=CONVERGENCE_FINGERPRINT_THRESHOLD):
     """收敛硬闸：history 为按时间序的失败记录 [{fingerprint, artifact_sha256}]。
 
-    最近 ``threshold`` 条同指纹，或最近 ``threshold`` 条产物哈希相同且
-    非空（产物无变化地反复失败），返回停车原因 dict；否则 None。
+    最近 ``threshold`` 条同指纹，或最近 4 条构成 A→B→A→B 的 2-cycle
+    震荡，或最近 ``threshold`` 条产物哈希相同且非空（产物无变化地反复失败），
+    返回停车原因 dict；否则 None。
     WARNING_LEVELS 的人工打回警告阶梯与本闸独立、保持不变。
     """
     records = [r for r in (history or []) if isinstance(r, dict)]
-    if threshold < 2 or len(records) < threshold:
+    if threshold < 2:
+        return None
+    if len(records) >= CONVERGENCE_OSCILLATION_WINDOW:
+        cycle = [
+            str(r.get("fingerprint") or "")
+            for r in records[-CONVERGENCE_OSCILLATION_WINDOW:]
+        ]
+        if (
+            all(cycle)
+            and cycle[-1] == cycle[-3]
+            and cycle[-2] == cycle[-4]
+            and cycle[-1] != cycle[-2]
+        ):
+            return {
+                "gate": "oscillation_2cycle",
+                "threshold": threshold,
+                "fingerprints": [cycle[-2], cycle[-1]],
+                "cycle_length": 2,
+                "window": CONVERGENCE_OSCILLATION_WINDOW,
+            }
+    if len(records) < threshold:
         return None
     tail = records[-threshold:]
     fingerprints = [str(r.get("fingerprint") or "") for r in tail]
@@ -361,3 +397,37 @@ def convergence_gate(history, *, threshold=CONVERGENCE_FINGERPRINT_THRESHOLD):
         return {"gate": "artifact_unchanged", "threshold": threshold,
                 "artifact_sha256": hashes[0], "consecutive": threshold}
     return None
+
+
+def total_rejection_constraint_entry(failure, *, fallback_reason="", kind="total_reject"):
+    """Build one ledger entry (incl. fingerprint) for a total-merge rejection.
+
+    Fingerprint uses the same :func:`failure_fingerprint` as the single-task
+    ``SCREEN_REJECTED`` path; inputs are reduced to failing test/gate names and
+    key assertion lines so two different failing tests never collide on the
+    hash of an entire smoke JSON blob.
+    """
+    failure = failure if isinstance(failure, dict) else {}
+    summary = _summarize_ledger_failure(failure, fallback_detail=fallback_reason)
+    failure_code = str(failure.get("code") or "").strip() or "TOTAL_MERGE_REJECTED"
+    fingerprint = failure_fingerprint(
+        error_code=f"TOTAL_REJECT:{failure_code}",
+        failed_check_ids=summary.get("failed_tests") or (),
+        message=(
+            summary.get("fingerprint_message")
+            or summary.get("assertion_summary")
+            or fallback_reason
+            or failure_code
+        ),
+    )
+    return {
+        "kind": kind,
+        "failure_category": summary.get("failure_category") or failure_code,
+        "failure_fingerprint": fingerprint,
+        "failed_tests": summary.get("failed_tests") or [],
+        "passed_tests": summary.get("passed_tests") or [],
+        "assertion_summary": (
+            str(failure.get("detail") or fallback_reason
+                or summary.get("assertion_summary") or "").strip()
+        ),
+    }

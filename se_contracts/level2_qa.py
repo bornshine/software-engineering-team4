@@ -8,6 +8,7 @@ import json
 import logging
 import mimetypes
 import os
+import posixpath
 import re
 import time
 import urllib.error
@@ -23,6 +24,7 @@ from .context import (
     skeleton_review_context,
 )
 from .hashing import compute_file_sha256
+from .limits import L2_QA_RUNTIME_ENTRY_READ_CHARS
 from .contract_checks import (
     apply_contract_strength,
     collect_contract_evidence,
@@ -1439,13 +1441,193 @@ def _allocate_excerpt_budgets(
     return alloc
 
 
+# ---------------------------------------------------------------------------
+# Item44 TrackC：L2 QA / QA-FINAL 摘录优先级与预算常量（通用机制）
+# ---------------------------------------------------------------------------
+# 默认（非契约绑定）摘录预算与关键文件预算同样命名化，避免裸魔数散落。
+_L2_DEFAULT_EXCERPT_MAX_CHARS_PER_FILE = 12000
+_L2_DEFAULT_EXCERPT_MAX_TOTAL_CHARS = 60000
+# 核心模块保底：预算溢出时核心源码/声明/冻结场景优先于文档、生成物与资产索引，
+# 避免核心模块被均分压低到几千字符。
+_L2_CORE_MODULE_MIN_EXCERPT_CHARS = 12000
+_L2_DOC_SUFFIXES = {".md", ".txt", ".rst", ".adoc"}
+_L2_SOURCE_CODE_SUFFIXES = {
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".gd", ".cs", ".py", ".lua",
+}
+_L2_HTML_SCRIPT_SRC_RE = re.compile(
+    r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.I
+)
+_L2_JS_IMPORT_RE = re.compile(
+    r"""(?:import\s+(?:[^'"]*?\sfrom\s+)?|export\s+[^'"]*?\sfrom\s+|require\s*\(\s*)["']([^"']+)["']""",
+    re.I,
+)
+_L2_GODOT_PRELOAD_RE = re.compile(
+    r"""(?:preload|load)\s*\(\s*["']([^"']+)["']\s*\)""", re.I
+)
+
+
+def _l2_join_relative_ref(base_rel: str, ref: str) -> str:
+    """把入口文件内的相对/绝对引用解析为仓库相对 POSIX 路径；越界或外链返回空串。"""
+    raw = str(ref or "").strip()
+    if not raw:
+        return ""
+    raw = raw.split("#", 1)[0].split("?", 1)[0].strip()
+    if not raw or raw.startswith(("http://", "https://", "//", "data:", "blob:")):
+        return ""
+    if raw.startswith("res://"):
+        raw = raw[len("res://"):]
+    raw = raw.replace("\\", "/")
+    if raw.startswith("/"):
+        joined = posixpath.normpath(raw.lstrip("/"))
+    else:
+        base_dir = posixpath.dirname(_norm_rel_path(base_rel))
+        joined = posixpath.normpath(posixpath.join(base_dir, raw))
+    if not joined or joined == "." or joined == ".." or joined.startswith("../"):
+        return ""
+    return joined.lstrip("/")
+
+
+def _l2_referenced_scripts_in_html(html_text: str, html_rel: str) -> List[str]:
+    out: List[str] = []
+    for match in _L2_HTML_SCRIPT_SRC_RE.finditer(str(html_text or "")):
+        rel = _l2_join_relative_ref(html_rel, match.group(1))
+        if rel and rel not in out:
+            out.append(rel)
+    return out
+
+
+def _l2_entry_dependency_paths(
+    workdir: Optional[Path], paths: List[str]
+) -> List[str]:
+    """读取真实入口文件，解析其直接依赖（html script / js import / godot preload）。"""
+    if workdir is None:
+        return []
+    root = Path(workdir)
+    normalized = _l2_normalize_candidate_files(paths)
+    known = set(normalized)
+    deps: List[str] = []
+
+    def _add(rel: str) -> None:
+        if rel and rel in known and rel not in deps:
+            deps.append(rel)
+
+    for rel in normalized:
+        base = rel.rsplit("/", 1)[-1].lower()
+        suffix = "." + base.rsplit(".", 1)[-1] if "." in base else ""
+        is_html = suffix in (".html", ".htm")
+        is_code = suffix in _L2_SOURCE_CODE_SUFFIXES
+        if not (is_html or is_code):
+            continue
+        if not (base in _L2_RUNTIME_ENTRY_NAMES or rel.startswith(("game/src/", "src/"))):
+            continue
+        try:
+            fpath = (root / rel).resolve()
+            if not fpath.is_relative_to(root.resolve()) or not fpath.is_file():
+                continue
+            text = fpath.read_text(encoding="utf-8", errors="replace")[:L2_QA_RUNTIME_ENTRY_READ_CHARS]
+        except Exception:
+            continue
+        if is_html:
+            for ref in _l2_referenced_scripts_in_html(text, rel):
+                _add(ref)
+        else:
+            for pattern in (_L2_JS_IMPORT_RE, _L2_GODOT_PRELOAD_RE):
+                for match in pattern.finditer(text):
+                    _add(_l2_join_relative_ref(rel, match.group(1)))
+    return deps
+
+
+def _l2_resolve_html_runtime_entries(
+    workdir: Optional[Path],
+    paths: List[str],
+    excerpts_by_path: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[str]:
+    """以 index.html 实际引用的脚本作为运行时入口；返回 [] 时调用方回退旧口径。
+
+    构建产物/历史遗留入口（如 web-canvas-ts 的旧 src/main.ts）不会被
+    index.html 引用，因此不再被误列为运行入口。
+    """
+    normalized = _l2_normalize_candidate_files(paths)
+    html_candidates = [
+        rel for rel in normalized
+        if rel.rsplit("/", 1)[-1].lower() in ("index.html", "index.htm")
+        and not _l2_is_test_file(rel)
+    ]
+    if not html_candidates:
+        html_candidates = [
+            rel for rel in normalized
+            if rel.lower().endswith((".html", ".htm")) and not _l2_is_test_file(rel)
+        ]
+    if not html_candidates:
+        return []
+    workdir_root = Path(workdir) if workdir is not None else None
+    resolved: List[str] = []
+    for html_rel in html_candidates:
+        html_text = ""
+        if excerpts_by_path and isinstance(excerpts_by_path.get(html_rel), dict):
+            html_text = str((excerpts_by_path.get(html_rel) or {}).get("content") or "")
+        if not html_text and workdir_root is not None:
+            try:
+                fpath = (workdir_root / html_rel).resolve()
+                if fpath.is_relative_to(workdir_root.resolve()) and fpath.is_file():
+                    html_text = fpath.read_text(encoding="utf-8", errors="replace")[
+                        :L2_QA_RUNTIME_ENTRY_READ_CHARS
+                    ]
+            except Exception:
+                html_text = ""
+        script_refs = _l2_referenced_scripts_in_html(html_text, html_rel)
+        if not script_refs:
+            continue
+        if html_rel not in resolved:
+            resolved.append(html_rel)
+        for ref in script_refs:
+            if _l2_is_test_file(ref):
+                continue
+            if ref not in resolved:
+                resolved.append(ref)
+    return resolved
+
+
+def _l2_artifact_tier(norm_rel: str) -> int:
+    """摘录优先级分层：0=核心源码/入口/SYS 声明/冻结场景/契约，1=其它，2=文档/生成物/资产。"""
+    rel = _norm_rel_path(norm_rel).lower()
+    if not rel:
+        return 1
+    name = rel.rsplit("/", 1)[-1]
+    suffix = "." + name.rsplit(".", 1)[-1] if "." in name else ""
+    # 冻结场景与 SYS 声明/契约属于核心轨迹证据，优先于文档与索引。
+    if "/tests/scenarios/" in "/" + rel or rel.startswith("tests/scenarios/"):
+        if suffix in (".yaml", ".yml", ".json"):
+            return 0
+    if name.endswith("_system.json"):
+        return 0
+    if "/contracts/" in "/" + rel and suffix in (".json", ".yaml", ".yml"):
+        return 0
+    if suffix in _L2_DOC_SUFFIXES:
+        return 2
+    if "/generated/" in "/" + rel or name.endswith("_index.json"):
+        return 2
+    if "/assets/" in "/" + rel:
+        return 2
+    if suffix in _L2_SOURCE_CODE_SUFFIXES and (
+        "/src/" in "/" + rel or rel.startswith("src/")
+        or "/scripts/" in "/" + rel or name in _L2_RUNTIME_ENTRY_NAMES
+    ):
+        return 0
+    if name in _L2_RUNTIME_ENTRY_NAMES:
+        return 0
+    if suffix in (".html", ".htm"):
+        return 0
+    return 1
+
+
 def collect_artifact_excerpts(
     workdir: Path,
     changed_files: List[str],
     *,
     include_images: bool = False,
-    max_chars_per_file: int = 12000,
-    max_total_chars: int = 60000,
+    max_chars_per_file: int = _L2_DEFAULT_EXCERPT_MAX_CHARS_PER_FILE,
+    max_total_chars: int = _L2_DEFAULT_EXCERPT_MAX_TOTAL_CHARS,
     max_image_bytes: int = 2 * 1024 * 1024,
     priority_paths: Optional[Any] = None,
     bind_source: bool = False,
@@ -1458,7 +1640,9 @@ def collect_artifact_excerpts(
     文件（契约必备/运行时入口/声明测试，见 ``_l2_excerpt_budget``），按
     ``priority_paths`` 顺序优先全量摘录，单文件硬上限为
     ``max_chars_per_file``（契约口径 64K）；
-    剩余总预算再均分给非关键文本文件。总预算 ``max_total_chars`` 不变。
+    关键文件之后按「核心源码/入口/SYS 声明/冻结场景/契约 → 普通文件 →
+    文档/生成物/资产索引」分层分配剩余预算，核心模块先于文档与生成物占满
+    预算，预算溢出时不会把核心模块压到几千字符。总预算 ``max_total_chars`` 不变。
     此前 O1b 把总预算按文件数均分，关键入口 game/src/main.gd（9166–9354
     字节）被均分上限截断、L2 QA 连续两波以无法核验拒绝 INTEG。
     关键文件超过硬上限（或总预算先被更靠前的关键文件耗尽）时仍如实标
@@ -1522,6 +1706,13 @@ def collect_artifact_excerpts(
                 entry["kind"] = "binary"
         entries.append(entry)
 
+    entry_name_set = {_norm_rel_path(e["norm_rel"]) for e in entries}
+    direct_deps = set(_l2_entry_dependency_paths(root_res, list(entry_name_set)))
+
+    def _core_sort_key(entry: Dict[str, Any]) -> Tuple[int, str]:
+        rel = _norm_rel_path(entry["norm_rel"])
+        return (0 if rel in direct_deps else 1, entry["norm_rel"])
+
     def _read_text(entry: Dict[str, Any], limit: int) -> int:
         """按 limit 读取并写入 excerpt，返回实际占用字符数。
 
@@ -1553,17 +1744,38 @@ def collect_artifact_excerpts(
             limit = min(per_file_cap, max(0, total_budget - used_chars))
             used_chars += _read_text(entry, limit)
 
-    # 非关键文件均分剩余预算（水位填充，见 _allocate_excerpt_budgets）。
+    # 非关键文本文件按层级分配剩余预算：
+    #   核心模块（含真实入口直接依赖）→ 普通文件 → 文档/生成物/资产索引。
+    # 每层内部仍用 _allocate_excerpt_budgets 水位填充。
     non_key_text = [
         entry for entry in entries if entry["kind"] == "text" and entry["rank"] is None
     ]
-    allocations = _allocate_excerpt_budgets(
-        [entry["size_bytes"] for entry in non_key_text],
-        per_file_limit=per_file_cap,
-        total_budget=max(0, total_budget - used_chars),
-    )
-    for entry, limit in zip(non_key_text, allocations):
-        used_chars += _read_text(entry, limit)
+    core_text: List[Dict[str, Any]] = []
+    middle_text: List[Dict[str, Any]] = []
+    low_text: List[Dict[str, Any]] = []
+    for entry in non_key_text:
+        tier = _l2_artifact_tier(entry["norm_rel"])
+        if tier == 0:
+            core_text.append(entry)
+        elif tier == 2:
+            low_text.append(entry)
+        else:
+            middle_text.append(entry)
+    core_text.sort(key=_core_sort_key)
+    for tier_entries in (core_text, middle_text, low_text):
+        if not tier_entries:
+            continue
+        remaining = max(0, total_budget - used_chars)
+        if remaining <= 0:
+            allocations = [0] * len(tier_entries)
+        else:
+            allocations = _allocate_excerpt_budgets(
+                [entry["size_bytes"] for entry in tier_entries],
+                per_file_limit=per_file_cap,
+                total_budget=remaining,
+            )
+        for entry, limit in zip(tier_entries, allocations):
+            used_chars += _read_text(entry, limit)
 
     excerpts: List[Dict[str, Any]] = []
     for entry in entries:
@@ -1727,6 +1939,30 @@ def _extract_paths(text: str) -> List[str]:
         if path and path not in paths:
             paths.append(path)
     return paths
+
+
+_L2_AC_NON_MANDATORY_PREFIX_RE = re.compile(
+    r"(?:兼容|参考|例如|比如|示例|如)\s*[（(]?\s*[`'\"]?\s*$"
+)
+
+
+def _extract_ac_declared_test_paths(text: str) -> List[str]:
+    """验收条款里真正以必交付/点名方式出现的测试文件路径。
+
+    仅作为兼容性说明出现的路径（如「兼容 game/tests/replay.test.mjs」）
+    不是本组交付义务，不得被当成声明测试文件误拒。
+    """
+    out: List[str] = []
+    raw = str(text or "")
+    for match in _PATH_TOKEN_RE.finditer(raw):
+        path = _norm_rel_path(match.group(1))
+        if not path or not _l2_is_test_file(path) or path in out:
+            continue
+        before = raw[max(0, match.start() - 32):match.start()]
+        if _L2_AC_NON_MANDATORY_PREFIX_RE.search(before):
+            continue
+        out.append(path)
+    return out
 
 
 def _path_in_known_files(candidate: str, known_paths: set[str]) -> bool:
@@ -3485,11 +3721,15 @@ def _l2_excerpt_budget(ctx: Dict[str, Any], workdir=None, paths=()) -> Dict[str,
         integ_params = ctx.get("integ_params") if isinstance(ctx.get("integ_params"), dict) else {}
         _add_priorities(output.get("required_files"))
         _add_priorities(integ_params.get("required_files"))
-        _add_priorities([
-            rel for rel in _l2_normalize_candidate_files(list(paths or []))
-            if rel.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES
-            and not _l2_is_test_file(rel)
-        ])
+        _candidate_paths = _l2_normalize_candidate_files(list(paths or []))
+        _runtime_entries = _l2_resolve_html_runtime_entries(workdir, _candidate_paths)
+        if not _runtime_entries:
+            _runtime_entries = [
+                rel for rel in _candidate_paths
+                if rel.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES
+                and not _l2_is_test_file(rel)
+            ]
+        _add_priorities(_runtime_entries)
         _add_priorities(output.get("required_test_files"))
         _add_priorities(output.get("test_files"))
         _add_priorities(integ_params.get("required_test_files"))
@@ -3682,17 +3922,8 @@ def evaluate_l2_contract_grounding(
         text = str(ac.get("text") or "")
         if text:
             declared = _l2_merge_paths(
-                declared, [p for p in _extract_paths(text) if _l2_is_test_file(p)]
+                declared, _extract_ac_declared_test_paths(text)
             )
-
-    if is_runtime and runtime_mod is not None:
-        runtime_entry_files = [p for p in required if not _l2_is_test_file(p)]
-    else:
-        runtime_entry_files = [
-            p
-            for p in _l2_merge_paths(required, manifest)
-            if p.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES and not _l2_is_test_file(p)
-        ]
 
     ex = excerpts
     if ex is None:
@@ -3708,6 +3939,28 @@ def evaluate_l2_contract_grounding(
             p = _norm_rel_path(item.get("path"))
             if p:
                 ex_by[p] = item
+
+    if is_runtime and runtime_mod is not None:
+        runtime_entry_files = [p for p in required if not _l2_is_test_file(p)]
+    else:
+        resolved_runtime_entries = _l2_resolve_html_runtime_entries(
+            workdir, manifest, ex_by
+        )
+        required_entry_files = [
+            p for p in required
+            if p.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES
+            and not _l2_is_test_file(p)
+        ]
+        if resolved_runtime_entries:
+            runtime_entry_files = _l2_merge_paths(
+                required_entry_files, resolved_runtime_entries
+            )
+        else:
+            runtime_entry_files = [
+                p
+                for p in _l2_merge_paths(required, manifest)
+                if p.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES and not _l2_is_test_file(p)
+            ]
 
     def _find_excerpt(path: str) -> Optional[Dict[str, Any]]:
         if path in ex_by:

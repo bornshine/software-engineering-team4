@@ -26,6 +26,11 @@ from engine_plugins.contracts import (
 )
 from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TechProfile
 from se_contracts.state_owner import atomic_write_text
+from se_contracts.integ_runtime_contract import RUNTIME_MEDIA_GUIDANCE
+from se_contracts.tech_scaffold import (
+    derive_scaffold_initial_state,
+    refresh_managed_scaffold_files,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REPLAY_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "scenario_replay.mjs"
@@ -83,19 +88,58 @@ html, body { margin: 0; min-height: 100%; background: #11151c; color: #f3ede0; }
 #hud { text-align: center; }
 #hud h1 { margin: 0 0 4px; font-size: 22px; letter-spacing: 0.04em; }
 #hud p { margin: 0; color: #9fb0c3; font-size: 13px; }
-#game-canvas { width: min(100%, 1280px); height: auto; border-radius: 10px; border: 1px solid #2c3748; background: #14181f; }
+#hud-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; }
+#hud-controls button, #hud-controls output { padding: 8px 16px; font-size: 14px; }
+#game-canvas {
+  width: auto;
+  max-width: min(100%, 1280px);
+  max-height: calc(100vh - 220px);
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid #2c3748;
+  background: #14181f;
+}
 '''
 
 MAIN_JS_TEMPLATE = r'''// HTML5 Web (Canvas 2D / Vanilla JS) entry — injected by the html5-web engine plugin.
 // 该文件仅在缺失时生成，执行层 AI 或开发者可自由替换/扩展。
 const TITLE = "__TITLE__";
-const canvas = document.getElementById("game-canvas");
+const hasDom = typeof window !== "undefined" && typeof document !== "undefined";
+const canvas = hasDom ? document.getElementById("game-canvas") : null;
 const ctx = canvas && typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+const stateNode = hasDom ? document.querySelector('[data-testid="game-state"]') : null;
+const startBtn = hasDom ? document.querySelector('[data-testid="game-start"]') : null;
 let modules = [];
 let lastState = { phase: "boot" };
+let clicks = 0;
+
+export function getRuntimeTelemetry() {
+  if (typeof window === "undefined") return null;
+  if (!window.__SE_RUNTIME_TELEMETRY__) {
+    window.__SE_RUNTIME_TELEMETRY__ = {
+      loadedSvgCount: 0,
+      renderedSvgCount: 0,
+      audioLoadedCount: 0,
+      audioDecodedCount: 0,
+      audioPlayedCount: 0,
+    };
+  }
+  return window.__SE_RUNTIME_TELEMETRY__;
+}
+
+export function bumpRuntimeTelemetry(key, delta = 1) {
+  const telemetry = getRuntimeTelemetry();
+  if (!telemetry || typeof key !== "string" || !key) return telemetry;
+  telemetry[key] = Number(telemetry[key] || 0) + Number(delta || 0);
+  return telemetry;
+}
 
 async function loadGeneratedData() {
   const candidates = ["./generated/modules_registry.json", "./src/generated/modules_registry.json"];
+  if (typeof fetch !== "function") {
+    lastState = { phase: "idle", modules: 0 };
+    return;
+  }
   for (const rel of candidates) {
     try {
       const res = await fetch(rel, { cache: "no-store" });
@@ -163,8 +207,28 @@ function drawFrame(timeMs) {
 export const gameState = () => lastState;
 export const gameModules = () => modules;
 
-await loadGeneratedData();
-if (ctx) {
+function syncState() {
+  const next = clicks >= 3 ? "won" : (clicks > 0 ? "playing" : "ready");
+  lastState = { ...lastState, phase: next };
+  if (stateNode) {
+    stateNode.dataset.gameState = next;
+    stateNode.textContent = next;
+  }
+}
+
+if (startBtn && typeof startBtn.addEventListener === "function") {
+  startBtn.addEventListener("click", () => {
+    clicks += 1;
+    syncState();
+    getRuntimeTelemetry();
+    drawFrame(0);
+  });
+}
+
+if (hasDom) {
+  getRuntimeTelemetry();
+}
+if (ctx && typeof requestAnimationFrame === "function") {
   const loop = (t) => {
     drawFrame(t);
     requestAnimationFrame(loop);
@@ -173,6 +237,9 @@ if (ctx) {
 }
 if (typeof window !== "undefined") {
   window.__HTML5_GAME__ = { engine: "html5-web", title: TITLE, getState: gameState, getModules: gameModules };
+  loadGeneratedData().catch(() => {
+    lastState = { phase: "idle", modules: 0 };
+  });
 }
 '''
 
@@ -751,6 +818,16 @@ class HTML5WebPlugin(GameEnginePlugin):
         for rel, content in TOOL_FILES.items():
             atomic_write_text(workspace / rel, content)
             modified.append(rel)
+        # 受管框架文件保护刷新（与 web-canvas-ts 共用同一白名单口径）：
+        # 旧版 tests/replay.test.mjs 命中已知历史模板哈希才刷新；AI/用户改写
+        # 过的文件绝不覆盖。html5-web 的构建/冒烟入口 tools/build_check.mjs 与
+        # tools/run_smoke_tests.mjs 已在上方 TOOL_FILES 受管刷新。
+        modified.extend(
+            refresh_managed_scaffold_files(
+                workspace,
+                initial_state=derive_scaffold_initial_state(session),
+            )
+        )
 
         # 3. 仅在缺失时创建可运行页面骨架，保留 AI 或开发者已编写的 game/index.html 等文件
         title = str(getattr(session, "project_id", "") or "html5-game")
@@ -818,17 +895,7 @@ class HTML5WebPlugin(GameEnginePlugin):
         )
 
     def get_runtime_media_guidance(self) -> str:
-        return (
-            "HTML5 实时与真实媒体硬要求："
-            "（a）单一权威状态源：严禁在 main.js 保留脱离系统的空壳 RuntimeKernel，所有 DOM/画布渲染必须读同一份由输入与 tick 更新的权威状态；"
-            "（b）先 canonInput 再路由：系统声明 inputs 与玩家输入都先经 canonInput 归一化再做过滤匹配，防止前缀不一致漏派发；"
-            "（c）真实 SVG 绘制与真实 WAV 播放：必须通过 Image/drawImage（new Image + ctx.drawImage，或 "
-            "`import { createMediaAssetBank, createPlayableGameHost } from \"./platform/html5_media_runtime.mjs\"`）"
-            "加载绘制真实 SVG 并通过 AudioContext/<audio>（或 html5_media_runtime.mjs）解码播放真实 WAV，"
-            "严禁仅写 canvas.dataset.activeArt / canvas.dataset.activeAudio 假装已接媒体；"
-            "（d）实时主循环：浏览器动画、倒计时与节拍游标由 requestAnimationFrame delta time（dtMs 传入 stepFrame/tickHooks）驱动，"
-            "离线测试传显式 dtMs 保持确定性。"
-        )
+        return RUNTIME_MEDIA_GUIDANCE
 
     def verify_playable_entry(
         self,

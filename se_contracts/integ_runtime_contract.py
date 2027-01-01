@@ -94,6 +94,65 @@ GENERIC_2D_QUALITY_AC_SUMMARY = (
     "主循环帧步进与原始按键边沿解耦（含倒计时与空闲帧）；生成索引同时兼容字典型与数组型 binds 及 variant。"
 )
 
+#: HTML5 实时与真实媒体/7 项浏览器可玩硬门的前置要求（单一权威文本，
+#: html5-web 与 web-canvas-ts 插件、INTEG AC 与生产提示共用，禁止各写一份）。
+RUNTIME_MEDIA_GUIDANCE = (
+    "HTML5 实时与真实媒体硬要求："
+    "（a）单一权威状态源：严禁在 main.js 保留脱离系统的空壳 RuntimeKernel，"
+    "所有 DOM/画布渲染必须读同一份由输入与 tick 更新的权威状态；"
+    "（b）先 canonInput 再路由：系统声明 inputs 与玩家输入都先经 canonInput "
+    "归一化再做过滤匹配，防止前缀不一致漏派发；"
+    "（c）真实 SVG 绘制与真实 WAV 播放：必须通过 Image/drawImage（new Image + "
+    "ctx.drawImage，或 `import { createMediaAssetBank, createPlayableGameHost } "
+    "from \"./platform/html5_media_runtime.mjs\"`）加载绘制真实 SVG 并通过 "
+    "AudioContext/<audio>（或 html5_media_runtime.mjs）解码播放真实 WAV，"
+    "严禁仅写 canvas.dataset.activeArt / canvas.dataset.activeAudio 假装已接媒体；"
+    "（d）实时主循环：浏览器动画、倒计时与节拍游标由 requestAnimationFrame "
+    "delta time（dtMs 传入 stepFrame/tickHooks）驱动，离线测试传显式 dtMs 保持确定性；"
+    "（e）真实浏览器 7 项可玩硬门前置要求：所有交互控件（controls_in_viewport，"
+    "data-testid=\"game-start\" 与 [data-input-id] 按钮）必须完整落入 1280x720 视口内（用 CSS 约束布局，"
+    "如 #game-canvas { max-height: calc(100vh - 220px); }，不可只靠滚动才能点到）；"
+    "真实 SVG/图片须经 Image/ctx.drawImage 实际绘制并更新 "
+    "window.__SE_RUNTIME_TELEMETRY__ 的 loadedSvgCount/renderedSvgCount；"
+    "真实音频须经 AudioContext 解码播放或 <audio> 元素真实加载/播放并更新 "
+    "audioLoadedCount/audioDecodedCount/audioPlayedCount（可直接复用 "
+    "game/src/platform/html5_media_runtime.mjs）；"
+    "渲染遥测钩子 window.__SE_RUNTIME_TELEMETRY__ 必须真实累加，禁止伪造计数。"
+)
+
+#: 入口初始状态口径与 SYS 声明合并优先级（TECH / INTEG / 发布门共用）。
+ENTRY_INITIAL_STATE_CONTRACT = (
+    "入口初始状态口径：初始 data-game-state（HTML）/se_state（Godot）必须从项目契约派生——"
+    "优先取 SYS 声明 *_system.json 的 initial_state，其次 handoff "
+    "contracts/state_events.json 的 phase 类状态默认值/枚举首值；映射规则 "
+    "READY/IDLE/BOOT→ready、PLAYING/ACTIVE→playing、PAUSED→paused、WON→won、"
+    "LOST/LOSE→lost；无任何声明时默认 playing。"
+    "状态初始化合并优先级：以 *_system.json 声明 initial_state 为准，"
+    "脚手架/契约注册表默认值不得覆盖 SYS 声明初值（先 cloneInitialState()/契约默认，"
+    "再展开 SYS initial_state 并据此重算 entryState）。"
+)
+
+#: HTML main.js 导出约定（与 game/tests/replay.test.mjs 兼容，不因薄入口误杀）。
+HTML_MAIN_EXPORT_CONTRACT = (
+    "main.js 导出约定（兼容 game/tests/replay.test.mjs）：可导出 createGameHost"
+    "（须同时导出 mountHost；无参 createGameHost().store.state.entryState 必须等于"
+    "派生入口初值，stepFrame(16).tick===1），或导出 createRuntimeCore/startGame/default "
+    "之一；薄入口（仅 DOM 装配、无上述导出）只要无 DOM import 不抛错同样兼容；"
+    "禁止为迎合测试硬写状态或修改测试断言。"
+)
+
+#: 7 项真实浏览器可玩硬门在 AC 中的精简要求（HTML 族）。
+HTML_PLAYABILITY_PROBE_CONTRACT = (
+    "真实浏览器可玩硬门前置要求（7 项 probe 全部通过）：所有可见交互控件"
+    "（game-start 与 [data-input-id] 按钮）须完整落入 1280x720 视口内"
+    "（CSS 约束布局，如 canvas max-height: calc(100vh - 220px)）；"
+    "真实 SVG/图片必须经 Image/ctx.drawImage 实际绘制并更新 "
+    "渲染遥测钩子 window.__SE_RUNTIME_TELEMETRY__.loadedSvgCount/renderedSvgCount；"
+    "真实音频必须经 AudioContext 解码播放或 <audio> 真实加载/播放并更新 "
+    "audioLoadedCount/audioDecodedCount/audioPlayedCount，可直接复用 "
+    "game/src/platform/html5_media_runtime.mjs。"
+)
+
 #: 联调生产/审校提示的通用 2D 质量硬要求（与 L3 同源镜像）。
 PRODUCE_RULES = GENERIC_2D_QUALITY_RULES
 REVIEW_NOTE = GENERIC_2D_QUALITY_REVIEW
@@ -397,12 +456,12 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
             "并满足真实入口契约 real-entry/v1：主场景根节点暴露 var se_state: String"
             "（只允许精确取 ready/playing/paused/won/lost，禁止 :后缀，业务阶段写 "
             "se_phase）与 func se_drive(action: String) -> void，驱动真实玩法推进到 "
-            "won/lost，禁止只翻状态造假。")
+            "won/lost，禁止只翻状态造假。" + ENTRY_INITIAL_STATE_CONTRACT)
         ac6 = (
             "输入与路径正确：玩家输入经统一适配层转换为契约输入 "
             "{input: id, seq} 再推进共享状态，seq 单调递增且由状态推导；"
             "资源/索引路径用 res:// 相对 game/ 根解析，无盘符/绝对路径/"
-            "../ 逃逸。" + GODOT_FINISH_RULE)
+            "../ 逃逸。" + GODOT_FINISH_RULE + ENTRY_INITIAL_STATE_CONTRACT)
     else:
         ac1 = (
             "构建/冒烟不回归：总合流 INTEG.BUILD.SMOKE 实跑通过，"
@@ -415,15 +474,23 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
             "fetch）冒烟 import 并初始化不抛错；漏交静态门整包拒绝；"
             "并满足真实入口契约 real-entry/v1：game/index.html 含可点击 "
             "<button data-testid=\"game-start\" type=\"button\"> 与 <output "
-            "data-testid=\"game-state\" data-game-state=\"playing\">，"
+            "data-testid=\"game-state\" data-game-state=\"<派生入口初值>\">，"
             "data-game-state 只允许精确取 ready/playing/paused/won/lost"
             "（禁止 :后缀，业务阶段写 data-game-phase），点击驱动真实核心玩法"
-            "推进到 won/lost（禁止空壳硬写终局字面量）。")
+            "推进到 won/lost（禁止空壳硬写终局字面量）。"
+            + ENTRY_INITIAL_STATE_CONTRACT
+            + HTML_MAIN_EXPORT_CONTRACT
+            + HTML_PLAYABILITY_PROBE_CONTRACT
+        )
         ac6 = (
-            "输入适配与路径正确：input_handler.poll() 的 [{id, seq}] 经适配层"
-            "转换为 {input: id, seq} 再喂 contract_registry.processInput，seq "
-            "单调递增且由状态推导；索引 file 路径剥掉 game/ 前缀后相对 "
-            "index.html 解析。")
+            "输入适配与路径正确：玩家输入经统一适配层转换为契约输入 "
+            "{input: id, seq}（按 integ_reference 中实际契约/输入模块形状适配，"
+            "顺序为入队/轮询后转换为 {input, seq} 再交规则运行时推进，禁止臆造"
+            "不存在的导出名），seq 单调递增且由状态推导；索引 file 路径剥掉 "
+            "game/ 前缀后相对 index.html 解析。"
+            + ENTRY_INITIAL_STATE_CONTRACT
+            + HTML_MAIN_EXPORT_CONTRACT
+        )
     test_file = required_test_files_for(params.get("engine"))[0]
     if sys_ids:
         ac2 = (

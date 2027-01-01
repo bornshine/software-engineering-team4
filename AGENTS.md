@@ -824,3 +824,34 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
   此时 system 生产者与 `total_qa` 同模型，只满足 `total_qa != merge` 与 producer/reviewer 跨家族，独立性弱于上一轮；
   Studio 启动还在 HTTP 监听前同步调用架构规划 LLM（首次 start 90s 超时，约 2.5min 才就绪）。
 - 人类需决策：是否增加任务级模型熔断/同档替代与 JSON 解析护栏、把启动架构规划异步化、以及补 producer 与 total_qa 的独立性校验/roster 调整。
+
+## 9. 根因不变量（INV-1~INV-11）与防漂移护栏使用说明（Item44/45 Wave 0）
+
+> 维护要求：修改跨层契约、磨砂/预算上限、返工反馈/收敛、QA-FINAL 证据或引擎脚手架后，
+> 必须同步运行本套护栏并更新基线白名单；禁止新增平行实现与裸截断魔数。
+
+- **INV-1 Shift-left parity**：终检会跑的确定性门（build/smoke/replay/real-entry 静态）须在生产/修复期以同一脚本同版本执行。
+- **INV-2 作用域唯一事实源**：`smoke_req_ids` 推导/传递/引擎读取只允许一份共享实现，单组不跑未合入模块测试。
+- **INV-3 跨层同一契约共用实现**：`run_l2_group_reviews`、`filter_compile_warnings_for_task`、路径归一化不得 L2/L3 各养一份。
+- **INV-4 信息流单一权威截断**：按信息流登记 `se_contracts/limits.py`，统一 `clip_head_tail(text, limit, marker)`，禁止新增裸 `[:N]`/`limit=N`。
+- **INV-5 跨轮返工约束账本**：返工反馈必须携带「已通过约束」与「本轮新失败」两段，禁止单轮覆写失忆。
+- **INV-6 全路径收敛硬闸**：`total_reject`/screening/retryround 统一写 `failure_fingerprints`，检测同指纹与 A↔B 震荡。
+- **INV-7 证据不可变历史**：QA-FINAL 报告与 build/smoke 日志 append-only 或唯一命名，禁止覆盖历史。
+- **INV-8 人工出口完整证据**：`WAITING_DISPOSITION` 可见完整失败明细/日志，可写 guidance、可回退、可发 CCR，不重复空转。
+- **INV-9 写域合并单调性**：上游/骨架返工不得回退更晚合入的下游文件（候选落盘校验基线 sha）。
+- **INV-10 授权/重授权单调可自愈**：上游回执变化时下游安全自动续签，上限与返工代次对齐。
+- **INV-11 脚手架/测试/提示词/交付规范同源**：replay 测试、`entry_contract` 初始状态、`integ_runtime` 提示词/AC 与 `deliverable_specs` 同一来源。
+
+**护栏使用方法**
+
+1. `se_contracts/limits.py`：新增上限先按信息流命名登记到 `LIMITS`（并加模块常量），调用点用 `get_limit(name)`/`clip_to_flow(text, name, marker)`；
+   `se_llm/http_limits.py` 只管 HTTP/SSE 字节预算，二者不可混用。
+2. `python -m unittest tests.test_invariants_registry_and_lint tests.test_invariants_parity tests.test_invariants_rework_evidence tests.test_invariants_impact_matrix`
+   （或 `tests.test_invariants_*` 全套）：静态白名单/重复实现/前端缓存/可发现性 + 跨层 parity + 返工证据不变量。
+3. 新增裸截断会让 AST 白名单测试红灯：先登记限额并用 `clip_head_tail`，不要把新点直接塞进白名单；
+   已知违反点被修掉后，从 `BASELINE_AST_TRUNCATION_WHITELIST` / `BASELINE_DUPLICATE_DEFS` 删除对应条目。
+4. `expectedFailure` 用例（轨道 A/B/C 本波修复项）在对应修复落地后由合流 worker 摘除装饰器；
+   未落地前保留标记，禁止用放宽断言代替摘除。
+5. `python tools/check_impact_matrix.py`（默认只告警 exit 0；提交前建议 `--strict`）已接入 `tools/test_gate.py` 的 full/fast/affected 软告警步骤；
+   改 `execution_plane/` 非测试文件须同 diff 带 `tests/` 变更或在提交说明写 `IMPACT_EXEMPT: <原因>`；
+   改 `se_contracts/level2_qa.py`、`se_contracts/templates/*`、`plugins/engines/*/plugin.py`、`engine_plugins/builtin/*/plugin.py` 须同 diff 命中对应引擎/parity 测试。

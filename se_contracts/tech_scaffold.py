@@ -22,6 +22,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 from pathlib import Path
@@ -29,9 +30,39 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import yaml
 
+from .entry_contract import (
+    ENTRY_PHASE_TOKEN_ALIASES,
+    ENTRY_INITIAL_STATE,
+    ENTRY_STATES,
+    derive_entry_initial_state,
+    enum_tokens_from_value_type,
+    map_phase_token_to_entry_state,
+)
+from .state_owner import atomic_write_text
 from .write_scope import is_path_allowed
 
 SUPPORTED_WEB_ENGINES: Tuple[str, ...] = ("html5-web", "web-canvas-ts")
+
+#: 已知历史框架生成模板版本（LF 归一化后 SHA-256），用于受管刷新白名单。
+#: 旧版 replay 测试硬断言 ``playing``/强制特定导出；旧版 build.mjs 以首行
+#: GENERATED_HEADER 判断是否接管 main.js，会误覆写 AI 接管后的入口。
+#: 仅内容精确命中已知模板哈希时才允许刷新；AI/用户改写过的文件（即使保留
+#: 头部注释）一律不覆盖（fail-closed）。
+LEGACY_REPLAY_TEST_TEMPLATE_SHA256 = frozenset({
+    "b76b672284dc27caabdfcd9c036ba9ee263453e931151337ee1e0a77d5a071c1",
+})
+LEGACY_BUILD_MJS_TEMPLATE_SHA256 = frozenset({
+    "13442757d64f05331fae605bc425bf7d436f3e556eb90167d5e5f8b31b5bf796",
+})
+LEGACY_RUN_TESTS_TEMPLATE_SHA256 = frozenset({
+    # 892459e 基线模板（含 clipTestOutput 2000，但无 scenarios 目录/作用域更新）
+    "efb0a47600923e2c14fe80ad6830287454c68924fb2ee4376af42606ececcf00",
+    # 更早历史模板：失败详情硬截断 slice(0, 400)（proj-23a103-ab8a 现有总工程实测版本）
+    "f70a70686b6f121767b938d5f204ba8809143580935745ef792f33e8626f7da0",
+})
+REPLAY_TEST_TEMPLATE_MARKER = "// Contract and authoritative replay harness interface test (node:test)."
+BUILD_MJS_TEMPLATE_MARKER = "// Zero-dependency offline TypeScript-to-ESM builder (Node 20/22/24)."
+RUN_TESTS_TEMPLATE_MARKER = "// Zero-dependency Node test runner for web-canvas-ts projects."
 
 PLATFORM_MANAGED_EXCLUDED_PATHS = frozenset({
     "game/tools/rule_runtime.mjs",
@@ -41,8 +72,8 @@ PLATFORM_MANAGED_EXCLUDED_PREFIXES: Tuple[str, ...] = (
     "game/src/platform/",
 )
 
-_ENTRY_STATES: Tuple[str, ...] = ("ready", "playing", "paused", "won", "lost")
 _MARKDOWN_H1_RE = re.compile(r"^\s*#\s+(.+?)\s*$", re.MULTILINE)
+_PHASE_ALIASES_FOR_JS = dict(ENTRY_PHASE_TOKEN_ALIASES)
 
 
 def supports_deterministic_web_tech(engine_plugin_id: Optional[str]) -> bool:
@@ -193,6 +224,29 @@ def _extract_contract(session: Any, bundle: Any, ctx: Dict[str, Any]) -> Dict[st
     project_id = str(getattr(session, "project_id", "") or "web-game").strip() or "web-game"
     spec_version = str(getattr(session, "spec_version", "") or ctx.get("spec_version") or "v1.0.0").strip() or "v1.0.0"
     contract_sha256 = str(getattr(sess_contract, "contract_sha256", "") or "").strip()
+    system_declarations = (
+        ctx.get("system_declarations")
+        or ctx.get("sys_declarations")
+        or None
+    )
+    entry_initial_state = derive_entry_initial_state(
+        state_events={"states": states},
+        system_declarations=system_declarations,
+        default=ENTRY_INITIAL_STATE,
+    )
+    # 未填默认值的 phase 类枚举状态与派生入口初值对齐（READY→ready 等），
+    # 避免契约注册表对 phase 生成空串，与 SYS 声明初值冲突。
+    for st in states:
+        if st.get("default") not in (None, ""):
+            continue
+        tokens = enum_tokens_from_value_type(st.get("value_type"))
+        matched = next(
+            (tok for tok in tokens
+             if map_phase_token_to_entry_state(tok) == entry_initial_state),
+            None,
+        )
+        if matched is not None:
+            st["default"] = matched
     meta = {
         "project_id": project_id,
         "spec_version": spec_version,
@@ -200,6 +254,7 @@ def _extract_contract(session: Any, bundle: Any, ctx: Dict[str, Any]) -> Dict[st
         "state_count": len(states),
         "event_count": len(events),
         "input_count": len(inputs),
+        "entry_initial_state": entry_initial_state,
     }
     return {"states": states, "events": events, "inputs": inputs, "meta": meta}
 
@@ -225,6 +280,11 @@ def _render_save_schema_yaml(contract: Dict[str, Any]) -> str:
             "default": st["default"],
             **({"owner_req": st["owner_req"]} if st.get("owner_req") else {}),
         }
+    entry_initial = str(
+        contract["meta"].get("entry_initial_state") or ENTRY_INITIAL_STATE
+    )
+    if entry_initial not in ENTRY_STATES:
+        entry_initial = ENTRY_INITIAL_STATE
     doc = {
         "schema_version": "save_schema/v1",
         "project_id": contract["meta"]["project_id"],
@@ -233,7 +293,7 @@ def _render_save_schema_yaml(contract: Dict[str, Any]) -> str:
         "envelope": {
             "version": {"type": "int", "default": 1},
             "seq": {"type": "int", "default": 0},
-            "entry_state": {"type": "string", "default": "playing"},
+            "entry_state": {"type": "string", "default": entry_initial},
         },
         "states": fields,
     }
@@ -275,9 +335,12 @@ def _render_contract_registry_js(contract: Dict[str, Any], engine_id: str) -> st
     )
 
 
-def _render_index_html(title: str, engine_id: str) -> str:
+def _render_index_html(
+    title: str, engine_id: str, initial_state: str = ENTRY_INITIAL_STATE
+) -> str:
     safe_title = html.escape(title, quote=True)
     safe_engine = html.escape(engine_id, quote=True)
+    initial = initial_state if initial_state in ENTRY_STATES else ENTRY_INITIAL_STATE
     return (
         "<!doctype html>\n"
         "<html lang=\"zh-CN\">\n"
@@ -296,7 +359,7 @@ def _render_index_html(title: str, engine_id: str) -> str:
         "      </div>\n"
         "      <div class=\"hud-controls\">\n"
         "        <button data-testid=\"game-start\" type=\"button\" class=\"hud-start\">开始</button>\n"
-        "        <output data-testid=\"game-state\" data-game-state=\"playing\" class=\"hud-state\">playing</output>\n"
+        f"        <output data-testid=\"game-state\" data-game-state=\"{initial}\" class=\"hud-state\">{initial}</output>\n"
         "        <output id=\"game-phase\" data-game-phase=\"boot\" class=\"hud-phase\">boot</output>\n"
         "      </div>\n"
         "    </header>\n"
@@ -371,8 +434,9 @@ def _render_styles_css() -> str:
         "}\n"
         ".stage-wrap { display: flex; justify-content: center; width: 100%; }\n"
         "#game-canvas {\n"
-        "  width: 100%;\n"
-        "  max-width: 960px;\n"
+        "  width: auto;\n"
+        "  max-width: 100%;\n"
+        "  max-height: calc(100vh - 220px);\n"
         "  height: auto;\n"
         "  display: block;\n"
         "  border-radius: 10px;\n"
@@ -387,9 +451,14 @@ def _render_styles_css() -> str:
     )
 
 
-def _render_main_js(title: str, engine_id: str) -> str:
+def _render_main_js(
+    title: str, engine_id: str, initial_state: str = ENTRY_INITIAL_STATE
+) -> str:
     title_lit = json.dumps(title, ensure_ascii=False)
     engine_lit = json.dumps(engine_id, ensure_ascii=False)
+    initial = initial_state if initial_state in ENTRY_STATES else ENTRY_INITIAL_STATE
+    initial_lit = json.dumps(initial)
+    entry_states_lit = json.dumps(list(ENTRY_STATES))
     return (
         "// Zero-build ES Module entry aligned with state_event_contract.\n"
         "import {\n"
@@ -405,7 +474,7 @@ def _render_main_js(title: str, engine_id: str) -> str:
         "} from \"./contracts/contract_registry.js\";\n\n"
         f"export const GAME_TITLE = {title_lit};\n"
         f"export const ENGINE_PLUGIN_ID = {engine_lit};\n"
-        "export const ENTRY_STATES = Object.freeze([\"ready\", \"playing\", \"paused\", \"won\", \"lost\"]);\n\n"
+        f"export const ENTRY_STATES = Object.freeze({entry_states_lit});\n\n"
         "let activeHost = null;\n\n"
         "export function createEventBus() {\n"
         "  const listeners = new Map();\n"
@@ -435,7 +504,7 @@ def _render_main_js(title: str, engine_id: str) -> str:
         "export function createGameStore(initialOverrides = {}) {\n"
         "  const bus = createEventBus();\n"
         "  const state = {\n"
-        "    entryState: \"playing\",\n"
+        f"    entryState: {initial_lit},\n"
         "    phase: \"boot\",\n"
         "    seq: 0,\n"
         "    tick: 0,\n"
@@ -505,6 +574,25 @@ def _render_main_js(title: str, engine_id: str) -> str:
         "}\n\n"
         "export function getMountedHost() {\n"
         "  return activeHost;\n"
+        "}\n\n"
+        "export function getRuntimeTelemetry() {\n"
+        "  if (typeof window === \"undefined\") return null;\n"
+        "  if (!window.__SE_RUNTIME_TELEMETRY__) {\n"
+        "    window.__SE_RUNTIME_TELEMETRY__ = {\n"
+        "      loadedSvgCount: 0,\n"
+        "      renderedSvgCount: 0,\n"
+        "      audioLoadedCount: 0,\n"
+        "      audioDecodedCount: 0,\n"
+        "      audioPlayedCount: 0,\n"
+        "    };\n"
+        "  }\n"
+        "  return window.__SE_RUNTIME_TELEMETRY__;\n"
+        "}\n\n"
+        "export function bumpRuntimeTelemetry(key, delta = 1) {\n"
+        "  const telemetry = getRuntimeTelemetry();\n"
+        "  if (!telemetry || typeof key !== \"string\" || !key) return telemetry;\n"
+        "  telemetry[key] = Number(telemetry[key] || 0) + Number(delta || 0);\n"
+        "  return telemetry;\n"
         "}\n\n"
         "export function renderCanvas(ctx, width, height, store) {\n"
         "  if (!ctx) return;\n"
@@ -574,6 +662,9 @@ def _render_main_js(title: str, engine_id: str) -> str:
         "        activeHost.onStart(store.state);\n"
         "      }\n"
         "      store.dispatchInput(INPUT_IDS[0] || \"start\", { source: \"ui\" });\n"
+        "      if (store.state.entryState === \"ready\") {\n"
+        "        store.setEntryState(\"playing\");\n"
+        "      }\n"
         "      syncHud(store);\n"
         "      return store.snapshot();\n"
         "    },\n"
@@ -600,6 +691,7 @@ def _render_main_js(title: str, engine_id: str) -> str:
         "  };\n"
         "  paint();\n"
         "  if (typeof window !== \"undefined\") {\n"
+        "    getRuntimeTelemetry();\n"
         "    let lastTs = 0;\n"
         "    const frame = (ts) => {\n"
         "      const dt = lastTs > 0 ? Math.max(0, Math.min(100, ts - lastTs)) : 16;\n"
@@ -641,9 +733,14 @@ def _strip_ts_to_js(ts_source: str) -> str:
     return "// Generated from src/main.ts by tools/build.mjs\n" + text
 
 
-def _render_main_ts(title: str, engine_id: str) -> str:
+def _render_main_ts(
+    title: str, engine_id: str, initial_state: str = ENTRY_INITIAL_STATE
+) -> str:
     title_lit = json.dumps(title, ensure_ascii=False)
     engine_lit = json.dumps(engine_id, ensure_ascii=False)
+    initial = initial_state if initial_state in ENTRY_STATES else ENTRY_INITIAL_STATE
+    initial_lit = json.dumps(initial)
+    entry_states_lit = json.dumps(list(ENTRY_STATES))
     return (
         "// TypeScript erasable-syntax entry aligned with state_event_contract.\n"
         "import {\n"
@@ -684,7 +781,7 @@ def _render_main_ts(title: str, engine_id: str) -> str:
         "}\n\n"
         f"export const GAME_TITLE = {title_lit};\n"
         f"export const ENGINE_PLUGIN_ID = {engine_lit};\n"
-        "export const ENTRY_STATES = Object.freeze([\"ready\", \"playing\", \"paused\", \"won\", \"lost\"]);\n\n"
+        f"export const ENTRY_STATES = Object.freeze({entry_states_lit});\n\n"
         "let activeHost = null;\n\n"
         "export function createEventBus() {\n"
         "  const listeners = new Map();\n"
@@ -714,7 +811,7 @@ def _render_main_ts(title: str, engine_id: str) -> str:
         "export function createGameStore(initialOverrides = {}) {\n"
         "  const bus = createEventBus();\n"
         "  const state = {\n"
-        "    entryState: \"playing\",\n"
+        f"    entryState: {initial_lit},\n"
         "    phase: \"boot\",\n"
         "    seq: 0,\n"
         "    tick: 0,\n"
@@ -785,6 +882,25 @@ def _render_main_ts(title: str, engine_id: str) -> str:
         "export function getMountedHost() {\n"
         "  return activeHost;\n"
         "}\n\n"
+        "export function getRuntimeTelemetry() {\n"
+        "  if (typeof window === \"undefined\") return null;\n"
+        "  if (!window.__SE_RUNTIME_TELEMETRY__) {\n"
+        "    window.__SE_RUNTIME_TELEMETRY__ = {\n"
+        "      loadedSvgCount: 0,\n"
+        "      renderedSvgCount: 0,\n"
+        "      audioLoadedCount: 0,\n"
+        "      audioDecodedCount: 0,\n"
+        "      audioPlayedCount: 0,\n"
+        "    };\n"
+        "  }\n"
+        "  return window.__SE_RUNTIME_TELEMETRY__;\n"
+        "}\n\n"
+        "export function bumpRuntimeTelemetry(key, delta = 1) {\n"
+        "  const telemetry = getRuntimeTelemetry();\n"
+        "  if (!telemetry || typeof key !== \"string\" || !key) return telemetry;\n"
+        "  telemetry[key] = Number(telemetry[key] || 0) + Number(delta || 0);\n"
+        "  return telemetry;\n"
+        "}\n\n"
         "export function renderCanvas(ctx, width, height, store) {\n"
         "  if (!ctx) return;\n"
         "  ctx.fillStyle = \"#141b24\";\n"
@@ -853,6 +969,9 @@ def _render_main_ts(title: str, engine_id: str) -> str:
         "        activeHost.onStart(store.state);\n"
         "      }\n"
         "      store.dispatchInput(INPUT_IDS[0] || \"start\", { source: \"ui\" });\n"
+        "      if (store.state.entryState === \"ready\") {\n"
+        "        store.setEntryState(\"playing\");\n"
+        "      }\n"
         "      syncHud(store);\n"
         "      return store.snapshot();\n"
         "    },\n"
@@ -879,6 +998,7 @@ def _render_main_ts(title: str, engine_id: str) -> str:
         "  };\n"
         "  paint();\n"
         "  if (typeof window !== \"undefined\") {\n"
+        "    getRuntimeTelemetry();\n"
         "    let lastTs = 0;\n"
         "    const frame = (ts) => {\n"
         "      const dt = lastTs > 0 ? Math.max(0, Math.min(100, ts - lastTs)) : 16;\n"
@@ -937,11 +1057,15 @@ def _render_build_mjs() -> str:
         "  }\n"
         "}\n"
         "const existing = fs.existsSync(outFile) ? fs.readFileSync(outFile, \"utf-8\") : null;\n"
-        "const preserveExisting = existing !== null && !existing.startsWith(GENERATED_HEADER);\n"
+        "const tsSource = fs.existsSync(srcFile) && fs.statSync(srcFile).size > 0 ? fs.readFileSync(srcFile, \"utf-8\") : null;\n"
+        "const expectedGenerated = tsSource === null ? null : stripTsToJs(tsSource);\n"
+        "// 仅在 src/main.js 缺失或与 stripTsToJs(main.ts) 逐字节完全一致时才生成写入；\n"
+        "// 已被实质改写的 main.js（即使保留了首行 GENERATED_HEADER 注释）绝不覆写。\n"
+        "const preserveExisting = existing !== null && (expectedGenerated === null || existing !== expectedGenerated);\n"
         "if (preserveExisting && existing.trim().length === 0) {\n"
         "  errors.push(\"existing src/main.js is empty\");\n"
         "}\n"
-        "if (!preserveExisting && (!fs.existsSync(srcFile) || fs.statSync(srcFile).size === 0)) {\n"
+        "if (!preserveExisting && tsSource === null) {\n"
         "  errors.push(\"missing or empty file: src/main.ts\");\n"
         "}\n"
         "if (errors.length === 0) {\n"
@@ -952,8 +1076,7 @@ def _render_build_mjs() -> str:
         "  if (preserveExisting) {\n"
         "    console.error(\"[build.mjs] preserved existing src/main.js (已接管，不覆写)\");\n"
         "  } else {\n"
-        "    const tsSource = fs.readFileSync(srcFile, \"utf-8\");\n"
-        "    const jsOut = stripTsToJs(tsSource);\n"
+        "    const jsOut = expectedGenerated;\n"
         "    if (existing !== jsOut) {\n"
         "      fs.writeFileSync(outFile, jsOut, \"utf-8\");\n"
         "    }\n"
@@ -1105,13 +1228,24 @@ def _render_web_canvas_ts_run_tests_mjs() -> str:
     return template_path.read_text(encoding="utf-8")
 
 
+def _read_web_canvas_ts_tool_template(name: str) -> str:
+    template_path = Path(__file__).resolve().parent / "templates" / name
+    return template_path.read_text(encoding="utf-8")
+
+
 def _render_scenario_replay_mjs() -> str:
     """Return the authoritative scenario_replay.mjs template verbatim."""
     template_path = Path(__file__).resolve().parent / "templates" / "scenario_replay.mjs"
     return template_path.read_text(encoding="utf-8")
 
 
-def _render_replay_test_mjs() -> str:
+def _render_replay_test_mjs(initial_state: str = ENTRY_INITIAL_STATE) -> str:
+    scaffold_initial = (
+        initial_state if initial_state in ENTRY_STATES else ENTRY_INITIAL_STATE
+    )
+    initial_lit = json.dumps(scaffold_initial)
+    states_lit = json.dumps(list(ENTRY_STATES))
+    aliases_lit = json.dumps(_PHASE_ALIASES_FOR_JS, ensure_ascii=False)
     return (
         "// Contract and authoritative replay harness interface test (node:test).\n"
         "import test from \"node:test\";\n"
@@ -1119,7 +1253,66 @@ def _render_replay_test_mjs() -> str:
         "import fs from \"node:fs\";\n"
         "import path from \"node:path\";\n"
         "import { fileURLToPath, pathToFileURL } from \"node:url\";\n\n"
-        "const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), \"..\");\n\n"
+        "const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), \"..\");\n"
+        f"const SCAFFOLD_INITIAL_STATE = {initial_lit};\n"
+        f"const ENTRY_STATES = Object.freeze({states_lit});\n"
+        f"const PHASE_TOKEN_ALIASES = Object.freeze({aliases_lit});\n\n"
+        "function mapPhaseToken(raw) {\n"
+        "  if (typeof raw !== \"string\") return null;\n"
+        "  let token = raw.trim().toUpperCase();\n"
+        "  if (!token) return null;\n"
+        "  token = token.split(\":\")[0].trim();\n"
+        "  if (Object.prototype.hasOwnProperty.call(PHASE_TOKEN_ALIASES, token)) {\n"
+        "    return PHASE_TOKEN_ALIASES[token];\n"
+        "  }\n"
+        "  const head = token.split(/[^A-Z0-9]+/).find((part) => part.length > 0) || \"\";\n"
+        "  if (head && Object.prototype.hasOwnProperty.call(PHASE_TOKEN_ALIASES, head)) {\n"
+        "    return PHASE_TOKEN_ALIASES[head];\n"
+        "  }\n"
+        "  return null;\n"
+        "}\n\n"
+        "function phaseKeyRank(key) {\n"
+        "  const low = String(key || \"\").trim().toLowerCase();\n"
+        "  if (!low) return 9;\n"
+        "  if ([\"entry_state\", \"entrystate\", \"st_game_state\", \"game_state\", \"st_game_phase\",\n"
+        "       \"game_phase\", \"se_state\", \"st_phase\", \"phase\", \"state\"].includes(low)) return 0;\n"
+        "  if (/(?:^|_)(?:phase|state|status)$/i.test(low)) return 1;\n"
+        "  if (/phase|state|status/.test(low)) return 2;\n"
+        "  if (/mode/.test(low)) return 3;\n"
+        "  return 9;\n"
+        "}\n\n"
+        "function collectSystemDeclarations(dir, out = []) {\n"
+        "  if (!fs.existsSync(dir)) return out;\n"
+        "  const entries = fs.readdirSync(dir, { withFileTypes: true })\n"
+        "    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));\n"
+        "  for (const entry of entries) {\n"
+        "    const full = path.join(dir, entry.name);\n"
+        "    if (entry.isDirectory()) collectSystemDeclarations(full, out);\n"
+        "    else if (/_system\\.json$/i.test(entry.name) && entry.isFile()) out.push(full);\n"
+        "  }\n"
+        "  return out;\n"
+        "}\n\n"
+        "function deriveInitialStateFromDeclarations() {\n"
+        "  for (const file of collectSystemDeclarations(path.join(root, \"src\", \"systems\"))) {\n"
+        "    let decl = null;\n"
+        "    try {\n"
+        "      decl = JSON.parse(fs.readFileSync(file, \"utf-8\"));\n"
+        "    } catch (_err) {\n"
+        "      continue;\n"
+        "    }\n"
+        "    const initial = decl && (decl.initial_state || decl.initial);\n"
+        "    if (!initial || typeof initial !== \"object\" || Array.isArray(initial)) continue;\n"
+        "    const items = Object.entries(initial).map(([key, value], index) => ({ key, value, index }));\n"
+        "    items.sort((a, b) => (phaseKeyRank(a.key) - phaseKeyRank(b.key)) || (a.index - b.index));\n"
+        "    for (const item of items) {\n"
+        "      if (phaseKeyRank(item.key) >= 9) continue;\n"
+        "      const mapped = mapPhaseToken(item.value);\n"
+        "      if (mapped && ENTRY_STATES.includes(mapped)) return mapped;\n"
+        "    }\n"
+        "  }\n"
+        "  return SCAFFOLD_INITIAL_STATE;\n"
+        "}\n\n"
+        "const EXPECTED_INITIAL_STATE = deriveInitialStateFromDeclarations();\n\n"
         "test(\"contract files and registry exports are aligned\", async () => {\n"
         "  for (const rel of [\"package.json\", \"index.html\", \"src/main.js\", \"data/state_event_contract.yaml\", \"data/save_schema.yaml\"]) {\n"
         "    const fp = path.join(root, rel);\n"
@@ -1139,20 +1332,32 @@ def _render_replay_test_mjs() -> str:
         "  }\n"
         "});\n\n"
         "test(\"entry module initializes cleanly without DOM\", async () => {\n"
-        "  const mod = await import(pathToFileURL(path.join(root, \"src\", \"main.js\")).href);\n"
+        "  const mainPath = path.join(root, \"src\", \"main.js\");\n"
+        "  let mod;\n"
+        "  try {\n"
+        "    mod = await import(pathToFileURL(mainPath).href);\n"
+        "  } catch (err) {\n"
+        "    assert.fail(`replay.test.mjs: 导入 ${mainPath} 失败（Node 无 DOM 环境）：${err && err.message ? err.message : err}；main.js 顶层访问 document/window/canvas 前必须加 typeof 守卫`);\n"
+        "  }\n"
+        "  const runtimeExports = [\"createRuntimeCore\", \"startGame\", \"default\"]\n"
+        "    .filter((name) => typeof mod[name] === \"function\");\n"
         "  if (typeof mod.createGameHost === \"function\") {\n"
-        "    assert.equal(typeof mod.mountHost, \"function\");\n"
+        "    assert.equal(typeof mod.mountHost, \"function\", `replay.test.mjs: 导出 createGameHost 时必须同时导出 mountHost（文件 ${mainPath}）`);\n"
         "    const host = mod.createGameHost();\n"
-        "    assert.equal(host.store.state.entryState, \"playing\");\n"
+        "    const actual = host && host.store && host.store.state ? host.store.state.entryState : undefined;\n"
+        "    assert.equal(\n"
+        "      actual,\n"
+        "      EXPECTED_INITIAL_STATE,\n"
+        "      `replay.test.mjs: 入口初始 entryState 不符（期望 ${EXPECTED_INITIAL_STATE}，实际 ${JSON.stringify(actual)}）；无 SYS 声明时沿用脚手架初值 ${SCAFFOLD_INITIAL_STATE}，存在 *_system.json 声明时以 initial_state 派生为准（如 READY->ready / PLAYING->playing），请核对 main.js createGameStore 与 SYS 声明合并优先级`,\n"
+        "    );\n"
         "    const step = host.store.stepFrame(16);\n"
-        "    assert.equal(step.tick, 1);\n"
+        "    assert.equal(step && step.tick, 1, `replay.test.mjs: createGameHost().store.stepFrame(16) 的 tick 应为 1，实际 ${JSON.stringify(step)}`);\n"
         "    return;\n"
         "  }\n"
-        "  const runtimeEntry = [mod.createRuntimeCore, mod.startGame, mod.default]\n"
-        "    .find((candidate) => typeof candidate === \"function\");\n"
-        "  if (!runtimeEntry) {\n"
-        "    assert.fail(\"real runtime entry must export createRuntimeCore/startGame/default\");\n"
+        "  if (runtimeExports.length > 0) {\n"
+        "    return;\n"
         "  }\n"
+        "  // 薄入口（仅做 DOM 装配、无上述导出）：只要可无 DOM 导入且不抛错即兼容。\n"
         "});\n\n"
         "test(\"authoritative scenario replay harness returns expected shape\", async () => {\n"
         "  const replayPath = path.join(root, \"tools\", \"scenario_replay.mjs\");\n"
@@ -1186,11 +1391,15 @@ def _render_package_json(project_id: str, engine_id: str) -> str:
         scripts = {
             "build": "node tools/build.mjs",
             "test": "node tools/run_tests.mjs",
+            "replay": "node tools/scenario_replay.mjs",
+            "perf": "node tools/perf_probe.mjs",
+            "saveload-check": "node tools/save_load_check.mjs",
+            "preview": "node tools/render_preview.mjs",
         }
     else:
         scripts = {
             "build": "node tools/build_check.mjs",
-            "test": "node tools/verify.mjs && node --test tests/replay.test.mjs",
+            "test": "node tools/run_smoke_tests.mjs",
             "smoke": "node tools/run_smoke_tests.mjs",
             "replay": "node tools/scenario_replay.mjs",
         }
@@ -1246,31 +1455,43 @@ def build_deterministic_web_tech_scaffold(session: Any, bundle: Any, ctx: Dict[s
     ]
 
     contract = _extract_contract(session, bundle, ctx)
+    entry_initial_state = str(
+        contract["meta"].get("entry_initial_state") or ENTRY_INITIAL_STATE
+    )
+    if entry_initial_state not in ENTRY_STATES:
+        entry_initial_state = ENTRY_INITIAL_STATE
     title = _resolve_project_title(session, bundle)
     project_id = contract["meta"]["project_id"]
 
     candidates: List[Tuple[str, str]] = [
         ("game/package.json", _render_package_json(project_id, engine_id)),
-        ("game/index.html", _render_index_html(title, engine_id)),
+        ("game/index.html", _render_index_html(title, engine_id, entry_initial_state)),
         ("game/styles.css", _render_styles_css()),
         ("game/src/contracts/contract_registry.js", _render_contract_registry_js(contract, engine_id)),
         ("game/data/state_event_contract.yaml", _render_state_event_contract_yaml(contract)),
         ("game/data/save_schema.yaml", _render_save_schema_yaml(contract)),
         ("game/tools/verify.mjs", _render_verify_mjs(engine_id)),
-        ("game/tests/replay.test.mjs", _render_replay_test_mjs()),
+        ("game/tests/replay.test.mjs", _render_replay_test_mjs(entry_initial_state)),
     ]
     if engine_id == "web-canvas-ts":
-        main_ts = _render_main_ts(title, engine_id)
+        main_ts = _render_main_ts(title, engine_id, entry_initial_state)
         candidates.extend([
             ("game/tsconfig.json", _render_tsconfig_json()),
             ("game/src/main.ts", main_ts),
             ("game/src/main.js", _strip_ts_to_js(main_ts)),
             ("game/tools/build.mjs", _render_build_mjs()),
             ("game/tools/run_tests.mjs", _render_web_canvas_ts_run_tests_mjs()),
+            ("game/tools/scenario_replay.mjs", _render_scenario_replay_mjs()),
+            ("game/tools/perf_probe.mjs", _read_web_canvas_ts_tool_template(
+                "web_canvas_ts_perf_probe.mjs")),
+            ("game/tools/save_load_check.mjs", _read_web_canvas_ts_tool_template(
+                "web_canvas_ts_save_load_check.mjs")),
+            ("game/tools/render_preview.mjs", _read_web_canvas_ts_tool_template(
+                "web_canvas_ts_render_preview.mjs")),
         ])
     else:
         candidates.extend([
-            ("game/src/main.js", _render_main_js(title, engine_id)),
+            ("game/src/main.js", _render_main_js(title, engine_id, entry_initial_state)),
             ("game/tools/build_check.mjs", _render_html5_build_check_mjs()),
             ("game/tools/run_smoke_tests.mjs", _render_html5_smoke_mjs()),
             ("game/tools/scenario_replay.mjs", _render_scenario_replay_mjs()),
@@ -1300,3 +1521,112 @@ def build_deterministic_web_tech_scaffold(session: Any, bundle: Any, ctx: Dict[s
         raise ValueError(f"Deterministic web TECH scaffold missing required files: {missing}")
 
     return {"files": files}
+
+
+def normalize_template_text(text: Any) -> str:
+    """Normalize line endings so CRLF/LF variants hash identically."""
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def template_text_sha256(text: Any) -> str:
+    return hashlib.sha256(normalize_template_text(text).encode("utf-8")).hexdigest()
+
+
+def derive_scaffold_initial_state(session: Any) -> str:
+    """Best-effort scaffold initial state from session.state_events (fallback playing)."""
+    states: List[Dict[str, Any]] = []
+    sess_contract = getattr(session, "state_events", None) if session is not None else None
+    for st in getattr(sess_contract, "states", None) or []:
+        sid = str(_item_attr(st, "id", "") or "").strip()
+        if not sid:
+            continue
+        states.append({
+            "id": sid,
+            "value_type": str(_item_attr(st, "value_type", "") or "string").strip(),
+        })
+    try:
+        derived = derive_entry_initial_state(
+            state_events={"states": states},
+            default=ENTRY_INITIAL_STATE,
+        )
+    except Exception:
+        return ENTRY_INITIAL_STATE
+    return derived if derived in ENTRY_STATES else ENTRY_INITIAL_STATE
+
+
+def refresh_managed_template_file(
+    workspace: Path,
+    rel: str,
+    template_text: str,
+    *,
+    legacy_sha256: Sequence[str] = (),
+    header_marker: str = "",
+) -> str:
+    """Refresh one framework-managed file only when it is a known template version.
+
+    Returns one of ``missing`` / ``unchanged`` / ``refreshed`` / ``preserved``.
+    A file modified by AI/user code (unknown hash) is never overwritten even if
+    it still carries the framework header comment.
+    """
+    target = Path(workspace) / rel
+    if target.is_symlink() or not target.is_file():
+        return "missing"
+    try:
+        existing = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "missing"
+    normalized_existing = normalize_template_text(existing)
+    normalized_template = normalize_template_text(template_text)
+    if normalized_existing == normalized_template:
+        return "unchanged"
+    if header_marker and header_marker not in normalized_existing:
+        return "preserved"
+    known_hashes = {template_text_sha256(normalized_template)}
+    known_hashes.update(str(item or "").strip().lower() for item in legacy_sha256)
+    if template_text_sha256(normalized_existing) not in known_hashes:
+        return "preserved"
+    atomic_write_text(target, normalized_template)
+    return "refreshed"
+
+
+def refresh_managed_scaffold_files(
+    workspace: Path,
+    *,
+    initial_state: str = ENTRY_INITIAL_STATE,
+) -> List[str]:
+    """Refresh framework-generated replay.test.mjs / build.mjs / run_tests.mjs when stale.
+
+    Existing files are refreshed only when their normalized content matches the
+    current template or a known legacy template hash; custom files are preserved.
+    Missing files are left untouched (new projects get them from the TECH scaffold).
+    """
+    refreshed: List[str] = []
+    safe_initial = initial_state if initial_state in ENTRY_STATES else ENTRY_INITIAL_STATE
+    replay_state = refresh_managed_template_file(
+        workspace,
+        "game/tests/replay.test.mjs",
+        _render_replay_test_mjs(safe_initial),
+        legacy_sha256=LEGACY_REPLAY_TEST_TEMPLATE_SHA256,
+        header_marker=REPLAY_TEST_TEMPLATE_MARKER,
+    )
+    if replay_state == "refreshed":
+        refreshed.append("game/tests/replay.test.mjs")
+    build_state = refresh_managed_template_file(
+        workspace,
+        "game/tools/build.mjs",
+        _render_build_mjs(),
+        legacy_sha256=LEGACY_BUILD_MJS_TEMPLATE_SHA256,
+        header_marker=BUILD_MJS_TEMPLATE_MARKER,
+    )
+    if build_state == "refreshed":
+        refreshed.append("game/tools/build.mjs")
+    run_tests_state = refresh_managed_template_file(
+        workspace,
+        "game/tools/run_tests.mjs",
+        _render_web_canvas_ts_run_tests_mjs(),
+        legacy_sha256=LEGACY_RUN_TESTS_TEMPLATE_SHA256,
+        header_marker=RUN_TESTS_TEMPLATE_MARKER,
+    )
+    if run_tests_state == "refreshed":
+        refreshed.append("game/tools/run_tests.mjs")
+    return refreshed

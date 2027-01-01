@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -68,8 +70,271 @@ def reset_qa_final_progress_callback(token: contextvars.Token) -> None:
     _QA_FINAL_PROGRESS_CB.reset(token)
 
 
+# ---------------------------------------------------------------------------
+# INV-7：QA-FINAL 报告 append-only 证据历史
+# ---------------------------------------------------------------------------
+# 旧列 total_integration.qa_final_report 继续写最新一份（保持既有 UI/API 不变），
+# 同时每轮完整报告追加到独立的 total_qa_final_history 表；旧库首次访问自动建表，
+# 并回填旧列当前遗留的最新报告（如 proj-de635b 的历史末轮）。
+QA_FINAL_HISTORY_TABLE = "total_qa_final_history"
+_QA_FINAL_HISTORY_LIMIT_DEFAULT = 50
+_QA_FINAL_HISTORY_LIMIT_MAX = 200
+_QA_FINAL_HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS total_qa_final_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    spec_version TEXT NOT NULL,
+    round_no INTEGER NOT NULL,
+    rework_generation INTEGER NOT NULL DEFAULT 0,
+    head_commit TEXT,
+    head_tree TEXT,
+    report_sha256 TEXT NOT NULL,
+    verdict TEXT,
+    passed INTEGER NOT NULL DEFAULT 0,
+    report TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_total_qa_final_history_project
+    ON total_qa_final_history (project_id, spec_version, round_no);
+"""
+
+
+def _history_db_path(store_or_db: Any) -> Optional[Path]:
+    db_path = getattr(store_or_db, "db_path", None)
+    if db_path is None and isinstance(store_or_db, (str, Path)):
+        db_path = store_or_db
+    return Path(db_path) if db_path else None
+
+
+def _ensure_qa_final_history_table(conn: sqlite3.Connection) -> None:
+    conn.executescript(_QA_FINAL_HISTORY_SCHEMA)
+
+
+def _decode_history_report(raw: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _insert_qa_final_history_row(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    spec_version: str,
+    round_no: int,
+    report_data: Dict[str, Any],
+    created_at: str,
+) -> None:
+    report_json = json.dumps(report_data, ensure_ascii=False, sort_keys=True)
+    report_sha = stable_json_sha256(report_data)
+    verdict = str(report_data.get("verdict") or "")
+    if not verdict:
+        verdict = "PASS" if report_data.get("passed") else (
+            "NO_VERDICT" if report_data.get("blocking_reasons") and
+            any("no_verdict" in str(x) for x in report_data.get("blocking_reasons") or [])
+            else "REJECT"
+        )
+    conn.execute(
+        f"INSERT INTO {QA_FINAL_HISTORY_TABLE}"
+        " (project_id, spec_version, round_no, rework_generation, head_commit,"
+        " head_tree, report_sha256, verdict, passed, report, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            project_id,
+            spec_version,
+            int(round_no),
+            int(report_data.get("rework_generation") or 0),
+            report_data.get("head_commit"),
+            report_data.get("head_tree"),
+            report_sha,
+            verdict,
+            1 if report_data.get("passed") else 0,
+            report_json,
+            created_at or _tm().utc_now_iso(),
+        ),
+    )
+
+
+def _backfill_latest_qa_final_history(
+    conn: sqlite3.Connection, project_id: str, spec_version: str
+) -> int:
+    """旧库迁移：历史表为空且 total_integration 已有最新报告时补录一条。"""
+    existing = conn.execute(
+        f"SELECT COUNT(*) FROM {QA_FINAL_HISTORY_TABLE} WHERE project_id=? AND spec_version=?",
+        (project_id, spec_version),
+    ).fetchone()[0]
+    if existing:
+        return 0
+    try:
+        row = conn.execute(
+            "SELECT qa_final_report, updated_at FROM total_integration"
+            " WHERE project_id=? AND spec_version=?",
+            (project_id, spec_version),
+        ).fetchone()
+    except sqlite3.Error:
+        return 0
+    if row is None:
+        return 0
+    old_report = _decode_history_report(row[0])
+    if not old_report:
+        return 0
+    _insert_qa_final_history_row(
+        conn,
+        project_id=project_id,
+        spec_version=spec_version,
+        round_no=1,
+        report_data=old_report,
+        created_at=str(old_report.get("verified_at") or row[1] or _tm().utc_now_iso()),
+    )
+    return 1
+
+
+def record_qa_final_history(
+    store_or_db: Any,
+    project_id: str,
+    spec_version: str,
+    report_data: Dict[str, Any],
+    *,
+    created_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """追加一轮 QA-FINAL 完整报告到不可变历史表（并确保旧库自动建表/回填）。"""
+    _validate_id(project_id, "project_id")
+    _validate_id(spec_version, "spec_version")
+    db_path = _history_db_path(store_or_db)
+    if db_path is None:
+        raise ValueError("total merger store 缺少 db_path，无法记录 QA-FINAL 历史。")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        _ensure_qa_final_history_table(conn)
+        _backfill_latest_qa_final_history(conn, project_id, spec_version)
+        current_max = conn.execute(
+            f"SELECT COALESCE(MAX(round_no), 0) FROM {QA_FINAL_HISTORY_TABLE}"
+            " WHERE project_id=? AND spec_version=?",
+            (project_id, spec_version),
+        ).fetchone()[0]
+        round_no = int(current_max or 0) + 1
+        stamp = created_at or _tm().utc_now_iso()
+        _insert_qa_final_history_row(
+            conn,
+            project_id=project_id,
+            spec_version=spec_version,
+            round_no=round_no,
+            report_data=report_data,
+            created_at=stamp,
+        )
+        conn.commit()
+        return {
+            "round": round_no,
+            "report_sha256": stable_json_sha256(report_data),
+            "verdict": str(report_data.get("verdict") or ""),
+            "created_at": stamp,
+        }
+    finally:
+        conn.close()
+
+
+def read_qa_final_history(
+    store_or_db: Any,
+    project_id: str,
+    spec_version: str,
+    *,
+    limit: int = _QA_FINAL_HISTORY_LIMIT_DEFAULT,
+    include_report: bool = True,
+) -> List[Dict[str, Any]]:
+    """受控读取 QA-FINAL 证据历史（按轮次升序，最近 limit 条；缺表自动建/回填）。"""
+    _validate_id(project_id, "project_id")
+    _validate_id(spec_version, "spec_version")
+    try:
+        limit_int = int(limit)
+    except (TypeError, ValueError):
+        limit_int = _QA_FINAL_HISTORY_LIMIT_DEFAULT
+    limit_int = max(0, min(limit_int, _QA_FINAL_HISTORY_LIMIT_MAX))
+    if limit_int == 0:
+        return []
+    db_path = _history_db_path(store_or_db)
+    if db_path is None or not db_path.is_file():
+        return []
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        try:
+            _ensure_qa_final_history_table(conn)
+            _backfill_latest_qa_final_history(conn, project_id, spec_version)
+            conn.commit()
+        except sqlite3.Error:
+            # 只读库兜底：表不存在时返回空历史，不阻断读取。
+            conn.rollback()
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (QA_FINAL_HISTORY_TABLE,),
+            ).fetchone()
+            if not has_table:
+                return []
+        rows = conn.execute(
+            f"SELECT round_no, report_sha256, verdict, passed, rework_generation,"
+            f" head_commit, head_tree, report, created_at FROM {QA_FINAL_HISTORY_TABLE}"
+            " WHERE project_id=? AND spec_version=?"
+            " ORDER BY round_no DESC, id DESC LIMIT ?",
+            (project_id, spec_version, limit_int),
+        ).fetchall()
+    finally:
+        conn.close()
+    out: List[Dict[str, Any]] = []
+    for row in reversed(rows):
+        entry: Dict[str, Any] = {
+            "round": int(row["round_no"]),
+            "round_no": int(row["round_no"]),
+            "report_sha256": str(row["report_sha256"] or ""),
+            "verdict": str(row["verdict"] or ""),
+            "passed": bool(row["passed"]),
+            "rework_generation": int(row["rework_generation"] or 0),
+            "head_commit": row["head_commit"],
+            "head_tree": row["head_tree"],
+            "created_at": str(row["created_at"] or ""),
+        }
+        if include_report:
+            entry["report"] = _decode_history_report(row["report"])
+        out.append(entry)
+    return out
+
+
 class _TotalMergerQaFinalMixin:
     """Audit backfill, optional withdrawal, release hard gate, QA-FINAL, and total acceptance."""
+
+    def _record_qa_final_history(
+        self, project_id: str, spec_version: str, report_data: Dict[str, Any]
+    ) -> None:
+        store = getattr(self, "store", None)
+        if store is None or getattr(store, "db_path", None) is None:
+            return
+        record_qa_final_history(store, project_id, spec_version, report_data)
+
+    def qa_final_history(
+        self,
+        project_id: str,
+        spec_version: str,
+        *,
+        limit: int = _QA_FINAL_HISTORY_LIMIT_DEFAULT,
+        include_report: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """受控读取项目 QA-FINAL 多轮完整报告历史（append-only，旧轮次不被覆盖）。"""
+        return read_qa_final_history(
+            getattr(self, "store", None),
+            project_id,
+            spec_version,
+            limit=limit,
+            include_report=include_report,
+        )
 
     def _emit_qa_final_progress(
         self,
@@ -878,7 +1143,9 @@ class _TotalMergerQaFinalMixin:
                 )
                 bs_ok, bs_rec, bs_log = self._manager.run_build_and_smoke(
                     sess, target_dir=checkout, stage="QA_FINAL_REPORT",
-                    target_id="QA-FINAL", attempt=1, is_mock_mode=is_mock,
+                    target_id="QA-FINAL",
+                    attempt=max(1, int(rework_generation or 0) + 1),
+                    is_mock_mode=is_mock,
                     candidate_commit=head_commit, candidate_tree=head_tree_value,
                     integration_base=head_commit,
                 )
@@ -1225,11 +1492,14 @@ class _TotalMergerQaFinalMixin:
                if acceptance_evidence and acceptance_evidence.get("check_version") else {}),
             **({"l2_error": l2_error} if l2_error else {}),
         )
+        report_data = report.model_dump(mode="json")
+        # INV-7：先追加不可变历史（旧列仍写最新一份保持既有 UI/API），再更新状态。
+        self._record_qa_final_history(project_id, spec_version, report_data)
         if passed:
             next_state = TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value
             self.store.update_integration(
                 project_id, spec_version,
-                qa_final_report=report.model_dump(mode="json"),
+                qa_final_report=report_data,
                 state=next_state,
                 head_commit=head_commit, head_tree=head_tree_value,
             )
@@ -1242,7 +1512,7 @@ class _TotalMergerQaFinalMixin:
             next_state = TotalIntegrationState.COLLECTING.value
             self.store.update_integration(
                 project_id, spec_version,
-                qa_final_report=report.model_dump(mode="json"),
+                qa_final_report=report_data,
                 state=next_state,
                 head_commit=head_commit, head_tree=head_tree_value,
             )
@@ -1253,7 +1523,7 @@ class _TotalMergerQaFinalMixin:
             next_state = TotalIntegrationState.COLLECTING.value
             self.store.update_integration(
                 project_id, spec_version,
-                qa_final_report=report.model_dump(mode="json"),
+                qa_final_report=report_data,
                 completion=None,
                 state=next_state,
                 head_commit=head_commit, head_tree=head_tree_value,

@@ -20,13 +20,14 @@ import re
 import unicodedata
 
 from se_contracts.write_scope import is_path_allowed
+from se_contracts.limits import REPAIR_PATCH_TOTAL_CHARS
 
 #: 显式配置 ``execution_repair`` 的合法键；未知键 fail fast，避免拼写错误静默失效。
 REPAIR_POLICY_KEYS = frozenset({"enabled", "max_rounds", "max_files", "max_patch_chars", "max_calls"})
 
 DEFAULT_MAX_ROUNDS = 1
 DEFAULT_MAX_FILES = 8
-DEFAULT_MAX_PATCH_CHARS = 60_000
+DEFAULT_MAX_PATCH_CHARS = REPAIR_PATCH_TOTAL_CHARS
 #: 单次 ``_produce`` 内模型调用次数上限（逻辑调用：生产/审校/修复/复审各计 1 次）；
 #: 0 表示自动取 ``2 * (1 + max_rounds)``，恰好覆盖“首次生产+审校”与每轮“修复+复审”。
 DEFAULT_MAX_CALLS = 0

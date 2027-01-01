@@ -650,8 +650,73 @@ const executionBoard = (() => {
     }
   }
 
-  function renderLastTotalRejectionHtml(rej) {
+  function _evidenceLogFilename(logPath) {
+    const clean = String(logPath || "").trim().replace(/\\/g, "/");
+    if (!clean) return "";
+    const parts = clean.split("/").filter(Boolean);
+    const name = parts.length ? parts[parts.length - 1] : "";
+    return name && name !== "." && name !== ".." ? name : "";
+  }
+
+  function _withEvidenceApiBase(path) {
+    try {
+      if (typeof withApiBase === "function") return withApiBase(path);
+    } catch (_) {
+      /* ignore */
+    }
+    if (typeof API_BASE === "string" && API_BASE && path.startsWith("/api/")) {
+      return `${API_BASE}${path}`;
+    }
+    return path;
+  }
+
+  function evidenceLogUrl(projectId, logPath, { raw = true } = {}) {
+    const pid = String(projectId || "").trim();
+    const name = _evidenceLogFilename(logPath);
+    if (!pid || !name) return "";
+    const path = `/api/projects/${encodeURIComponent(pid)}/evidence-logs/${encodeURIComponent(name)}${raw ? "?raw=1" : ""}`;
+    return _withEvidenceApiBase(path);
+  }
+
+  function _collectRejectionLogPaths(rej) {
+    const out = [];
+    const push = (val) => {
+      if (typeof val !== "string") return;
+      const t = val.trim();
+      if (!t) return;
+      if (!/(?:\.log|\.txt)$/i.test(t) && !t.includes("evidence/logs/")) return;
+      const name = _evidenceLogFilename(t);
+      if (!name || out.some((x) => _evidenceLogFilename(x) === name)) return;
+      out.push(t);
+    };
+    const walk = (obj, depth) => {
+      if (!obj || typeof obj !== "object" || depth > 5) return;
+      if (Array.isArray(obj)) {
+        for (const item of obj.slice(0, 20)) walk(item, depth + 1);
+        return;
+      }
+      for (const [k, v] of Object.entries(obj)) {
+        if (typeof v === "string") {
+          if (
+            /(?:log_path|build_and_smoke_log|evidence_log|log_name|log_file)$/i.test(k)
+            || /evidence\/logs\//.test(v)
+          ) {
+            push(v);
+          }
+        } else if (v && typeof v === "object") {
+          walk(v, depth + 1);
+        }
+      }
+    };
+    walk(rej, 0);
+    return out;
+  }
+
+  function renderLastTotalRejectionHtml(rej, opts = {}) {
     if (!rej || typeof rej !== "object") return "";
+    const projectId = String(
+      opts.projectId || snapshot?.project_id || selection?.project || ""
+    ).trim();
     const failure = rej.failure && typeof rej.failure === "object" ? rej.failure : {};
     const evidence = failure.evidence && typeof failure.evidence === "object" ? failure.evidence : {};
     const rawCode = String(failure.code || rej.code || "").trim();
@@ -680,7 +745,20 @@ const executionBoard = (() => {
         ""
     ).trim();
     const bsHtml = bsErr
-      ? `<div style="margin-top:5px;font-size:12px;"><strong>构建冒烟报错：</strong>${esc(bsErr.slice(0, 360))}</div>`
+      ? `<div style="margin-top:5px;font-size:12px;" data-build-smoke-output="1"><strong>构建冒烟报错：</strong>${esc(bsErr.slice(0, 1200))}</div>`
+      : "";
+    const logPaths = _collectRejectionLogPaths(rej);
+    const logLinksHtml = logPaths.length
+      ? `<div style="margin-top:5px;font-size:12px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;" data-evidence-log-links="1"><strong>构建冒烟完整日志：</strong>${logPaths
+          .slice(0, 3)
+          .map((logPath) => {
+            const name = _evidenceLogFilename(logPath);
+            const url = evidenceLogUrl(projectId, logPath);
+            if (!name || !url) return "";
+            return `<a class="quiet-btn btn-xs" data-evidence-log-link="1" data-log-name="${esc(name)}" href="${esc(url)}" target="_blank" rel="noopener">查看完整日志：${esc(name)} ↗</a>`;
+          })
+          .filter(Boolean)
+          .join("")}</div>`
       : "";
     const collectedFindings = [];
     if (Array.isArray(evidence.findings)) {
@@ -709,7 +787,7 @@ const executionBoard = (() => {
     const summaryText = rawDetail ? esc(rawDetail.slice(0, 600)) : (headlineCode ? "" : "上一版总合流校验未通过，请查看明细并返工。");
     return `<div class="exec-banner-warn" data-total-rejection-code="${esc(rawCode)}">
         <strong>最近一次总合流未通过${headlineCode ? ` · ${headlineCode}` : ""}：</strong>${summaryText}${rej.rejected_by ? `（${esc(rej.rejected_by)}）` : ""}
-        ${overwrittenHtml}${bsHtml}${findingsHtml}
+        ${overwrittenHtml}${bsHtml}${logLinksHtml}${findingsHtml}
         <details style="margin-top:6px;"><summary style="cursor:pointer;font-size:11.5px;">展开原始排查记录</summary><pre style="white-space:pre-wrap;font-size:11px;max-height:180px;overflow:auto;margin-top:4px;">${esc(JSON.stringify(rej, null, 2))}</pre></details>
       </div>`;
   }
@@ -2071,6 +2149,8 @@ const executionBoard = (() => {
     "contract_or_scope",
     "model_or_format",
     "repair_exhausted",
+    "build_overwrite",
+    "build_smoke",
     "other",
   ]);
 
@@ -2127,6 +2207,9 @@ const executionBoard = (() => {
     if (blockKind === "no_verdict") {
       return "AI 模型连续未返回有效结果（可能超时、限流或接口异常），任务已暂停；建议切换健康备选模型或稍后重做。";
     }
+    if (category === "build_smoke") {
+      return "构建或冒烟测试未通过（产物存在确定性失败），请按下方失败测试/断言修复后重做。";
+    }
     if (category === "contract_or_scope") {
       return "产物触发了契约或写域校验拦截（如修改了未授权路径或缺少声明符号），请核对下方失败明细后补充指导重做。";
     }
@@ -2168,6 +2251,12 @@ const executionBoard = (() => {
       return [
         "放弃局部微调，基于需求与失败明细重新梳理清晰实现",
         "优先修复核心阻塞检查，减少无关复杂逻辑",
+      ];
+    }
+    if (category === "build_smoke") {
+      return [
+        "按失败测试/断言输出修复产物，不要改动无关文件",
+        "确认构建脚本与测试入口均可正常执行后再重做",
       ];
     }
     return [
@@ -2421,6 +2510,22 @@ const executionBoard = (() => {
               const category = _classifyDispositionFault(it, kind, parsedChecks);
               const plainSummary = _humanBlockSummary(kind, blockKind, blockReason, category, parsedChecks, it);
               const isRetryExhausted = kind === "retry_exhausted";
+              const groupRejection = gObj?.last_total_rejection || it?.last_total_rejection || it?.group_rejection || null;
+              const groupRejectionHtml = groupRejection
+                ? renderLastTotalRejectionHtml(groupRejection, {
+                    projectId: snap.project_id || selection?.project || "",
+                    groupId: gid,
+                  })
+                : "";
+              const artifactVersion = Number(it?.artifact?.version || 0);
+              const canRestoreHere = Boolean(
+                gid && !gObj?.delivery && !gObj?.candidate && !it?.claim
+                && (artifactVersion > 1 || (Array.isArray(it?.versions) && it.versions.length > 0))
+              );
+              const canCcrHere = Boolean(
+                gid && snap?.remote_role !== "orchestrator" && !it?.derived
+                && (it?.artifact || groupRejection || allFailedChecks.length > 0 || it?.state === "WAITING_DISPOSITION")
+              );
               const stateZh = labels[it.state] || it.state || "待修正";
               const pillText = isRetryExhausted
                 ? `${stateZh} · 自动重试已耗尽（${retryCnt} 次）`
@@ -2533,7 +2638,7 @@ const executionBoard = (() => {
                     </div>
                   </div>` : "");
 
-              return `<article style="padding:12px 14px;border-radius:10px;border:1px solid rgba(224,108,85,0.45);background:rgba(14,16,20,0.94);" data-disposition-kind="${esc(kind)}" data-fault-category="${esc(category)}">
+              return `<article style="padding:12px 14px;border-radius:10px;border:1px solid rgba(224,108,85,0.45);background:rgba(14,16,20,0.94);" data-disposition-kind="${esc(kind)}" data-fault-category="${esc(category)}" data-review-group="${esc(gid)}">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
                   <div>
                     <strong style="font-size:14px;color:var(--text);">${esc(it.title || tid)}</strong>
@@ -2548,9 +2653,14 @@ const executionBoard = (() => {
                 </div>
                 <p class="exec-note" style="color:#ffd3c9;margin:4px 0 8px;">${esc(plainSummary)}</p>
                 ${failedListHtml}
+                ${groupRejectionHtml}
                 ${scenarioHintHtml}
                 ${aiErrHtml}
                 ${techDetailsHtml}
+                ${(canRestoreHere || canCcrHere) ? `<div data-review-group="${esc(gid)}" style="margin:8px 0 4px;display:flex;flex-direction:column;gap:6px;">
+                  ${canRestoreHere ? renderRestoreVersionHtml(snap, gObj, it, { disabled: isBusyNow || isPaused }) : ""}
+                  ${canCcrHere ? renderCcrEntryHtml(snap, gObj, it, allFailedChecks.length) : ""}
+                </div>` : ""}
                 ${actionAreaHtml}
               </article>`;
             }).join("")}
@@ -3304,6 +3414,55 @@ const executionBoard = (() => {
       </article>`;
   }
 
+  function renderCcrEntryHtml(snap, group, item, failedChecksCount = 0) {
+    const tid = String(item?.task_id || "").trim();
+    if (!tid) return "";
+    const compiledAcs = _compiledCcrAcceptanceItems(snap, group, item);
+    const defaultAcId = compiledAcs[0]?.ac_id || (item.acceptance_criteria?.[0]?.ac_id) || `${tid}-AC1`;
+    const curAcId = drafts.get(`ccr:${tid}:ac_id`) || defaultAcId;
+    const curType = drafts.get(`ccr:${tid}:type`) || "CLARIFY";
+    const failedCnt = Math.max(0, Number(failedChecksCount || 0));
+    return `<details class="exec-sub-panel" data-details="ccr:${esc(tid)}">
+        <summary>提交验收标准变更请求（CCR · ${failedCnt} 项失败检查）</summary>
+        <div class="exec-inline-ctrl" style="flex-wrap:wrap;">
+          <select data-review-field="ccr:${esc(tid)}:type">
+            <option value="CLARIFY" ${curType === "CLARIFY" ? "selected" : ""}>CLARIFY（口径澄清）</option>
+            <option value="TIGHTEN" ${curType === "TIGHTEN" ? "selected" : ""}>TIGHTEN（收紧标准）</option>
+            <option value="EQUIVALENT_MEASUREMENT" ${curType === "EQUIVALENT_MEASUREMENT" ? "selected" : ""}>EQUIVALENT_MEASUREMENT（等价测量替换）</option>
+            <option value="IN_ENVELOPE_TARGET" ${curType === "IN_ENVELOPE_TARGET" ? "selected" : ""}>IN_ENVELOPE_TARGET（包络内目标微调）</option>
+            <option value="RELAX_OUT_OF_ENVELOPE" ${curType === "RELAX_OUT_OF_ENVELOPE" ? "selected" : ""}>RELAX_OUT_OF_ENVELOPE（超包络放宽·须人工）</option>
+            <option value="L1_CHANGE" ${curType === "L1_CHANGE" ? "selected" : ""}>L1_CHANGE（需升级 L1 改策划）</option>
+          </select>
+          ${compiledAcs.length
+            ? `<select data-review-field="ccr:${esc(tid)}:ac_id" style="max-width:220px;">${compiledAcs.map((ac) => `<option value="${esc(ac.ac_id)}" ${curAcId === ac.ac_id ? "selected" : ""}>${esc(ac.ac_id)}</option>`).join("")}</select>`
+            : `<input type="text" data-review-field="ccr:${esc(tid)}:ac_id" value="${esc(curAcId)}" placeholder="ac_id" style="width:150px" />`}
+          <input type="text" data-review-field="ccr:${esc(tid)}:proposed_standard" value="${esc(drafts.get(`ccr:${tid}:proposed_standard`) || "")}" placeholder="提议新标准（proposed_standard，必填）" style="min-width:220px" />
+          <input type="text" data-review-field="ccr:${esc(tid)}:reproduction" value="${esc(drafts.get(`ccr:${tid}:reproduction`) || "")}" placeholder="复现与原因说明（reproduction，必填）" style="min-width:200px" />
+          <input type="text" data-review-field="ccr:${esc(tid)}:replacement_verification" value="${esc(drafts.get(`ccr:${tid}:replacement_verification`) || "")}" placeholder="替代验证方式（可选，自动补默认）" style="min-width:180px" />
+          <input type="text" data-review-field="ccr:${esc(tid)}:preserved_invariants" value="${esc(drafts.get(`ccr:${tid}:preserved_invariants`) || "")}" placeholder="保持不变的核心不变量（可选，自动补默认）" style="min-width:180px" />
+          <input type="text" data-review-field="ccr:${esc(tid)}:risk_and_impact" value="${esc(drafts.get(`ccr:${tid}:risk_and_impact`) || "")}" placeholder="风险与影响评估（可选，自动补默认）" style="min-width:180px" />
+          <input type="text" data-review-field="ccr:${esc(tid)}:attempted_solutions" value="${esc(drafts.get(`ccr:${tid}:attempted_solutions`) || "")}" placeholder="已尝试方案（分号分隔，可选）" style="min-width:180px" />
+          ${btn("criteria_change_request", tid, true)}
+        </div>
+      </details>`;
+  }
+
+  function renderRestoreVersionHtml(snap, group, item, opts = {}) {
+    const tid = String(item?.task_id || "").trim();
+    if (!tid) return "";
+    const disabled = Boolean(opts.disabled);
+    const disabledAttr = disabled ? "disabled" : "";
+    return `<details class="exec-sub-panel" data-details="restore:${esc(tid)}">
+        <summary>回退历史版本（restore_version）</summary>
+        <div class="exec-inline-ctrl">
+          <input type="number" min="1" data-review-field="restore:${esc(tid)}:ver" value="${esc(drafts.get(`restore:${tid}:ver`) || "1")}" placeholder="源版本号" style="width:88px" />
+          <input type="text" data-review-field="restore:${esc(tid)}:actor" value="${esc(drafts.get(`restore:${tid}:actor`) || "human_director")}" placeholder="操作人 actor" style="width:120px" />
+          <input type="text" data-review-field="restore:${esc(tid)}:reason" value="${esc(drafts.get(`restore:${tid}:reason`) || "")}" placeholder="回退原因（必填）" />
+          <button type="button" class="quiet-btn btn-xs" data-exec-action="restore_version" data-task="${esc(tid)}" ${disabledAttr}>回退版本</button>
+        </div>
+      </details>`;
+  }
+
   function renderItem(item) {
     const tid = item.task_id;
     const artifact = item.artifact;
@@ -3337,12 +3496,13 @@ const executionBoard = (() => {
     );
     const canRestoreVersion = Boolean(
       enabled && !group.candidate && !item.claim
-      && (item.state === "QUEUED" || item.state === "REJECTED_BY_GOD")
+      && (item.state === "QUEUED" || item.state === "REJECTED_BY_GOD" || item.state === "WAITING_DISPOSITION")
       && (Number(artifact?.version || 0) > 1 || (Array.isArray(item.versions) && item.versions.length > 0))
     );
     const failedChecks = (artifact?.checks || []).filter((c) => c.result === "FAIL");
     const canSubmitCcr = Boolean(
-      snapshot.remote_role === "execution" && enabled && artifact && failedChecks.length > 0 && !item.derived
+      snapshot.remote_role === "execution" && enabled && artifact && !item.derived
+      && (failedChecks.length > 0 || item.state === "WAITING_DISPOSITION" || Boolean(group.last_total_rejection))
     );
     const modelEsc = artifact?.model_escalation || item.model_escalation || null;
     const pendingOverrideLabel = _extractPendingModelOverrideLabel(item);
@@ -3386,44 +3546,8 @@ const executionBoard = (() => {
         <input type="text" data-review-field="resetretry:${esc(tid)}" value="${esc(drafts.get(`resetretry:${tid}`) || "")}" placeholder="重置自动重试计数原因" />
         ${btn("reset_autorun_retries", tid, true)}
       </div>` : ""}
-      ${canRestoreVersion ? `<details class="exec-sub-panel" data-details="restore:${esc(tid)}">
-        <summary>回退历史版本（restore_version）</summary>
-        <div class="exec-inline-ctrl">
-          <input type="number" min="1" data-review-field="restore:${esc(tid)}:ver" value="${esc(drafts.get(`restore:${tid}:ver`) || "1")}" placeholder="源版本号" style="width:88px" />
-          <input type="text" data-review-field="restore:${esc(tid)}:actor" value="${esc(drafts.get(`restore:${tid}:actor`) || "human_director")}" placeholder="操作人 actor" style="width:120px" />
-          <input type="text" data-review-field="restore:${esc(tid)}:reason" value="${esc(drafts.get(`restore:${tid}:reason`) || "")}" placeholder="回退原因（必填）" />
-          ${btn("restore_version", tid, true)}
-        </div>
-      </details>` : ""}
-      ${canSubmitCcr ? (() => {
-        const compiledAcs = _compiledCcrAcceptanceItems(snapshot, group, item);
-        const defaultAcId = compiledAcs[0]?.ac_id || (item.acceptance_criteria?.[0]?.ac_id) || `${tid}-AC1`;
-        const curAcId = drafts.get(`ccr:${tid}:ac_id`) || defaultAcId;
-        const curType = drafts.get(`ccr:${tid}:type`) || "CLARIFY";
-        return `<details class="exec-sub-panel" data-details="ccr:${esc(tid)}">
-        <summary>提交验收标准变更请求（CCR · ${failedChecks.length} 项失败检查）</summary>
-        <div class="exec-inline-ctrl" style="flex-wrap:wrap;">
-          <select data-review-field="ccr:${esc(tid)}:type">
-            <option value="CLARIFY" ${curType === "CLARIFY" ? "selected" : ""}>CLARIFY（口径澄清）</option>
-            <option value="TIGHTEN" ${curType === "TIGHTEN" ? "selected" : ""}>TIGHTEN（收紧标准）</option>
-            <option value="EQUIVALENT_MEASUREMENT" ${curType === "EQUIVALENT_MEASUREMENT" ? "selected" : ""}>EQUIVALENT_MEASUREMENT（等价测量替换）</option>
-            <option value="IN_ENVELOPE_TARGET" ${curType === "IN_ENVELOPE_TARGET" ? "selected" : ""}>IN_ENVELOPE_TARGET（包络内目标微调）</option>
-            <option value="RELAX_OUT_OF_ENVELOPE" ${curType === "RELAX_OUT_OF_ENVELOPE" ? "selected" : ""}>RELAX_OUT_OF_ENVELOPE（超包络放宽·须人工）</option>
-            <option value="L1_CHANGE" ${curType === "L1_CHANGE" ? "selected" : ""}>L1_CHANGE（需升级 L1 改策划）</option>
-          </select>
-          ${compiledAcs.length
-            ? `<select data-review-field="ccr:${esc(tid)}:ac_id" style="max-width:220px;">${compiledAcs.map((ac) => `<option value="${esc(ac.ac_id)}" ${curAcId === ac.ac_id ? "selected" : ""}>${esc(ac.ac_id)}</option>`).join("")}</select>`
-            : `<input type="text" data-review-field="ccr:${esc(tid)}:ac_id" value="${esc(curAcId)}" placeholder="ac_id" style="width:150px" />`}
-          <input type="text" data-review-field="ccr:${esc(tid)}:proposed_standard" value="${esc(drafts.get(`ccr:${tid}:proposed_standard`) || "")}" placeholder="提议新标准（proposed_standard，必填）" style="min-width:220px" />
-          <input type="text" data-review-field="ccr:${esc(tid)}:reproduction" value="${esc(drafts.get(`ccr:${tid}:reproduction`) || "")}" placeholder="复现与原因说明（reproduction，必填）" style="min-width:200px" />
-          <input type="text" data-review-field="ccr:${esc(tid)}:replacement_verification" value="${esc(drafts.get(`ccr:${tid}:replacement_verification`) || "")}" placeholder="替代验证方式（可选，自动补默认）" style="min-width:180px" />
-          <input type="text" data-review-field="ccr:${esc(tid)}:preserved_invariants" value="${esc(drafts.get(`ccr:${tid}:preserved_invariants`) || "")}" placeholder="保持不变的核心不变量（可选，自动补默认）" style="min-width:180px" />
-          <input type="text" data-review-field="ccr:${esc(tid)}:risk_and_impact" value="${esc(drafts.get(`ccr:${tid}:risk_and_impact`) || "")}" placeholder="风险与影响评估（可选，自动补默认）" style="min-width:180px" />
-          <input type="text" data-review-field="ccr:${esc(tid)}:attempted_solutions" value="${esc(drafts.get(`ccr:${tid}:attempted_solutions`) || "")}" placeholder="已尝试方案（分号分隔，可选）" style="min-width:180px" />
-          ${btn("criteria_change_request", tid, true)}
-        </div>
-      </details>`;
-      })() : ""}
+      ${canRestoreVersion ? renderRestoreVersionHtml(snapshot, group, item) : ""}
+      ${canSubmitCcr ? renderCcrEntryHtml(snapshot, group, item, failedChecks.length) : ""}
       <details data-details="${esc(tid)}"><summary>查看验收标准与自动体检明细（${(item.acceptance_criteria || []).length} 条要求${artifact ? ` · ${(artifact.checks || []).length} 项体检` : ""}）</summary>
         <ul class="exec-evidence">${item.acceptance_criteria.map((ac) =>
           `<li>${esc(ac.text)}</li>`).join("")}</ul>
@@ -5704,6 +5828,11 @@ const executionBoard = (() => {
       EXEC_BLOCKER_LABELS_ZH,
       VALID_CCR_CHANGE_TYPES,
       renderLastTotalRejectionHtml,
+      _collectRejectionLogPaths,
+      _evidenceLogFilename,
+      evidenceLogUrl,
+      renderCcrEntryHtml,
+      renderRestoreVersionHtml,
       deriveSuggestedRejectGroups,
       buildSuggestedRejectReason,
       computeQaFinalSig,

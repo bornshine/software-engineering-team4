@@ -58,6 +58,10 @@ from se_contracts.context import CONTRACT_ID_PATTERN, pack_task_context
 from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.git_sandbox import GitSandbox
 from se_contracts.harness_bootstrap import inject_authoritative_replay_harness
+from se_contracts.tech_scaffold import (
+    derive_scaffold_initial_state,
+    refresh_managed_scaffold_files,
+)
 from se_contracts.hashing import canonical_content_bytes, compute_file_sha256, stable_json_sha256
 from se_contracts.integration import (
     ERR_BASE_CHANGED,
@@ -1456,6 +1460,14 @@ def _verify_in_worktree(
             if sibling_fp.is_file() and not sibling_fp.is_symlink():
                 sibling_rel = sibling_fp.relative_to(workdir).as_posix()
                 _register_managed_file(workdir, sibling_rel, expected_files, managed_outputs)
+    # 1b. 框架受管文件保护刷新（所有组别生效）：旧版 tests/replay.test.mjs /
+    # tools/build.mjs 命中已知历史模板哈希时刷新为当前权威模板并纳入受管输出，
+    # 使既有项目在下一次总合流即受益；AI/用户改写过的文件绝不覆盖。
+    for scaffold_rel in refresh_managed_scaffold_files(
+        workdir,
+        initial_state=derive_scaffold_initial_state(session),
+    ):
+        _register_managed_file(workdir, scaffold_rel, expected_files, managed_outputs)
 
     # 2. Task-set + bindings validation.
     policies = group_entry.get("item_policies") or {}
@@ -1773,9 +1785,12 @@ def _verify_in_worktree(
     # can never be laundered into a PASS check.
     v6 = group_entry.get("v6") if isinstance(group_entry.get("v6"), dict) else {}
     delegated = is_delegated(v6)
+    _smoke_attempt = max(
+        1, int(group_entry.get("rework_generation") or group_entry.get("attempt") or 1)
+    )
     bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
         session, target_dir=workdir, stage="TOTAL_MERGE", target_id=group_id,
-        attempt=1, is_mock_mode=is_mock, force_run=delegated or not is_mock,
+        attempt=_smoke_attempt, is_mock_mode=is_mock, force_run=delegated or not is_mock,
         integration_base=base, require_both=delegated or not is_mock,
     )
     outcome.build_smoke = bs_rec.model_dump(mode="json")

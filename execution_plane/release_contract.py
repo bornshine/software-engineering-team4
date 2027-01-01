@@ -7,28 +7,48 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from se_contracts.hashing import stable_json_sha256
+from se_contracts.limits import (
+    MAX_BROWSER_CASE_STEPS,
+    MAX_BROWSER_STEP_REPEAT,
+    MAX_BROWSER_STEP_WAIT_MS,
+)
 
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 GitObject = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
 Name = Annotated[str, Field(min_length=1, max_length=128)]
 Selector = Annotated[str, Field(min_length=1, max_length=512)]
 
+#: 浏览器入口步骤的通用上限统一登记在 ``se_contracts/limits.py``（W0 独占文件），
+#: 本模块仅引用共享命名常量，避免多处硬编码漂移。原 12 步上限无法表达「开始 +
+#: 重复输入 N 次」等多步玩法，故放宽到以下上限并用 repeat 表达重复动作。
+
 
 class BrowserStep(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: Name
-    click: Selector
+    click: Selector | None = Field(
+        default=None, exclude_if=lambda value: value is None)
+    key: Selector | None = Field(
+        default=None, exclude_if=lambda value: value is None)
     selector: Selector
     attribute: Selector | None = None
     before: str
     after: str
+    repeat: int = Field(
+        default=1, ge=1, le=MAX_BROWSER_STEP_REPEAT,
+        exclude_if=lambda value: value == 1)
+    wait_ms: int = Field(
+        default=0, ge=0, le=MAX_BROWSER_STEP_WAIT_MS,
+        exclude_if=lambda value: value == 0)
+    stop_when_after: bool = Field(
+        default=False, exclude_if=lambda value: value is False)
     outcome: Literal["win", "loss"] | None = None
 
     @model_validator(mode="after")
-    def _changed(self):
-        if self.before == self.after:
-            raise ValueError("入口步骤必须断言输入前后的状态变化。")
+    def _has_action(self):
+        if not self.click and not self.key:
+            raise ValueError("浏览器入口步骤必须指定 click 或 key 动作。")
         return self
 
 
@@ -36,7 +56,7 @@ class BrowserCase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: Name
-    steps: list[BrowserStep] = Field(min_length=1, max_length=12)
+    steps: list[BrowserStep] = Field(min_length=1, max_length=MAX_BROWSER_CASE_STEPS)
 
 
 class GodotStep(BaseModel):

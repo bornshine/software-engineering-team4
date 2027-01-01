@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -19,6 +20,11 @@ from typing import Any, Callable, Dict, Optional
 
 from se_contracts.context import BOOTSTRAP_SKELETON_REVIEW_SCOPE
 from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
+from se_contracts.rework_ledger import (
+    REWORK_LEDGER_KEY,
+    render_current_failure_section as _render_ledger_current_failure_section,
+    render_history_section as _render_ledger_history_section,
+)
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError, TaskKind
 from se_contracts.state_owner import safe_temp_dir as _safe_temp_dir
 from se_contracts.tech_scaffold import (
@@ -217,6 +223,7 @@ def _extract_total_rejection_feedback(
     rejection: Any,
     *,
     is_integ_runtime: bool = False,
+    task_id: str = "",
 ) -> list:
     """Extract structured rework feedback from a group's ``last_total_rejection``.
 
@@ -303,6 +310,7 @@ def _extract_total_rejection_feedback(
 
     # 3) Independent QA findings from l2_reports / l2_report / l2_findings.
     raw_findings: list = []
+    candidate_task_id = str(task_id or "").strip()
 
     def _is_cross_scope_finding(value: Any) -> bool:
         return isinstance(value, dict) and bool(
@@ -314,6 +322,14 @@ def _extract_total_rejection_feedback(
         if depth > 4 or len(raw_findings) >= 12:
             return
         if isinstance(value, dict):
+            scoped_task = value.get("task_id") or value.get("item_id") or value.get("task")
+            if (
+                candidate_task_id
+                and isinstance(scoped_task, str)
+                and scoped_task.strip()
+                and scoped_task.strip() != candidate_task_id
+            ):
+                return
             if "finding" in value and isinstance(value.get("finding"), dict):
                 if not _is_cross_scope_finding(value["finding"]) and not _is_cross_scope_finding(value):
                     raw_findings.append(value["finding"])
@@ -481,6 +497,21 @@ def _render_qa_final_checklist_from_fields(checklist: dict) -> str:
         f"QA-FINAL 终检打回代次：rework_generation={checklist.get('rework_generation')}",
         f"打回原因：{checklist.get('reason') or '（未填写）'}",
     ]
+    release_gate_error = checklist.get("release_gate_error")
+    if isinstance(release_gate_error, dict) and (
+        release_gate_error.get("reason") or release_gate_error.get("detail")
+    ):
+        lines.append(
+            "终检前置门失败（release_gate/real_entry）：原因="
+            + str(release_gate_error.get("reason") or "未标注")
+            + "；详情="
+            + str(release_gate_error.get("detail") or "")
+        )
+    elif isinstance(release_gate_error, str) and release_gate_error.strip():
+        lines.append(
+            "终检前置门失败（release_gate/real_entry）："
+            + release_gate_error.strip()
+        )
     findings = checklist.get("l2_findings") or []
     if findings:
         lines.append("本组终检整改项（必须逐条同时满足，严禁在单组返修中漏改）：")
@@ -546,7 +577,14 @@ def _prepend_qa_final_checklist(prev_fb: list, item) -> list:
 
 
 def _compose_previous_feedback(item, group, *, is_integ_runtime: bool = False):
-    """Assemble the ordered live ``previous_feedback`` list and group rejection."""
+    """Assemble the ordered live ``previous_feedback`` list and group rejection.
+
+    When the bounded rework ledger exists the feedback is emitted as two
+    explicit sections: historical fixed constraints (incl. the previous
+    round's passed tests) and the current round's new failures. The
+    total-rejection text is deduplicated by completeness so a shorter legacy
+    entry never drops the fuller rejection text.
+    """
     prev_fb = _feedback_list(item.get("feedback"))
     _prepend_qa_final_checklist(prev_fb, item)
     if item.get("versions"):
@@ -556,16 +594,59 @@ def _compose_previous_feedback(item, group, *, is_integ_runtime: bool = False):
                 detail_msg = _check_failure_reason(chk)
                 prev_fb.append({"source": chk.get("check_id", "CHECK"), "reason": detail_msg})
     rejection = group.get("last_total_rejection") or {}
+    extracted = []
     if isinstance(rejection, dict) and rejection:
-        for msg in _extract_total_rejection_feedback(
-            rejection, is_integ_runtime=is_integ_runtime
-        ):
-            if msg and not any(
-                isinstance(existing, str)
-                and (msg in existing or existing in msg)
-                for existing in prev_fb
-            ):
-                prev_fb.append(msg)
+        item_task_id = str(
+            (item.get("source_task_id") if isinstance(item, dict) else "")
+            or (item.get("task_id") if isinstance(item, dict) else "")
+            or ""
+        ).strip()
+        extracted = [
+            msg for msg in _extract_total_rejection_feedback(
+                rejection, is_integ_runtime=is_integ_runtime, task_id=item_task_id
+            )
+            if msg
+        ]
+    ledger = item.get(REWORK_LEDGER_KEY) if isinstance(item, dict) else None
+    if not isinstance(ledger, dict) or not (ledger.get("rounds") or []):
+        ledger = group.get(REWORK_LEDGER_KEY) if isinstance(group, dict) else None
+    has_ledger = isinstance(ledger, dict) and bool(
+        ledger.get("rounds") or ledger.get("passed_tests")
+    )
+    if not has_ledger:
+        for msg in extracted:
+            if not msg:
+                continue
+            covered = False
+            replaced_indices = []
+            for idx, existing in enumerate(prev_fb):
+                if not isinstance(existing, str):
+                    continue
+                if msg in existing:
+                    covered = True
+                    break
+                if existing.strip() and existing in msg:
+                    replaced_indices.append(idx)
+            if covered:
+                continue
+            for idx in reversed(replaced_indices):
+                prev_fb.pop(idx)
+            prev_fb.append(msg)
+        return prev_fb, rejection
+    history = _render_ledger_history_section(item, group=group, exclude_latest=True)
+    if history and not any(isinstance(existing, str) and history in existing for existing in prev_fb):
+        prev_fb.append(history)
+    current_text = "\n".join(str(msg) for msg in extracted).strip()
+    if not current_text:
+        current_text = "\n".join(
+            str(entry) for entry in _feedback_list(item.get("feedback"))
+            if str(entry).strip()
+        ).strip()
+    current_section = _render_ledger_current_failure_section(current_text)
+    if current_section and not any(
+        isinstance(existing, str) and current_section in existing for existing in prev_fb
+    ):
+        prev_fb.append(current_section)
     return prev_fb, rejection
 
 
@@ -1358,6 +1439,9 @@ class _ServiceProduceMixin:
                 task = session.tasks[item["source_task_id"]]
                 is_bootstrap_tech = task.kind == TaskKind.TECH
                 is_integ_runtime = is_integ_task(task.task_id)
+                incremental_rework = _supports_incremental_rework(
+                    task.kind, is_integ_runtime, item
+                )
                 if is_integ_runtime:
                     # L1 写域检查用 task.writable_paths：按引擎覆盖，
                     # 否则 Godot 联调文件会被 HTML 写域误杀。
@@ -1375,7 +1459,15 @@ class _ServiceProduceMixin:
                 prev_fb, rejection = _compose_previous_feedback(
                     item, group, is_integ_runtime=is_integ_runtime)
                 if is_integ_runtime:
-                    _enrich_integ_context(ctx, session, bundle)
+                    enrich_kwargs = {}
+                    try:
+                        if "incremental_rework" in inspect.signature(
+                            _enrich_integ_context
+                        ).parameters:
+                            enrich_kwargs["incremental_rework"] = incremental_rework
+                    except (TypeError, ValueError):
+                        enrich_kwargs = {}
+                    _enrich_integ_context(ctx, session, bundle, **enrich_kwargs)
                     # 联调生产者必须对齐总工程 head 现有接口：注入只读摘录。
                     merger = self._get_total_merger()
                     repo = head = None
@@ -1536,9 +1628,6 @@ class _ServiceProduceMixin:
                         producer_fallback_used = False
                     else:
                         _emit_stage("producing_ai", f"正在调用模型生成产物 · {getattr(agent, 'model', '') or '默认模型'}")
-                        incremental_rework = _supports_incremental_rework(
-                            task.kind, is_integ_runtime, item
-                        )
                         replay_rules = ""
                         if task.kind == TaskKind.TECH:
                             # 骨架口径：TECH 只搭骨架，不下发 SYS 全量业务硬要求。

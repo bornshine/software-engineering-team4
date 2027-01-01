@@ -6,6 +6,7 @@ import copy
 import hashlib
 import logging
 import os
+import re
 import time
 from contextlib import closing
 from pathlib import Path
@@ -13,6 +14,12 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from se_contracts.hashing import canonical_content_bytes, stable_json_sha256
+from se_contracts.rework_ledger import (
+    REWORK_LEDGER_KEY,
+    append_round as _append_rework_ledger_round,
+    get_ledger as _get_rework_ledger,
+    summarize_checks as _summarize_rework_checks,
+)
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError
 from se_contracts.state_owner import safe_temp_dir as _safe_temp_dir
 from se_contracts.write_scope import is_path_allowed
@@ -25,6 +32,7 @@ from .integ_runtime import (
 )
 from .revision import artifact_input
 from .rework import (
+    HARD_PARKED_KINDS,
     REWORK_SCOPES,
     TOTAL_MERGE_SCOPE,
     VERDICT_NO_VERDICT,
@@ -35,6 +43,7 @@ from .rework import (
     effective_convergence_threshold,
     impacted,
     normalize_scope,
+    total_rejection_constraint_entry,
 )
 from ._service_helpers import (
     _check_failure_reason,
@@ -66,19 +75,66 @@ def _is_default_retryround_audit_reason(reason) -> bool:
     return bool(text) and text in _DEFAULT_RETRYROUND_AUDIT_REASONS
 
 
-def _overwrite_item_feedback(item, feedback) -> None:
-    """Overwrite item feedback while preserving the QA-FINAL rework checklist.
+def _item_latest_passed_tests(item) -> list:
+    if not isinstance(item, dict):
+        return []
+    versions = item.get("versions") if isinstance(item.get("versions"), list) else []
+    checks = versions[-1].get("checks") if versions and isinstance(versions[-1], dict) else []
+    out = []
+    for check in checks or []:
+        if not isinstance(check, dict):
+            continue
+        result = str(check.get("result") or "").strip().upper()
+        check_id = str(check.get("check_id") or "").strip()
+        if check_id and result in ("PASS", "PASSED"):
+            out.append(check_id)
+    return out
+
+
+def _overwrite_item_feedback(
+    item,
+    feedback,
+    *,
+    ledger_entry=None,
+    record_ledger=True,
+) -> None:
+    """Update current item feedback while appending the bounded rework ledger.
 
     Single-group rejection paths replace ``item["feedback"]`` with the latest
-    rejection reason; ``qa_final_rework_checklist`` must survive that overwrite
-    until a fresh QA-FINAL passes or a newer ``reject_total`` replaces it.
+    rejection reason; the cross-round constraint ledger accumulates every
+    rejection round instead of forgetting previous constraints, and
+    ``qa_final_rework_checklist`` survives the feedback overwrite.
     """
     if not isinstance(item, dict):
         return
     checklist = item.get("qa_final_rework_checklist")
-    item["feedback"] = _feedback_list(feedback)
+    previous = _feedback_list(item.get("feedback"))
+    new_feedback = _feedback_list(feedback)
+    item["feedback"] = new_feedback
     if checklist is not None and "qa_final_rework_checklist" not in item:
         item["qa_final_rework_checklist"] = checklist
+    if not record_ledger or not new_feedback:
+        return
+    ledger = _get_rework_ledger(item)
+    if not ledger or not (ledger.get("rounds") or []):
+        # Backfill a pre-ledger feedback round so the first append never drops it.
+        if previous and previous != new_feedback:
+            _append_rework_ledger_round(
+                item,
+                kind="legacy_feedback",
+                failure_category="legacy_feedback",
+                assertion_summary="\n".join(str(entry) for entry in previous),
+            )
+    if isinstance(ledger_entry, dict):
+        entry = dict(ledger_entry)
+        _append_rework_ledger_round(item, **entry)
+    else:
+        _append_rework_ledger_round(
+            item,
+            kind="feedback",
+            failure_category="feedback",
+            assertion_summary="\n".join(str(entry) for entry in new_feedback),
+        )
 
 
 def _item_previous_feedback_with_checklist(item) -> list:
@@ -538,31 +594,168 @@ def _diag_replay_objects(check):
     return out
 
 
+_SCENARIO_GATE_TOKENS = ("SCENARIO.REPLAY", "SCENARIO_REPLAY")
+_SCENARIO_FAILED_NAME_RE = re.compile(r"(?:^|[^a-z0-9])(?:scn?|sc)-\d", re.IGNORECASE)
+_BUILD_SMOKE_FAILURE_CODES = frozenset({
+    "E8_BUILD_SMOKE_FAILED", "E8_BUILD_SMOKE_NOT_RUN",
+})
+
+
+def _scenario_gate_id(value) -> bool:
+    text = str(value or "").strip().upper()
+    if not text:
+        return False
+    return any(token in text for token in _SCENARIO_GATE_TOKENS) or text.startswith("SCENARIO")
+
+
+def _failed_name_is_scenario(name) -> bool:
+    text = str(name or "").strip()
+    if not text:
+        return False
+    upper = text.upper()
+    if any(token in upper for token in _SCENARIO_GATE_TOKENS):
+        return True
+    if "SCENARIO" in upper and ("REPLAY" in upper or "场景回放" in text):
+        return True
+    if "场景回放" in text or "回放" in text:
+        return True
+    return bool(_SCENARIO_FAILED_NAME_RE.search(text))
+
+
+def _structured_failed_names(value, *, assume_failed=False) -> list:
+    if isinstance(value, str):
+        return [value] if assume_failed else []
+    if not isinstance(value, list):
+        return []
+    out = []
+    for entry in value[:50]:
+        if isinstance(entry, str):
+            if assume_failed:
+                out.append(entry)
+            continue
+        if not isinstance(entry, dict):
+            continue
+        passed = entry.get("passed")
+        result = str(entry.get("result") or entry.get("status") or "").strip().upper()
+        if passed is True or result in ("PASS", "PASSED", "OK"):
+            continue
+        if not assume_failed and not (
+            passed is False
+            or entry.get("failing") is True
+            or result in ("FAIL", "FAILED", "ERROR", "REJECTED", "TIMEOUT")
+        ):
+            continue
+        name = (
+            entry.get("file") or entry.get("path") or entry.get("name")
+            or entry.get("scenario_id") or entry.get("test")
+            or entry.get("check_id") or entry.get("id") or ""
+        )
+        if str(name or "").strip():
+            out.append(str(name))
+    return out
+
+
+def _structured_source_has_failed_scenario(source) -> bool:
+    if not isinstance(source, dict):
+        return False
+    for key in (
+        "failed_tests", "failed_cases", "failed_scenarios", "failed_scenario_ids",
+        "failing_tests", "failing_cases", "failing_checks", "failed_checks",
+        "failed_gate_names", "failed_checks_names", "failed_gates",
+    ):
+        for name in _structured_failed_names(source.get(key), assume_failed=True):
+            if _failed_name_is_scenario(name):
+                return True
+    category = str(
+        source.get("category") or source.get("failure_category") or ""
+    ).strip().lower()
+    if category in ("scenario_replay", "scenario", "场景回放"):
+        return True
+    if source.get("failing") is True and _failed_name_is_scenario(
+        source.get("name") or source.get("check_id")
+    ):
+        return True
+    for key in (
+        "tests", "test_results", "cases", "scenario_results",
+        "per_scenario_results", "checks", "check_records",
+    ):
+        for name in _structured_failed_names(source.get(key), assume_failed=False):
+            if _failed_name_is_scenario(name):
+                return True
+    return False
+
+
+def _replay_object_failed(replay) -> bool:
+    if not isinstance(replay, dict):
+        return False
+    errors = replay.get("errors")
+    if isinstance(errors, list) and any(str(err or "").strip() for err in errors):
+        return True
+    if str(replay.get("run_mode") or "").strip().upper() == "NONE":
+        return True
+    for entry in replay.get("per_scenario_results") or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("passed") is False or entry.get("failing") is True:
+            return True
+        if str(entry.get("result") or entry.get("status") or "").strip().upper() in (
+            "FAIL", "FAILED", "ERROR", "REJECTED",
+        ):
+            return True
+        entry_errors = entry.get("errors")
+        if isinstance(entry_errors, list) and any(
+            str(err or "").strip() for err in entry_errors
+        ):
+            return True
+    return False
+
+
 def _check_scenario_signal(failed_checks, item) -> bool:
-    for check in failed_checks:
-        cid = str(check.get("check_id") or "").strip().upper()
-        if "SYS.SCENARIO.REPLAY" in cid:
+    """Only count scenario failures backed by structured fields/failed gates.
+
+    A passed case name such as "authoritative scenario replay harness returns
+    expected shape" appearing inside a failure summary string must not flip
+    the diagnostic category to ``scenario_replay``.
+    """
+    for check in failed_checks or []:
+        if not isinstance(check, dict):
+            continue
+        result = str(check.get("result") or "").strip().upper()
+        if result in ("PASS", "PASSED", "NOT_APPLICABLE"):
+            continue
+        cid = str(check.get("check_id") or "").strip()
+        if _scenario_gate_id(cid):
             return True
         for replay in _diag_replay_objects(check):
-            if replay.get("errors"):
+            if _replay_object_failed(replay):
                 return True
-            if str(replay.get("run_mode") or "").strip().upper() == "NONE":
-                return True
-            for entry in replay.get("per_scenario_results") or []:
-                if isinstance(entry, dict) and (not entry.get("passed") or entry.get("errors")):
-                    return True
-        text = " ".join([
-            str(check.get("detail") or ""),
-            str(check.get("message") or ""),
-            str((check.get("evidence") or {}).get("failed_checks") if isinstance(check.get("evidence"), dict) else ""),
-        ]).lower()
-        if ("scenario" in cid or "场景" in text or "回放" in text
-                or "scn-" in text or "sc-" in text):
+        evidence = check.get("evidence") if isinstance(check.get("evidence"), dict) else {}
+        details = evidence.get("details") if isinstance(evidence.get("details"), dict) else {}
+        if (
+            _structured_source_has_failed_scenario(check)
+            or _structured_source_has_failed_scenario(evidence)
+            or _structured_source_has_failed_scenario(details)
+        ):
             return True
-    blk = item.get("blocking") if isinstance(item, dict) and isinstance(item.get("blocking"), dict) else {}
-    block_text = str(blk.get("reason") or "").lower()
-    if ("场景" in block_text or "scenario" in block_text or "回放" in block_text) and (failed_checks or blk):
+    if isinstance(item, dict) and isinstance(item.get("blocking"), dict):
+        blocking = item["blocking"]
+        if _structured_source_has_failed_scenario(blocking):
+            return True
+        gate = blocking.get("gate") if isinstance(blocking.get("gate"), dict) else {}
+        if _structured_source_has_failed_scenario(gate):
+            return True
+    return False
+
+
+def _check_build_smoke_signal(failed_checks, rejection_code) -> bool:
+    if str(rejection_code or "").strip().upper() in _BUILD_SMOKE_FAILURE_CODES:
         return True
+    for check in failed_checks or []:
+        if not isinstance(check, dict):
+            continue
+        cid = str(check.get("check_id") or "").strip().upper()
+        if "BUILD.SMOKE" in cid or "BUILD_AND_SMOKE" in cid:
+            return True
     return False
 
 
@@ -649,6 +842,10 @@ _DIAG_SUMMARY_TEXT = {
     "build_overwrite": (
         "构建脚本覆写了任务提交的产物文件，导致返修反复被回退",
         "检查并修正构建脚本中覆写任务提交文件的步骤（或调整构建脚本与源码/构建产物归属），再开启新一轮重做",
+    ),
+    "build_smoke": (
+        "构建或冒烟测试未通过，产物存在确定性失败",
+        "按失败测试/断言修复产物或测试配置后，再开启新一轮重做",
     ),
     "scenario_replay": (
         "场景回放未通过，需核对实现与冻结场景",
@@ -867,6 +1064,8 @@ def build_item_diagnostic_summary(
     failed_checks = _diagnostic_failed_checks(item)
     if rejection_code == "E8_BUILD_OVERWROTE_CANDIDATE":
         category = "build_overwrite"
+    elif _check_build_smoke_signal(failed_checks, rejection_code):
+        category = "build_smoke"
     elif _check_scenario_signal(failed_checks, item):
         category = "scenario_replay"
     elif _check_contract_signal(failed_checks, item):
@@ -884,6 +1083,8 @@ def build_item_diagnostic_summary(
         _add_group_rejection_highlights(
             highlights, rejection, limit, overwrite_only=True
         )
+    if category == "build_smoke" and failure:
+        _add_group_rejection_highlights(highlights, rejection, limit)
     if category == "model_or_format" and ae:
         _diag_add_highlight(highlights, ae.get("message") or ae.get("error_code"), limit)
     for check in failed_checks:
@@ -1255,28 +1456,52 @@ class _ServiceReviewMixin:
                 item["machine_failure_streak"] = 0
                 failed_checks = [c for c in artifact["checks"] if c["result"] != "PASS"]
                 history = item.setdefault("failure_fingerprints", [])
+                failure_fp = _svc().failure_fingerprint(
+                    error_code="SCREEN_REJECTED",
+                    failed_check_ids=[c.get("check_id") for c in failed_checks],
+                    message=" · ".join(
+                        _check_failure_reason(c) for c in failed_checks),
+                )
                 history.append({
-                    "fingerprint": _svc().failure_fingerprint(
-                        error_code="SCREEN_REJECTED",
-                        failed_check_ids=[c.get("check_id") for c in failed_checks],
-                        message=" · ".join(
-                            _check_failure_reason(c) for c in failed_checks),
-                    ),
+                    "fingerprint": failure_fp,
                     "artifact_sha256": artifact.get("sha256"),
+                    "source": "screen_rejected",
                     "at": _svc().utc_now_iso(),
                 })
                 del history[:-8]
-                if checked_ai is not None:
-                    failure_text = " · ".join(
-                        reason
-                        for reason in (
-                            _check_failure_reason(check)
-                            for check in artifact["checks"]
-                            if check["result"] != "PASS"
-                        )
-                        if reason
+                failure_text = " · ".join(
+                    reason
+                    for reason in (
+                        _check_failure_reason(check)
+                        for check in artifact["checks"]
+                        if check["result"] != "PASS"
                     )
-                    _overwrite_item_feedback(item, failure_text or "共享编排 L1 确定性检查")
+                    if reason
+                )
+                _check_summary = _summarize_rework_checks(
+                    artifact["checks"], error_code="SCREEN_REJECTED"
+                )
+                ledger_entry = {
+                    "kind": "screen_rejected",
+                    "failure_category": _check_summary.get("failure_category")
+                    or "SCREEN_REJECTED",
+                    "failure_fingerprint": failure_fp,
+                    "failed_tests": _check_summary.get("failed_tests") or [],
+                    "passed_tests": _check_summary.get("passed_tests") or [],
+                    "assertion_summary": (
+                        failure_text
+                        or _check_summary.get("assertion_summary")
+                        or "共享编排 L1 确定性检查"
+                    ),
+                }
+                if checked_ai is not None:
+                    _overwrite_item_feedback(
+                        item,
+                        failure_text or "共享编排 L1 确定性检查",
+                        ledger_entry=ledger_entry,
+                    )
+                else:
+                    _append_rework_ledger_round(item, **ledger_entry)
             else:
                 item["autorun_retry_count"] = 0
                 item["machine_failure_streak"] = 0
@@ -1322,7 +1547,22 @@ class _ServiceReviewMixin:
             require(action != "reject" or feedback, "请填写打回原因。")
             require(len(feedback) <= 2000, "审批说明最多 2000 字。")
             approval_mode, approval_source, approval_actor = self._approval_audit(body, action)
-            _overwrite_item_feedback(item, feedback)
+            _overwrite_item_feedback(
+                item,
+                feedback,
+                ledger_entry=(
+                    {
+                        "kind": "human_reject",
+                        "failure_category": "human_reject",
+                        "failed_tests": [],
+                        "passed_tests": _item_latest_passed_tests(item),
+                        "assertion_summary": feedback,
+                    }
+                    if action == "reject"
+                    else None
+                ),
+                record_ledger=(action == "reject"),
+            )
             item["autorun_retry_count"] = 0
             if action == "reject":
                 item.pop("last_ai_error", None)
@@ -1468,8 +1708,14 @@ class _ServiceReviewMixin:
             "affected_tasks": affected_tasks, "affected_groups": affected_groups,
         }
         if level == 3:
-            warning.update(block_id=str(uuid4()), blocked_since=_svc().utc_now_iso(),
-                           blocked_artifact_ids=[item["task_id"]], freeze_due_at=time.time() + self.freeze_seconds)
+            warning.update(
+                kind="total_rework_exhausted",
+                verdict=VERDICT_REJECT,
+                block_id=str(uuid4()),
+                blocked_since=_svc().utc_now_iso(),
+                blocked_artifact_ids=[item["task_id"]],
+                freeze_due_at=time.time() + self.freeze_seconds,
+            )
             item["blocking"] = dict(warning)
             self._transition(db, key, group, item, "WAITING_DISPOSITION", "execution")
         self._emit(db, key, group, "delay_warning", warning)
@@ -1586,7 +1832,7 @@ class _ServiceReviewMixin:
             marker = f"[人工补充指导] {guidance}"
             if marker not in feedback:
                 feedback.append(marker)
-            _overwrite_item_feedback(item, feedback)
+            _overwrite_item_feedback(item, feedback, record_ledger=False)
         if override_model_id:
             item["next_round_model_override"] = override_model_id
         item.setdefault("autorun_retry_resets", []).append(record)
@@ -2029,7 +2275,7 @@ class _ServiceReviewMixin:
             # 收敛硬闸 / NO_VERDICT / 重试耗尽挂起只能人工裁决：approve_pending 的
             # auto retryround 不得自动重开，否则硬停车形同虚设、继续烧轮次。
             require(not (approval_mode == "auto"
-                         and block.get("kind") in ("convergence_gate", "no_verdict", "retry_exhausted")),
+                         and block.get("kind") in HARD_PARKED_KINDS),
                     "收敛硬闸/NO_VERDICT/重试耗尽挂起须人工裁决，自动审批不得重开。")
             guidance = ""
             override_model_id = ""
@@ -2062,20 +2308,44 @@ class _ServiceReviewMixin:
                 self._emit(db, key, group, "downstream_frozen", {**block, "downstream_frozen": False})
             if action == "retryround":
                 existing_feedback = _feedback_list(item.get("feedback"))
+                is_audit_reason = _is_default_retryround_audit_reason(reason)
+                if not is_audit_reason:
+                    # 自定义 reason 必须前置拼接，不得把原失败明细整条冲掉。
+                    reason_entries = _feedback_list(reason)
+                    feedback = reason_entries + [
+                        entry for entry in existing_feedback if entry not in reason_entries
+                    ]
+                else:
+                    feedback = [entry for entry in existing_feedback]
                 if guidance:
-                    feedback = list(existing_feedback)
                     guidance_marker = f"[人工补充指导] {guidance}"
                     if guidance_marker not in feedback:
                         feedback.append(guidance_marker)
-                elif _is_default_retryround_audit_reason(reason):
+                elif is_audit_reason and not feedback:
                     # 默认审计占位说明不得把有价值的失败体检 feedback 冲掉。
-                    feedback = existing_feedback or _feedback_list(reason)
-                else:
                     feedback = _feedback_list(reason)
                 item.update(reject_round=block["round"] + 1, round_rejects=0,
                             claim=None, autorun_retry_count=0,
                             machine_failure_streak=0, failure_fingerprints=[])
-                _overwrite_item_feedback(item, feedback)
+                ledger_summary_parts = []
+                if not is_audit_reason:
+                    ledger_summary_parts.append(reason)
+                if guidance:
+                    ledger_summary_parts.append(guidance)
+                _overwrite_item_feedback(
+                    item,
+                    feedback,
+                    ledger_entry={
+                        "kind": "human_retryround",
+                        "failure_category": "human_retryround",
+                        "failed_tests": [],
+                        "passed_tests": _item_latest_passed_tests(item),
+                        "assertion_summary": (
+                            "\n".join(ledger_summary_parts).strip()
+                            or "人工开启新一轮重做"
+                        ),
+                    },
+                )
                 if override_model_id:
                     item["next_round_model_override"] = override_model_id
                 item.pop("last_ai_error", None)
@@ -2168,12 +2438,72 @@ class _ServiceReviewMixin:
             self._invalidate_candidate(db, key, group)
         else:
             item = group["items"][task_id]
-            _overwrite_item_feedback(item, order["reason"])
-            item["autorun_retry_count"] = 0
+            is_total_reject = action == "total_reject"
+            ledger_entry = None
+            failure_fp = ""
+            if is_total_reject:
+                rejection = (
+                    group.get("last_total_rejection")
+                    if isinstance(group.get("last_total_rejection"), dict) else {}
+                )
+                failure = _normalize_group_rejection(rejection)
+                if not failure:
+                    failure = {
+                        "code": str(order.get("failure_code") or "TOTAL_MERGE_REJECTED"),
+                        "detail": str(order.get("reason") or ""),
+                        "evidence": {},
+                    }
+                ledger_entry = total_rejection_constraint_entry(
+                    failure,
+                    fallback_reason=str(order.get("reason") or ""),
+                    kind="total_reject",
+                )
+                failure_fp = str(ledger_entry.get("failure_fingerprint") or "")
+            else:
+                ledger_entry = {
+                    "kind": str(action or "rework"),
+                    "failure_category": str(
+                        order.get("failure_code") or action or "rework"
+                    ),
+                    "failed_tests": [],
+                    "passed_tests": _item_latest_passed_tests(item),
+                    "assertion_summary": str(order.get("reason") or ""),
+                }
+            _overwrite_item_feedback(item, order["reason"], ledger_entry=ledger_entry)
+            if not is_total_reject:
+                item["autorun_retry_count"] = 0
             item.pop("last_ai_error", None)
             item["claim"] = None
             self._transition(db, key, group, item, "REJECTED_BY_GOD", "human_director", review_id=order["review_id"])
             self._invalidate_dependents(db, key, group, item)
             self._invalidate_candidate(db, key, group)
             self._record_human_reject(db, key, plan, group, session, item)
+            if is_total_reject and failure_fp:
+                history = item.setdefault("failure_fingerprints", [])
+                versions = item.get("versions") if isinstance(item.get("versions"), list) else []
+                artifact_sha = ""
+                if versions and isinstance(versions[-1], dict):
+                    artifact_sha = str(versions[-1].get("sha256") or "")
+                history.append({
+                    "fingerprint": failure_fp,
+                    "artifact_sha256": artifact_sha,
+                    "source": "total_reject",
+                    "at": _svc().utc_now_iso(),
+                })
+                del history[:-8]
+                gate = _svc().convergence_gate(
+                    history,
+                    threshold=_svc().CONVERGENCE_FINGERPRINT_THRESHOLD,
+                )
+                if gate:
+                    self._park_item_for_human(
+                        db, key, group, item,
+                        kind="convergence_gate",
+                        verdict=VERDICT_REJECT,
+                        reason=(
+                            f"总合流连续 {gate.get('threshold', 2)} 次同错误指纹"
+                            f"（{gate.get('gate')}）未收敛，已硬停车挂起待人工裁决。"
+                        ),
+                        extra={"gate": gate},
+                    )
         group["state_revision"] += 1

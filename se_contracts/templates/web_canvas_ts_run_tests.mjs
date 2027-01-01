@@ -1,6 +1,7 @@
 // Zero-dependency Node test runner for web-canvas-ts projects.
 // Discovers and executes tests/replay.test.mjs plus every *.test.mjs / *.test.js
-// under tests/systems/ and tests/integration/ with SE_SMOKE_REQ_IDS scope isolation.
+// under tests/scenarios/, tests/systems/ and tests/integration/ with
+// SE_SMOKE_REQ_IDS scope isolation.
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -68,6 +69,9 @@ function inScope(category, filePath) {
   if (category === "systems") {
     return scopedReqIds.some((reqId) => pathContainsReqId(relPath, reqId));
   }
+  if (category === "scenarios") {
+    return scopedReqIds.some((reqId) => pathContainsReqId(relPath, reqId));
+  }
   if (category === "integration") {
     // 单组合流阶段默认跳过未显式指向 INTEG-RUNTIME 的集成测试。
     if (scopedReqSet.has("INTEG-RUNTIME")) return true;
@@ -83,6 +87,9 @@ if (fs.existsSync(replayTest)) {
 }
 for (const file of walkTests(path.join(root, "tests", "systems"))) {
   candidates.push({ category: "systems", file });
+}
+for (const file of walkTests(path.join(root, "tests", "scenarios"))) {
+  candidates.push({ category: "scenarios", file });
 }
 for (const file of walkTests(path.join(root, "tests", "integration"))) {
   candidates.push({ category: "integration", file });

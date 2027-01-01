@@ -34,6 +34,10 @@ from se_contracts.entry_contract import (
     check_html_entry_contract,
     format_entry_contract_errors,
 )
+from se_contracts.limits import (
+    MAX_BROWSER_STEP_REPEAT,
+    MAX_BROWSER_STEP_WAIT_MS,
+)
 
 _ART_SUFFIXES = frozenset({".svg", ".png", ".jpg", ".jpeg", ".webp"})
 _AUDIO_SUFFIXES = frozenset({".wav", ".mp3", ".ogg", ".m4a"})
@@ -51,7 +55,43 @@ _HUD_SELECTORS = (
 )
 
 
+_STATIC_MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".cjs": "text/javascript",
+    ".css": "text/css",
+    ".json": "application/json",
+    ".map": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".wasm": "application/wasm",
+    ".txt": "text/plain; charset=utf-8",
+    ".xml": "application/xml",
+    ".yaml": "text/yaml; charset=utf-8",
+    ".yml": "text/yaml; charset=utf-8",
+}
+
+
 class _GameHandler(SimpleHTTPRequestHandler):
+    # 显式注册常见静态类型，不依赖主机 Python mimetypes（3.14 Windows 上
+    # guess_type('.mjs') 返回 text/plain，会导致浏览器严格 MIME 校验拒绝加载
+    # ES Module，整页 JS 不执行）。
+    extensions_map = {
+        **dict(getattr(SimpleHTTPRequestHandler, "extensions_map", {}) or {}),
+        **_STATIC_MIME_TYPES,
+    }
+
     def log_message(self, *args):
         pass
 
@@ -172,6 +212,33 @@ class _BrowserPage:
         return result["result"].get("value")
 
     def observe(self, step, expected):
+        actual_value = self.read_observed(step)
+        if actual_value == expected:
+            return
+        end = min(self.deadline, time.monotonic() + 5)
+        actual = actual_value
+        while time.monotonic() < end:
+            actual = self.read_observed(step)
+            if actual == expected:
+                return
+            time.sleep(0.05)
+        observed = "节点不存在" if actual is None else repr(actual)
+        hint = f" {self.contract_hint}" if self.contract_hint else ""
+        action_bits = []
+        if getattr(step, "key", None):
+            action_bits.append(f"key={step.key}")
+        if getattr(step, "click", None):
+            action_bits.append(f"click={step.click}")
+        repeat = int(getattr(step, "repeat", 1) or 1)
+        if repeat > 1:
+            action_bits.append(f"repeat={repeat}")
+        action_desc = (" 动作=" + ",".join(action_bits)) if action_bits else ""
+        raise AssertionError(
+            f"入口断言 {step.id} 未达到预期状态：selector={step.selector} "
+            f"attribute={step.attribute or 'textContent'} 期望 {expected!r}，"
+            f"实际 {observed}。{action_desc}{hint}")
+
+    def read_observed(self, step):
         selector = json.dumps(step.selector)
         attribute = json.dumps(step.attribute)
         expression = (
@@ -179,19 +246,53 @@ class _BrowserPage:
             f"const attribute = {attribute}; return node ? "
             "(attribute ? node.getAttribute(attribute) : node.textContent.trim()) : null;})()"
         )
-        end = min(self.deadline, time.monotonic() + 5)
-        actual = None
-        while time.monotonic() < end:
-            actual = self.evaluate(expression)
-            if actual == expected:
-                return
-            time.sleep(0.05)
-        observed = "节点不存在" if actual is None else repr(actual)
-        hint = f" {self.contract_hint}" if self.contract_hint else ""
-        raise AssertionError(
-            f"入口断言 {step.id} 未达到预期状态：selector={step.selector} "
-            f"attribute={step.attribute or 'textContent'} 期望 {expected!r}，"
-            f"实际 {observed}。{hint}")
+        return self.evaluate(expression)
+
+    def state_reached(self, step, timeout=0.15):
+        end = min(self.deadline, time.monotonic() + max(0.0, timeout))
+        while True:
+            if self.read_observed(step) == step.after:
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.02)
+
+    def press_key_spec(self, spec: str) -> None:
+        raw = str(spec or "")
+        mapping = {
+            " ": (" ", "Space", 32),
+            "Space": (" ", "Space", 32),
+            "Spacebar": (" ", "Space", 32),
+            "Enter": ("Enter", "Enter", 13),
+            "Escape": ("Escape", "Escape", 27),
+            "Esc": ("Escape", "Escape", 27),
+            "Tab": ("Tab", "Tab", 9),
+            "Backspace": ("Backspace", "Backspace", 8),
+            "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37),
+            "ArrowUp": ("ArrowUp", "ArrowUp", 38),
+            "ArrowRight": ("ArrowRight", "ArrowRight", 39),
+            "ArrowDown": ("ArrowDown", "ArrowDown", 40),
+        }
+        if raw in mapping:
+            key, code, vk = mapping[raw]
+        elif len(raw) == 1:
+            key = raw
+            upper = raw.upper()
+            if "A" <= upper <= "Z":
+                code, vk = f"Key{upper}", ord(upper)
+            elif raw.isdigit():
+                code, vk = f"Digit{raw}", ord(raw)
+            else:
+                code = raw
+                vk = ord(raw) if ord(raw) < 128 else 0
+        else:
+            key, code, vk = raw, raw, 0
+        self.call(
+            "Input.dispatchKeyEvent", type="keyDown",
+            key=key, code=code, windowsVirtualKeyCode=vk)
+        self.call(
+            "Input.dispatchKeyEvent", type="keyUp",
+            key=key, code=code, windowsVirtualKeyCode=vk)
 
     def press_key(self, key: str, code: str, vk: int) -> None:
         self.call("Input.dispatchKeyEvent", type="keyDown", key=key, code=code, windowsVirtualKeyCode=vk)
@@ -721,7 +822,7 @@ def run_html_entry(checkout, checks, *, browser_executable=None, verify_playabil
     # 但失败信息同样附带契约诊断（不降标准、不绕过浏览器实测）。
     contract_errors = check_html_entry_contract(checkout)
     uses_contract = any(
-        step.click == HTML_START_SELECTOR
+        getattr(step, "click", None) == HTML_START_SELECTOR
         or (step.selector == HTML_STATE_SELECTOR
             and step.attribute == HTML_STATE_ATTRIBUTE)
         for case in checks for step in case.steps
@@ -742,9 +843,35 @@ def run_html_entry(checkout, checks, *, browser_executable=None, verify_playabil
             if navigation.get("errorText"):
                 raise RuntimeError("无法加载真实 HTML 入口。")
             page.wait_ready()
+            # Allow deferred module imports / async asset bootstrap to bind DOM listeners
+            # and finish the first state initialization before sending input.
+            time.sleep(0.6)
             for step in case.steps:
                 page.observe(step, step.before)
-                page.click(step.click)
+                repeat = min(
+                    MAX_BROWSER_STEP_REPEAT,
+                    max(1, int(getattr(step, "repeat", 1) or 1)),
+                )
+                stop_when_after = bool(getattr(step, "stop_when_after", False))
+                for attempt in range(repeat):
+                    acted = False
+                    if getattr(step, "click", None):
+                        page.click(step.click)
+                        acted = True
+                    if getattr(step, "key", None):
+                        page.press_key_spec(step.key)
+                        acted = True
+                    if not acted:
+                        raise AssertionError(
+                            f"入口步骤 {step.id} 未指定 click 或 key 动作。")
+                    if stop_when_after and repeat > 1:
+                        if page.state_reached(step, timeout=0.15):
+                            break
+                    elif repeat > 1 and attempt + 1 < repeat:
+                        time.sleep(0.01)
+                wait_ms = int(getattr(step, "wait_ms", 0) or 0)
+                if wait_ms > 0:
+                    time.sleep(min(MAX_BROWSER_STEP_WAIT_MS, wait_ms) / 1000.0)
                 page.observe(step, step.after)
                 completed.append({"case": case.id, "step": step.id, "outcome": step.outcome})
         page.drain_events()

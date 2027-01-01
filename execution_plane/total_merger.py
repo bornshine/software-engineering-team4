@@ -62,7 +62,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import yaml
 
-from se_contracts.entry_contract import ENTRY_INITIAL_STATE, default_html_cases
+from se_contracts.entry_contract import (
+    ENTRY_INITIAL_STATE,
+    default_html_cases,
+    derive_entry_initial_state,
+    derive_entry_terminal_state,
+    derive_html_entry_cases,
+    map_phase_token_to_entry_state,
+)
 from se_contracts.seam_governance import (
     STATIC_PREVIEW_ID,
     STATIC_SEAM_CHECKPOINT_ID,
@@ -561,6 +568,7 @@ def derive_auto_release_contract(
     plan: Optional[Dict[str, Any]],
     *,
     state_events: Any = None,
+    system_declarations: Any = None,
 ) -> Optional[ReleaseContract]:
     """Deterministically derive a ReleaseContract from an approved frozen plan.
 
@@ -612,7 +620,46 @@ def derive_auto_release_contract(
         base["html_cases"] = []
         base["godot_cases"] = cases
     elif engine in HTML_ENTRY_ENGINES:
-        base["html_cases"] = default_html_cases()
+        _scenario_tokens, scenario_plans = _scenario_entry_plans(frozen)
+        initial_entry = derive_entry_initial_state(
+            state_events=state_events,
+            system_declarations=system_declarations,
+            initial_state_dicts=None,
+        )
+        terminal_entry = derive_entry_terminal_state(state_events=state_events)
+        if state_events is None and not system_declarations:
+            for plan_item in scenario_plans:
+                mapped_initial = map_phase_token_to_entry_state(plan_item.get("initial"))
+                if mapped_initial:
+                    initial_entry = mapped_initial
+                    break
+        if terminal_entry is None:
+            mapped_finals = [
+                map_phase_token_to_entry_state(plan_item.get("final"))
+                for plan_item in scenario_plans
+            ]
+            for wanted in ("won", "lost"):
+                if wanted in mapped_finals:
+                    terminal_entry = wanted
+                    break
+        intermediate_entry = None
+        for plan_item in scenario_plans:
+            init_entry = map_phase_token_to_entry_state(plan_item.get("initial"))
+            final_entry = map_phase_token_to_entry_state(plan_item.get("final"))
+            if (
+                init_entry == initial_entry
+                and final_entry
+                and final_entry not in (initial_entry, terminal_entry)
+            ):
+                intermediate_entry = final_entry
+                break
+        base["html_cases"] = derive_html_entry_cases(
+            state_events=state_events,
+            system_declarations=system_declarations,
+            initial_state=initial_entry,
+            terminal_state=terminal_entry,
+            intermediate_state=intermediate_entry,
+        )
         base["godot_cases"] = []
     else:
         return None
@@ -1365,8 +1412,22 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
             plan = self._current_plan(project_id, spec_version)
         try:
             state_events = self._project_state_events(project_id, spec_version, plan)
+            declarations = []
+            try:
+                systems_root = self.repo_path(project_id, spec_version) / "game" / "src" / "systems"
+                if systems_root.is_dir():
+                    for path in sorted(systems_root.glob("*/*_system.json")):
+                        try:
+                            parsed = json.loads(path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            continue
+                        if isinstance(parsed, dict):
+                            declarations.append(parsed)
+            except Exception:
+                declarations = []
             return derive_auto_release_contract(
-                project_id, spec_version, plan, state_events=state_events
+                project_id, spec_version, plan, state_events=state_events,
+                system_declarations=declarations or None,
             )
         except Exception as exc:
             logger.warning(

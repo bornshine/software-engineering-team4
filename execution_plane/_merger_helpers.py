@@ -102,6 +102,10 @@ QA_VERDICT_NO_VERDICT = "NO_VERDICT"
 _TRANSPORT_REASONS = frozenset({
     "timeout", "connection_error", "transport_error", "qa_transport_error",
     "rate_limited", "rate_limit", "too_many_requests",
+    # Item44 TrackC: 截断/格式/响应结构类机器失败同样没有产生有效语义判定，
+    # 必须走既有 NO_VERDICT/机器失败重试与熔断路径，不得当成产品 REJECT。
+    "length", "empty_content", "invalid_model_json", "invalid_findings",
+    "response_error", "evidence_incomplete",
 })
 _TRANSPORT_MARKERS = (
     "timeout", "timed out", "connection", "disconnect", "transport",
@@ -115,9 +119,14 @@ def is_qa_transport_error(error: Any) -> bool:
 
     Accepts the ``l2_error`` dict recorded by QA-FINAL, an exception, or a
     plain message.  Structured signals win: ``details.reason`` in the
-    transport set, or ``details.upstream_status`` 429/5xx (mirroring
-    ``se_llm.http_client.is_retryable_http_error``).  Format/JSON defects
-    (``invalid_model_json`` etc.) are *not* transport failures.
+    transport/format set, ``details.error_type == 'qa_transport_error'`` or
+    ``details.verdict == 'NO_VERDICT'``, or ``details.upstream_status``
+    429/5xx (mirroring ``se_llm.http_client.is_retryable_http_error``).
+    Truncated output (``length`` / ``empty_content``) and exhausted format
+    repair (``invalid_model_json`` / ``invalid_findings``) are machine-class
+    failures with no domain verdict: they retry through the existing bounded
+    machine-failure/NO_VERDICT path and never count as a product rejection.
+    Non-429/5xx HTTP errors (400/401) remain non-transport.
     """
     if error is None:
         return False
@@ -138,8 +147,6 @@ def is_qa_transport_error(error: Any) -> bool:
     reason = str(details.get("reason") or "").strip().lower()
     if reason in _TRANSPORT_REASONS:
         return True
-    if reason in ("invalid_model_json", "invalid_findings", "response_error"):
-        return False
     status = details.get("upstream_status", details.get("status_code"))
     try:
         status_int = int(status) if status is not None else None
@@ -147,6 +154,10 @@ def is_qa_transport_error(error: Any) -> bool:
         status_int = None
     if status_int is not None:
         return status_int == 429 or 500 <= status_int < 600
+    error_type = str(details.get("error_type") or "").strip().lower()
+    verdict = str(details.get("verdict") or "").strip().upper()
+    if error_type == "qa_transport_error" or verdict == "NO_VERDICT":
+        return True
     if reason == "http_error":
         return False  # non-429/5xx HTTP errors are not transport retries
     haystack = f"{code} {message}".lower()

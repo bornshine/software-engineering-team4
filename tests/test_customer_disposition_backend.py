@@ -529,14 +529,14 @@ class DispositionGuidanceAndOverrideTest(_RuntimeFixture):
         rt, project = self._runtime()
         self._dispatch_boot(rt)
         snap = self._seed_waiting_item(rt, project, feedback=["旧失败明细"])
-        # Non-default reason keeps legacy replacement semantics.
+        # Non-default reason is prefixed while preserving prior failure details.
         out = rt.apply_command(
             project, "retryround",
             self._retryround_body(snap, reason="修复主流程缺陷后重做"),
             allow_live=False,
         )
         item = out["groups"][BOOT]["items"][TASK]
-        self.assertEqual(item["feedback"], ["修复主流程缺陷后重做"])
+        self.assertEqual(item["feedback"], ["修复主流程缺陷后重做", "旧失败明细"])
         self.assertEqual(item["blocking"]["disposition_guidance"], "")
 
         # Default placeholder audit reason must not wipe prior failure feedback.

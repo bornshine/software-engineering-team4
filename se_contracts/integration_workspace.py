@@ -18,6 +18,7 @@ Responsibilities:
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+import uuid
 import yaml
 
 from .check_registry import CHECK_VERSION
@@ -43,6 +45,32 @@ from .schemas import (
 )
 from .state_owner import atomic_write_text, force_rmtree
 from .write_scope import get_scenario_dir, is_path_allowed
+
+
+def _safe_log_token(value: Any) -> str:
+    return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(value or ""))
+
+
+def legacy_build_smoke_log_filename(stage: str, target_id: str, attempt: int = 1) -> str:
+    """旧版日志名（``<stage>_<target>_attempt<N>_build_smoke.log``），仅供读取兼容/回退。"""
+    return f"{str(stage).lower()}_{_safe_log_token(target_id)}_attempt{max(1, int(attempt))}_build_smoke.log"
+
+
+def build_smoke_log_filename(
+    stage: str,
+    target_id: str,
+    attempt: int = 1,
+    *,
+    now: Optional[datetime] = None,
+    nonce: Optional[str] = None,
+) -> str:
+    """生成唯一的构建/冒烟日志名（attempt + UTC 时间戳 + 短随机串），不再恒为 attempt1 覆盖。"""
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%S%fZ")
+    token = nonce or uuid.uuid4().hex[:8]
+    return (
+        f"{str(stage).lower()}_{_safe_log_token(target_id)}"
+        f"_attempt{max(1, int(attempt))}_{stamp}_{token}_build_smoke.log"
+    )
 
 from .git_sandbox import GitSandbox
 
@@ -621,8 +649,9 @@ class WorkspaceManager:
                 log_chunks.append(f"\n=== {label.upper()} (ERROR) ===\nCMD: {cmd}\n{exc}")
                 break
 
-        safe_target = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in target_id)
-        log_name = f"{stage.lower()}_{safe_target}_attempt{attempt}_build_smoke.log"
+        # 每次执行独立落盘：旧命名恒为 attempt1 导致总合流/QA-FINAL 多次运行
+        # 互相覆盖，无法追溯上一轮失败证据（INV-7）。旧日志文件仍保留可读。
+        log_name = build_smoke_log_filename(stage, target_id, attempt)
         log_rel = self.evidence_log_writer(session.project_id, log_name, "\n".join(log_chunks) + "\n")
 
         rec = CheckEvidenceRecord(

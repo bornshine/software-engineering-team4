@@ -33,6 +33,7 @@ from se_contracts.contracts_builder import (
 )
 from se_contracts.handoff import load_handoff_bundle, resolve_project_display_name
 from se_contracts.hashing import stable_json_sha256
+from se_contracts.limits import GROUP_REVIEW_REASON_CHARS
 from se_contracts.schemas import (
     SAFE_IDENTIFIER_RE,
     AssetSchemasContract,
@@ -60,6 +61,7 @@ from ._service_produce import (
 from .config import load_templates
 from .integ_runtime import build_task as _build_integ_runtime_task
 from se_contracts.release_plan import runtime_task
+from .rework import HARD_PARKED_KINDS
 from .remote import ExecutionSpool, HttpProtocolRemote
 from .service import ExecutionService
 
@@ -74,6 +76,21 @@ _AUTORUN_CHAIN_REPLAY_LIMIT = 64
 _AUTORUN_PAUSED_STOP_DETAIL = (
     "当前项目处于暂停态（paused），请先点击「▶ 恢复执行」后再推进或返工。"
 )
+_EVIDENCE_LOG_FILENAME_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}\.(?:log|txt)$"
+)
+_EVIDENCE_LOG_MAX_BYTES = 1 * 1024 * 1024
+
+
+def _normalize_autorun_guidance(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise OrchestratorError("ERR_SCHEMA_INVALID", "guidance 必须是字符串。")
+    text = value.strip()
+    if len(text) > 2000:
+        raise OrchestratorError("ERR_SCHEMA_INVALID", "guidance 最多 2000 字符。")
+    return text
 
 # ---- Customer-level diagnostic & model-override security helpers ----------
 
@@ -749,7 +766,9 @@ def _infer_group_discipline(
     return "system"
 
 
-_HARD_PARKED_KINDS = ("convergence_gate", "no_verdict", "retry_exhausted", "internal_error")
+#: 必须人工裁决、禁止自动 retryround 重开的挂起 kind 集合；唯一事实源在
+#: ``execution_plane.rework.HARD_PARKED_KINDS``（含 total_rework_exhausted / internal_error）。
+_HARD_PARKED_KINDS = HARD_PARKED_KINDS
 
 
 def _is_item_retryable_failure(item: Dict[str, Any]) -> bool:
@@ -3885,6 +3904,7 @@ class StandaloneExecutionRuntime:
         max_workers: Optional[int] = None,
         reset_retries: bool = False,
         force_rework_pending: bool = False,
+        guidance: str = "",
         _job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         explicit_gid = str(group_id).strip() if group_id else ""
@@ -3921,6 +3941,7 @@ class StandaloneExecutionRuntime:
                         max_workers=max_workers,
                         reset_retries=reset_retries,
                         force_rework_pending=force_rework_pending,
+                        guidance=guidance,
                     )
                 finally:
                     self._gate_bypass_exit()
@@ -3982,7 +4003,7 @@ class StandaloneExecutionRuntime:
         except Exception:  # pragma: no cover - defensive
             build_item_diagnostic_summary = None  # type: ignore[assignment]
 
-        def _diag(it_obj: Any) -> Dict[str, Any]:
+        def _diag(it_obj: Any, group_obj: Any) -> Dict[str, Any]:
             if not isinstance(it_obj, dict):
                 return {}
             cached = it_obj.get("diagnostic_summary")
@@ -3991,7 +4012,13 @@ class StandaloneExecutionRuntime:
             if build_item_diagnostic_summary is None:
                 return {}
             try:
-                return build_item_diagnostic_summary(it_obj, max_highlights=3)
+                group_rejection = (
+                    group_obj.get("last_total_rejection")
+                    if isinstance(group_obj, dict) else None
+                )
+                return build_item_diagnostic_summary(
+                    it_obj, max_highlights=3, group_rejection=group_rejection
+                )
             except Exception:
                 return {}
 
@@ -4019,7 +4046,7 @@ class StandaloneExecutionRuntime:
                         "reason": str(blk.get("reason") or "")[:240],
                         "group_state_revision": g.get("state_revision"),
                         "disposition_kind": "waiting_disposition",
-                        "diagnostic_summary": _diag(it),
+                        "diagnostic_summary": _diag(it, g),
                     })
                 elif (
                     st in {"SCREEN_REJECTED", "QUEUED", "REJECTED_BY_GOD"}
@@ -4040,7 +4067,7 @@ class StandaloneExecutionRuntime:
                         )[:240],
                         "group_state_revision": g.get("state_revision"),
                         "disposition_kind": "retry_exhausted",
-                        "diagnostic_summary": _diag(it),
+                        "diagnostic_summary": _diag(it, g),
                     })
         return sorted(waiting_group_ids), waiting_items
 
@@ -4824,6 +4851,7 @@ class StandaloneExecutionRuntime:
         max_workers: Optional[int] = None,
         reset_retries: bool = False,
         force_rework_pending: bool = False,
+        guidance: str = "",
         _auto_total_rework_depth: int = 0,
     ) -> Dict[str, Any]:
         """自动驱动已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver -> 总合流 receive。
@@ -4840,6 +4868,7 @@ class StandaloneExecutionRuntime:
         from uuid import uuid4
 
         approve_pending, approval_source = self._autorun_auto_approve(approve_pending)
+        guidance = _normalize_autorun_guidance(guidance)
         workers = self._autorun_max_workers(max_workers)
         errors: List[Dict[str, Any]] = []
         failed_tasks: set[str] = set()
@@ -5278,6 +5307,13 @@ class StandaloneExecutionRuntime:
                 else (deliv_obj.get("failure") if isinstance(deliv_obj.get("failure"), dict) else None)
             )
             rework_reason = _format_rework_failure_reason(pr_obj, failure_obj)
+            if guidance:
+                guidance_marker = f"[人工补充指导] {guidance}"
+                if guidance_marker not in rework_reason:
+                    rework_reason = (
+                        f"{rework_reason}\n{guidance_marker}" if rework_reason else guidance_marker
+                    )
+                rework_reason = rework_reason[:GROUP_REVIEW_REASON_CHARS]
             target_ids = _infer_rework_target_task_ids(_initial_grp, pr_obj, failure_obj)
             if not target_ids:
                 stopped_reason = f"组 {target_gid} 没有可返工的任务子项。"
@@ -5312,7 +5348,7 @@ class StandaloneExecutionRuntime:
                     "package_sha256": cand_obj["package_sha256"],
                     "scope": "item",
                     "target_task_id": target_ids[0],
-                    "reason": rework_reason[:2000],
+                    "reason": rework_reason[:GROUP_REVIEW_REASON_CHARS],
                     "command_id": str(uuid4()),
                 }
                 if pr_obj.get("proposed_evidence"):
@@ -6773,6 +6809,202 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         except _DISCONNECT_ERRORS as exc:
             logger.debug("execution client disconnected while sending error json: %s", exc)
 
+    # ---- 只读证据日志接口（Item44 E-01 / INV-8） -------------------------
+
+    @staticmethod
+    def _evidence_log_redact_text(rt: Any, handler_self: Any, text: str) -> str:
+        guard = (
+            getattr(rt, "guard", None)
+            or getattr(getattr(rt, "service", None), "guard", None)
+            or getattr(handler_self, "guard", None)
+        )
+        redact = getattr(guard, "redact_text", None) if guard is not None else None
+        return str(scrub_diagnostic_value(text, redact_text=redact) or "")
+
+    def _evidence_logs_dir(self, project_id: str) -> Optional[Path]:
+        if not isinstance(project_id, str) or not SAFE_IDENTIFIER_RE.fullmatch(project_id):
+            return None
+        rt = getattr(self.server, "runtime", None)
+        state_root = (
+            getattr(rt, "state_root", None)
+            or getattr(getattr(rt, "service", None), "state_root", None)
+            or getattr(self, "state_root", None)
+        )
+        if not state_root:
+            return None
+        safe_project = re.sub(r"[^A-Za-z0-9._-]", "_", project_id) or "project"
+        return Path(state_root) / safe_project / "evidence" / "logs"
+
+    def _list_evidence_logs(self, project_id: str) -> None:
+        logs_dir = self._evidence_logs_dir(project_id)
+        if logs_dir is None:
+            self._send_error_json(400, "ERR_INVALID_PROJECT_ID", "非法 project_id。")
+            return
+        entries: List[Dict[str, Any]] = []
+        try:
+            if logs_dir.is_symlink():
+                self._send_error_json(400, "ERR_INVALID_PATH", "证据日志目录不得为符号链接。")
+                return
+            if logs_dir.is_dir():
+                root_resolved = logs_dir.resolve()
+                for child in sorted(logs_dir.iterdir(), key=lambda p: p.name):
+                    if child.is_symlink() or not child.is_file():
+                        continue
+                    if not _EVIDENCE_LOG_FILENAME_RE.fullmatch(child.name):
+                        continue
+                    try:
+                        resolved = child.resolve()
+                        if not resolved.is_relative_to(root_resolved):
+                            continue
+                        stat = child.stat()
+                    except OSError:
+                        continue
+                    entries.append({
+                        "name": child.name,
+                        "size_bytes": int(stat.st_size),
+                        "modified_at": int(stat.st_mtime),
+                    })
+        except OSError as exc:
+            self._send_error_json(500, "ERR_EVIDENCE_LOG_LIST", f"列出证据日志失败：{exc}")
+            return
+        self._send_json(200, {
+            "project_id": project_id,
+            "logs": entries,
+            "max_bytes": _EVIDENCE_LOG_MAX_BYTES,
+        })
+
+    def _read_evidence_log(self, project_id: str, filename: str, *, raw: bool = False) -> None:
+        logs_dir = self._evidence_logs_dir(project_id)
+        if logs_dir is None:
+            self._send_error_json(400, "ERR_INVALID_PROJECT_ID", "非法 project_id。")
+            return
+        name = str(filename or "")
+        if (
+            not name
+            or name != Path(name).name
+            or "/" in name
+            or "\\" in name
+            or ".." in name
+            or "\x00" in name
+            or not _EVIDENCE_LOG_FILENAME_RE.fullmatch(name)
+        ):
+            self._send_error_json(400, "ERR_INVALID_PATH", "非法证据日志文件名。")
+            return
+        try:
+            if logs_dir.is_symlink():
+                self._send_error_json(400, "ERR_INVALID_PATH", "证据日志目录不得为符号链接。")
+                return
+            if not logs_dir.is_dir():
+                self._send_error_json(404, "ERR_EVIDENCE_LOG_NOT_FOUND", "证据日志不存在。")
+                return
+            root_resolved = logs_dir.resolve()
+            candidate = logs_dir / name
+            if candidate.is_symlink():
+                self._send_error_json(400, "ERR_INVALID_PATH", "证据日志不得为符号链接。")
+                return
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                self._send_error_json(400, "ERR_INVALID_PATH", "证据日志路径越界。")
+                return
+            if not resolved.is_file():
+                self._send_error_json(404, "ERR_EVIDENCE_LOG_NOT_FOUND", "证据日志不存在。")
+                return
+            size = resolved.stat().st_size
+            if size > _EVIDENCE_LOG_MAX_BYTES:
+                self._send_error_json(
+                    413,
+                    "ERR_EVIDENCE_LOG_TOO_LARGE",
+                    f"证据日志超过大小上限（{size} > {_EVIDENCE_LOG_MAX_BYTES} 字节）。",
+                    {"size_bytes": size, "max_bytes": _EVIDENCE_LOG_MAX_BYTES},
+                )
+                return
+            with resolved.open("rb") as stream:
+                raw_bytes = stream.read(_EVIDENCE_LOG_MAX_BYTES + 1)
+            if len(raw_bytes) > _EVIDENCE_LOG_MAX_BYTES:
+                self._send_error_json(
+                    413,
+                    "ERR_EVIDENCE_LOG_TOO_LARGE",
+                    f"证据日志超过大小上限（{_EVIDENCE_LOG_MAX_BYTES} 字节）。",
+                    {"max_bytes": _EVIDENCE_LOG_MAX_BYTES},
+                )
+                return
+            text = raw_bytes.decode("utf-8", errors="replace")
+            rt = getattr(self.server, "runtime", None)
+            text = self._evidence_log_redact_text(rt, self, text)
+        except OSError as exc:
+            self._send_error_json(500, "ERR_EVIDENCE_LOG_READ", f"读取证据日志失败：{exc}")
+            return
+        if raw:
+            payload = text.encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(payload)
+            except _DISCONNECT_ERRORS as exc:
+                logger.debug("execution client disconnected while sending evidence log: %s", exc)
+            return
+        self._send_json(200, {
+            "project_id": project_id,
+            "filename": name,
+            "size_bytes": len(raw_bytes),
+            "content": text,
+            "redacted": True,
+        })
+
+    def _qa_final_history(self, project_id: str, qs: Dict[str, List[str]]) -> None:
+        """受控只读接口：返回项目 QA-FINAL 多轮不可变报告历史（不含内部其他数据）。"""
+        try:
+            from ._merger_qa_final import (
+                _QA_FINAL_HISTORY_LIMIT_DEFAULT,
+                read_qa_final_history,
+            )
+        except Exception:
+            read_qa_final_history = None  # type: ignore[assignment]
+            _QA_FINAL_HISTORY_LIMIT_DEFAULT = 50  # type: ignore[assignment]
+        if not isinstance(project_id, str) or not SAFE_IDENTIFIER_RE.fullmatch(project_id):
+            self._send_error_json(400, "ERR_INVALID_PROJECT_ID", "非法 project_id。")
+            return
+        rt = getattr(self.server, "runtime", None)
+        raw_limit = (qs.get("limit") or [str(_QA_FINAL_HISTORY_LIMIT_DEFAULT)])[0]
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            self._send_error_json(400, "ERR_SCHEMA_INVALID", "limit 必须为整数。")
+            return
+        try:
+            snap = rt.get_snapshot(project_id)
+            spec_version = str((qs.get("spec_version") or [""])[0] or snap.get("spec_version") or "")
+        except Exception as exc:
+            self._send_error_json(404, "ERR_PROJECT_NOT_FOUND", f"执行层未加载项目 {project_id}: {exc}")
+            return
+        merger = None
+        service = getattr(rt, "service", None)
+        if service is not None:
+            try:
+                merger = getattr(service, "total_merger", None) or service._get_total_merger()
+            except Exception:
+                merger = None
+        history: List[Dict[str, Any]] = []
+        if merger is not None and read_qa_final_history is not None:
+            try:
+                history = merger.qa_final_history(
+                    project_id, spec_version, limit=limit, include_report=True
+                )
+            except Exception as exc:
+                self._send_error_json(400, "ERR_QA_FINAL_HISTORY", f"读取 QA-FINAL 历史失败：{exc}")
+                return
+        guard = getattr(rt, "guard", None) or getattr(service, "guard", None)
+        redact = getattr(guard, "redact_text", None) if guard is not None else None
+        self._send_json(200, scrub_diagnostic_value({
+            "project_id": project_id,
+            "spec_version": spec_version,
+            "history": history,
+        }, redact_text=redact))
+
+
     def _read_json_body(self) -> Dict[str, Any]:
         try:
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -6904,11 +7136,18 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         )
         from ._service_review import build_item_diagnostic_summary
 
-        def _diagnostic_summary_for(it_obj):
+        def _diagnostic_summary_for(it_obj, group_obj):
             cached = it_obj.get("diagnostic_summary") if isinstance(it_obj, dict) else None
             if isinstance(cached, dict) and cached.get("category"):
                 return cached
-            return build_item_diagnostic_summary(it_obj, max_highlights=3)
+            return build_item_diagnostic_summary(
+                it_obj,
+                max_highlights=3,
+                group_rejection=(
+                    group_obj.get("last_total_rejection")
+                    if isinstance(group_obj, dict) else None
+                ),
+            )
 
         for gid, g in groups_map.items():
             if not isinstance(g, dict):
@@ -6994,7 +7233,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                         "reason": str(blk.get("reason") or "")[:240],
                         "group_state_revision": g.get("state_revision"),
                         "disposition_kind": "waiting_disposition",
-                        "diagnostic_summary": _diagnostic_summary_for(it),
+                        "diagnostic_summary": _diagnostic_summary_for(it, g),
                     })
                 elif (
                     st in {"SCREEN_REJECTED", "QUEUED", "REJECTED_BY_GOD"}
@@ -7017,7 +7256,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                         )[:240],
                         "group_state_revision": g.get("state_revision"),
                         "disposition_kind": "retry_exhausted",
-                        "diagnostic_summary": _diagnostic_summary_for(it),
+                        "diagnostic_summary": _diagnostic_summary_for(it, g),
                     })
                 ae = it.get("last_ai_error")
                 if isinstance(ae, dict) and not it.get("artifact") and not deliv and not group_is_executing and not group_ai_err_added:
@@ -7075,12 +7314,20 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     _add(src)
             return out[:5]
 
+        waiting_group_ids = {
+            str(w.get("group_id") or "")
+            for w in waiting_dispositions
+            if isinstance(w, dict) and w.get("group_id")
+        }
         for p in (integ.get("packages") or []):
             if not isinstance(p, dict):
                 continue
             pst = str(p.get("status") or "")
             if pst in ("REJECTED", "SUSPENDED_REQ_DEFECT"):
                 gid = str(p.get("group_id") or "")
+                if gid and gid in waiting_group_ids:
+                    # 该组已进入 waiting_dispositions 人工裁决卡，不再重复弹出陈旧 rejected_pkg。
+                    continue
                 g_obj = groups_map.get(gid) or {}
                 first_title = next((str(it.get("title") or "") for it in (g_obj.get("items") or {}).values() if isinstance(it, dict) and it.get("title")), gid)
                 fail = p.get("failure") if isinstance(p.get("failure"), dict) else {}
@@ -7469,6 +7716,22 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             if m_ls:
                 self._live_status(m_ls.group(1))
                 return
+            m_el_list = re.fullmatch(r"/api/projects/([^/]+)/evidence-logs", play_path)
+            if m_el_list:
+                self._list_evidence_logs(m_el_list.group(1))
+                return
+            m_el = re.fullmatch(r"/api/projects/([^/]+)/evidence-logs/(.+)", play_path)
+            if m_el:
+                raw_query = qs.get("raw") or ["0"]
+                self._read_evidence_log(
+                    m_el.group(1), m_el.group(2),
+                    raw=str(raw_query[0]).strip().lower() in ("1", "true", "yes"),
+                )
+                return
+            m_qfh = re.fullmatch(r"/api/projects/([^/]+)/qa-final-history", play_path)
+            if m_qfh:
+                self._qa_final_history(m_qfh.group(1), qs)
+                return
             m_lp = re.fullmatch(r"/api/projects/([^/]+)/live-preview(?:/(.*))?", play_path)
             if m_lp:
                 self._live_preview(m_lp.group(1), m_lp.group(2) or "")
@@ -7826,6 +8089,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
                 raw_gid = body.get("group_id")
                 gid_str = str(raw_gid).strip() if raw_gid else ""
+                autorun_guidance = _normalize_autorun_guidance(body.get("guidance"))
                 status, res = self.server.autorun_jobs.submit(
                     rt.autorun_group,
                     m.group(1),
@@ -7835,6 +8099,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     max_workers=body.get("max_workers"),
                     reset_retries=bool(body.get("reset_retries", False)),
                     force_rework_pending=bool(body.get("force_rework_pending", False)),
+                    guidance=autorun_guidance,
                     _job_kind="group" if gid_str else "project",
                     _job_group_id=gid_str or None,
                     _inject_job_id=True,

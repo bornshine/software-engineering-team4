@@ -45,6 +45,11 @@ class TestTransportClassification(unittest.TestCase):
              "details": {"reason": "http_error", "upstream_status": 503}},
             {"error_code": "X", "message": "connection reset by peer",
              "details": {}},
+            # Item44 TrackC: 格式纠正耗尽/JSON 无效属于机器类格式失败，走 NO_VERDICT 重试
+            {"error_code": "ERR_L2_QA_MODEL_FAILED", "message": "bad json",
+             "details": {"reason": "invalid_model_json"}},
+            {"error_code": "ERR_L2_QA_MODEL_FAILED", "message": "invalid findings",
+             "details": {"reason": "invalid_findings"}},
             TimeoutError("timed out"),
         ]
         for case in cases:
@@ -52,8 +57,6 @@ class TestTransportClassification(unittest.TestCase):
 
     def test_non_transport_signals(self):
         cases = [
-            {"error_code": "ERR_L2_QA_MODEL_FAILED", "message": "bad json",
-             "details": {"reason": "invalid_model_json"}},
             {"error_code": "ERR_L2_QA_MODEL_FAILED", "message": "HTTP 400",
              "details": {"reason": "http_error", "upstream_status": 400}},
             {"error_code": "ERR_L2_QA_MODEL_FAILED", "message": "HTTP 401",

@@ -76,7 +76,7 @@ ENGINE_DELIVERABLE_SPECS: Dict[str, EngineDeliverableSpec] = {
             "建立精炼可运行的最小工程骨架：1) game/package.json（scripts.build 与 scripts.test 必须为真实可执行命令，严禁 echo/true 等占位空壳，且声明的每个脚本目标必须真实存在）；"
             "2) game/index.html（实质可玩网页入口页面，包含游戏画布/界面容器与入口脚本引用）；"
             "3) game/tsconfig.json（合法 JSON）与 game/src/main.ts（实质入口逻辑 ≥500 字节，严禁仅导出 ENGINE_READY 等空壳常量，使 npm run build 可通过）；"
-            "4) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 dist/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
+            "4) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 src/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
             "严禁依赖自写 game/tools/scenario_replay.mjs 的私有导出，因该文件在合入主线后会由编排器统一覆盖为权威回放器，仅导出 evaluateScenario/runScenario/replayScenario）。"
             "5) 浏览器 game/index.html 的 <script> 标签必须引用构建产物 ./src/main.js，严禁直接引用 .ts；"
             "TypeScript 仅用于 Node 构建/测试链路（tools/、tests/），浏览器不可执行 .ts。"

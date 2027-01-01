@@ -83,6 +83,81 @@ def _compact_plan_usage_stub(plan: Dict[str, Any]) -> Dict[str, Any]:
     return {"dispatched": dispatched_stub}
 
 
+_LIGHT_WEIGHT_EVIDENCE_STR_MAX = 700
+_LIGHT_WEIGHT_REQUIREMENT_DEFECT_LIMIT = 5
+_LIGHT_WEIGHT_CROSS_SCOPE_LIMIT = 10
+_LIGHT_WEIGHT_EVIDENCE_FIELDS = (
+    "task_id", "group_id", "ac_id", "defect_type", "failure_category",
+    "evidence", "requirement_quote", "fix_hint", "failing_symbol_or_path",
+    "suspect_upstream_task_id", "owner_group_id", "failing_path",
+)
+
+
+def _compact_light_evidence_entry(entry: Any) -> Optional[Dict[str, Any]]:
+    """保留需求缺陷/跨写域 finding 的关键字段，截断长文本，不恢复全量重对象。"""
+    if not isinstance(entry, dict):
+        return None
+    nested = entry.get("finding") if isinstance(entry.get("finding"), dict) else None
+    sources = (entry, nested) if nested is not None else (entry,)
+    out: Dict[str, Any] = {}
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in _LIGHT_WEIGHT_EVIDENCE_FIELDS:
+            if key in out:
+                continue
+            val = src.get(key)
+            if val is None or isinstance(val, (dict, list)):
+                continue
+            text = str(val).strip()
+            if text:
+                out[key] = text[:_LIGHT_WEIGHT_EVIDENCE_STR_MAX]
+    return out or None
+
+
+def _compact_light_failure_evidence(
+    ev: Any, payload: Any = None
+) -> Dict[str, Any]:
+    """轻量投影保留精简后的 requirement_defects[:5] 与 cross_scope_upstream_findings[:10]。"""
+    out: Dict[str, Any] = {}
+    if isinstance(ev, dict) and isinstance(ev.get("findings"), list):
+        out["findings"] = [None] * len(ev["findings"])
+
+    def _collect(key: str, limit: int) -> List[Dict[str, Any]]:
+        collected: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for src in (ev, payload):
+            if not isinstance(src, dict):
+                continue
+            raw = src.get(key)
+            if not isinstance(raw, list):
+                continue
+            for item in raw:
+                if len(collected) >= limit:
+                    return collected
+                compact = _compact_light_evidence_entry(item)
+                if compact is None:
+                    continue
+                marker = json.dumps(compact, ensure_ascii=False, sort_keys=True)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                collected.append(compact)
+        return collected
+
+    req_defects = _collect(
+        "requirement_defects", _LIGHT_WEIGHT_REQUIREMENT_DEFECT_LIMIT
+    )
+    if req_defects:
+        out["requirement_defects"] = req_defects
+    cross_scope = _collect(
+        "cross_scope_upstream_findings", _LIGHT_WEIGHT_CROSS_SCOPE_LIMIT
+    )
+    if cross_scope:
+        out["cross_scope_upstream_findings"] = cross_scope
+    return out
+
+
 class _ServiceStateMixin:
     """SQLite plan persistence, budget/capacity/pressure, snapshot, reconcile, and screen readouts."""
 
@@ -690,11 +765,7 @@ class _ServiceStateMixin:
                             parsed = json.loads(failure_raw)
                             if isinstance(parsed, dict):
                                 ev = parsed.get("evidence")
-                                ev_out = (
-                                    {"findings": [None] * len(ev.get("findings"))}
-                                    if isinstance(ev, dict) and isinstance(ev.get("findings"), list)
-                                    else {}
-                                )
+                                ev_out = _compact_light_failure_evidence(ev, parsed)
                                 failure_obj = {
                                     "code": parsed.get("code"),
                                     "detail": str(parsed.get("detail") or "")[:1200],
@@ -728,11 +799,7 @@ class _ServiceStateMixin:
             failure_obj = None
             if fail is not None:
                 ev = fail.get("evidence")
-                ev_out = (
-                    {"findings": [None] * len(ev.get("findings"))}
-                    if isinstance(ev, dict) and isinstance(ev.get("findings"), list)
-                    else {}
-                )
+                ev_out = _compact_light_failure_evidence(ev, fail)
                 failure_obj = {
                     "code": fail.get("code"),
                     "detail": str(fail.get("detail") or "")[:1200],
@@ -911,7 +978,11 @@ class _ServiceStateMixin:
                         diag_view = dict(item)
                         if isinstance(current, dict):
                             diag_view["artifact"] = current
-                        diag_summary = build_item_diagnostic_summary(diag_view, max_highlights=3)
+                        diag_summary = build_item_diagnostic_summary(
+                            diag_view,
+                            max_highlights=3,
+                            group_rejection=group.get("last_total_rejection"),
+                        )
                     item_out = {
                         "task_id": item.get("task_id", tid),
                         "title": item.get("title"),
@@ -1042,7 +1113,11 @@ class _ServiceStateMixin:
                 ):
                     from ._service_review import build_item_diagnostic_summary
 
-                    item["diagnostic_summary"] = build_item_diagnostic_summary(item, max_highlights=3)
+                    item["diagnostic_summary"] = build_item_diagnostic_summary(
+                        item,
+                        max_highlights=3,
+                        group_rejection=group.get("last_total_rejection"),
+                    )
                 del item["versions"]
             group["timeline"] = [
                 {"seq": seq, **json.loads(event)}
