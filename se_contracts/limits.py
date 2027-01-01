@@ -205,6 +205,13 @@ MAX_BROWSER_CASE_STEPS = 32
 MAX_BROWSER_STEP_REPEAT = 64
 #: 单步等待毫秒上限（release_contract.BrowserStep.wait_ms、html_release_entry 等待）
 MAX_BROWSER_STEP_WAIT_MS = 5000
+#: 派生多步入口用例未显式声明节奏时的通用默认每击间隔（ms）：避免 10ms 级盲点连击
+#: 把实时玩法打成脱靶重置循环，同时让 64 击默认用例总等待保持在浏览器门预算内。
+#: 项目特定节奏必须经 G2 冻结场景包 entry_playback 或发布合同步骤显式声明。
+DEFAULT_BROWSER_REPEAT_WAIT_MS = 200
+#: 真实入口浏览器用例总超时上限（秒）：按步骤声明的 wait_before_ms/wait_ms×repeat
+#: 计算预算并封顶，避免显式长等待被固定 30s 超时误杀，也避免无界阻塞发布门。
+MAX_BROWSER_CASE_TIMEOUT_SEC = 300
 
 # ---------------------------------------------------------------------------
 # 注册表与查询
@@ -291,6 +298,8 @@ LIMITS: Dict[str, int] = {
     "MAX_BROWSER_CASE_STEPS": MAX_BROWSER_CASE_STEPS,
     "MAX_BROWSER_STEP_REPEAT": MAX_BROWSER_STEP_REPEAT,
     "MAX_BROWSER_STEP_WAIT_MS": MAX_BROWSER_STEP_WAIT_MS,
+    "DEFAULT_BROWSER_REPEAT_WAIT_MS": DEFAULT_BROWSER_REPEAT_WAIT_MS,
+    "MAX_BROWSER_CASE_TIMEOUT_SEC": MAX_BROWSER_CASE_TIMEOUT_SEC,
 }
 
 
@@ -370,6 +379,7 @@ def clip_to_flow(
 
 
 __all__ = [
+    "DEFAULT_BROWSER_REPEAT_WAIT_MS",
     "FAILURE_FINGERPRINT_TEXT_CHARS",
     "FEEDBACK_BUILD_FAILURE_CHARS",
     "FEEDBACK_DEFAULT_CHARS",
@@ -384,6 +394,7 @@ __all__ = [
     "L2_QA_RUNTIME_ENTRY_READ_CHARS",
     "LIMITS",
     "MAX_BROWSER_CASE_STEPS",
+    "MAX_BROWSER_CASE_TIMEOUT_SEC",
     "MAX_BROWSER_STEP_REPEAT",
     "MAX_BROWSER_STEP_WAIT_MS",
     "REPAIR_PATCH_TOTAL_CHARS",

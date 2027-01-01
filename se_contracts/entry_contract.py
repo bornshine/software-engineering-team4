@@ -48,7 +48,12 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
-from .limits import MAX_BROWSER_STEP_REPEAT
+from .limits import (
+    DEFAULT_BROWSER_REPEAT_WAIT_MS,
+    MAX_BROWSER_CASE_TIMEOUT_SEC,
+    MAX_BROWSER_STEP_REPEAT,
+    MAX_BROWSER_STEP_WAIT_MS,
+)
 
 ENTRY_CONTRACT_VERSION = "real-entry/v1"
 
@@ -133,9 +138,19 @@ HTML_REPEAT_TO_TERMINAL_REQUIREMENT = (
     f"'{HTML_START_TESTID}' 入口按钮必须可重复点击，且从入口初值开始"
     f"重复点击该按钮（发布门最多派生 {HTML_CASE_MAX_REPEAT_CLICKS} 次，"
     f"命中终局即停）必须在 ≤{HTML_CASE_MAX_REPEAT_CLICKS} 次内通过真实核心"
-    f"玩法/规则运行时推进到终局 {HTML_STATE_TESTID} 的 won/lost；"
+    f"玩法/规则运行时推进到项目 SYS/state_events 声明的终局枚举 {HTML_STATE_TESTID} "
+    "的 won/lost（任一已声明终局命中即停并通过；次数上限内仍停留在非终局，"
+    "例如因脱靶扣光资源后重置循环，则失败）；"
     "不得硬写/伪造终局状态，也不得因脱靶扣光资源后重置循环导致在次数"
     f"上限内仍未到终局；每次点击后必须同步更新 {HTML_STATE_ATTRIBUTE}。"
+    f"时序口径：发布门按发布合同步骤真实执行有界等待并持续泵事件"
+    f"（步骤 wait_before_ms 先等待再动作、wait_ms 为每击间隔/动作后等待，"
+    f"单步等待上限 {MAX_BROWSER_STEP_WAIT_MS}ms，浏览器用例总超时上限 "
+    f"{MAX_BROWSER_CASE_TIMEOUT_SEC}s；派生用例未显式声明节奏时通用默认每击间隔 "
+    f"{DEFAULT_BROWSER_REPEAT_WAIT_MS}ms）；实时玩法须在 G2 冻结场景包顶层 "
+    "entry_playback（wait_before_ms/wait_ms/initial_wait_before_ms/max_repeat）"
+    "或运营发布合同步骤 wait_ms/wait_before_ms 显式声明节奏，"
+    "禁止用高频连击脱靶重置或硬写状态代替真实节奏。"
 )
 
 GODOT_STATE_MEMBER = "se_state"
@@ -367,27 +382,192 @@ def derive_entry_terminal_state(
     default: Optional[str] = None,
 ) -> Optional[str]:
     """从 state_events phase 枚举派生入口终局状态（``won``/``lost``）。"""
-    entries = _state_entries(state_events)
-    ranked = []
-    for index, entry in enumerate(entries):
-        sid = str(_entry_attr(entry, "id", "") or "")
-        ranked.append((_phase_key_rank(sid), index, entry))
-    ranked.sort(key=lambda item: (item[0], item[1]))
-    tokens: List[str] = []
-    for rank, _index, entry in ranked:
-        if rank >= 9:
-            continue
-        found = enum_tokens_from_value_type(_entry_attr(entry, "value_type"))
-        if not found:
-            enum_field = _entry_attr(entry, "enum")
-            if isinstance(enum_field, (list, tuple)):
-                found = [str(t) for t in enum_field]
-        tokens.extend(found)
-    mapped = [map_phase_token_to_entry_state(token) for token in tokens]
-    for wanted in ("won", "lost"):
-        if wanted in mapped:
-            return wanted
+    terminal_states = derive_entry_terminal_states(state_events=state_events)
+    if terminal_states:
+        return terminal_states[0]
     return default
+
+
+def _terminal_from_values(values: Any) -> List[str]:
+    found: List[str] = []
+    for value in values if isinstance(values, (list, tuple, set)) else [values]:
+        mapped = map_phase_token_to_entry_state(value)
+        if mapped in ENTRY_TERMINAL_STATES and mapped not in found:
+            found.append(mapped)
+    return found
+
+
+def _terminal_from_phase_mapping(mapping: Any) -> List[str]:
+    found: List[str] = []
+    if not isinstance(mapping, Mapping):
+        return found
+    for key, value in mapping.items():
+        if _phase_key_rank(key) >= 9 and not any(
+            marker in str(key or "").lower() for marker in ("phase", "state", "status")
+        ):
+            continue
+        for mapped in _terminal_from_values(value):
+            if mapped not in found:
+                found.append(mapped)
+    return found
+
+
+def derive_entry_terminal_states(
+    *,
+    state_events: Any = None,
+    system_declarations: Any = None,
+) -> List[str]:
+    """从 state_events 与 SYS 声明派生游戏声明的全部终局枚举（won/lost）。
+
+    与 :func:`derive_entry_terminal_state`（只取单个主终局，兼容旧调用）
+    不同，这里返回项目真实声明的终局集合，供多步重复点击用例在任一已声明
+    终局（won 或 lost）到达即停并通过；未声明终局返回空列表。
+    """
+    found: List[str] = []
+
+    def _add(values: List[str]) -> None:
+        for value in values:
+            if value in ENTRY_TERMINAL_STATES and value not in found:
+                found.append(value)
+
+    if state_events is not None:
+        payload = state_events
+        if hasattr(payload, "model_dump"):
+            try:
+                payload = payload.model_dump(mode="json")
+            except Exception:
+                payload = None
+        if isinstance(payload, Mapping):
+            for key in ("terminal_states", "terminal_state"):
+                if key in payload:
+                    _add(_terminal_from_values(payload.get(key)))
+        entries = _state_entries(state_events)
+        ranked = []
+        for index, entry in enumerate(entries):
+            sid = str(_entry_attr(entry, "id", "") or "")
+            ranked.append((_phase_key_rank(sid), index, entry))
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        for rank, _index, entry in ranked:
+            if rank >= 9:
+                continue
+            tokens = enum_tokens_from_value_type(_entry_attr(entry, "value_type"))
+            if not tokens:
+                enum_field = _entry_attr(entry, "enum")
+                if isinstance(enum_field, (list, tuple)):
+                    tokens = [str(t) for t in enum_field]
+            _add(_terminal_from_values(tokens))
+
+    for declaration in _declaration_payloads(system_declarations):
+        for key in ("terminal_states", "terminal_state"):
+            if key in declaration:
+                _add(_terminal_from_values(declaration.get(key)))
+        _add(_terminal_from_phase_mapping(declaration.get("initial_state")))
+        transitions = declaration.get("transitions")
+        if isinstance(transitions, Mapping):
+            transitions = list(transitions.values())
+        for transition in transitions if isinstance(transitions, (list, tuple)) else []:
+            if not isinstance(transition, Mapping):
+                continue
+            for key in ("set_state", "set", "assign"):
+                _add(_terminal_from_phase_mapping(transition.get(key)))
+    return [state for state in ENTRY_TERMINAL_STATES if state in found]
+
+
+def _playback_int(value: Any, *, key: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"entry_playback.{key} 必须是整数")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"entry_playback.{key} 必须是整数")
+        value = int(value)
+    iv = int(value)
+    if iv < minimum or iv > maximum:
+        raise ValueError(f"entry_playback.{key} 超出范围 {minimum}..{maximum}: {iv}")
+    return iv
+
+
+_ENTRY_PLAYBACK_ALIASES = {
+    "wait_ms": "wait_ms",
+    "repeat_wait_ms": "wait_ms",
+    "wait_before_ms": "wait_before_ms",
+    "repeat_wait_before_ms": "wait_before_ms",
+    "initial_wait_before_ms": "initial_wait_before_ms",
+    "max_repeat": "max_repeat",
+    "repeat": "max_repeat",
+}
+
+
+def normalize_entry_playback(raw: Any) -> Dict[str, int]:
+    """Normalize explicit entry playback timing declaration (fail-closed on invalid values)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("entry_playback 必须是对象映射")
+    out: Dict[str, int] = {}
+    for raw_key, value in raw.items():
+        key = _ENTRY_PLAYBACK_ALIASES.get(str(raw_key or "").strip().lower())
+        if key is None or value is None:
+            continue
+        if key in ("wait_ms", "wait_before_ms", "initial_wait_before_ms"):
+            parsed = _playback_int(
+                value, key=key, minimum=0, maximum=MAX_BROWSER_STEP_WAIT_MS
+            )
+        else:
+            parsed = _playback_int(
+                value, key=key, minimum=1, maximum=MAX_BROWSER_STEP_REPEAT
+            )
+        if key in out and out[key] != parsed:
+            raise ValueError(
+                f"entry_playback.{key} 声明冲突: {out[key]} vs {parsed}"
+            )
+        out[key] = parsed
+    return out
+
+
+def _merge_entry_playback(base: Dict[str, int], extra: Dict[str, int]) -> Dict[str, int]:
+    merged = dict(base)
+    for key, value in extra.items():
+        if key in merged and merged[key] != value:
+            raise ValueError(
+                f"entry_playback.{key} 多来源声明冲突: {merged[key]} vs {value}"
+            )
+        merged[key] = value
+    return merged
+
+
+def derive_entry_playback(
+    *,
+    state_events: Any = None,
+    system_declarations: Any = None,
+    scenario_playbacks: Optional[Iterable[Any]] = None,
+) -> Dict[str, int]:
+    """Collect explicit entry playback timing from state_events/SYS/scenario declarations.
+
+    只有显式声明的 ``entry_playback`` 会返回；未声明返回空字典，由调用方决定
+    是否使用通用默认节奏。多来源冲突或越界 fail-closed 抛 ``ValueError``。
+    """
+    merged: Dict[str, int] = {}
+    if state_events is not None:
+        payload = state_events
+        if hasattr(payload, "model_dump"):
+            try:
+                payload = payload.model_dump(mode="json")
+            except Exception:
+                payload = None
+        if isinstance(payload, Mapping) and payload.get("entry_playback") is not None:
+            merged = _merge_entry_playback(
+                merged, normalize_entry_playback(payload.get("entry_playback"))
+            )
+    for declaration in _declaration_payloads(system_declarations):
+        if declaration.get("entry_playback") is not None:
+            merged = _merge_entry_playback(
+                merged, normalize_entry_playback(declaration.get("entry_playback"))
+            )
+    if isinstance(scenario_playbacks, Mapping):
+        scenario_playbacks = [scenario_playbacks]
+    for raw in scenario_playbacks or []:
+        merged = _merge_entry_playback(merged, normalize_entry_playback(raw))
+    return merged
 
 
 def derive_entry_states(
@@ -417,6 +597,8 @@ def _html_click_step(
     repeat: int = 1,
     stop_when_after: bool = False,
     wait_ms: int = 0,
+    wait_before_ms: int = 0,
+    after_any: Optional[Sequence[str]] = None,
 ) -> Dict[str, object]:
     step: Dict[str, object] = {
         "id": step_id,
@@ -432,6 +614,11 @@ def _html_click_step(
         step["stop_when_after"] = True
     if wait_ms:
         step["wait_ms"] = int(wait_ms)
+    if wait_before_ms:
+        step["wait_before_ms"] = int(wait_before_ms)
+    accepted = [str(s) for s in (after_any or []) if str(s)]
+    if len(accepted) > 1:
+        step["after_any"] = accepted
     if outcome:
         step["outcome"] = outcome
     return step
@@ -477,16 +664,22 @@ def derive_html_entry_cases(
     terminal_state: Optional[str] = None,
     intermediate_state: Optional[str] = None,
     max_clicks: Optional[int] = None,
+    playback: Optional[Mapping[str, Any]] = None,
+    scenario_playbacks: Optional[Iterable[Any]] = None,
 ) -> List[Dict[str, object]]:
     """从项目契约/场景派生 HTML 发布入口浏览器用例。
 
     支持“先开始一次 + 重复点击直至终局”的多步动作序列（``repeat`` +
-    ``stop_when_after``）；无法派生（无明确初值/终局或初值等于终局）时
+    ``stop_when_after`` + ``after_any`` 终局集合 + 有界 ``wait_ms`` /
+    ``wait_before_ms`` 节奏）；无法派生（无明确初值/终局或初值等于终局）时
     回退旧默认 :func:`default_html_cases`，不放宽任何验收门。
 
     派生多步用例时，生产者必须满足 :data:`HTML_REPEAT_TO_TERMINAL_REQUIREMENT`：
     入口按钮可重复点击，且从入口初值以真实规则运行时最多重复
-    ``HTML_CASE_MAX_REPEAT_CLICKS`` 次内推进到终局 won/lost（禁止硬写状态）。
+    ``HTML_CASE_MAX_REPEAT_CLICKS`` 次内推进到项目声明的任一终局 won/lost
+    （禁止硬写状态）。显式节奏来自 ``entry_playback`` 声明（G2 冻结场景包或
+    SYS/state_events）或运营发布合同步骤字段；未声明时使用通用默认每击间隔
+    ``DEFAULT_BROWSER_REPEAT_WAIT_MS``，不写死任何项目数值。
     """
     initial = initial_state
     if not is_legal_entry_state(initial, allow_suffix=False):
@@ -498,27 +691,54 @@ def derive_html_entry_cases(
     terminal = terminal_state if terminal_state in ENTRY_TERMINAL_STATES else None
     if terminal is None:
         terminal = derive_entry_terminal_state(state_events=state_events)
+    declared_terminals = derive_entry_terminal_states(
+        state_events=state_events,
+        system_declarations=system_declarations,
+    )
+    if terminal is None and declared_terminals:
+        terminal = declared_terminals[0]
     if not is_legal_entry_state(initial, allow_suffix=False) or terminal is None:
         return default_html_cases()
     if terminal == initial:
         return default_html_cases()
+    accepted_set = set(declared_terminals) | {terminal}
+    accepted_terminals = [s for s in ENTRY_TERMINAL_STATES if s in accepted_set]
     outcome = "win" if terminal == "won" else "loss"
-    clicks = int(max_clicks or HTML_CASE_MAX_REPEAT_CLICKS)
-    clicks = max(1, clicks)
+    timing: Dict[str, int] = {}
+    if state_events is not None or system_declarations or scenario_playbacks:
+        timing = derive_entry_playback(
+            state_events=state_events,
+            system_declarations=system_declarations,
+            scenario_playbacks=scenario_playbacks,
+        )
+    if playback is not None:
+        timing = _merge_entry_playback(timing, normalize_entry_playback(playback))
+    repeat_wait_ms = int(timing.get("wait_ms", DEFAULT_BROWSER_REPEAT_WAIT_MS))
+    repeat_wait_before_ms = int(timing.get("wait_before_ms", 0))
+    initial_wait_before_ms = int(timing.get("initial_wait_before_ms", 0))
+    clicks = int(max_clicks or timing.get("max_repeat") or HTML_CASE_MAX_REPEAT_CLICKS)
+    clicks = max(1, min(HTML_CASE_MAX_REPEAT_CLICKS, clicks))
+    after_any = accepted_terminals if len(accepted_terminals) > 1 else None
     steps: List[Dict[str, object]] = []
     mid = intermediate_state if is_legal_entry_state(intermediate_state, allow_suffix=False) else None
     if mid and mid not in (initial, terminal):
         steps.append(_html_click_step(
             "click-game-start", initial, mid,
+            wait_before_ms=initial_wait_before_ms,
         ))
         steps.append(_html_click_step(
             "repeat-game-start-outcome", mid, terminal,
             outcome=outcome, repeat=clicks, stop_when_after=True,
+            wait_ms=repeat_wait_ms, wait_before_ms=repeat_wait_before_ms,
+            after_any=after_any,
         ))
     else:
+        merged_initial_before = max(initial_wait_before_ms, repeat_wait_before_ms)
         steps.append(_html_click_step(
             "click-game-start-outcome", initial, terminal,
             outcome=outcome, repeat=clicks, stop_when_after=clicks > 1,
+            wait_ms=repeat_wait_ms, wait_before_ms=merged_initial_before,
+            after_any=after_any,
         ))
     return [{"id": "real-entry-outcome", "steps": steps}]
 
@@ -555,7 +775,8 @@ def html_entry_contract_prompt(initial_state: Optional[str] = None) -> str:
         "若核心玩法需多次点击推进，保持该按钮可重复点击并在每次点击后更新状态。"
         + HTML_REPEAT_TO_TERMINAL_REQUIREMENT
         + f"发布门将用真实浏览器点击 {HTML_START_SELECTOR} 并断言 "
-        f"{HTML_STATE_SELECTOR} 的 {HTML_STATE_ATTRIBUTE} 由 {expected_initial} 变为 won；"
+        f"{HTML_STATE_SELECTOR} 的 {HTML_STATE_ATTRIBUTE} 由 {expected_initial} 变为项目声明的终局 "
+        "won/lost（任一已声明终局命中即通过，仍须经真实核心规则推进）；"
         "不得改用自创 id/选择器替代上述 testid，联调时也不得删除或改名这两个节点。"
     )
 

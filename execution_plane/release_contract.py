@@ -46,7 +46,31 @@ _AUTO_HTML_CASES_LEGACY_PROFILES: Dict[str, Any] = {
         }
     ],
 }
+#: 自动派生合同在多步入口用例升级（终局集合 after_any + 有界等待
+#: wait_before_ms/wait_ms 默认节奏）前的字段集合：仅用于自动派生合同的
+#: 冻结回执兼容；运营/人工显式合同永不进入该兼容分支。
+_AUTO_HTML_STEP_TIMING_TERMINAL_FIELDS = ("after_any", "wait_before_ms", "wait_ms")
+_AUTO_HTML_CASES_PRE_TIMING_TERMINAL_PROFILE = "auto_html_cases_pre_timing_terminal_v1"
 _HTML_ENTRY_ENGINES = frozenset({"html5-web", "web-canvas-ts"})
+
+
+def _strip_auto_html_timing_terminal_fields(html_cases: Any) -> tuple[Any, bool]:
+    """Reconstruct pre-upgrade auto-derived html_cases for receipt compatibility."""
+    if not isinstance(html_cases, list):
+        return html_cases, False
+    stripped = copy.deepcopy(html_cases)
+    changed = False
+    for case in stripped:
+        if not isinstance(case, dict):
+            continue
+        for step in case.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            for field in _AUTO_HTML_STEP_TIMING_TERMINAL_FIELDS:
+                if field in step:
+                    step.pop(field, None)
+                    changed = True
+    return stripped, changed
 
 #: 浏览器入口步骤的通用上限统一登记在 ``se_contracts/limits.py``（W0 独占文件），
 #: 本模块仅引用共享命名常量，避免多处硬编码漂移。原 12 步上限无法表达「开始 +
@@ -71,14 +95,28 @@ class BrowserStep(BaseModel):
     wait_ms: int = Field(
         default=0, ge=0, le=MAX_BROWSER_STEP_WAIT_MS,
         exclude_if=lambda value: value == 0)
+    wait_before_ms: int = Field(
+        default=0, ge=0, le=MAX_BROWSER_STEP_WAIT_MS,
+        exclude_if=lambda value: value == 0)
     stop_when_after: bool = Field(
         default=False, exclude_if=lambda value: value is False)
+    after_any: list[str] = Field(
+        default_factory=list, max_length=5,
+        exclude_if=lambda value: not value)
     outcome: Literal["win", "loss"] | None = None
 
     @model_validator(mode="after")
     def _has_action(self):
         if not self.click and not self.key:
             raise ValueError("浏览器入口步骤必须指定 click 或 key 动作。")
+        if self.after_any:
+            if len(set(self.after_any)) != len(self.after_any):
+                raise ValueError("浏览器入口步骤 after_any 不得包含重复状态。")
+            if any(not isinstance(value, str) or not value.strip() or len(value) > 64
+                   for value in self.after_any):
+                raise ValueError("浏览器入口步骤 after_any 必须是非空状态字符串。")
+            if self.after not in self.after_any:
+                raise ValueError("浏览器入口步骤 after 必须包含在 after_any 中。")
         return self
 
 
@@ -240,6 +278,14 @@ class ReleaseContract(BaseModel):
             legacy_dump["html_cases"] = copy.deepcopy(legacy_cases)
             if target == stable_json_sha256(legacy_dump):
                 return True, profile_name
+        downgraded_cases, downgraded = _strip_auto_html_timing_terminal_fields(
+            dump.get("html_cases")
+        )
+        if downgraded:
+            legacy_dump = dict(dump)
+            legacy_dump["html_cases"] = downgraded_cases
+            if target == stable_json_sha256(legacy_dump):
+                return True, _AUTO_HTML_CASES_PRE_TIMING_TERMINAL_PROFILE
         return False, None
 
     def binding_matches(self, binding) -> bool:

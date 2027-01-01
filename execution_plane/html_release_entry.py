@@ -35,6 +35,7 @@ from se_contracts.entry_contract import (
     format_entry_contract_errors,
 )
 from se_contracts.limits import (
+    MAX_BROWSER_CASE_TIMEOUT_SEC,
     MAX_BROWSER_STEP_REPEAT,
     MAX_BROWSER_STEP_WAIT_MS,
 )
@@ -53,6 +54,56 @@ _HUD_SELECTORS = (
     ".hud",
     '[role="status"]',
 )
+
+
+def _accepted_step_states(step) -> List[str]:
+    """Accepted observable states for a step (primary after + declared terminal set)."""
+    accepted: List[str] = []
+    after = str(getattr(step, "after", "") or "")
+    if after:
+        accepted.append(after)
+    for value in getattr(step, "after_any", None) or []:
+        text = str(value or "")
+        if text and text not in accepted:
+            accepted.append(text)
+    return accepted
+
+
+def _pump_wait(page, seconds: float) -> None:
+    """Bounded wait that keeps pumping CDP events when the page supports it."""
+    duration = max(0.0, float(seconds))
+    if duration <= 0:
+        return
+    pump = getattr(page, "pump_events", None)
+    if callable(pump):
+        try:
+            pump(duration)
+            return
+        except TypeError:
+            pass
+    time.sleep(duration)
+
+
+def _browser_case_timeout_seconds(checks) -> float:
+    """Derive browser session timeout from declared bounded wait budget."""
+    total_wait = 0.0
+    for case in checks or []:
+        for step in getattr(case, "steps", None) or []:
+            repeat = min(
+                MAX_BROWSER_STEP_REPEAT,
+                max(1, int(getattr(step, "repeat", 1) or 1)),
+            )
+            wait_before = min(
+                MAX_BROWSER_STEP_WAIT_MS,
+                max(0, int(getattr(step, "wait_before_ms", 0) or 0)),
+            )
+            wait_after = min(
+                MAX_BROWSER_STEP_WAIT_MS,
+                max(0, int(getattr(step, "wait_ms", 0) or 0)),
+            )
+            total_wait += repeat * ((wait_before + wait_after) / 1000.0)
+    budget = 20.0 + total_wait
+    return float(max(30.0, min(MAX_BROWSER_CASE_TIMEOUT_SEC, budget)))
 
 
 _STATIC_MIME_TYPES = {
@@ -336,17 +387,27 @@ class _BrowserPage:
                 return
 
     def observe(self, step, expected):
+        expected_values = (
+            [str(value) for value in expected]
+            if isinstance(expected, (list, tuple, set))
+            else [str(expected)]
+        )
         actual_value = self.read_observed(step)
-        if actual_value == expected:
+        if actual_value in expected_values:
             return
         end = min(self.deadline, time.monotonic() + 5)
         actual = actual_value
         while time.monotonic() < end:
             actual = self.read_observed(step)
-            if actual == expected:
+            if actual in expected_values:
                 return
             time.sleep(0.05)
         observed = "节点不存在" if actual is None else repr(actual)
+        expected_desc = (
+            expected_values[0]
+            if len(expected_values) == 1
+            else " / ".join(expected_values)
+        )
         hint = f" {self.contract_hint}" if self.contract_hint else ""
         action_bits = []
         if getattr(step, "key", None):
@@ -359,7 +420,7 @@ class _BrowserPage:
         action_desc = (" 动作=" + ",".join(action_bits)) if action_bits else ""
         raise AssertionError(
             f"入口断言 {step.id} 未达到预期状态：selector={step.selector} "
-            f"attribute={step.attribute or 'textContent'} 期望 {expected!r}，"
+            f"attribute={step.attribute or 'textContent'} 期望 {expected_desc!r}，"
             f"实际 {observed}。{action_desc}{hint}")
 
     def read_observed(self, step):
@@ -373,9 +434,10 @@ class _BrowserPage:
         return self.evaluate(expression)
 
     def state_reached(self, step, timeout=0.15):
+        accepted = _accepted_step_states(step)
         end = min(self.deadline, time.monotonic() + max(0.0, timeout))
         while True:
-            if self.read_observed(step) == step.after:
+            if accepted and self.read_observed(step) in accepted:
                 return True
             if time.monotonic() >= end:
                 return False
@@ -958,7 +1020,7 @@ def run_html_entry(checkout, checks, *, browser_executable=None, verify_playabil
     with _open_html_session(
         root,
         browser_executable,
-        timeout_sec=30.0,
+        timeout_sec=_browser_case_timeout_seconds(checks),
         contract_hint=contract_hint,
     ) as (page, origin):
         completed = []
@@ -982,7 +1044,19 @@ def run_html_entry(checkout, checks, *, browser_executable=None, verify_playabil
                 wait_sec = min(
                     MAX_BROWSER_STEP_WAIT_MS, max(0, wait_ms)
                 ) / 1000.0
+                wait_before_ms = int(getattr(step, "wait_before_ms", 0) or 0)
+                wait_before_sec = min(
+                    MAX_BROWSER_STEP_WAIT_MS, max(0, wait_before_ms)
+                ) / 1000.0
+                accepted_states = _accepted_step_states(step)
+                observe_expected = (
+                    accepted_states[0]
+                    if len(accepted_states) == 1
+                    else accepted_states
+                )
                 for attempt in range(repeat):
+                    if wait_before_sec > 0:
+                        _pump_wait(page, wait_before_sec)
                     acted = False
                     if getattr(step, "click", None):
                         page.click(step.click)
@@ -993,17 +1067,24 @@ def run_html_entry(checkout, checks, *, browser_executable=None, verify_playabil
                     if not acted:
                         raise AssertionError(
                             f"入口步骤 {step.id} 未指定 click 或 key 动作。")
-                    if stop_when_after and repeat > 1:
-                        if page.state_reached(step, timeout=0.15):
-                            break
                     # wait_ms is per-action pacing (between repeated clicks
-                    # and before the post-step observation), not a single
-                    # sleep after the whole repeat loop.
+                    # and before the post-step observation), executed with
+                    # CDP event pumping so Fetch/Runtime events never starve.
                     if wait_sec > 0:
-                        time.sleep(wait_sec)
-                    elif repeat > 1 and attempt + 1 < repeat:
-                        time.sleep(0.01)
-                page.observe(step, step.after)
+                        _pump_wait(page, wait_sec)
+                    if stop_when_after and repeat > 1:
+                        if page.state_reached(
+                            step, timeout=0.15 if wait_sec <= 0 else 0.05
+                        ):
+                            break
+                    elif (
+                        repeat > 1
+                        and attempt + 1 < repeat
+                        and wait_sec <= 0
+                        and wait_before_sec <= 0
+                    ):
+                        _pump_wait(page, 0.01)
+                page.observe(step, observe_expected)
                 completed.append({"case": case.id, "step": step.id, "outcome": step.outcome})
         page.drain_events()
         if page.errors:

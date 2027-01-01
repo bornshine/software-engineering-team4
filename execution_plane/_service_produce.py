@@ -1389,6 +1389,110 @@ def _inspect_svg_telemetry(files, root: Path):
 class _ServiceProduceMixin:
     """Task production, AI review, R-03 bounded repair rounds, failure persistence, and claim heartbeat."""
 
+    def _integ_preflight_build_smoke_check(
+        self,
+        session,
+        bundle,
+        group,
+        item,
+        published_plan,
+        version,
+        candidate_files,
+    ):
+        """Run total-merger build+smoke before INTEG approval; returns check dict or None."""
+        if bool(getattr(self, "force_mock", False)):
+            return None
+        task_id = str(item.get("task_id") or "")
+        if not is_integ_task(task_id):
+            return None
+        merger = self._get_total_merger()
+        if merger is None:
+            return None
+        try:
+            from .total_verify import run_integ_preflight_build_smoke
+
+            project_id = session.project_id
+            spec_version = session.spec_version
+            repo = merger.repo_path(project_id, spec_version)
+            if not (repo / ".git").exists():
+                return None
+            partial_artifact = {
+                "artifact_id": task_id,
+                "version": version,
+                "sha256": stable_json_sha256(
+                    {
+                        str(entry.get("path")): str(entry.get("sha256"))
+                        for entry in candidate_files
+                        if isinstance(entry, dict)
+                    }
+                ),
+                "files": list(candidate_files),
+            }
+            group_entry = {
+                "group_id": str(group.get("group_id") or "TG-INTEG-RUNTIME"),
+                "group_kind": "integration",
+                "gdd_ref": "",
+                "task_ids": [task_id],
+                "item_policies": {
+                    task_id: {"write_scope": list(item.get("write_scope") or [])}
+                },
+                "v6": copy.deepcopy(group.get("v6")) if isinstance(group.get("v6"), dict) else {},
+            }
+            remove_paths: list = []
+            try:
+                new_paths = {
+                    str(entry.get("path"))
+                    for entry in candidate_files
+                    if isinstance(entry, dict) and entry.get("path")
+                }
+                other_owned: set = set()
+                for other in merger.store.list_packages(project_id, spec_version):
+                    if str(other.get("status") or "") != "MERGED":
+                        continue
+                    receipt = other.get("receipt") or {}
+                    owned = set((receipt.get("tree_files") or {}).keys()) - set(
+                        receipt.get("managed_outputs") or []
+                    )
+                    if str(other.get("group_id") or "") == group_entry["group_id"]:
+                        remove_paths.extend(sorted(owned - new_paths))
+                    else:
+                        other_owned |= owned
+                remove_paths = [p for p in remove_paths if p not in other_owned]
+            except Exception:
+                remove_paths = []
+            result = run_integ_preflight_build_smoke(
+                merger._manager,
+                merger._git(project_id, spec_version),
+                merger._verify_root(project_id, spec_version),
+                session,
+                bundle,
+                group_entry=group_entry,
+                artifacts={task_id: partial_artifact},
+                blob_store=getattr(self.remote, "blob_store", None),
+                published_plan=published_plan,
+                attempt=version,
+                remove_paths=remove_paths,
+            )
+            if isinstance(result, dict) and isinstance(result.get("check"), dict):
+                return result["check"]
+            return None
+        except Exception as exc:
+            logger.warning(
+                "INTEG 联调期 build+smoke 预检异常，按失败门禁处理 [project=%s task=%s]: %s",
+                getattr(session, "project_id", ""),
+                task_id,
+                exc,
+            )
+            return {
+                "check_id": "INTEG.BUILD.SMOKE.v1",
+                "result": "FAIL",
+                "detail": f"INTEG 联调期 build+smoke 预检异常：{type(exc).__name__}: {exc}",
+                "evidence": {
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "check_id": "INTEG.BUILD.SMOKE.v1",
+                },
+            }
+
     def _produce(self, session, bundle, group, item, budget, *, agent=None, reviewer=None, calls=None, review_lock=None):
         # Derived items (e.g. runtime landing indexes) skip the task branch below;
         # keep these bound so downstream lean-verify / repair logic can test them
@@ -1889,6 +1993,12 @@ class _ServiceProduceMixin:
                 + ("；告警：" + "；".join(static_warnings) if static_warnings else ""),
                 "evidence": {"violations": violations, "warnings": static_warnings},
             })
+            if live_producer:
+                preflight_check = self._integ_preflight_build_smoke_check(
+                    session, bundle, group, item, published, version, files
+                )
+                if preflight_check is not None:
+                    checks.append(preflight_check)
         # R-03：初始审查只跑一次；质量失败且显式启用受限修复策略时，在同一次
         # _produce、同一任务上下文内进入“受限修复回合”：只授权失败定位到的文件。
         live_reviewer = reviewer is None or reviewer.adapter != "mock"
@@ -2173,6 +2283,18 @@ class _ServiceProduceMixin:
                         "evidence": {"violations": repair_violations,
                                      "warnings": repair_warnings},
                     })
+                    if live_producer:
+                        repair_preflight = self._integ_preflight_build_smoke_check(
+                            session,
+                            bundle,
+                            group,
+                            item,
+                            published,
+                            version,
+                            candidate_files,
+                        )
+                        if repair_preflight is not None:
+                            new_checks.append(repair_preflight)
                 if reviewer:
                     if is_tier1_lean:
                         all_det_ok = all(check["result"] == "PASS" for check in new_checks)

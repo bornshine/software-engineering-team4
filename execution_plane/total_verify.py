@@ -40,6 +40,7 @@ Differences from legacy E8 receive, by design:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -145,6 +146,8 @@ __all__ = [
     "verify_package",
     "publish_candidate",
     "approved_scenario_scope",
+    "run_integ_preflight_build_smoke",
+    "PREFLIGHT_BUILD_SMOKE_CHECK_ID",
 ]
 
 logger = logging.getLogger("execution_plane.total_verify")
@@ -154,6 +157,8 @@ CONTRACT_PATHS = (
     "contracts/state_events.json",
     "contracts/asset_schemas.json",
 )
+PREFLIGHT_BUILD_SMOKE_CHECK_ID = "INTEG.BUILD.SMOKE.v1"
+_PREFLIGHT_BUILD_SMOKE_SCHEMA = "integ_preflight_build_smoke/v1"
 GENERATED_PATHS = tuple(
     f"game/src/generated/{name}.json"
     for name in ("narrative_index", "art_index", "audio_index", "modules_registry")
@@ -1210,6 +1215,343 @@ def _failure_from_error(exc: IntegrationError, outcome: VerifyOutcome) -> Packag
     )
 
 
+def _preflight_candidate_files_digest(artifacts: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+    digest: Dict[str, Dict[str, str]] = {}
+    if not isinstance(artifacts, dict):
+        return digest
+    for tid, artifact in sorted(artifacts.items()):
+        if not isinstance(artifact, dict):
+            continue
+        mapping: Dict[str, str] = {}
+        for entry in artifact.get("files") or []:
+            if isinstance(entry, dict) and entry.get("path"):
+                mapping[str(entry["path"])] = str(entry.get("sha256") or "")
+        digest[str(tid)] = mapping
+    return digest
+
+
+def _preflight_build_smoke_key(
+    base: str,
+    group_entry: Optional[Dict[str, Any]],
+    artifacts: Dict[str, Any],
+    session: SessionState,
+    published_plan: Optional[Dict[str, Any]],
+    remove_paths: Optional[Sequence[str]] = None,
+) -> str:
+    harness = getattr(getattr(session, "tech_profile", None), "runtime_harness", None) or {}
+    scenarios: Dict[str, str] = {}
+    if isinstance(published_plan, dict):
+        try:
+            from se_contracts.release_plan import approved_scenario_files
+
+            files = approved_scenario_files(published_plan)
+            if isinstance(files, dict):
+                scenarios = {
+                    str(rel): str(
+                        (entry or {}).get("sha256")
+                        if isinstance(entry, dict)
+                        else (entry or "")
+                    )
+                    for rel, entry in files.items()
+                }
+        except Exception:
+            scenarios = {}
+    return stable_json_sha256(
+        {
+            "schema": _PREFLIGHT_BUILD_SMOKE_SCHEMA,
+            "base": str(base or ""),
+            "group_id": str((group_entry or {}).get("group_id") or ""),
+            "candidate_files": _preflight_candidate_files_digest(artifacts),
+            "build": str(harness.get("build") or "").strip(),
+            "smoke": str(harness.get("smoke") or harness.get("unit_test") or "").strip(),
+            "engine": str(
+                getattr(getattr(session, "tech_profile", None), "engine_plugin_id", "")
+                or ""
+            ).strip().lower(),
+            "scenario_sha256": stable_json_sha256(scenarios),
+            "remove_paths": sorted(
+                str(path).replace("\\", "/")
+                for path in (remove_paths or [])
+                if str(path or "").strip()
+            ),
+        }
+    )
+
+
+def _reusable_preflight_build_smoke(
+    artifacts: Dict[str, Any],
+    base: str,
+    session: SessionState,
+    group_entry: Optional[Dict[str, Any]],
+    published_plan: Optional[Dict[str, Any]],
+    remove_paths: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return verified preflight evidence only when candidate/base/config all match."""
+    if not isinstance(artifacts, dict):
+        return None
+    expected_key = _preflight_build_smoke_key(
+        base, group_entry, artifacts, session, published_plan, remove_paths
+    )
+    for artifact in artifacts.values():
+        if not isinstance(artifact, dict):
+            continue
+        checks = artifact.get("checks")
+        if not isinstance(checks, list):
+            continue
+        for check in reversed(checks):
+            if not isinstance(check, dict):
+                continue
+            cid = str(check.get("check_id") or "").strip().upper()
+            if cid not in {PREFLIGHT_BUILD_SMOKE_CHECK_ID.upper(), "INTEG.BUILD.SMOKE"}:
+                continue
+            if str(check.get("result") or "").strip().upper() != "PASS":
+                continue
+            evidence = check.get("evidence")
+            if not isinstance(evidence, dict):
+                continue
+            if str(evidence.get("schema") or "") != _PREFLIGHT_BUILD_SMOKE_SCHEMA:
+                continue
+            if str(evidence.get("preflight_key") or "") != expected_key:
+                continue
+            if str(evidence.get("integration_base") or "") != str(base or ""):
+                continue
+            build_smoke = evidence.get("build_smoke")
+            if not isinstance(build_smoke, dict):
+                continue
+            if str(build_smoke.get("result") or "").strip().upper() != "PASS":
+                continue
+            if evidence.get("overwritten_files"):
+                continue
+            return copy.deepcopy(evidence)
+    return None
+
+
+def run_integ_preflight_build_smoke(
+    manager: WorkspaceManager,
+    git: GitSandbox,
+    verify_root: Path,
+    session: SessionState,
+    bundle: HandoffBundle,
+    *,
+    group_entry: Dict[str, Any],
+    artifacts: Dict[str, Any],
+    blob_store: Optional[ArtifactBlobStore] = None,
+    published_plan: Optional[Dict[str, Any]] = None,
+    attempt: int = 1,
+    remove_paths: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Run the total-merger INTEG.BUILD.SMOKE helper before APPROVED/candidate_ready.
+
+    Uses the exact same ``WorkspaceManager.run_build_and_smoke`` execution path
+    (build + smoke commands, log archive, exit-code evidence, overwrite guard)
+    on an isolated worktree of total clean HEAD overlaid with the candidate.
+    The returned check evidence is keyed by base commit + candidate file
+    digests + build/smoke commands + scenario digest so total merge can safely
+    reuse it as depth defense instead of rerunning identical commands.
+    """
+    group_id = str((group_entry or {}).get("group_id") or "")
+    base = clean_head(git)
+    verify_root = Path(verify_root)
+    verify_root.mkdir(parents=True, exist_ok=True)
+    files_digest = _preflight_candidate_files_digest(artifacts)
+    key = _preflight_build_smoke_key(
+        base, group_entry, artifacts, session, published_plan, remove_paths
+    )
+    with TemporaryDirectory(
+        prefix="integ-preflight-", dir=verify_root, ignore_cleanup_errors=True
+    ) as temp:
+        workdir = Path(temp) / "candidate"
+        if not git.create_worktree(workdir, base):
+            raise IntegrationError(
+                ERR_WORKTREE_CREATE,
+                "无法创建 INTEG 预检隔离工作树。",
+                {"group_id": group_id, "integration_base": base},
+            )
+        try:
+            removed: List[str] = []
+            for raw_rel in remove_paths or []:
+                rel = str(raw_rel or "").replace("\\", "/")
+                if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                    continue
+                target = workdir / rel
+                if target.is_file() and not target.is_symlink():
+                    target.unlink()
+                    removed.append(rel)
+            replay_cmd = (
+                getattr(getattr(session, "tech_profile", None), "runtime_harness", None)
+                or {}
+            ).get("scenario_replay", "")
+            refresh_authoritative_replay_harness(workdir, replay_cmd)
+            refresh_managed_scaffold_files(
+                workdir, initial_state=derive_scaffold_initial_state(session)
+            )
+            approved_scenarios = None
+            if isinstance(published_plan, dict):
+                from se_contracts.release_plan import approved_scenario_files
+
+                approved_scenarios = approved_scenario_files(published_plan)
+            if approved_scenarios:
+                from se_contracts.release_plan import stage_approved_scenarios
+
+                scope = approved_scenario_scope(
+                    workdir, session, group_entry, approved_scenarios
+                )
+                try:
+                    stage_approved_scenarios(
+                        workdir, approved_scenarios, scope["req_ids"], replace_stale=True
+                    )
+                except OrchestratorError as exc:
+                    raise IntegrationError(
+                        "INTEG_PREFLIGHT_SCENARIO",
+                        exc.message,
+                        {
+                            "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID,
+                            **(exc.details or {}),
+                        },
+                    ) from exc
+            expected_candidate: Dict[str, str] = {}
+            policies = (group_entry or {}).get("item_policies") or {}
+            engine = getattr(getattr(session, "tech_profile", None), "engine_plugin_id", None)
+            for tid, artifact in sorted(artifacts.items()):
+                if not isinstance(artifact, dict):
+                    continue
+                task = session.tasks.get(tid)
+                policy = policies.get(tid) or {}
+                if task is not None and is_integ_task(tid):
+                    scope_paths = _integ_write_scope(engine)
+                elif task is not None:
+                    scope_paths = list(policy.get("write_scope") or task.writable_paths)
+                else:
+                    scope_paths = list(policy.get("write_scope") or _integ_write_scope(engine))
+                for entry in artifact.get("files") or []:
+                    if (
+                        not isinstance(entry, dict)
+                        or not entry.get("path")
+                        or not entry.get("sha256")
+                    ):
+                        raise IntegrationError(
+                            "E8_ARTIFACT_INVALID",
+                            f"交付项 {tid} 文件条目缺少 path/sha256。",
+                            {"task_id": tid, "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID},
+                        )
+                    raw = _decode_file_bytes(entry, blob_store)
+                    rel = str(entry["path"])
+                    target = _checked_target(workdir, rel, scope_paths)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(raw)
+                    actual = compute_file_sha256(target)
+                    if actual != str(entry["sha256"]):
+                        raise IntegrationError(
+                            "FILE_DIGEST",
+                            f"导入文件摘要不符：{rel}",
+                            {
+                                "path": rel,
+                                "task_id": tid,
+                                "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID,
+                            },
+                        )
+                    expected_candidate[rel] = actual
+            manager.regenerate_shared_generated_files(session, workspace=workdir)
+            bs_attempt = max(
+                1,
+                int(
+                    (group_entry or {}).get("rework_generation")
+                    or (group_entry or {}).get("attempt")
+                    or attempt
+                    or 1
+                ),
+            )
+            bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
+                session,
+                target_dir=workdir,
+                stage="INTEG_PREFLIGHT",
+                target_id=group_id,
+                attempt=bs_attempt,
+                is_mock_mode=False,
+                force_run=True,
+                integration_base=base,
+                require_both=True,
+            )
+            overwritten: List[Any] = []
+            guard_error = ""
+            try:
+                _guard_candidate_files_after_build(workdir, expected_candidate, {})
+            except IntegrationError as exc:
+                ev = dict(exc.evidence or {})
+                overwritten = list(ev.get("overwritten_files") or [])
+                guard_error = str(exc)
+            bs_dump = bs_rec.model_dump(mode="json")
+            bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
+            bs_dump.setdefault("evidence", dict(bs_rec.evidence))
+            ok = bool(bs_ok) and not guard_error
+            err_text = ""
+            if not bs_ok:
+                err_text = str(
+                    bs_rec.evidence.get("error") or bs_rec.detail or bs_rec.result or ""
+                ).strip()
+            if guard_error:
+                err_text = (err_text + "；" if err_text else "") + guard_error
+            detail = (
+                "INTEG 联调期 build+smoke 预检通过（与总合流 INTEG.BUILD.SMOKE 同源共享 helper）"
+                if ok
+                else f"INTEG 联调期 build+smoke 预检失败：{err_text or '构建/测试失败'}"
+            )
+            evidence = {
+                "schema": _PREFLIGHT_BUILD_SMOKE_SCHEMA,
+                "preflight_key": key,
+                "integration_base": base,
+                "candidate_files": files_digest,
+                "build_smoke": bs_dump,
+                "build_smoke_log_path": bs_log,
+                "build_and_smoke_commands": dict(
+                    bs_rec.evidence.get("build_and_smoke_commands") or {}
+                ),
+                **({"remove_paths": removed} if removed else {}),
+                **({"overwritten_files": overwritten} if overwritten else {}),
+            }
+            check = {
+                "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID,
+                "result": "PASS" if ok else "FAIL",
+                "detail": detail,
+                "evidence": evidence,
+            }
+            return {
+                "ok": ok,
+                "check": check,
+                "build_smoke": bs_dump,
+                "log_path": bs_log,
+                "base": base,
+                "preflight_key": key,
+            }
+        except IntegrationError as exc:
+            if exc.code == ERR_WORKTREE_CREATE:
+                raise
+            ev = dict(exc.evidence or {})
+            detail = f"INTEG 联调期 build+smoke 预检失败：{exc}"
+            evidence = {
+                "schema": _PREFLIGHT_BUILD_SMOKE_SCHEMA,
+                "preflight_key": key,
+                "integration_base": base,
+                "candidate_files": files_digest,
+                "error": detail,
+                **ev,
+            }
+            return {
+                "ok": False,
+                "check": {
+                    "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID,
+                    "result": "FAIL",
+                    "detail": detail,
+                    "evidence": evidence,
+                },
+                "build_smoke": None,
+                "log_path": None,
+                "base": base,
+            }
+        finally:
+            git.remove_worktree(workdir)
+
+
 def verify_package(
     manager: WorkspaceManager,
     git: GitSandbox,
@@ -1788,29 +2130,47 @@ def _verify_in_worktree(
     _smoke_attempt = max(
         1, int(group_entry.get("rework_generation") or group_entry.get("attempt") or 1)
     )
-    bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
-        session, target_dir=workdir, stage="TOTAL_MERGE", target_id=group_id,
-        attempt=_smoke_attempt, is_mock_mode=is_mock, force_run=delegated or not is_mock,
-        integration_base=base, require_both=delegated or not is_mock,
-    )
-    outcome.build_smoke = bs_rec.model_dump(mode="json")
-    outcome.build_smoke_log_path = bs_log
-    bs_dump = dict(outcome.build_smoke)
-    bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
-    bs_dump.setdefault("evidence", dict(bs_rec.evidence))
-    outcome.verification.append(bs_dump)
-    if (delegated or not is_mock) and bs_rec.result == "NOT_RUN":
-        raise IntegrationError(
-            "E8_BUILD_SMOKE_NOT_RUN",
-            "真实模式要求实际执行构建与冒烟，不能以 NOT_RUN 通过总合流。",
-            {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+    reusable_preflight = None
+    if not is_mock:
+        reusable_preflight = _reusable_preflight_build_smoke(
+            artifacts, base, session, group_entry, published_plan, remove_paths
         )
-    if not bs_ok:
-        raise IntegrationError(
-            "E8_BUILD_SMOKE_FAILED",
-            f"构建冒烟失败: {bs_rec.evidence.get('error', '')}",
-            {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+    if reusable_preflight is not None:
+        outcome.build_smoke = copy.deepcopy(reusable_preflight["build_smoke"])
+        outcome.build_smoke_log_path = reusable_preflight.get("build_smoke_log_path")
+        bs_dump = dict(outcome.build_smoke)
+        bs_dump.setdefault(
+            "detail", str((outcome.build_smoke.get("evidence") or {}).get("note") or "PASS")
         )
+        bs_dump.setdefault(
+            "evidence", dict(outcome.build_smoke.get("evidence") or {})
+        )
+        bs_dump["preflight_reused"] = True
+        outcome.verification.append(bs_dump)
+    else:
+        bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
+            session, target_dir=workdir, stage="TOTAL_MERGE", target_id=group_id,
+            attempt=_smoke_attempt, is_mock_mode=is_mock, force_run=delegated or not is_mock,
+            integration_base=base, require_both=delegated or not is_mock,
+        )
+        outcome.build_smoke = bs_rec.model_dump(mode="json")
+        outcome.build_smoke_log_path = bs_log
+        bs_dump = dict(outcome.build_smoke)
+        bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
+        bs_dump.setdefault("evidence", dict(bs_rec.evidence))
+        outcome.verification.append(bs_dump)
+        if (delegated or not is_mock) and bs_rec.result == "NOT_RUN":
+            raise IntegrationError(
+                "E8_BUILD_SMOKE_NOT_RUN",
+                "真实模式要求实际执行构建与冒烟，不能以 NOT_RUN 通过总合流。",
+                {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+            )
+        if not bs_ok:
+            raise IntegrationError(
+                "E8_BUILD_SMOKE_FAILED",
+                f"构建冒烟失败: {bs_rec.evidence.get('error', '')}",
+                {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+            )
     # 6b. Build-step overwrite guard: candidate files must not be silently
     # rewritten/deleted by legacy build scripts before L2 independently
     # reviews the (otherwise stale) code.

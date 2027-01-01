@@ -69,6 +69,7 @@ from se_contracts.entry_contract import (
     derive_entry_terminal_state,
     derive_html_entry_cases,
     map_phase_token_to_entry_state,
+    normalize_entry_playback,
 )
 from se_contracts.seam_governance import (
     STATIC_PREVIEW_ID,
@@ -441,6 +442,28 @@ def _scenario_entry_plans(files: Any) -> Tuple[List[str], List[Dict[str, Any]]]:
     return tokens, plans
 
 
+def _scenario_entry_playbacks(files: Any) -> List[Dict[str, Any]]:
+    """Extract G2-approved scenario bundle top-level ``entry_playback`` timing declarations."""
+    playbacks: List[Dict[str, Any]] = []
+    if not isinstance(files, dict):
+        return playbacks
+    for rel in sorted(files):
+        entry = files.get(rel)
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str):
+            continue
+        try:
+            doc = yaml.safe_load(content)
+        except Exception:
+            continue
+        if not isinstance(doc, dict) or doc.get("entry_playback") is None:
+            continue
+        # Validate eagerly so invalid approved timing fails contract derivation closed.
+        normalize_entry_playback(doc.get("entry_playback"))
+        playbacks.append(doc["entry_playback"])
+    return playbacks
+
+
 def _unique_tokens(tokens: Sequence[str]) -> List[str]:
     seen: Set[str] = set()
     out: List[str] = []
@@ -653,13 +676,24 @@ def derive_auto_release_contract(
             ):
                 intermediate_entry = final_entry
                 break
-        base["html_cases"] = derive_html_entry_cases(
-            state_events=state_events,
-            system_declarations=system_declarations,
-            initial_state=initial_entry,
-            terminal_state=terminal_entry,
-            intermediate_state=intermediate_entry,
-        )
+        try:
+            base["html_cases"] = derive_html_entry_cases(
+                state_events=state_events,
+                system_declarations=system_declarations,
+                initial_state=initial_entry,
+                terminal_state=terminal_entry,
+                intermediate_state=intermediate_entry,
+                scenario_playbacks=_scenario_entry_playbacks(frozen),
+            )
+        except ValueError as exc:
+            logger.warning(
+                "auto release-contract html_cases derivation rejected invalid entry playback "
+                "[project=%s spec=%s]: %s",
+                project_id,
+                spec_version,
+                exc,
+            )
+            return None
         base["godot_cases"] = []
     else:
         return None
