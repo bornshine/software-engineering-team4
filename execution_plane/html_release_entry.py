@@ -127,6 +127,8 @@ class _BrowserPage:
         self.failed_requests: List[Dict[str, Any]] = []
         self.fetched_audio_urls: List[str] = []
         self._request_urls: Dict[str, str] = {}
+        self._pending_requests: Dict[str, str] = {}
+        self._last_network_activity = time.monotonic()
         self.responses = {}
 
     def _is_ignored_local_url(self, url: str) -> bool:
@@ -145,6 +147,7 @@ class _BrowserPage:
         params = message.get("params") or {}
         if method == "Fetch.requestPaused":
             url = (params.get("request") or {}).get("url", "")
+            self._last_network_activity = time.monotonic()
             allowed = url.startswith(self.origin + "/")
             if allowed:
                 self._send("Fetch.continueRequest", {"requestId": params["requestId"]})
@@ -160,10 +163,14 @@ class _BrowserPage:
             url = (params.get("request") or {}).get("url", "")
             if req_id and url:
                 self._request_urls[str(req_id)] = url
+                if url.startswith(self.origin + "/"):
+                    self._pending_requests[str(req_id)] = url
+            self._last_network_activity = time.monotonic()
         elif method == "Network.responseReceived":
             resp = params.get("response") or {}
             url = str(resp.get("url") or "")
             status = int(resp.get("status") or 0)
+            self._last_network_activity = time.monotonic()
             if url.startswith(self.origin + "/"):
                 if status >= 400:
                     if not (status == 404 and self._is_ignored_local_url(url)):
@@ -179,10 +186,16 @@ class _BrowserPage:
             req_id = str(params.get("requestId") or "")
             url = self._request_urls.get(req_id, "")
             error_text = str(params.get("errorText") or "loadingFailed")
+            self._pending_requests.pop(req_id, None)
+            self._last_network_activity = time.monotonic()
             if params.get("canceled") or error_text == "net::ERR_BLOCKED_BY_CLIENT":
                 return
             if url.startswith(self.origin + "/") and not self._is_ignored_local_url(url):
                 self.failed_requests.append({"url": url, "status": 0, "reason": error_text})
+        elif method == "Network.loadingFinished":
+            req_id = str(params.get("requestId") or "")
+            self._pending_requests.pop(req_id, None)
+            self._last_network_activity = time.monotonic()
 
     def call(self, method, **params):
         request_id = self._send(method, params)
@@ -210,6 +223,117 @@ class _BrowserPage:
         if result.get("exceptionDetails"):
             raise RuntimeError("无法读取真实入口的浏览器状态。")
         return result["result"].get("value")
+
+    def evaluate_async(self, javascript):
+        """Evaluate JS returning a Promise while continuing to pump CDP events.
+
+        ``call`` keeps reading the WebSocket until the response arrives, so
+        ``Fetch.requestPaused`` events fired by in-flight page requests are
+        continued instead of starving behind a Python-side fixed sleep.
+        """
+        result = self.call(
+            "Runtime.evaluate",
+            expression=javascript,
+            returnByValue=True,
+            awaitPromise=True,
+        )
+        if result.get("exceptionDetails"):
+            raise RuntimeError("无法读取真实入口的浏览器状态。")
+        return result["result"].get("value")
+
+    def wait_runtime_settled(
+        self,
+        *,
+        max_wait: float = 5.0,
+        quiet_ms: float = 250.0,
+        min_settle_ms: float = 120.0,
+    ) -> None:
+        """Bounded, event-pumping wait for async runtime bootstrap to settle.
+
+        Avoids the old fixed ``sleep(0.6)`` starvation: while an async host
+        bootstrap promise or local asset fetch is in flight we keep pumping
+        CDP events (continuing Fetch.requestPaused), then wait until network
+        activity is quiet and the observable DOM state is stable. Never relies
+        on a project-specific global; a page exposing ``window.__SE_GAME_HOST__``
+        with a ``ready`` promise is awaited opportunistically, while any other
+        page settles by network idle + DOM stability.
+        """
+        started = time.monotonic()
+        deadline = min(self.deadline, started + max(0.0, float(max_wait)))
+        # 1) If the page exposes the shared host ready promise, await it with a
+        #    bounded JS race. During this awaitPromise call this process keeps
+        #    reading CDP events and continuing intercepted local requests.
+        try:
+            self.evaluate_async(
+                "(() => {"
+                "  const host = (typeof window !== 'undefined') ? window.__SE_GAME_HOST__ : null;"
+                "  const ready = host && host.ready && typeof host.ready.then === 'function'"
+                "    ? Promise.resolve(host.ready).then(() => ({ ready: 'promise' }))"
+                "        .catch(() => ({ ready: 'rejected' }))"
+                "    : Promise.resolve({ ready: host ? 'no-promise' : 'absent' });"
+                "  const timeout = new Promise((resolve) => setTimeout("
+                "    () => resolve({ ready: 'timeout' }), 2000));"
+                "  return Promise.race([ready, timeout]);"
+                "})()"
+            )
+        except Exception:
+            # Best-effort: network-idle/DOM-stability pass below still applies.
+            pass
+        quiet = max(0.0, float(quiet_ms)) / 1000.0
+        min_settle = max(0.0, float(min_settle_ms)) / 1000.0
+        snapshot_js = (
+            "(() => {"
+            "  const st = document.querySelector('[data-testid=\"game-state\"]');"
+            "  const phase = document.getElementById('game-phase');"
+            "  return {"
+            "    ready: document.readyState,"
+            "    state: st ? st.getAttribute('data-game-state') : null,"
+            "    phase: phase ? phase.textContent : null,"
+            "    nodes: document.getElementsByTagName('*').length,"
+            "    htmlLen: document.documentElement ? document.documentElement.outerHTML.length : 0,"
+            "  };"
+            "})()"
+        )
+        last_snapshot = None
+        stable_since = None
+        while time.monotonic() < deadline:
+            try:
+                snapshot = self.evaluate(snapshot_js)
+            except Exception:
+                snapshot = None
+            now = time.monotonic()
+            if snapshot != last_snapshot:
+                last_snapshot = snapshot
+                stable_since = now
+            idle_for = now - self._last_network_activity
+            stable_for = now - (stable_since if stable_since is not None else now)
+            network_quiet = not self._pending_requests and idle_for >= quiet
+            dom_stable = stable_for >= min(quiet, 0.18)
+            if (
+                network_quiet
+                and (dom_stable or now - started >= 1.0)
+                and now - started >= min_settle
+            ):
+                # Extra pump lets promise/microtask callbacks finish binding.
+                try:
+                    self.evaluate("1")
+                except Exception:
+                    pass
+                return
+            time.sleep(0.03)
+
+    def pump_events(self, duration: float, *, slice_sec: float = 0.05) -> None:
+        """Sleep for ``duration`` while periodically pumping queued CDP events."""
+        remaining = max(0.0, float(duration))
+        slice_sec = max(0.01, float(slice_sec))
+        while remaining > 0:
+            step = min(slice_sec, remaining)
+            time.sleep(step)
+            remaining -= step
+            try:
+                self.evaluate("1")
+            except Exception:
+                return
 
     def observe(self, step, expected):
         actual_value = self.read_observed(step)
@@ -683,8 +807,8 @@ def probe_html_playability(
         if navigation.get("errorText"):
             raise RuntimeError("无法加载真实 HTML 入口。")
         page.wait_ready()
-        # Let startup scripts / initial paint / first async fetches settle.
-        time.sleep(0.2)
+        # Pump CDP events while async bootstrap/runtime assets settle.
+        page.wait_runtime_settled(max_wait=2.5, quiet_ms=200.0)
         page.drain_events()
 
         viewport_report = page.evaluate(_PROBE_CONTROLS_JS) or {"ok": False, "issues": ["无法检测控件视口位置"], "controls": []}
@@ -696,7 +820,7 @@ def probe_html_playability(
         if not canvas_clicked and canvas_before.get("has_canvas"):
             canvas_clicked = page.click("canvas", allow_missing=True, scroll_into_view=False)
 
-        time.sleep(max(0.0, float(wait_after_input_ms) / 1000.0))
+        page.pump_events(max(0.0, float(wait_after_input_ms) / 1000.0))
         page.drain_events()
 
         canvas_after = page.evaluate(_PROBE_CANVAS_JS) or {"has_canvas": False, "png": None, "tainted": False}
@@ -705,7 +829,7 @@ def probe_html_playability(
         extra_inputs_probed: Dict[str, Any] = {"clicked_buttons": [], "pressed_keys": []}
         if not hud_changes:
             extra_inputs_probed = page.probe_fallback_inputs()
-            time.sleep(min(0.4, max(0.15, float(wait_after_input_ms) / 2000.0)))
+            page.pump_events(min(0.4, max(0.15, float(wait_after_input_ms) / 2000.0)))
             page.drain_events()
             canvas_after = page.evaluate(_PROBE_CANVAS_JS) or {"has_canvas": False, "png": None, "tainted": False}
             hud_after = page.evaluate(hud_js) or []
@@ -843,9 +967,10 @@ def run_html_entry(checkout, checks, *, browser_executable=None, verify_playabil
             if navigation.get("errorText"):
                 raise RuntimeError("无法加载真实 HTML 入口。")
             page.wait_ready()
-            # Allow deferred module imports / async asset bootstrap to bind DOM listeners
-            # and finish the first state initialization before sending input.
-            time.sleep(0.6)
+            # Bounded event-pumping wait for async runtime bootstrap / DOM state
+            # readiness. Fixed sleeps starved Fetch.requestPaused events and let
+            # the first click race an empty pre-bundle store.
+            page.wait_runtime_settled()
             for step in case.steps:
                 page.observe(step, step.before)
                 repeat = min(
@@ -853,6 +978,10 @@ def run_html_entry(checkout, checks, *, browser_executable=None, verify_playabil
                     max(1, int(getattr(step, "repeat", 1) or 1)),
                 )
                 stop_when_after = bool(getattr(step, "stop_when_after", False))
+                wait_ms = int(getattr(step, "wait_ms", 0) or 0)
+                wait_sec = min(
+                    MAX_BROWSER_STEP_WAIT_MS, max(0, wait_ms)
+                ) / 1000.0
                 for attempt in range(repeat):
                     acted = False
                     if getattr(step, "click", None):
@@ -867,11 +996,13 @@ def run_html_entry(checkout, checks, *, browser_executable=None, verify_playabil
                     if stop_when_after and repeat > 1:
                         if page.state_reached(step, timeout=0.15):
                             break
+                    # wait_ms is per-action pacing (between repeated clicks
+                    # and before the post-step observation), not a single
+                    # sleep after the whole repeat loop.
+                    if wait_sec > 0:
+                        time.sleep(wait_sec)
                     elif repeat > 1 and attempt + 1 < repeat:
                         time.sleep(0.01)
-                wait_ms = int(getattr(step, "wait_ms", 0) or 0)
-                if wait_ms > 0:
-                    time.sleep(min(MAX_BROWSER_STEP_WAIT_MS, wait_ms) / 1000.0)
                 page.observe(step, step.after)
                 completed.append({"case": case.id, "step": step.id, "outcome": step.outcome})
         page.drain_events()

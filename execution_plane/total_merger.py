@@ -174,7 +174,7 @@ from .release_evidence import (
     GODOT_ENTRY_ENGINE, HTML_ENTRY_ENGINES, RELEASE_ENTRY_ENGINES,
     run_release_entry, verify_entry_evidence,
 )
-from .release_contract import ReleaseContract
+from .release_contract import AUTO_RELEASE_CONTRACT_SOURCE, ReleaseContract
 from .html_release_entry import run_html_entry
 from se_contracts.release_plan import (
     approved_scenario_files, published_acceptance_evidence, require_frozen_context)
@@ -283,7 +283,7 @@ def synthesize_default_release_contract(
     }
 
 
-_AUTO_RELEASE_CONTRACT_SOURCE = "auto_derived_from_approved_plan"
+_AUTO_RELEASE_CONTRACT_SOURCE = AUTO_RELEASE_CONTRACT_SOURCE
 #: 优先从这些 state_events 状态 ID 取可观测状态词表（se_state 优先于游戏阶段）。
 _PHASE_STATE_ID_PRIORITY = (
     "se_state", "st_se_state", "game_state", "st_game_state",

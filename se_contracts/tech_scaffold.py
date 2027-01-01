@@ -60,6 +60,12 @@ LEGACY_RUN_TESTS_TEMPLATE_SHA256 = frozenset({
     # 更早历史模板：失败详情硬截断 slice(0, 400)（proj-23a103-ab8a 现有总工程实测版本）
     "f70a70686b6f121767b938d5f204ba8809143580935745ef792f33e8626f7da0",
 })
+#: Wave1 之前所有历史版本共用的旧版 styles.css 模板（960px 固定画布把
+#: 开始按钮挤出 1280x720 视口；仅内容精确命中该历史模板哈希时刷新，
+#: AI/用户改写过的样式绝不覆盖）。
+LEGACY_STYLES_CSS_TEMPLATE_SHA256 = frozenset({
+    "41f5cefe7668d253d1d10e797ec9be87106053368f27af7270a21f5394acfdeb",
+})
 REPLAY_TEST_TEMPLATE_MARKER = "// Contract and authoritative replay harness interface test (node:test)."
 BUILD_MJS_TEMPLATE_MARKER = "// Zero-dependency offline TypeScript-to-ESM builder (Node 20/22/24)."
 RUN_TESTS_TEMPLATE_MARKER = "// Zero-dependency Node test runner for web-canvas-ts projects."
@@ -1594,7 +1600,8 @@ def refresh_managed_scaffold_files(
     *,
     initial_state: str = ENTRY_INITIAL_STATE,
 ) -> List[str]:
-    """Refresh framework-generated replay.test.mjs / build.mjs / run_tests.mjs when stale.
+    """Refresh framework-generated replay.test.mjs / build.mjs / run_tests.mjs /
+    styles.css when stale.
 
     Existing files are refreshed only when their normalized content matches the
     current template or a known legacy template hash; custom files are preserved.
@@ -1629,4 +1636,13 @@ def refresh_managed_scaffold_files(
     )
     if run_tests_state == "refreshed":
         refreshed.append("game/tools/run_tests.mjs")
+    styles_state = refresh_managed_template_file(
+        workspace,
+        "game/styles.css",
+        _render_styles_css(),
+        legacy_sha256=LEGACY_STYLES_CSS_TEMPLATE_SHA256,
+        header_marker="",
+    )
+    if styles_state == "refreshed":
+        refreshed.append("game/styles.css")
     return refreshed

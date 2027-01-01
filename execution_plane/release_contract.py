@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+import copy
+from typing import Annotated, Any, Dict, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -17,6 +18,35 @@ Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 GitObject = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
 Name = Annotated[str, Field(min_length=1, max_length=128)]
 Selector = Annotated[str, Field(min_length=1, max_length=512)]
+
+#: 自动派生发布合同的来源标记（与 total_merger._AUTO_RELEASE_CONTRACT_SOURCE
+#: 保持同一字符串；此处定义供发布合同侧做仅限自动派生合同的版本化兼容）。
+AUTO_RELEASE_CONTRACT_SOURCE = "auto_derived_from_approved_plan"
+
+#: 自动派生 HTML 浏览器用例的历史版本快照：
+#: - ``auto_html_cases_default_single_click_v1``：Wave1 之前所有自动派生
+#:   HTML 合同统一写入的 ``default_html_cases()``（playing→won 单步点击）。
+#: 兼容只接受这份冻结的确定性历史派生结果；运营/人工合同或任意其它内容差异
+#: 一律不放行（见 ``ReleaseContract.binding_matches``）。
+_AUTO_HTML_CASES_LEGACY_PROFILES: Dict[str, Any] = {
+    "auto_html_cases_default_single_click_v1": [
+        {
+            "id": "real-entry-outcome",
+            "steps": [
+                {
+                    "id": "click-game-start",
+                    "click": "[data-testid=\"game-start\"]",
+                    "selector": "[data-testid=\"game-state\"]",
+                    "attribute": "data-game-state",
+                    "before": "playing",
+                    "after": "won",
+                    "outcome": "win",
+                }
+            ],
+        }
+    ],
+}
+_HTML_ENTRY_ENGINES = frozenset({"html5-web", "web-canvas-ts"})
 
 #: 浏览器入口步骤的通用上限统一登记在 ``se_contracts/limits.py``（W0 独占文件），
 #: 本模块仅引用共享命名常量，避免多处硬编码漂移。原 12 步上限无法表达「开始 +
@@ -164,6 +194,54 @@ class ReleaseContract(BaseModel):
             "contract_sha256": stable_json_sha256(self.model_dump(mode="json")),
         }
 
+    def _match_binding(
+        self, binding, *, allow_legacy_auto: bool = True
+    ) -> tuple[bool, Optional[str]]:
+        """Return (matched, legacy_auto_html_cases_profile_name).
+
+        匹配顺序：
+        1. 精确合同摘要（允许 approval_id 标签漂移，沿用既有安全口径）；
+        2. 仅当本合同时 ``contract_source`` 明确是自动派生且引擎属 HTML 家族时，
+           允许 ``html_cases`` 等于冻结的历史自动派生快照（v1 单步默认用例）；
+           其余 plan/scenario/scenario_files/required_groups/engine/
+           group_required_files/browser_executable/audit_backfill/superseded 链等
+           全部实质字段仍由同一模型 dump 参与摘要校验，任一差异都不会命中。
+        人工/运营显式合同（contract_source 非自动派生）永不进入第 2 步兼容。
+        """
+        if not isinstance(binding, dict):
+            return False, None
+        if set(binding) != {"approval_id", "plan_sha256",
+                            "scenario_sha256", "contract_sha256"}:
+            return False, None
+        approval_id = binding.get("approval_id")
+        if not isinstance(approval_id, str) or not 1 <= len(approval_id) <= 128:
+            return False, None
+        if (binding.get("plan_sha256") != self.plan_sha256
+                or binding.get("scenario_sha256") != self.scenario_sha256):
+            return False, None
+        dump = self.model_dump(mode="json")
+        dump["approval_id"] = approval_id
+        target = binding.get("contract_sha256")
+        if target == stable_json_sha256(dump):
+            return True, None
+        if not allow_legacy_auto:
+            return False, None
+        is_auto = str(self.contract_source or "").strip() == AUTO_RELEASE_CONTRACT_SOURCE
+        if not is_auto or self.engine not in _HTML_ENTRY_ENGINES:
+            return False, None
+        # Canonical auto-derived approval id binds plan_sha256 prefix; a
+        # hand-written operator contract that merely copies contract_source
+        # without being produced by derive_auto_release_contract does not pass.
+        expected_auto_approval = f"auto-g2-{self.plan_sha256[:12]}"[:128]
+        if self.approval_id != expected_auto_approval:
+            return False, None
+        for profile_name, legacy_cases in _AUTO_HTML_CASES_LEGACY_PROFILES.items():
+            legacy_dump = dict(dump)
+            legacy_dump["html_cases"] = copy.deepcopy(legacy_cases)
+            if target == stable_json_sha256(legacy_dump):
+                return True, profile_name
+        return False, None
+
     def binding_matches(self, binding) -> bool:
         """回执 release_binding 是否绑定本契约（允许仅 approval 标签漂移）。
 
@@ -177,18 +255,26 @@ class ReleaseContract(BaseModel):
         引擎/入口用例/可执行文件/audit_backfill/superseded 链）重算
         必然不一致，仍拒绝，须走 audit_backfill 真复验重绑；伪造或
         篡改的 binding（字段缺失/多余、摘要对不上）同样拒绝。
+
+        自动派生合同（contract_source=auto_derived_from_approved_plan）额外
+        允许冻结的历史自动派生 html_cases 版本（如 Wave1 前的单步默认用例）；
+        该兼容不改变实质字段校验，也不适用于人工/运营显式合同。
         """
-        if not isinstance(binding, dict):
-            return False
-        if set(binding) != {"approval_id", "plan_sha256",
-                            "scenario_sha256", "contract_sha256"}:
-            return False
-        approval_id = binding.get("approval_id")
-        if not isinstance(approval_id, str) or not 1 <= len(approval_id) <= 128:
-            return False
-        if (binding.get("plan_sha256") != self.plan_sha256
-                or binding.get("scenario_sha256") != self.scenario_sha256):
-            return False
-        dump = self.model_dump(mode="json")
-        dump["approval_id"] = approval_id
-        return binding.get("contract_sha256") == stable_json_sha256(dump)
+        matched, _profile = self._match_binding(binding)
+        return matched
+
+    def binding_matches_current(self, binding) -> bool:
+        """Current-contract binding match (exact or approval-label drift only).
+
+        Unlike :meth:`binding_matches`, this never accepts a legacy auto-derived
+        ``html_cases`` profile; deterministic rebind eligibility and explicit
+        audit-backfill skip checks use this stricter predicate.
+        """
+        matched, _profile = self._match_binding(binding, allow_legacy_auto=False)
+        return matched
+
+    def auto_legacy_binding_profile(self, binding) -> Optional[str]:
+        """If binding only drifted by a frozen legacy auto html_cases profile,
+        return that profile name; otherwise ``None`` (exact or mismatch)."""
+        matched, profile = self._match_binding(binding)
+        return profile if matched else None

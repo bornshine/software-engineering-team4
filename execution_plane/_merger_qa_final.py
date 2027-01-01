@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import copy
 import json
 import logging
 import sqlite3
@@ -454,6 +455,229 @@ class _TotalMergerQaFinalMixin:
                 return True
         return False
 
+    def _auto_legacy_binding_rows(
+        self, contract: Any, packages: List[Dict[str, Any]]
+    ) -> List[Tuple[Dict[str, Any], str]]:
+        """MERGED real packages whose release_binding only drifted by a frozen
+        auto-derived ``html_cases`` profile (never human/operator contracts)."""
+        if str(getattr(contract, "contract_source", "") or "").strip() != (
+            "auto_derived_from_approved_plan"
+        ):
+            return []
+        profile_getter = getattr(contract, "auto_legacy_binding_profile", None)
+        if not callable(profile_getter):
+            return []
+        approved_groups = set(contract.required_groups + contract.optional_groups)
+        out: List[Tuple[Dict[str, Any], str]] = []
+        for row in self._latest_by_group(packages).values():
+            if row.get("status") != TotalPackageStatus.MERGED.value:
+                continue
+            gid = str(row.get("group_id") or "")
+            if gid not in approved_groups or not row.get("candidate_commit"):
+                continue
+            original = row.get("receipt")
+            if not isinstance(original, dict) or original.get("verification_mode") != "real":
+                continue
+            if self._is_solo_only_package(row):
+                continue
+            independent = original.get("release_receipt")
+            if not isinstance(independent, dict) or not independent:
+                continue
+            profile = profile_getter(independent.get("release_binding"))
+            if profile:
+                out.append((row, str(profile)))
+        return out
+
+    def _has_auto_legacy_binding_candidates(
+        self, contract: Any, packages: List[Dict[str, Any]]
+    ) -> bool:
+        return bool(self._auto_legacy_binding_rows(contract, packages))
+
+    def _auto_legacy_rebind_profile(
+        self,
+        project_id: str,
+        spec_version: str,
+        row: Dict[str, Any],
+        contract: Any,
+        plan: Optional[Dict[str, Any]],
+        acceptance: Dict[str, Any],
+    ) -> Optional[str]:
+        """Validate every preserved substantive/evidence/authorization invariant
+        before allowing a deterministic (LLM-free) binding rebind.
+
+        Returns the legacy profile name when eligible; ``None`` means leave the
+        receipt untouched (``release_gate`` will still reject it with its own
+        exact reason).
+        """
+        gid = str(row.get("group_id") or "")
+        original = row.get("receipt") or {}
+        independent = original.get("release_receipt") or {}
+        if not isinstance(independent, dict) or not independent:
+            return None
+        profile = contract.auto_legacy_binding_profile(independent.get("release_binding"))
+        if not profile:
+            return None
+        # 1) Original receipt internal digest must be intact.
+        checked = {k: v for k, v in independent.items() if k != "receipt_sha256"}
+        if independent.get("receipt_sha256") != stable_json_sha256(checked):
+            return None
+        # 2) Acceptance basis must still match the current approved basis.
+        acceptance_sha = acceptance.get("acceptance_basis_sha256") if acceptance else None
+        if not acceptance_sha or (
+            independent.get("acceptance_basis_sha256") != acceptance_sha
+        ):
+            return None
+        # 3) L1/L2 pass evidence and task_evidence_sha256 must be preserved.
+        published = ((plan or {}).get("published_plan") or {}) if isinstance(plan, dict) else {}
+        group_spec = (published.get("groups") or {}).get(gid) or {}
+        task_ids = [str(t) for t in (group_spec.get("task_ids") or [])]
+        if not task_ids:
+            return None
+        l1 = original.get("l1_reports") or {}
+        l2 = original.get("l2_reports") or {}
+        task_sha = stable_json_sha256({"l1": l1, "l2": l2})
+        if independent.get("task_evidence_sha256") != task_sha:
+            return None
+        for tid in task_ids:
+            if (l1.get(tid) or {}).get("passed") is not True:
+                return None
+            if (l2.get(tid) or {}).get("decision") != "PASS":
+                return None
+        # 4) Authorization chain must remain valid (native dispatch manifest or
+        #    audit-backfill original authorization), exactly as release_gate.
+        payload = row.get("payload") or {}
+        group_entry = payload.get("group_entry") or {}
+        origin = independent.get("origin")
+        if origin == "audit_backfill":
+            authorization = original.get("backfill_original_authorization") or {}
+            if not authorization or independent.get("authorization") != authorization:
+                return None
+        else:
+            authorization = group_entry.get("release_authorization") or {}
+            if not authorization or independent.get("authorization") != authorization:
+                return None
+            manifest = ((((plan or {}).get("dispatched") or {}).get(gid) or {}).get("manifest") or {})
+            if (
+                not manifest.get("authorization_id")
+                or authorization.get("authorization_id") != manifest.get("authorization_id")
+                or authorization.get("manifest_sha256") != stable_json_sha256(manifest)
+            ):
+                return None
+        # 5) Delegated (v6) merge audit receipt must validate unchanged.
+        v6 = group_entry.get("v6") or {}
+        if is_delegated(v6):
+            audit_receipt = original.get("merge_audit_receipt") or {}
+            try:
+                audit = _tm().validate_merge_audit_receipt(
+                    audit_receipt,
+                    original.get("verification_evidence"),
+                    group_id=gid,
+                    authorization_id=v6.get("authorization_id"),
+                    revision_seq=v6.get("revision_seq"),
+                    task_ids=v6.get("task_ids"),
+                    candidate_id=row.get("candidate_id"),
+                    manifest_sha256=v6.get("artifact_manifest_sha256"),
+                    target_branch=(v6.get("delegation") or {}).get("target_branch"),
+                )
+            except Exception:
+                return None
+            drift_compat = (
+                origin == "audit_backfill"
+                and _tm()._delegated_evidence_ref_drift_only(
+                    audit.get("errors"), audit_receipt, original.get("verification_evidence")
+                )
+            )
+            if (
+                (not audit.get("valid") and not drift_compat)
+                or audit_receipt.get("git_commit_sha") != row.get("candidate_commit")
+                or audit_receipt.get("git_tree_sha") != row.get("candidate_tree")
+            ):
+                return None
+        return str(profile)
+
+    def _rebind_auto_legacy_receipts(
+        self,
+        project_id: str,
+        spec_version: str,
+        contract: Any,
+        plan: Optional[Dict[str, Any]],
+        packages: List[Dict[str, Any]],
+        *,
+        skip_commits: Optional[set] = None,
+    ) -> List[Dict[str, Any]]:
+        """Deterministically rebind historical auto-contract receipts whose only
+        drift is the frozen auto-derived ``html_cases`` version.
+
+        No LLM/producer reverification is invoked; the original receipt's
+        L1/L2/task_evidence/authorization/merge-audit evidence is preserved and
+        re-validated, and an auditable event + embedded compat record is stored.
+        """
+        acceptance = self._acceptance_evidence(project_id, spec_version) or {}
+        rebound: List[Dict[str, Any]] = []
+        for row, _profile in self._auto_legacy_binding_rows(contract, packages):
+            commit = row.get("candidate_commit")
+            if skip_commits and commit in skip_commits:
+                continue
+            profile = self._auto_legacy_rebind_profile(
+                project_id, spec_version, row, contract, plan, acceptance
+            )
+            if not profile:
+                continue
+            gid = str(row.get("group_id") or "")
+            original = row.get("receipt") or {}
+            independent = original.get("release_receipt") or {}
+            old_binding = copy.deepcopy(independent.get("release_binding") or {})
+            old_receipt_sha = independent.get("receipt_sha256")
+            new_binding = contract.identity
+            compat = {
+                "schema_version": "auto-contract-binding-compat/v1",
+                "reason": "auto_derived_html_cases_version_drift",
+                "legacy_html_cases_profile": profile,
+                "from_contract_sha256": old_binding.get("contract_sha256"),
+                "to_contract_sha256": new_binding.get("contract_sha256"),
+                "from_approval_id": old_binding.get("approval_id"),
+                "to_approval_id": new_binding.get("approval_id"),
+                "contract_source": getattr(contract, "contract_source", ""),
+                "original_receipt_sha256": old_receipt_sha,
+                "validation": (
+                    "deterministic_preserved_l1_l2_task_evidence_authorization"
+                ),
+            }
+            proof = copy.deepcopy(independent)
+            proof["release_binding"] = new_binding
+            proof["auto_contract_compat"] = compat
+            proof.pop("receipt_sha256", None)
+            proof["receipt_sha256"] = stable_json_sha256(proof)
+            updated_receipt = {
+                **original,
+                "release_receipt": proof,
+                "auto_contract_compat": compat,
+                "auto_contract_compat_previous_receipt_sha256": old_receipt_sha,
+            }
+            updated_row = self.store.update_package(
+                project_id, spec_version, gid, row["package_sha256"],
+                receipt=updated_receipt,
+            )
+            old_sha = str(old_binding.get("contract_sha256") or "")
+            new_sha = str(new_binding.get("contract_sha256") or "")
+            self._emit(
+                project_id, spec_version, "total_auto_contract_receipt_rebound",
+                {
+                    "group_id": gid,
+                    "package_sha256": row["package_sha256"],
+                    "candidate_commit": commit,
+                    **compat,
+                    "previous_receipt_sha256": old_receipt_sha,
+                    "new_receipt_sha256": proof["receipt_sha256"],
+                    "audit_id": f"auto-compat-{gid}-{old_sha[:12]}-{new_sha[:12]}",
+                },
+            )
+            rebound.append(updated_row)
+        if rebound:
+            by_commit = {r.get("candidate_commit"): r for r in rebound}
+            packages = [by_commit.get(item.get("candidate_commit"), item) for item in packages]
+        return packages
+
     def _backfill_release_receipts(
         self, project_id, spec_version, contract, session, bundle, config, *, progress_cb=None
     ):
@@ -461,9 +685,34 @@ class _TotalMergerQaFinalMixin:
         revisions = {item["from_plan_sha256"]: item["change_id"]
                      for item in (plan or {}).get("acceptance_revisions", [])}
         packages = self.store.list_packages(project_id, spec_version)
+        auto_legacy_candidates = self._auto_legacy_binding_rows(contract, packages)
         if (not contract.audit_backfill and not revisions
-                and not self._has_legacy_unbound_candidates(contract, packages)):
+                and not self._has_legacy_unbound_candidates(contract, packages)
+                and not auto_legacy_candidates):
             return
+        if auto_legacy_candidates:
+            # Explicit operator/CCR backfill targets keep their full LLM
+            # reverification path; deterministic compat only handles receipts
+            # with no explicit backfill/CCR audit id.
+            skip_commits = set()
+            for row, _profile in auto_legacy_candidates:
+                commit = row.get("candidate_commit")
+                if commit in contract.audit_backfill:
+                    skip_commits.add(commit)
+                    continue
+                entry = ((row.get("payload") or {}).get("group_entry") or {})
+                grant_graph = (entry.get("release_authorization") or {}).get("graph_sha256")
+                if grant_graph in contract.superseded_plan_sha256s and revisions.get(grant_graph):
+                    skip_commits.add(commit)
+            packages = self._rebind_auto_legacy_receipts(
+                project_id, spec_version, contract, plan, packages,
+                skip_commits=skip_commits,
+            )
+            # No remaining explicit/legacy-unbound work after deterministic
+            # rebinding -> stop before any LLM/producer reverification.
+            if (not contract.audit_backfill and not revisions
+                    and not self._has_legacy_unbound_candidates(contract, packages)):
+                return
         git = self._git(project_id, spec_version)
         head = _tm().clean_head(git)
         acceptance = self._acceptance_evidence(project_id, spec_version) or {}
@@ -489,7 +738,7 @@ class _TotalMergerQaFinalMixin:
             _orig = (_row.get("receipt") or {}) if isinstance(_row, dict) else {}
             _ind = _orig.get("release_receipt") or {}
             if (isinstance(_row, dict) and _row.get("status") in {"MERGED", "SUPERSEDED"}
-                    and contract.binding_matches(_ind.get("release_binding"))
+                    and contract.binding_matches_current(_ind.get("release_binding"))
                     and _ind.get("acceptance_basis_sha256") == acceptance.get("acceptance_basis_sha256")
                     and _ind.get("task_evidence_sha256")):
                 continue
@@ -525,7 +774,7 @@ class _TotalMergerQaFinalMixin:
                                        {"reason": "backfill_candidate_unverifiable", "candidate_commit": commit})
             original = row.get("receipt") or {}
             independent = original.get("release_receipt") or {}
-            if (contract.binding_matches(independent.get("release_binding"))
+            if (contract.binding_matches_current(independent.get("release_binding"))
                     and independent.get("acceptance_basis_sha256") == acceptance.get("acceptance_basis_sha256")
                     and independent.get("task_evidence_sha256")):
                 continue

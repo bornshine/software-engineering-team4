@@ -127,6 +127,17 @@ HTML_PHASE_ATTRIBUTE = "data-game-phase"
 HTML_START_SELECTOR = f'[data-testid="{HTML_START_TESTID}"]'
 HTML_STATE_SELECTOR = f'[data-testid="{HTML_STATE_TESTID}"]'
 
+#: 多步重复点击到终局的唯一权威口径（发布门、TECH/INTEG 提示与 AC 共用）。
+HTML_REPEAT_TO_TERMINAL_REQUIREMENT = (
+    f"多步点击到终局口径：若入口初值到终局需要多次点击，"
+    f"'{HTML_START_TESTID}' 入口按钮必须可重复点击，且从入口初值开始"
+    f"重复点击该按钮（发布门最多派生 {HTML_CASE_MAX_REPEAT_CLICKS} 次，"
+    f"命中终局即停）必须在 ≤{HTML_CASE_MAX_REPEAT_CLICKS} 次内通过真实核心"
+    f"玩法/规则运行时推进到终局 {HTML_STATE_TESTID} 的 won/lost；"
+    "不得硬写/伪造终局状态，也不得因脱靶扣光资源后重置循环导致在次数"
+    f"上限内仍未到终局；每次点击后必须同步更新 {HTML_STATE_ATTRIBUTE}。"
+)
+
 GODOT_STATE_MEMBER = "se_state"
 GODOT_STATE_GETTER = "se_get_state"
 GODOT_DRIVE_METHOD = "se_drive"
@@ -472,6 +483,10 @@ def derive_html_entry_cases(
     支持“先开始一次 + 重复点击直至终局”的多步动作序列（``repeat`` +
     ``stop_when_after``）；无法派生（无明确初值/终局或初值等于终局）时
     回退旧默认 :func:`default_html_cases`，不放宽任何验收门。
+
+    派生多步用例时，生产者必须满足 :data:`HTML_REPEAT_TO_TERMINAL_REQUIREMENT`：
+    入口按钮可重复点击，且从入口初值以真实规则运行时最多重复
+    ``HTML_CASE_MAX_REPEAT_CLICKS`` 次内推进到终局 won/lost（禁止硬写状态）。
     """
     initial = initial_state
     if not is_legal_entry_state(initial, allow_suffix=False):
@@ -538,7 +553,8 @@ def html_entry_contract_prompt(initial_state: Optional[str] = None) -> str:
         f"点击 {HTML_START_TESTID} 必须驱动真实核心玩法推进（禁止只翻状态造假，"
         "禁止点击处理里不读状态/不调核心逻辑直接硬写终局字面量）；"
         "若核心玩法需多次点击推进，保持该按钮可重复点击并在每次点击后更新状态。"
-        f"发布门将用真实浏览器点击 {HTML_START_SELECTOR} 并断言 "
+        + HTML_REPEAT_TO_TERMINAL_REQUIREMENT
+        + f"发布门将用真实浏览器点击 {HTML_START_SELECTOR} 并断言 "
         f"{HTML_STATE_SELECTOR} 的 {HTML_STATE_ATTRIBUTE} 由 {expected_initial} 变为 won；"
         "不得改用自创 id/选择器替代上述 testid，联调时也不得删除或改名这两个节点。"
     )

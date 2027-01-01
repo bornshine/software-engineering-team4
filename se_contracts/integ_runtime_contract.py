@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from se_contracts.entry_contract import HTML_REPEAT_TO_TERMINAL_REQUIREMENT
 from se_contracts.schemas import TaskKind, TaskRecord
 
 GROUP_ID = "TG-INTEG-RUNTIME"
@@ -151,6 +152,7 @@ HTML_PLAYABILITY_PROBE_CONTRACT = (
     "真实音频必须经 AudioContext 解码播放或 <audio> 真实加载/播放并更新 "
     "audioLoadedCount/audioDecodedCount/audioPlayedCount，可直接复用 "
     "game/src/platform/html5_media_runtime.mjs。"
+    + HTML_REPEAT_TO_TERMINAL_REQUIREMENT
 )
 
 #: 联调生产/审校提示的通用 2D 质量硬要求（与 L3 同源镜像）。

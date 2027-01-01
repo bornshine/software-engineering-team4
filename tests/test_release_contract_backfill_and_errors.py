@@ -318,6 +318,154 @@ class LegacyUnboundBackfillTest(unittest.TestCase):
         stored = self.merger.store.get_package(PROJECT, SPEC, "BOOT", row["package_sha256"])
         self.assertIsNone(stored["receipt"]["release_receipt"]["release_binding"])
 
+    def test_auto_contract_legacy_html_cases_binding_rebinds_deterministically(self):
+        from execution_plane.release_contract import ReleaseContract
+        from execution_plane.total_merger import derive_auto_release_contract
+        from se_contracts.entry_contract import default_html_cases
+
+        session, bundle = self._freeze_plan()
+        auto_contract = derive_auto_release_contract(
+            PROJECT,
+            SPEC,
+            self.plan,
+            state_events={"states": [
+                {"id": "ST_GAME_PHASE",
+                 "value_type": "enum(READY|PLAYING|WON|LOST)"}
+            ]},
+            system_declarations=[{"initial_state": {"ST_GAME_PHASE": "READY"}}],
+        )
+        self.assertIsNotNone(auto_contract)
+        legacy_dump = auto_contract.model_dump(mode="json")
+        legacy_dump["html_cases"] = default_html_cases()
+        legacy_contract = ReleaseContract.model_validate(legacy_dump)
+        self.assertNotEqual(
+            legacy_contract.identity["contract_sha256"],
+            auto_contract.identity["contract_sha256"],
+        )
+
+        row, commit = self._commit_merged_package(
+            session,
+            bundle,
+            verification_mode="real",
+            bind_contract=legacy_contract,
+        )
+        proof_before = row["receipt"]["release_receipt"]
+        old_receipt_sha = proof_before["receipt_sha256"]
+        self.assertTrue(auto_contract.binding_matches(proof_before["release_binding"]))
+        self.assertFalse(auto_contract.binding_matches_current(proof_before["release_binding"]))
+        self.assertEqual(
+            auto_contract.auto_legacy_binding_profile(proof_before["release_binding"]),
+            "auto_html_cases_default_single_click_v1",
+        )
+
+        with patch("execution_plane.total_merger.verify_package") as reverify:
+            self.merger._backfill_release_receipts(
+                PROJECT, SPEC, auto_contract, session, bundle, {"model": "real-qa"}
+            )
+            reverify.assert_not_called()
+
+        stored = self.merger.store.get_package(PROJECT, SPEC, "BOOT", row["package_sha256"])
+        proof = stored["receipt"]["release_receipt"]
+        self.assertEqual(proof["origin"], "native")
+        self.assertTrue(auto_contract.binding_matches_current(proof["release_binding"]))
+        self.assertEqual(
+            proof["auto_contract_compat"]["legacy_html_cases_profile"],
+            "auto_html_cases_default_single_click_v1",
+        )
+        self.assertEqual(
+            proof["auto_contract_compat"]["from_contract_sha256"],
+            legacy_contract.identity["contract_sha256"],
+        )
+        self.assertEqual(
+            proof["auto_contract_compat"]["to_contract_sha256"],
+            auto_contract.identity["contract_sha256"],
+        )
+        self.assertEqual(
+            stored["receipt"]["auto_contract_compat_previous_receipt_sha256"],
+            old_receipt_sha,
+        )
+        self.assertEqual(
+            proof["receipt_sha256"],
+            stable_json_sha256(
+                {k: v for k, v in proof.items() if k != "receipt_sha256"}
+            ),
+        )
+        # Preserved evidence/authorization untouched.
+        self.assertEqual(proof["authorization"], proof_before["authorization"])
+        self.assertEqual(stored["receipt"]["l1_reports"], row["receipt"]["l1_reports"])
+        self.assertEqual(stored["receipt"]["l2_reports"], row["receipt"]["l2_reports"])
+
+        events = self.merger.store.list_events(
+            PROJECT, SPEC, event_type="total_auto_contract_receipt_rebound", limit=None
+        )
+        self.assertEqual(len(events), 1)
+        payload = events[0]["payload"]
+        self.assertEqual(payload["group_id"], "BOOT")
+        self.assertEqual(
+            payload["legacy_html_cases_profile"],
+            "auto_html_cases_default_single_click_v1",
+        )
+        self.assertEqual(payload["reason"], "auto_derived_html_cases_version_drift")
+        self.assertTrue(payload["audit_id"].startswith("auto-compat-BOOT-"))
+
+        # Idempotent: second call performs no new rebind and no LLM call.
+        with patch("execution_plane.total_merger.verify_package") as reverify2:
+            self.merger._backfill_release_receipts(
+                PROJECT, SPEC, auto_contract, session, bundle, {"model": "real-qa"}
+            )
+            reverify2.assert_not_called()
+        events_again = self.merger.store.list_events(
+            PROJECT, SPEC, event_type="total_auto_contract_receipt_rebound", limit=None
+        )
+        self.assertEqual(len(events_again), 1)
+
+        # Release gate no longer fails on the binding; it reaches its remaining
+        # authorization/evidence/history checks and passes them.
+        with patch.object(self.merger, "_release_contract", return_value=auto_contract):
+            _, gate = self.merger._release_gate(PROJECT, SPEC, self.git, commit)
+        self.assertEqual(gate["approval_id"], auto_contract.approval_id)
+
+    def test_auto_contract_substantive_drift_still_rejected(self):
+        from execution_plane.release_contract import ReleaseContract
+        from execution_plane.total_merger import derive_auto_release_contract
+        from se_contracts.entry_contract import default_html_cases
+
+        session, bundle = self._freeze_plan()
+        auto_contract = derive_auto_release_contract(
+            PROJECT,
+            SPEC,
+            self.plan,
+            state_events={"states": [
+                {"id": "ST_GAME_PHASE",
+                 "value_type": "enum(READY|PLAYING|WON|LOST)"}
+            ]},
+            system_declarations=[{"initial_state": {"ST_GAME_PHASE": "READY"}}],
+        )
+        legacy_dump = auto_contract.model_dump(mode="json")
+        legacy_dump["html_cases"] = default_html_cases()
+        legacy_binding = ReleaseContract.model_validate(legacy_dump).identity
+        # Changing any substantive field (required groups) must not match the
+        # legacy auto html_cases compatibility path.
+        drifted_dump = auto_contract.model_dump(mode="json")
+        drifted_dump["required_groups"] = ["BOOT", "EXTRA-GROUP"]
+        drifted = ReleaseContract.model_validate(drifted_dump)
+        self.assertFalse(drifted.binding_matches(legacy_binding))
+        self.assertFalse(drifted.binding_matches_current(legacy_binding))
+        self.assertIsNone(drifted.auto_legacy_binding_profile(legacy_binding))
+        # Custom html_cases is not a frozen legacy profile either.
+        custom_dump = legacy_dump
+        custom_dump["html_cases"] = [{
+            "id": "real-entry-outcome",
+            "steps": [{
+                "id": "click-game-start",
+                "click": "#different-start",
+                "selector": "#different-state",
+                "before": "playing", "after": "won", "outcome": "win",
+            }],
+        }]
+        custom_binding = ReleaseContract.model_validate(custom_dump).identity
+        self.assertFalse(auto_contract.binding_matches(custom_binding))
+
 
 class ServiceTotalErrorPassthroughTest(unittest.TestCase):
     class _StubService(_ServiceTotalMixin):
