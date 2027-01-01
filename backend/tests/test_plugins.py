@@ -363,16 +363,45 @@ def test_html5_hard_gate_requires_registered_project_modules_and_rejects_default
     plugin = Html5CanvasPlugin()
     ws = tmp_path / "html5_registered"
     plugin.scaffold_project(ws, {"title": "动态装配测试"})
+    narrative = ws / "assets" / "data" / "demo" / "narrative.json"
+    narrative.parent.mkdir(parents=True, exist_ok=True)
+    narrative.write_text(
+        json.dumps(
+            {
+                "title": "动态装配测试",
+                "interaction_copy": {
+                    "demo_running": "灯塔测试运行中",
+                    "demo_pulse": "已经按动机关",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    manifest_path = ws / "asset_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["assets"]["demo_narrative"] = {
+        "path": "assets/data/demo/narrative.json",
+        "kind": "narrative",
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     app = ws / "src" / "modules" / "demo" / "app.js"
     app.parent.mkdir(parents=True, exist_ok=True)
     app.write_text(
         "(function (global) {\n"
         "  'use strict';\n"
-        "  var state = { ticks: 0 };\n"
+        "  var state = { ticks: 0, pulses: 0 };\n"
         "  window.GAMECRAFT_REGISTER_MODULE({\n"
         "    module_id: 'demo_module',\n"
         "    init: function (game) { game.setState('demo_ready'); },\n"
         "    update: function (dt, game) { state.ticks += 1; },\n"
+        "    reset: function (game) { state.ticks = 0; state.pulses = 0; },\n"
+        "    handleInput: function (action, payload, game) {\n"
+        "      if (action === 'pulse') { state.pulses += 1; game.setHud(String(state.pulses), game.readInteractionCopy('demo_pulse')); return true; }\n"
+        "      return false;\n"
+        "    },\n"
+        "    snapshot: function (game) { return { ticks: state.ticks, pulses: state.pulses }; },\n"
+        "    inputBindings: { keyboard: { Space: 'pulse' }, pointer: { pointerdown: 'pulse' } },\n"
         "    render: function (game) {\n"
         "      var c = game.ctx;\n"
         "      c.fillStyle = '#081426';\n"
@@ -381,7 +410,7 @@ def test_html5_hard_gate_requires_registered_project_modules_and_rejects_default
         "      c.beginPath();\n"
         "      c.arc(120 + (state.ticks % 100), 120, 26, 0, Math.PI * 2);\n"
         "      c.fill();\n"
-        "      game.setHud(String(state.ticks), '灯塔测试运行中');\n"
+        "      game.setHud(String(state.ticks), game.readInteractionCopy('demo_running'));\n"
         "    }\n"
         "  });\n"
         "})(window);\n",
@@ -397,9 +426,17 @@ def test_html5_hard_gate_requires_registered_project_modules_and_rejects_default
     )
     result = plugin.verify_build_and_replay(ws, scenarios=[{"keys": ["Space"]}])
     check_map = {c.name: c for c in result.checks}
+    assert "project_modules_active" in check_map, [c.name for c in result.checks]
     assert check_map["project_modules_active"].passed is True, check_map[
         "project_modules_active"
     ].detail
+    for name in (
+        "interaction_copy_context",
+        "interaction_copy_no_raw_keys",
+        "human_input_bridge_declared",
+        "human_input_bridge_verified",
+    ):
+        assert check_map[name].passed is True, f"{name}: {check_map[name].detail}"
     assert result.passed is True, result.errors
 
     # A module script that never registers must fail the dynamic runtime gate
@@ -425,6 +462,201 @@ def test_html5_hard_gate_requires_registered_project_modules_and_rejects_default
     assert broken.passed is False
     assert broken_checks["project_modules_active"].passed is False
     assert "默认底座" in broken_checks["project_modules_active"].detail
+
+
+def _runtime_probe_project(
+    tmp_path: Path,
+    name: str,
+    *,
+    hud: str,
+    handle_input: str,
+    bindings: str,
+    with_narrative: bool = True,
+):
+    plugin = Html5CanvasPlugin()
+    ws = tmp_path / name
+    plugin.scaffold_project(ws, {"title": "运行时探针"})
+    if with_narrative:
+        narrative = ws / "assets" / "data" / "demo" / "narrative.json"
+        narrative.parent.mkdir(parents=True, exist_ok=True)
+        narrative.write_text(
+            json.dumps(
+                {"interaction_copy": {"probe_ready": "探针已就绪"}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        manifest_path = ws / "asset_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["assets"]["probe_narrative"] = {
+            "path": "assets/data/demo/narrative.json",
+            "kind": "narrative",
+        }
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+        )
+    app = ws / "src" / "modules" / "demo" / "probe.js"
+    app.parent.mkdir(parents=True, exist_ok=True)
+    source = (
+        "(function () {\n"
+        "  'use strict';\n"
+        "  var state = { presses: 0, ticks: 0 };\n"
+        "  window.GAMECRAFT_REGISTER_MODULE({\n"
+        "    module_id: 'demo_probe',\n"
+        "    init: function (game) {},\n"
+        "    reset: function (game) { state.presses = 0; state.ticks = 0; },\n"
+        "    update: function (dt, game) { state.ticks += 1; },\n"
+        "    handleInput: function (action, payload, game) { __HANDLE__ },\n"
+        "    snapshot: function () { return { presses: state.presses, ticks: state.ticks }; },\n"
+        "    __BINDINGS__\n"
+        "    render: function (game) {\n"
+        "      var c = game.ctx;\n"
+        "      c.fillStyle = '#102030'; c.fillRect(0, 0, 960, 540);\n"
+        "      c.fillStyle = '#f5c96a'; c.beginPath(); c.arc(100, 100, 24, 0, Math.PI * 2); c.fill();\n"
+        "      __HUD__\n"
+        "    }\n"
+        "  });\n"
+        "})();\n"
+    )
+    source = (
+        source.replace("__HANDLE__", handle_input)
+        .replace("__BINDINGS__", bindings)
+        .replace("__HUD__", hud)
+    )
+    app.write_text(source, encoding="utf-8")
+    index = ws / "index.html"
+    index.write_text(
+        index.read_text(encoding="utf-8").replace(
+            "</body>",
+            '  <script src="src/modules/demo/probe.js"></script>\n</body>',
+        ),
+        encoding="utf-8",
+    )
+    return plugin, ws
+
+
+def test_html5_runtime_gate_reports_missing_copy_assets_and_raw_keys(tmp_path: Path) -> None:
+    plugin, ws = _runtime_probe_project(
+        tmp_path,
+        "html5_missing_copy",
+        hud="game.setHud('0', game.readInteractionCopy('probe_missing_key'));",
+        handle_input="if (action === 'pulse') { state.presses += 1; return true; } return false;",
+        bindings="inputBindings: {keyboard: {Space: 'pulse'}},",
+        with_narrative=False,
+    )
+    result = plugin.verify_build_and_replay(ws, [])
+    checks = {check.name: check for check in result.checks}
+    assert result.passed is False
+    assert checks["interaction_copy_context"].passed is False
+    assert "missing_lookups=0" not in checks["interaction_copy_context"].detail
+    assert checks["interaction_copy_no_raw_keys"].passed is False
+    assert "probe_missing_key" in checks["interaction_copy_no_raw_keys"].detail
+    assert checks["human_input_bridge_verified"].passed is True
+
+
+def test_html5_runtime_gate_rejects_declared_input_without_state_effect(tmp_path: Path) -> None:
+    plugin, ws = _runtime_probe_project(
+        tmp_path,
+        "html5_no_input_effect",
+        hud="game.setHud('0', game.readInteractionCopy('probe_ready'));",
+        handle_input="return true;",
+        bindings="inputBindings: {keyboard: {Space: 'pulse'}},",
+    )
+    result = plugin.verify_build_and_replay(ws, [])
+    checks = {check.name: check for check in result.checks}
+    assert result.passed is False
+    assert checks["interaction_copy_context"].passed is True
+    assert checks["interaction_copy_no_raw_keys"].passed is True
+    assert checks["human_input_bridge_declared"].passed is True
+    assert checks["human_input_bridge_verified"].passed is False
+    assert "effects_delta=0" in checks["human_input_bridge_verified"].detail
+
+
+def test_html5_runtime_gate_rejects_undeclared_input_bindings(tmp_path: Path) -> None:
+    plugin, ws = _runtime_probe_project(
+        tmp_path,
+        "html5_no_input_bindings",
+        hud="game.setHud('0', game.readInteractionCopy('probe_ready'));",
+        handle_input="if (action === 'pulse') { state.presses += 1; return true; } return false;",
+        bindings="",
+    )
+    result = plugin.verify_build_and_replay(ws, [])
+    checks = {check.name: check for check in result.checks}
+    assert result.passed is False
+    assert checks["human_input_bridge_declared"].passed is False
+    assert checks["human_input_bridge_verified"].passed is False
+    assert result.passed is False
+
+
+def test_html5_runtime_copy_is_isolated_by_module_asset_namespace(
+    tmp_path: Path,
+) -> None:
+    plugin = Html5CanvasPlugin()
+    ws = tmp_path / "html5_namespaces"
+    plugin.scaffold_project(ws, {"title": "命名空间隔离"})
+    manifest_path = ws / "asset_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for namespace, text in (("alpha", "阿尔法就绪"), ("beta", "贝塔就绪")):
+        narrative = ws / "assets" / "data" / namespace / "narrative.json"
+        narrative.parent.mkdir(parents=True, exist_ok=True)
+        narrative.write_text(
+            json.dumps(
+                {"interaction_copy": {"shared_status": text}}, ensure_ascii=False
+            ),
+            encoding="utf-8",
+        )
+        manifest["assets"][f"{namespace}_narrative"] = {
+            "path": f"assets/data/{namespace}/narrative.json",
+            "kind": "narrative",
+        }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    app = ws / "src" / "modules" / "alpha" / "both.js"
+    app.parent.mkdir(parents=True, exist_ok=True)
+    app.write_text(
+        "(function () {\n"
+        "  'use strict';\n"
+        "  function register(id, expected) {\n"
+        "    var state = { pressed: 0 };\n"
+        "    window.GAMECRAFT_REGISTER_MODULE({\n"
+        "      module_id: id,\n"
+        "      init: function () {},\n"
+        "      update: function () {},\n"
+        "      handleInput: function (action) { if (action === 'pulse') { state.pressed += 1; return true; } return false; },\n"
+        "      snapshot: function () { return { pressed: state.pressed }; },\n"
+        "      inputBindings: { keyboard: { Space: 'pulse' } },\n"
+        "      render: function (game) {\n"
+        "        var c = game.ctx;\n"
+        "        c.fillStyle = '#102030'; c.fillRect(0, 0, 960, 540);\n"
+        "        c.fillStyle = '#f5c96a'; c.beginPath(); c.arc(100, 100, 24, 0, Math.PI * 2); c.fill();\n"
+        "        var text = game.readInteractionCopy('shared_status');\n"
+        "        game.setHud('0', text === expected ? text : 'namespace_collision_detected');\n"
+        "      }\n"
+        "    });\n"
+        "  }\n"
+        "  register('alpha_mod', '阿尔法就绪');\n"
+        "  register('beta_mod', '贝塔就绪');\n"
+        "})();\n",
+        encoding="utf-8",
+    )
+    index = ws / "index.html"
+    index.write_text(
+        index.read_text(encoding="utf-8").replace(
+            "</body>",
+            '  <script src="src/modules/alpha/both.js"></script>\n</body>',
+        ),
+        encoding="utf-8",
+    )
+    result = plugin.verify_build_and_replay(ws, [])
+    checks = {check.name: check for check in result.checks}
+    assert checks["interaction_copy_context"].passed is True, checks[
+        "interaction_copy_context"
+    ].detail
+    assert "2/2 份资产" in checks["interaction_copy_context"].detail
+    assert checks["interaction_copy_no_raw_keys"].passed is True, checks[
+        "interaction_copy_no_raw_keys"
+    ].detail
+    assert checks["human_input_bridge_verified"].passed is True
+    assert result.passed is True, result.errors
 
 
 def test_html5_real_headless_gate_rejects_broken_page(tmp_path: Path) -> None:

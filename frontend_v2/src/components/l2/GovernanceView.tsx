@@ -30,7 +30,7 @@ interface GovernanceViewProps {
     decisionNote: string,
     directorName: string,
     extra?: { authorized_extra_minutes?: number | null; unlimited?: boolean }
-  ) => Promise<void>;
+  ) => Promise<string | null>;
 }
 
 const INSPECT_ACTION_LABELS: Record<string, string> = {

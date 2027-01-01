@@ -1,3 +1,4 @@
+import { isApiError, isJobConflictTakeover } from "../../api/client";
 import type {
   EngineCatalogItem,
   L2Status,
@@ -5,6 +6,11 @@ import type {
   TaskGraphNode,
 } from "../../api/types";
 import { L2_STATUS_LABELS, NODE_STATUS_LABELS } from "../../utils/labels";
+
+export function formatAdjudicationError(error: unknown): string | null {
+  if (!isApiError(error) || isJobConflictTakeover(error)) return null;
+  return `${error.envelope.meaning} ${error.envelope.action}`.trim();
+}
 
 export type LegacyState =
   | "PENDING"

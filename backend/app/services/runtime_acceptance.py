@@ -43,6 +43,11 @@ def runtime_scenario_prompt(scenarios: list[dict[str, Any]]) -> str:
         "冻结场景中的每个 path 都必须可按此读取。若 path 使用其它命名空间或别名（例如 skill_wheel），"
         "请在负责的模块 snapshot 中返回对应的真实字段或对象，不要编造无关数据。"
         "handleInput 必须接收冻结场景中的 action 并复用真实玩法函数。"
+        "玩家可见文案必须通过 game.readInteractionCopy('<冻结键>') 或 window.readInteractionCopy('<冻结键>') 读取已装配的叙事文案，"
+        "不得在 HUD/画布上输出内部键名、模块 ID 或内部状态标识。"
+        "每个程序模块必须在注册对象顶层声明 inputBindings（keyboard/pointer → 语义 action），"
+        "真实键盘和鼠标事件由运行时光桥接到同一套 handleInput(action,payload,game) 并改变真实 snapshot 状态；"
+        "禁止只让 facade.act() 能推动玩法而真实键鼠无效，也不得另写只供验收使用的输入分支或第二套状态机。"
         "浏览器按以下场景逐步断言，每个场景先重置。保留已经通过的动作、字段和行为。\n"
         + json.dumps(scenarios, ensure_ascii=False)
     )

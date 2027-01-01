@@ -639,6 +639,7 @@ class L1Engine:
         self.projects = projects
         self.llm_client = llm_client
         self._last_producer_families: dict[str, set[str]] = {}
+        self._last_producer_model_ids: dict[str, set[str]] = {}
         # (project_id, pillar) -> (raw_cards, used_angles)
         self._prefetch_cache: dict[tuple[str, str], tuple[list[IdeationCard], list[str]]] = {}
         self._prefetch_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
@@ -742,6 +743,7 @@ class L1Engine:
         system_prompt: str,
         user_prompt: str,
         avoid_families: list[str] | None = None,
+        avoid_model_ids: list[str] | None = None,
         temperature: float = 0.4,
     ) -> tuple[T, dict[str, Any]]:
         try:
@@ -751,7 +753,7 @@ class L1Engine:
                 system_prompt,
                 user_prompt,
                 project_id=project_id,
-                avoid_families=avoid_families,
+                avoid_model_ids=avoid_model_ids,
                 temperature=temperature,
             )
             self.projects.clear_model_failure_attention(project_id, slot=slot)
@@ -779,8 +781,15 @@ class L1Engine:
     def _note_producer_meta(
         self, project_id: str, meta: dict[str, Any] | None
     ) -> None:
-        """Record every L1 authoring call's family/provider so Step 4B
-        independent QA avoids all producer families (not only system/content)."""
+        """Record every L1 authoring call's actual model ID so Step 4B
+        independent QA avoids producer models (not families).
+
+        The legacy family map is still populated for diagnostic consumers,
+        but never participates in independence or routing decisions.
+        """
+        model_id = str((meta or {}).get("model_id") or "").strip()
+        if model_id:
+            self._last_producer_model_ids.setdefault(project_id, set()).add(model_id)
         fam = str(
             (meta or {}).get("family") or (meta or {}).get("provider") or ""
         ).strip()
@@ -3002,13 +3011,13 @@ class L1Engine:
         l1: L1State,
     ) -> tuple[list[AuditIssue], str]:
         if row["execution_mode"] == "real":
-            avoid = sorted(self._last_producer_families.get(project_id, set())) or None
+            avoid_model_ids = sorted(self._last_producer_model_ids.get(project_id, set())) or None
             parsed, _meta = await self._invoke_llm(
                 project_id=project_id,
                 slot="independent_qa",
                 schema=_ExperienceAuditLLMOutput,
                 system_prompt=(
-                    "你是游策工作台的跨家族独立体检官（评者与作者分离）。"
+                    "你是游策工作台的独立模型体检官（以不同模型 ID 实现评者与作者分离）。"
                     "请核查策划案心流节奏、四工种理解复述一致性、叙事与玩法是否割裂，输出结构化体验体检结论。"
                 ),
                 user_prompt=(
@@ -3022,7 +3031,7 @@ class L1Engine:
                     f"界面文案提示：{json.dumps(l1.detail_pack.copywriting.ui_hints, ensure_ascii=False)}\n"
                     f"理解复述：{[r.model_dump(mode='json') for r in l1.detail_pack.restatements]}"
                 ),
-                avoid_families=avoid,
+                avoid_model_ids=avoid_model_ids,
                 temperature=0.2,
             )
             issues = [

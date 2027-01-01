@@ -500,13 +500,6 @@ class ModelPoolManager:
         return {e.model_id: e for e in cfg.entries}
 
     def _recompute_isolation(self, cfg: ModelPoolConfig) -> None:
-        if cfg.strategy == "single_model":
-            cfg.cross_family_isolated = False
-            cfg.cross_family_warning = (
-                "当前为单模型接管模式，未开启跨家族独立审校隔离；审校与生产将由同一模型承担。"
-            )
-            return
-
         emap = self._entry_map(cfg)
         qa = emap.get(cfg.slots.independent_qa)
         code = emap.get(cfg.slots.system_code)
@@ -514,18 +507,24 @@ class ModelPoolManager:
 
         conflicts: list[str] = []
         if qa is not None:
-            if code is not None and code.family.lower() == qa.family.lower():
+            if code is not None and code.model_id == qa.model_id:
                 conflicts.append(f"程序系统（{code.display_name}）")
-            if content is not None and content.family.lower() == qa.family.lower():
+            if content is not None and content.model_id == qa.model_id:
                 conflicts.append(f"内容美术（{content.display_name}）")
 
         if conflicts:
             cfg.cross_family_isolated = False
             joined = "、".join(conflicts)
-            cfg.cross_family_warning = (
-                f"未开启跨家族独立审校隔离：独立审校（{qa.display_name if qa else ''}）"
-                f"与{joined}共享同一模型家族（{qa.family if qa else ''}）。"
-            )
+            if cfg.strategy == "single_model":
+                cfg.cross_family_warning = (
+                    "当前为单模型接管模式，未开启独立审校隔离；独立审校与"
+                    f"{joined}绑定了同一模型 ID（{qa.model_id if qa else ''}）。"
+                )
+            else:
+                cfg.cross_family_warning = (
+                    f"未开启独立审校隔离：独立审校（{qa.display_name if qa else ''}）"
+                    f"与{joined}绑定了同一模型 ID（{qa.model_id if qa else ''}）。"
+                )
         else:
             cfg.cross_family_isolated = True
             cfg.cross_family_warning = ""
@@ -637,17 +636,18 @@ class ModelPoolManager:
         avoid_families: set[str] | None = None,
         avoid_model_ids: set[str] | None = None,
     ) -> ModelEntry | None:
+        """Pick a slot model. ``avoid_families`` is accepted for API
+        compatibility only; model identity is always the model ID.
+        """
         enabled = [e for e in entries if e.enabled]
         if not enabled:
             return None
-        avoid = {f.lower() for f in (avoid_families or set()) if f}
         avoid_ids = avoid_model_ids or set()
 
-        def score(entry: ModelEntry) -> tuple[int, int, int, int, int, int, int, int, int]:
+        def score(entry: ModelEntry) -> tuple[int, int, int, int, int, int, int, int]:
             capable = 1 if (slot in entry.capabilities or not entry.capabilities) else 0
             ready = 1 if entry.key_present else 0
             not_failed = 1 if entry.last_probe_ok is not False else 0
-            not_avoided = 1 if entry.family.lower() not in avoid else 0
             not_used = 0 if entry.model_id in avoid_ids else 1
             vision = 1 if (slot == "independent_qa" and entry.supports_vision) else 0
             is_flash_slot = slot in ("creative_review", "fast_utility")
@@ -666,7 +666,7 @@ class ModelPoolManager:
                 # 主架构 / 程序 / 内容 / 独立审校优先高质主力模型，避免抢占 Flash 发牌小模型
                 slot_pref = 1 - flash_hint
                 primary, secondary = entry.quality_tier, entry.speed_tier
-            return (ready, not_failed, capable, not_avoided, slot_pref, not_used, vision, primary, secondary)
+            return (ready, not_failed, capable, slot_pref, not_used, vision, primary, secondary)
 
         ranked = sorted(enabled, key=score, reverse=True)
         return ranked[0] if ranked else None
@@ -698,18 +698,17 @@ class ModelPoolManager:
         max_models: int = 6,
     ) -> list[ModelEntry]:
         """Return enabled, ready, non-cooled-down models ordered with Flash/fast small models first
-        and spread across distinct families for parallel multi-model Roll-card dealing.
+        for parallel multi-model Roll-card dealing.
+
+        Distinct model IDs count as distinct models even when they share a
+        provider/family label.
         """
         with self._lock:
             cfg = self._config.model_copy(deep=True)
             self._refresh_runtime_fields(cfg)
-            qa_family = ""
+            qa_model_id = ""
             if cfg.cross_family_isolated and slot != "independent_qa":
-                qa_entry = next(
-                    (e for e in cfg.entries if e.model_id == cfg.slots.independent_qa),
-                    None,
-                )
-                qa_family = str(getattr(qa_entry, "family", "") or "").lower()
+                qa_model_id = str(cfg.slots.independent_qa or "")
             candidates = [
                 e
                 for e in cfg.entries
@@ -721,10 +720,7 @@ class ModelPoolManager:
                     not getattr(e, "capabilities", None)
                     or slot in e.capabilities
                 )
-                and not (
-                    qa_family
-                    and str(getattr(e, "family", "") or "").lower() == qa_family
-                )
+                and not (qa_model_id and e.model_id == qa_model_id)
             ]
             if not candidates:
                 return []
@@ -742,20 +738,9 @@ class ModelPoolManager:
             flash_only = [e for e in ranked if self._is_fast_flash_model(e)]
             pool_slice = flash_only if flash_only else ranked
 
-            # Round-robin across families first for richer multi-model creative diversity,
-            # while strictly keeping Flash/fast small models ahead of heavy models.
-            selected: list[ModelEntry] = []
-            seen_families: set[str] = set()
-            remainder: list[ModelEntry] = []
-            for entry in pool_slice:
-                fam = (entry.family or entry.provider or "").lower()
-                if fam not in seen_families:
-                    selected.append(entry)
-                    seen_families.add(fam)
-                else:
-                    remainder.append(entry)
-            selected.extend(remainder)
-            return selected[: max(1, max_models)]
+            # Rank by model identity only. Two different model IDs are two
+            # different candidates even when their family/provider matches.
+            return pool_slice[: max(1, max_models)]
 
     def apply_strategy(self, strategy: RoutingStrategy, single_model_id: str = "") -> ModelPoolConfig:
         with self._lock:
@@ -797,18 +782,12 @@ class ModelPoolManager:
                     if picked is not None:
                         setattr(cfg.slots, slot, picked.model_id)
                         used_ids.add(picked.model_id)
-                # Assign independent_qa avoiding system_code & content_design families.
-                emap = self._entry_map(cfg)
-                avoid: set[str] = set()
-                for prod_slot in ("system_code", "content_design"):
-                    prod_entry = emap.get(getattr(cfg.slots, prod_slot))
-                    if prod_entry is not None:
-                        avoid.add(prod_entry.family)
+                # Assign independent_qa to a different model ID from every
+                # producer slot. Different model IDs in one family are distinct.
                 qa_pick = self._pick_best_for_slot(
                     cfg.entries,
                     "independent_qa",
                     strategy,
-                    avoid_families=avoid,
                     avoid_model_ids=used_ids,
                 )
                 if qa_pick is not None:
@@ -1462,30 +1441,32 @@ class ModelPoolManager:
         self,
         slot: str,
         exclude_ids: set[str],
+        avoid_model_ids: set[str] | None = None,
         avoid_families: set[str] | None = None,
     ) -> list[ModelEntry]:
         """Return enabled non-cooled-down pool entries ordered for fallback.
 
         Strictly within enabled pool entries; allows HTTP <-> CLI cross-transport;
-        prefers cross-family for independent_qa or when avoid_families is supplied.
+        prefers model IDs not in ``avoid_model_ids``.  A different model ID is a
+        different candidate even when two models share a family label.
+        ``avoid_families`` is accepted only as a deprecated ignored alias.
         """
         with self._lock:
             emap = self._entry_map(self._config)
-            effective_avoid = {f.lower() for f in (avoid_families or set()) if f}
-            producer_qa_family = ""
+            effective_avoid_ids = {mid for mid in (avoid_model_ids or set()) if mid}
+            producer_qa_model_id = ""
             if (
                 slot != "independent_qa"
                 and getattr(self._config, "cross_family_isolated", False)
             ):
-                qa_entry = emap.get(getattr(self._config.slots, "independent_qa", ""))
-                producer_qa_family = str(
-                    getattr(qa_entry, "family", "") or ""
-                ).lower()
+                producer_qa_model_id = str(
+                    getattr(self._config.slots, "independent_qa", "") or ""
+                )
             if slot == "independent_qa":
                 for prod_slot in ("system_code", "content_design"):
                     prod_entry = emap.get(getattr(self._config.slots, prod_slot, ""))
                     if prod_entry is not None:
-                        effective_avoid.add(prod_entry.family.lower())
+                        effective_avoid_ids.add(prod_entry.model_id)
 
             candidates: list[ModelEntry] = []
             for entry in self._config.entries:
@@ -1498,11 +1479,7 @@ class ModelPoolManager:
                 capabilities = list(getattr(entry, "capabilities", None) or [])
                 if capabilities and slot not in capabilities:
                     continue
-                if (
-                    producer_qa_family
-                    and str(getattr(entry, "family", "") or "").lower()
-                    == producer_qa_family
-                ):
+                if producer_qa_model_id and entry.model_id == producer_qa_model_id:
                     continue
                 copy = entry.model_copy(deep=True)
                 copy.key_present = _compute_key_present(copy)
@@ -1511,10 +1488,10 @@ class ModelPoolManager:
         def rank(e: ModelEntry) -> tuple[int, int, int, int, int, int, int]:
             ready = 1 if e.key_present else 0
             capable = 1 if (slot in e.capabilities or not e.capabilities) else 0
-            cross_family = 1 if e.family.lower() not in effective_avoid else 0
+            independent_model = 1 if e.model_id not in effective_avoid_ids else 0
             probe_score = 2 if e.last_probe_ok is True else (1 if e.last_probe_ok is None else 0)
             vision = 1 if (slot == "independent_qa" and e.supports_vision) else 0
-            return (ready, capable, cross_family, probe_score, vision, e.quality_tier, e.speed_tier)
+            return (ready, capable, independent_model, probe_score, vision, e.quality_tier, e.speed_tier)
 
         candidates.sort(key=rank, reverse=True)
         return candidates

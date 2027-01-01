@@ -41,7 +41,7 @@ interface SideGatesProps {
     decisionNote: string,
     directorName: string,
     extra?: { authorized_extra_minutes?: number | null; unlimited?: boolean }
-  ) => Promise<void>;
+  ) => Promise<string | null>;
   onGoL3: () => void;
   onOpenAdjudication: () => void;
   onPause: () => void;

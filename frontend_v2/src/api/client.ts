@@ -249,7 +249,10 @@ export const apiClient = {
       body: JSON.stringify(body),
     }),
   getProjectOverview: (projectId: string) =>
-    requestJson<ProjectOverview>(ROUTES.projectOverview(projectId)),
+    requestJson<ProjectOverview>(ROUTES.projectOverview(projectId), {
+      cache: "no-store",
+      signal: AbortSignal.timeout(5000),
+    }),
   deleteProject: (projectId: string) =>
     requestJson<DeleteProjectResponse>(ROUTES.projectDelete(projectId), {
       method: "DELETE",
@@ -273,7 +276,7 @@ export const apiClient = {
 
   // L1
   getL1State: (projectId: string) =>
-    requestJson<L1State>(ROUTES.l1State(projectId)),
+    requestJson<L1State>(ROUTES.l1State(projectId), { cache: "no-store", signal: AbortSignal.timeout(5000) }),
   submitL1Boundary: (projectId: string, body: L1BoundaryRequest) =>
     requestJson<L1State>(ROUTES.l1Boundary(projectId), {
       method: "POST",
@@ -342,7 +345,7 @@ export const apiClient = {
 
   // L2
   getL2State: (projectId: string) =>
-    requestJson<L2State>(ROUTES.l2State(projectId)),
+    requestJson<L2State>(ROUTES.l2State(projectId), { cache: "no-store", signal: AbortSignal.timeout(5000) }),
   handshakeL2: (projectId: string) =>
     requestJson<L2State>(ROUTES.l2Handshake(projectId), { method: "POST" }),
   selectL2Engine: (projectId: string, body: L2GateEngineRequest) =>
@@ -403,7 +406,7 @@ export const apiClient = {
 
   // L3
   getL3State: (projectId: string) =>
-    requestJson<L3State>(ROUTES.l3State(projectId)),
+    requestJson<L3State>(ROUTES.l3State(projectId), { cache: "no-store", signal: AbortSignal.timeout(5000) }),
   runL3Waves: (projectId: string, body: L3RunWaveRequest = {}) =>
     requestJson<L3State>(ROUTES.l3WavesRun(projectId), {
       method: "POST",

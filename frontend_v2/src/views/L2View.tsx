@@ -18,6 +18,7 @@ import { WorkflowDag } from "../components/l2/WorkflowDag";
 import { useImpactConfirm } from "../components/ImpactConfirm";
 import {
   engineLabel,
+  formatAdjudicationError,
   formatDeltaMinutes,
   formatHours,
   formatMin,
@@ -472,25 +473,36 @@ export function L2View() {
     decisionNote: string,
     directorName: string,
     extra?: { authorized_extra_minutes?: number | null; unlimited?: boolean }
-  ): Promise<void> => {
-    if (!selectedProjectId) return;
+  ): Promise<string | null> => {
+    if (!selectedProjectId) return null;
     if (optionId === "B_revise_spec" || optionId === "C_scope_tradeoff") {
+      const caseData = l2State?.adjudication_cases.find((item) => item.case_id === caseId);
+      const target = l2State?.nodes.find((node) => node.node_id === caseData?.target_group_id);
+      const previewGroup = optionId === "B_revise_spec" && target?.req_ids.length ? target.node_id : undefined;
       const ok = await confirmImpact(
-        { action: "revision" },
+        { action: "revision", group_id: previewGroup },
         `${optionId === "C_scope_tradeoff" ? "受控改案并裁剪支线（方案 C）" : "受控改案（方案 B）"} · ${caseId}`
       );
-      if (!ok) return;
+      if (!ok) return null;
     }
     const next = await runAction(
-      () =>
-        apiClient.decideL2Adjudication(selectedProjectId, caseId, {
-          option_id: optionId,
-          decision_note: decisionNote,
-          director_name: directorName || "人类导演",
-          ...(extra ?? {}),
-        }),
+      async () => {
+        try {
+          return await apiClient.decideL2Adjudication(selectedProjectId, caseId, {
+            option_id: optionId,
+            decision_note: decisionNote,
+            director_name: directorName || "人类导演",
+            ...(extra ?? {}),
+          });
+        } catch (error) {
+          const message = formatAdjudicationError(error);
+          if (message) return message;
+          throw error;
+        }
+      },
       "执行紧急裁决失败"
     );
+    if (typeof next === "string") return next;
     if (next) {
       setL2State(next);
       pushToast(
@@ -501,6 +513,7 @@ export function L2View() {
       );
       await afterSync();
     }
+    return null;
   };
 
   const handleOpenAdjudication = async (

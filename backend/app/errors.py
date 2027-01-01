@@ -112,6 +112,14 @@ ERROR_CATALOG: dict[str, dict[str, Any]] = {
         "retryable": False,
         "status_code": 409,
     },
+    "L2_REVISION_REJECTED": {
+        "title": "受控改案未通过校验",
+        "meaning": "本次修改没有形成可提交的新版策划包。",
+        "action": "请根据拒绝原因检查裁决批注和受影响的需求，再提交裁决。",
+        "layer": "l2",
+        "retryable": False,
+        "status_code": 422,
+    },
     "L3_WRITE_SCOPE_VIOLATION": {
         "title": "检测到越界文件写入",
         "meaning": "沙箱内出现了超出独占写域与平台托管白名单的野生文件改动。",

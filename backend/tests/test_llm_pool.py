@@ -237,8 +237,8 @@ def test_routing_strategies_and_cross_family_warning(
     assert cfg_s.slots.architect == "openai_gpt4o"
     assert cfg_s.slots.independent_qa == "openai_gpt4o"
 
-    # Non-single strategy where independent_qa shares family with system_code
-    cfg_bad = pool.update_pool(
+    # Two distinct model IDs in the same family are independent reviewers.
+    cfg_same_family = pool.update_pool(
         ModelPoolUpdateRequest(
             strategy="balanced_cross_family",
             slots=SlotBindings(
@@ -251,9 +251,43 @@ def test_routing_strategies_and_cross_family_warning(
             ),
         )
     )
-    assert cfg_bad.cross_family_isolated is False
-    assert "独立审校" in cfg_bad.cross_family_warning
-    assert "openai" in cfg_bad.cross_family_warning
+    assert cfg_same_family.cross_family_isolated is True
+    assert cfg_same_family.cross_family_warning == ""
+
+    # Binding the same model ID to production and independent QA is not independent.
+    cfg_same_id = pool.update_pool(
+        ModelPoolUpdateRequest(
+            strategy="balanced_cross_family",
+            slots=SlotBindings(
+                architect="anthropic_claude_sonnet",
+                creative_review="gemini_2_5_flash",
+                system_code="openai_gpt4o",
+                content_design="deepseek_chat",
+                independent_qa="openai_gpt4o",
+                fast_utility="gemini_2_5_flash",
+            ),
+        )
+    )
+    assert cfg_same_id.cross_family_isolated is False
+    assert "独立审校" in cfg_same_id.cross_family_warning
+    assert "openai_gpt4o" in cfg_same_id.cross_family_warning
+
+    # The mode label alone does not make distinct model IDs non-independent.
+    cfg_labelled = pool.update_pool(
+        ModelPoolUpdateRequest(
+            strategy="single_model",
+            slots=SlotBindings(
+                architect="openai_gpt4o",
+                creative_review="openai_gpt4o",
+                system_code="openai_gpt4o",
+                content_design="openai_gpt4o",
+                independent_qa="openai_gpt4o_mini",
+                fast_utility="openai_gpt4o",
+            ),
+        )
+    )
+    assert cfg_labelled.cross_family_isolated is True
+    assert cfg_labelled.cross_family_warning == ""
 
     # Calibration default without samples
     assert pool.get_slot_calibration("system_code") == (1.0, 0.15)
@@ -782,22 +816,29 @@ def test_auto_fallback_is_request_local_and_manual_switch_persists(
     assert meta["transport"] == "cli"
     assert meta["switched_from"] == "deepseek_chat"
     assert meta["switch_count"] == 1
-    # Plan §6.2: automatic failover probes the backup first, then hot-switches
-    # the slot binding and retries the request seamlessly.
+    # Automatic failover is request-local: it never rewrites the slot binding.
     assert events_order == [
         "call:deepseek_chat",
         "probe:cli_local_agent",
         "call:cli_local_agent",
     ]
-    assert pool.get_config().slots.system_code == "cli_local_agent"
-    assert ModelPoolManager(settings, db).get_config().slots.system_code == "cli_local_agent"
-    # SSE event persisted & emitted
+    assert meta["fallback_used"] is True
+    assert meta["request_model_id"] == "cli_local_agent"
+    assert meta["configured_slot_model_id"] == "deepseek_chat"
+    assert meta["binding_changed"] is False
+    assert pool.get_config().slots.system_code == "deepseek_chat"
+    assert ModelPoolManager(settings, db).get_config().slots.system_code == "deepseek_chat"
+    # Fallback is observable as a request-local event, not a model_switch.
     evts = db.list_events("proj_switch")
-    switch_evts = [e for e in evts if e["kind"] == "model_switch"]
-    assert len(switch_evts) == 1
-    assert switch_evts[0]["payload"]["to_model_id"] == "cli_local_agent"
-    assert switch_evts[0]["payload"]["to_transport"] == "cli"
-    assert switch_evts[0]["payload"]["reason"] == "auto_probe_hot_switch"
+    fallback_evts = [e for e in evts if e["kind"] == "model_fallback"]
+    assert len(fallback_evts) == 1
+    assert not [e for e in evts if e["kind"] == "model_switch"]
+    assert fallback_evts[0]["payload"]["to_model_id"] == "cli_local_agent"
+    assert fallback_evts[0]["payload"]["to_transport"] == "cli"
+    assert fallback_evts[0]["payload"]["configured_model_id"] == "deepseek_chat"
+    assert fallback_evts[0]["payload"]["scope"] == "request_only"
+    assert fallback_evts[0]["payload"]["binding_changed"] is False
+    assert fallback_evts[0]["payload"]["reason"] == "auto_fallback_request_only"
     # Stats recorded
     stats = pool.get_stats()
     assert any(s.model_id == "cli_local_agent" and s.slot == "system_code" for s in stats)
@@ -1068,12 +1109,11 @@ def test_auto_strategy_distributes_distinct_usable_models_across_slots(
     assert len(set(bound)) == 6, f"六个岗位应尽量分配不同模型，实际: {bound}"
     assert all(b.startswith("magpie_") for b in bound)
     assert cfg.cross_family_isolated is True
-    emap = {e.model_id: e for e in cfg.entries}
-    prod_families = {emap[cfg.slots.system_code].family.lower(), emap[cfg.slots.content_design].family.lower()}
-    assert emap[cfg.slots.independent_qa].family.lower() not in prod_families
+    # Independence is by model ID: same-family IDs are still distinct models.
+    assert cfg.slots.independent_qa not in {cfg.slots.system_code, cfg.slots.content_design}
 
 
-def test_list_fast_flash_models_prioritizes_flash_across_families_over_heavy(
+def test_list_fast_flash_models_prioritizes_flash_models_over_heavy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _clear_provider_keys(monkeypatch)
@@ -1151,8 +1191,9 @@ def test_list_fast_flash_models_prioritizes_flash_across_families_over_heavy(
     assert set(ids) == {"gemini_flash", "gemini_flash_lite", "openai_mini"}
     assert "claude_opus" not in ids
     assert "deepseek_reasoner" not in ids
-    # First two entries must span distinct families (gemini & openai) before repeating gemini
-    assert {flash_list[0].family, flash_list[1].family} == {"gemini", "openai"}
+    # Distinct same-family model IDs both remain eligible; no family dedup.
+    assert len({e.model_id for e in flash_list}) == len(flash_list)
+    assert {"gemini_flash", "gemini_flash_lite"}.issubset({e.model_id for e in flash_list})
 
     # balanced_cross_family should also assign Flash models to creative_review and fast_utility
     cfg = pool.apply_strategy("balanced_cross_family")
@@ -1160,7 +1201,7 @@ def test_list_fast_flash_models_prioritizes_flash_across_families_over_heavy(
     assert cfg.slots.fast_utility in {"gemini_flash", "gemini_flash_lite", "openai_mini"}
 
 
-def test_cross_family_guard_excludes_qa_family_from_producer_candidates(
+def test_identity_guard_excludes_qa_model_id_from_producer_candidates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _clear_provider_keys(monkeypatch)
@@ -1208,7 +1249,7 @@ def test_cross_family_guard_excludes_qa_family_from_producer_candidates(
                     quality_tier=4,
                     speed_tier=5,
                     # Simulates a model added from the UI with every capability
-                    # tag enabled; backend cross-family guard must still exclude
+                    # tag enabled; backend identity guard must still exclude
                     # it from producer pools.
                     capabilities=[
                         "architect", "creative_review", "system_code",
@@ -1228,3 +1269,121 @@ def test_cross_family_guard_excludes_qa_family_from_producer_candidates(
         for e in pool.list_fallback_candidates("content_design", {"ds_main"})
     ]
     assert "qa_qwen" not in fallbacks
+
+
+def test_fallback_ranks_explicit_avoid_model_ids_last_even_with_same_family(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_provider_keys(monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-d")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-o")
+    settings, db, _ = _make_env(tmp_path)
+    pool = ModelPoolManager(settings, db)
+    pool.update_pool(
+        ModelPoolUpdateRequest(
+            slots=SlotBindings(
+                system_code="glm_air",
+                content_design="glm_air",
+                independent_qa="kimi_primary",
+                architect="glm_air",
+                creative_review="glm_air",
+                fast_utility="glm_air",
+            ),
+            entries=[
+                ModelEntry(
+                    model_id="kimi_primary", display_name="Kimi Primary",
+                    provider="openai", family="moonshot", model_name="kimi-k3",
+                    api_key_env="OPENAI_API_KEY", enabled=True,
+                    capabilities=["independent_qa"],
+                ),
+                ModelEntry(
+                    model_id="glm_air", display_name="GLM Air",
+                    provider="openai", family="zhipu", model_name="glm-5.3-flash",
+                    api_key_env="OPENAI_API_KEY", enabled=True,
+                    capabilities=["system_code", "content_design", "independent_qa"],
+                ),
+                ModelEntry(
+                    model_id="glm_pro", display_name="GLM Pro",
+                    provider="openai", family="zhipu", model_name="glm-5.3",
+                    api_key_env="OPENAI_API_KEY", enabled=True,
+                    capabilities=["independent_qa"],
+                ),
+            ],
+        )
+    )
+    candidates = pool.list_fallback_candidates(
+        "independent_qa",
+        exclude_ids={"kimi_primary"},
+        avoid_model_ids={"glm_air"},
+    )
+    ids = [e.model_id for e in candidates]
+    assert ids == ["glm_pro", "glm_air"]
+
+
+def test_qa_fallback_avoids_actual_producer_model_id_without_family_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_provider_keys(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-o")
+    settings, db, bus = _make_env(tmp_path)
+    pool = ModelPoolManager(settings, db)
+    pool.update_pool(
+        ModelPoolUpdateRequest(
+            slots=SlotBindings(
+                system_code="glm_air",
+                content_design="glm_air",
+                independent_qa="qa_primary",
+                architect="glm_air",
+                creative_review="glm_air",
+                fast_utility="glm_air",
+            ),
+            entries=[
+                ModelEntry(
+                    model_id="qa_primary", display_name="QA Primary",
+                    provider="openai", family="moonshot", model_name="kimi-k3",
+                    api_key_env="OPENAI_API_KEY", enabled=True,
+                    capabilities=["independent_qa"],
+                ),
+                ModelEntry(
+                    model_id="glm_air", display_name="GLM Air",
+                    provider="openai", family="zhipu", model_name="glm-5.3-flash",
+                    api_key_env="OPENAI_API_KEY", enabled=True,
+                    capabilities=["system_code", "content_design", "independent_qa"],
+                ),
+                ModelEntry(
+                    model_id="glm_pro", display_name="GLM Pro",
+                    provider="openai", family="zhipu", model_name="glm-5.3",
+                    api_key_env="OPENAI_API_KEY", enabled=True,
+                    capabilities=["independent_qa"],
+                ),
+            ],
+        )
+    )
+    called: list[str] = []
+
+    class QaFallbackTransport(LLMTransport):
+        async def complete(
+            self, entry: ModelEntry, system_prompt: str, user_prompt: str, **kwargs: Any
+        ) -> LLMResponse:
+            called.append(entry.model_id)
+            if entry.model_id == "qa_primary":
+                raise TruncationError("QA 主模型输出截断")
+            return LLMResponse(
+                text='{"title":"同级不同模型","score":9}', finish_reason="stop", latency_sec=0.2
+            )
+
+    client = LLMClient(settings, pool, db, bus, transport=QaFallbackTransport(settings))
+    parsed, meta = asyncio.run(
+        client.invoke_structured(
+            "independent_qa",
+            SampleSchema,
+            "sys",
+            "review",
+            avoid_model_ids={"glm_air"},
+        )
+    )
+    assert parsed.title == "同级不同模型"
+    assert meta["model_id"] == "glm_pro"
+    assert called[0] == "qa_primary"
+    assert called[1:] and set(called[1:]) == {"glm_pro"}  # probe + actual generation
+    assert "glm_air" not in called

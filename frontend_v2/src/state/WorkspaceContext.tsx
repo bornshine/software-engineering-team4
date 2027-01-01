@@ -67,7 +67,7 @@ export interface WorkspaceContextValue {
 
   selectProject: (projectId: string) => void;
   refreshProjects: () => Promise<ProjectSummary[]>;
-  refreshOverview: (projectId?: string) => Promise<void>;
+  refreshOverview: (projectId?: string) => Promise<ProjectOverview | null>;
   refreshL1: (projectId?: string) => Promise<void>;
   refreshL2: (projectId?: string) => Promise<void>;
   refreshL3: (projectId?: string) => Promise<void>;
@@ -215,6 +215,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const l3StatusRef = useRef<L3State["status"] | null>(null);
   const selectedIdRef = useRef<string>("");
   const activeLayerRef = useRef<LayerName>("l1");
+  const projectSelectionRef = useRef(0);
+  const overviewRequestRef = useRef(0);
+  const acceptedOverviewRef = useRef<{ request: number; data: ProjectOverview } | null>(null);
 
   useEffect(() => {
     selectedIdRef.current = selectedProjectId;
@@ -308,6 +311,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const clearProjectData = useCallback(() => {
+    projectSelectionRef.current += 1;
+    acceptedOverviewRef.current = null;
     setOverview(null);
     setL1State(null);
     setL2State(null);
@@ -335,29 +340,56 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     }
   }, [reportError]);
 
-  const refreshOverview = useCallback(
-    async (pid?: string) => {
-      const target = pid ?? selectedIdRef.current;
-      if (!target) return;
-      try {
-        const data = await apiClient.getProjectOverview(target);
-        if (selectedIdRef.current === target) {
-          setOverview(data);
-        }
-      } catch (err) {
-        reportError(err, "刷新项目总览失败");
-      }
-    },
-    [reportError]
-  );
+  const readOverview = useCallback(async (target: string): Promise<ProjectOverview | null> => {
+    if (!target || selectedIdRef.current !== target) return null;
+    const selection = projectSelectionRef.current;
+    const request = ++overviewRequestRef.current;
+    const data = await apiClient.getProjectOverview(target);
+    if (selection !== projectSelectionRef.current || data.project_id !== selectedIdRef.current) return null;
+    const previous = acceptedOverviewRef.current;
+    if (previous && (
+      previous.request > request || previous.data.l1_revision > data.l1_revision ||
+      previous.data.l2_revision > data.l2_revision || previous.data.l3_revision > data.l3_revision
+    )) return previous.data;
+    acceptedOverviewRef.current = { request, data };
+    setOverview(data);
+    setProjects((prev) => sortProjectsByUpdatedDesc(prev.map((item) => (
+      item.project_id === data.project_id
+        ? {
+            ...item,
+            project_name: data.project_name,
+            current_layer: data.current_layer,
+            status: data.status,
+            progress_percent: data.progress_percent,
+            l1_stage: data.l1_stage,
+            l2_status: data.l2_status,
+            l3_status: data.l3_status,
+            selected_engine: data.selected_engine,
+            pending_attention_count: data.attention_items.length,
+            updated_at: data.updated_at,
+          }
+        : item
+    ))));
+    return data;
+  }, []);
+
+  const refreshOverview = useCallback(async (pid?: string) => {
+    try {
+      return await readOverview(pid ?? selectedIdRef.current);
+    } catch (err) {
+      reportError(err, "刷新项目总览失败");
+      return null;
+    }
+  }, [readOverview, reportError]);
 
   const refreshL1 = useCallback(
     async (pid?: string) => {
       const target = pid ?? selectedIdRef.current;
       if (!target) return;
+      const selection = projectSelectionRef.current;
       try {
         const data = await apiClient.getL1State(target);
-        if (selectedIdRef.current === target) {
+        if (selectedIdRef.current === target && selection === projectSelectionRef.current) {
           setL1State((prev) =>
             prev && prev.revision > data.revision ? prev : data
           );
@@ -374,9 +406,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     async (pid?: string) => {
       const target = pid ?? selectedIdRef.current;
       if (!target) return;
+      const selection = projectSelectionRef.current;
       try {
         const data = await apiClient.getL2State(target);
-        if (selectedIdRef.current === target) {
+        if (selectedIdRef.current === target && selection === projectSelectionRef.current) {
           setL2State((prev) =>
             prev && prev.revision > data.revision ? prev : data
           );
@@ -393,9 +426,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     async (pid?: string) => {
       const target = pid ?? selectedIdRef.current;
       if (!target) return;
+      const selection = projectSelectionRef.current;
       try {
         const data = await apiClient.getL3State(target);
-        if (selectedIdRef.current === target) {
+        if (selectedIdRef.current === target && selection === projectSelectionRef.current) {
           setL3State((prev) =>
             prev && prev.revision > data.revision ? prev : data
           );
@@ -413,6 +447,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const trimmed = projectId.trim();
       if (trimmed === selectedIdRef.current && trimmed !== "") return;
       clearProjectData();
+      selectedIdRef.current = trimmed;
       setSelectedProjectId(trimmed);
       writeUrlProjectId(trimmed);
       try {
@@ -487,116 +522,75 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
     let cancelled = false;
 
-    let overviewFrames = 0;
     let syncInFlight = false;
-
-    const acceptOverview = (nextOverview: ProjectOverview) => {
-      setOverview(nextOverview);
-      setProjects((prev) =>
-        sortProjectsByUpdatedDesc(
-          prev.map((item) =>
-            item.project_id === nextOverview.project_id
-              ? {
-                  ...item,
-                  project_name: nextOverview.project_name,
-                  current_layer: nextOverview.current_layer,
-                  status: nextOverview.status,
-                  progress_percent: nextOverview.progress_percent,
-                  l1_stage: nextOverview.l1_stage,
-                  l2_status: nextOverview.l2_status,
-                  l3_status: nextOverview.l3_status,
-                  selected_engine: nextOverview.selected_engine,
-                  pending_attention_count: nextOverview.attention_items.length,
-                  updated_at: nextOverview.updated_at,
-                }
-              : item
-          )
-        )
-      );
+    let syncQueued = false;
+    let pendingSync: number | undefined;
+    let initialLayerLoaded = false;
+    const refreshingLayers = new Set<LayerName>();
+    const syncLayer = (layer: LayerName, refresh: (projectId: string) => Promise<void>) => {
+      if (refreshingLayers.has(layer)) return;
+      refreshingLayers.add(layer);
+      void refresh(pid).finally(() => refreshingLayers.delete(layer));
     };
 
-    const syncProject = async () => {
-      if (cancelled || syncInFlight || selectedIdRef.current !== pid) return;
+    const syncProject = async (initial = false) => {
+      if (cancelled || selectedIdRef.current !== pid) return;
+      if (syncInFlight) {
+        syncQueued = true;
+        return;
+      }
       syncInFlight = true;
-      const framesAtRequest = overviewFrames;
       try {
-        const snapshot = await apiClient.getProjectOverview(pid);
-        if (cancelled || selectedIdRef.current !== pid || framesAtRequest !== overviewFrames) return;
-        acceptOverview(snapshot);
-        const layers: Promise<void>[] = [];
-        if (snapshot.l1_revision > l1RevRef.current) layers.push(refreshL1(pid));
-        if (snapshot.l2_revision > l2RevRef.current) layers.push(refreshL2(pid));
-        if (snapshot.l3_revision > l3RevRef.current || snapshot.l3_status !== l3StatusRef.current) {
-          layers.push(refreshL3(pid));
+        const snapshot = await readOverview(pid);
+        if (cancelled || !snapshot) return;
+        if (!initialLayerLoaded) {
+          initialLayerLoaded = true;
+          setActiveLayer(snapshot.current_layer);
         }
-        await Promise.all(layers);
-      } catch {
-        // Keep the last snapshot during a temporary disconnect. The next tick retries.
+        if (snapshot.l1_revision > l1RevRef.current) syncLayer("l1", refreshL1);
+        if (snapshot.l2_revision > l2RevRef.current) syncLayer("l2", refreshL2);
+        if (snapshot.l3_revision > l3RevRef.current || snapshot.l3_status !== l3StatusRef.current) {
+          syncLayer("l3", refreshL3);
+        }
+      } catch (err) {
+        if (!cancelled && initial) reportError(err, "加载项目总览失败");
       } finally {
         syncInFlight = false;
+        if (syncQueued) {
+          syncQueued = false;
+          scheduleSync();
+        }
       }
+    };
+    const scheduleSync = () => {
+      if (cancelled || pendingSync !== undefined) return;
+      pendingSync = window.setTimeout(() => {
+        pendingSync = undefined;
+        void syncProject();
+      }, 100);
     };
     const syncVisibleProject = () => {
-      if (document.visibilityState === "visible") void syncProject();
+      if (document.visibilityState === "visible") scheduleSync();
     };
 
-    // Fetch initial snapshots in parallel
-    Promise.allSettled([
-      apiClient.getProjectOverview(pid),
-      apiClient.getL1State(pid),
-      apiClient.getL2State(pid),
-      apiClient.getL3State(pid),
-      apiClient.listProjectEvents(pid, 100),
-    ]).then(([ovRes, l1Res, l2Res, l3Res, evRes]) => {
+    void syncProject(true);
+    void apiClient.listProjectEvents(pid, 100).then(({ items }) => {
       if (cancelled || selectedIdRef.current !== pid) return;
-      if (ovRes.status === "fulfilled") {
-        if (overviewFrames === 0) acceptOverview(ovRes.value);
-        setActiveLayer(ovRes.value.current_layer);
-      } else {
-        reportError(ovRes.reason, "加载项目总览失败");
-      }
-      if (l1Res.status === "fulfilled") {
-        setL1State((prev) =>
-          prev && prev.revision > l1Res.value.revision ? prev : l1Res.value
-        );
-        l1RevRef.current = Math.max(l1RevRef.current, l1Res.value.revision);
-      }
-      if (l2Res.status === "fulfilled") {
-        setL2State((prev) =>
-          prev && prev.revision > l2Res.value.revision ? prev : l2Res.value
-        );
-        l2RevRef.current = Math.max(l2RevRef.current, l2Res.value.revision);
-      }
-      if (l3Res.status === "fulfilled") {
-        setL3State((prev) =>
-          prev && prev.revision > l3Res.value.revision ? prev : l3Res.value
-        );
-        l3RevRef.current = Math.max(l3RevRef.current, l3Res.value.revision);
-      }
-      if (evRes.status === "fulfilled") {
-        setEvents(evRes.value.items);
-      }
-    });
+      setEvents((prev) => {
+        const byId = new Map([...items, ...prev].map((record) => [record.event_id, record]));
+        return [...byId.values()].sort((a, b) => a.event_id - b.event_id).slice(-180);
+      });
+    }).catch(() => { /* Live events will populate the list. */ });
 
     const client = new ProjectSseClient(pid, {
-      onOverview: (nextOverview) => {
-        if (selectedIdRef.current !== pid) return;
-        overviewFrames += 1;
-        acceptOverview(nextOverview);
-      },
+      // A leader can relay an older cached overview. Frames wake an authoritative GET.
+      onOverview: scheduleSync,
       onLayerSync: ({ layer, revision }) => {
         if (selectedIdRef.current !== pid) return;
-        if (layer === "l1" && revision > l1RevRef.current) {
-          void refreshL1(pid);
-        } else if (layer === "l2" && revision > l2RevRef.current) {
-          void refreshL2(pid);
-        } else if (layer === "l3" && revision > l3RevRef.current) {
-          void refreshL3(pid);
-        } else if (layer === activeLayerRef.current) {
-          // Ensure active layer reflects background prefetch_ready & state updates even on same revision
-          if (layer === "l1") void refreshL1(pid);
-          if (layer === "l2" && revision !== l2RevRef.current) void refreshL2(pid);
-          if (layer === "l3" && revision !== l3RevRef.current) void refreshL3(pid);
+        scheduleSync();
+        if (layer === "l1" && layer === activeLayerRef.current && revision === l1RevRef.current) {
+          // L1 prefetch can change at the same revision.
+          syncLayer("l1", refreshL1);
         }
       },
       onEvent: (record) => {
@@ -614,20 +608,28 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       onConnectionChange: (mode) => {
         if (selectedIdRef.current !== pid) return;
         setSseMode(mode);
+        if (mode === "leader" || mode === "reconnecting") scheduleSync();
       },
     });
 
     client.start();
     const syncTimer = window.setInterval(syncVisibleProject, PROJECT_SYNC_INTERVAL_MS);
     document.addEventListener("visibilitychange", syncVisibleProject);
+    window.addEventListener("focus", syncVisibleProject);
+    window.addEventListener("pageshow", syncVisibleProject);
+    window.addEventListener("online", syncVisibleProject);
 
     return () => {
       cancelled = true;
       window.clearInterval(syncTimer);
+      window.clearTimeout(pendingSync);
       document.removeEventListener("visibilitychange", syncVisibleProject);
+      window.removeEventListener("focus", syncVisibleProject);
+      window.removeEventListener("pageshow", syncVisibleProject);
+      window.removeEventListener("online", syncVisibleProject);
       client.close();
     };
-  }, [selectedProjectId, refreshL1, refreshL2, refreshL3, reportError]);
+  }, [selectedProjectId, readOverview, refreshL1, refreshL2, refreshL3, reportError, setActiveLayer]);
 
   const dismissAttentionItem = useCallback((itemId: string) => {
     setDismissedAttentionIds((prev) => {

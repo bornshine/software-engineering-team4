@@ -402,6 +402,33 @@ async def test_rev07_revision_failure_rolls_back_and_retry_succeeds(tmp_path: Pa
     assert next(c for c in retried.adjudication_cases if c.case_id == case_id).status == "resolved"
 
 
+async def test_revision_without_a_change_returns_actionable_rejection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pid, eng, projects, _, _ = await _to_running(tmp_path)
+    await _merge_all(eng, pid)
+    _, case_id = await _open_revision_case(eng, pid)
+    _, before_l1, before_l2, _ = projects.load_all(pid)
+    case = next(entry for entry in before_l2.adjudication_cases if entry.case_id == case_id)
+
+    async def unchanged_plan(project_id: str, req: Any) -> Any:
+        return projects.load_all(project_id)[1]
+
+    monkeypatch.setattr(eng.l1_engine, "apply_controlled_revision", unchanged_plan)
+    with pytest.raises(WorkbenchError) as rejected:
+        await eng.decide_adjudication(pid, case_id, L2AdjudicationDecideRequest(
+            option_id="B_revise_spec", decision_note="按现有验收条款继续执行",
+        ))
+    error = rejected.value
+    assert error.status_code == 422 and error.envelope.code == "L2_REVISION_REJECTED"
+    assert error.envelope.details["reason"] == "no_effective_change"
+    assert error.envelope.details["target_group_id"] == case.target_group_id
+    assert error.envelope.details["affected_req_ids"]
+    assert all(req in error.envelope.action for req in error.envelope.details["affected_req_ids"])
+    _, after_l1, after_l2, _ = projects.load_all(pid)
+    assert after_l1.frozen_bundle == before_l1.frozen_bundle
+    assert after_l2.budget == before_l2.budget
+    assert next(entry for entry in after_l2.adjudication_cases if entry.case_id == case_id).status == "open"
+
+
 @pytest.mark.parametrize("option", ["B_revise_spec", "C_scope_tradeoff"])
 async def test_rev07_commit_failure_rolls_back_l1_l2_l3_atomically(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str

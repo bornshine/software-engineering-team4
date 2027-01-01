@@ -58,6 +58,7 @@ class FakeLLMClient:
         *,
         project_id: str | None = None,
         avoid_families: list[str] | None = None,
+        avoid_model_ids: list[str] | None = None,
         temperature: float = 0.4,
     ) -> tuple[T, dict[str, Any]]:
         self.calls.append(
@@ -66,6 +67,7 @@ class FakeLLMClient:
                 "schema": schema.__name__,
                 "project_id": project_id,
                 "avoid_families": avoid_families,
+                "avoid_model_ids": avoid_model_ids,
                 "temperature": temperature,
                 "user_prompt": user_prompt,
             }
@@ -848,8 +850,8 @@ async def test_real_mode_invokes_exact_slots_and_never_falls_back_on_error(tmp_p
     assert "content_design" in slots_called
     qa_calls = [c for c in fake_llm.calls if c["slot"] == "independent_qa"]
     assert len(qa_calls) == 1
-    assert set(qa_calls[0]["avoid_families"]) == {
-        "fam_alpha", "fam_beta", "fam_creative", "fam_arch"
+    assert set(qa_calls[0]["avoid_model_ids"]) == {
+        "fake-arch", "fake-creative", "fake-sys", "fake-content"
     }
     # Step 3 must run system -> scene -> copywriter as sequential dependent stages.
     schema_positions = {

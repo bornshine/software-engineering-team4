@@ -128,6 +128,7 @@ def test_base_runtime_builds_acceptance_facade_from_registered_module(tmp_path: 
     update: update,
     render: render,
     handleInput: handleInput,
+    inputBindings: {keyboard: {Space: "use_charge"}},
     reset: reset,
     snapshot: snapshot
   });

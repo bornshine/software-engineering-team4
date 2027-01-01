@@ -2671,7 +2671,16 @@ class L2Engine:
                 raise WorkbenchError(
                     "L2_REVISION_REJECTED",
                     layer="l2",
-                    meaning="受控改案未产生实质性的新版策划包（版本与指纹未变化），已拒绝。",
+                    meaning="模型没有修改任何可受理的需求标题、描述或验收标准，本次裁决未提交。",
+                    action="请在批注中写清要改的需求、具体改法和改完后的验收标准。"
+                    f"本次可修订的需求编号为 {'、'.join(affected_req_ids)}。",
+                    details={
+                        "reason": "no_effective_change",
+                        "adjudication_case_id": case.case_id,
+                        "target_group_id": case.target_group_id,
+                        "affected_req_ids": affected_req_ids,
+                        "base_spec_version": base_version,
+                    },
                 )
             # REV-03: the new version is immutable and no longer equals the old one.
             raw_scenarios = await self._generate_acceptance_scenarios(
@@ -3362,16 +3371,13 @@ class L2Engine:
         pool = getattr(self, "pool", None)
         entries: dict[str, Any] = {}
         stats: dict[str, Any] = {}
-        qa_family = ""
+        qa_model_id = ""
         try:
             cfg = pool.get_config() if pool is not None and hasattr(pool, "get_config") else None
             if cfg is not None and getattr(cfg, "cross_family_isolated", False):
-                qa_id = getattr(getattr(cfg, "slots", None), "independent_qa", "")
-                qa_entry = next(
-                    (e for e in list(getattr(cfg, "entries", []) or []) if e.model_id == qa_id),
-                    None,
+                qa_model_id = str(
+                    getattr(getattr(cfg, "slots", None), "independent_qa", "") or ""
                 )
-                qa_family = str(getattr(qa_entry, "family", "") or "").lower()
             for entry in list(getattr(cfg, "entries", []) or []):
                 if getattr(entry, "enabled", False) and getattr(
                     entry, "key_present", False
@@ -3398,14 +3404,14 @@ class L2Engine:
                     or task.slot in list(getattr(entry, "capabilities", []) or [])
                 ]
                 if (
-                    qa_family
+                    qa_model_id
                     and task.slot != "independent_qa"
                     and getattr(cfg, "cross_family_isolated", False)
                 ):
                     capable = [
                         entry
                         for entry in capable
-                        if str(getattr(entry, "family", "") or "").lower() != qa_family
+                        if str(getattr(entry, "model_id", "") or "") != qa_model_id
                     ]
                 if not capable:
                     task.routed_model_id = ""

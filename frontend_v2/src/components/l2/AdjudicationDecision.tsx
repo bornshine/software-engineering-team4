@@ -11,7 +11,7 @@ interface AdjudicationDecisionProps {
     decisionNote: string,
     directorName: string,
     extra?: { authorized_extra_minutes?: number | null; unlimited?: boolean }
-  ) => void | Promise<void>;
+  ) => Promise<string | null>;
 }
 
 export function AdjudicationDecision({ data, busy, onDecide }: AdjudicationDecisionProps) {
@@ -66,13 +66,14 @@ export function AdjudicationDecision({ data, busy, onDecide }: AdjudicationDecis
               unlimited,
             }
           : undefined;
-      await onDecide(
+      const rejection = await onDecide(
         data.case_id,
         optionId,
         note.trim(),
         directorName.trim() || "人类导演",
         extra
       );
+      if (rejection) setError(rejection);
     } finally {
       setPendingOption("");
     }

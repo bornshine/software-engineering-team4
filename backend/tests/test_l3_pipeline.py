@@ -1097,10 +1097,10 @@ async def test_real_audio_contract_blocks_unregistered_ids_and_recovers_with_fee
             system_attempt["n"] += 1
             if system_attempt["n"] == 1:
                 # The LLM invents an alias that the deterministic producer never emits.
-                code = 'window.SFX = { defeat: "sfx_defeat" };\n'
+                code = 'window.GAME = { defeat(game) { game.playSound("sfx_defeat"); } };\n'
                 code += "// Existing behavior.\n" * 800 + "window.keepExistingBehavior = true;\n"
             else:
-                code = 'window.SFX = { defeat: "sfx_fail" };\n'
+                code = 'window.GAME = { defeat(game) { game.playSound("sfx_fail"); } };\n'
             return FakeLLMResult(
                 GeneratedCodeOutput(file_path="src/modules/core_game.js", code=code),
                 model_id="coder-real",

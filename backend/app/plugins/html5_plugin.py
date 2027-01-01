@@ -248,6 +248,53 @@ _ENGINE_LOOP_JS = """(function () {
   if (!Array.isArray(telemetry.module_ids)) telemetry.module_ids = [];
   if (typeof telemetry.module_updates !== "number") telemetry.module_updates = 0;
   if (typeof telemetry.module_renders !== "number") telemetry.module_renders = 0;
+  if (typeof telemetry.input_bridge_events !== "number") telemetry.input_bridge_events = 0;
+  if (typeof telemetry.input_bridge_effects !== "number") telemetry.input_bridge_effects = 0;
+  if (!telemetry.bridged_actions || typeof telemetry.bridged_actions !== "object" || Array.isArray(telemetry.bridged_actions)) {
+    telemetry.bridged_actions = {};
+  }
+  if (!Array.isArray(telemetry.input_bridge_errors)) telemetry.input_bridge_errors = [];
+  if (!Array.isArray(telemetry.input_bindings)) telemetry.input_bindings = [];
+  if (typeof telemetry.input_binding_count !== "number") telemetry.input_binding_count = 0;
+  if (typeof telemetry.copy_lookups !== "number") telemetry.copy_lookups = 0;
+  if (typeof telemetry.copy_missing_lookups !== "number") telemetry.copy_missing_lookups = 0;
+  if (!Array.isArray(telemetry.copy_missing_keys)) telemetry.copy_missing_keys = [];
+  if (!Array.isArray(telemetry.copy_conflicts)) telemetry.copy_conflicts = [];
+  if (typeof telemetry.copy_ready !== "boolean") telemetry.copy_ready = false;
+  if (typeof telemetry.copy_keys_loaded !== "number") telemetry.copy_keys_loaded = 0;
+  if (typeof telemetry.copy_assets_expected !== "number") telemetry.copy_assets_expected = 0;
+  if (typeof telemetry.copy_assets_loaded !== "number") telemetry.copy_assets_loaded = 0;
+  if (!Array.isArray(telemetry.copy_errors)) telemetry.copy_errors = [];
+  if (!Array.isArray(telemetry.rendered_texts)) telemetry.rendered_texts = [];
+
+  // Capture the text actually painted to canvas so the hard gate can verify
+  // that internal copy keys never reach the player-visible interface.
+  if (
+    typeof CanvasRenderingContext2D !== "undefined" &&
+    CanvasRenderingContext2D.prototype &&
+    !CanvasRenderingContext2D.prototype.__gamecraftTextProbe
+  ) {
+    ["fillText", "strokeText"].forEach(function (method) {
+      const original = CanvasRenderingContext2D.prototype[method];
+      if (typeof original !== "function") return;
+      CanvasRenderingContext2D.prototype[method] = function () {
+        try {
+          const text = arguments.length ? String(arguments[0]) : "";
+          const bucket = window.__GAMECRAFT_TEST__ && window.__GAMECRAFT_TEST__.rendered_texts;
+          if (text.trim() && Array.isArray(bucket) && bucket.indexOf(text) === -1 && bucket.length < 1000) {
+            bucket.push(text);
+          }
+        } catch (e) { /* telemetry must never break rendering */ }
+        return original.apply(this, arguments);
+      };
+    });
+    try {
+      Object.defineProperty(CanvasRenderingContext2D.prototype, "__gamecraftTextProbe", {
+        value: true,
+        enumerable: false,
+      });
+    } catch (e) {}
+  }
 
   // Thin runtime module contract: generated game modules register themselves
   // here; the runtime boots them, owns the RAF loop and forwards input.
@@ -264,12 +311,575 @@ _ENGINE_LOOP_JS = """(function () {
     return true;
   };
 
+  function hasOwn(obj, key) {
+    return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
+  function safeModuleId(mod) {
+    if (!mod) return "global";
+    return String(mod.module_id || mod.id || mod.name || "module");
+  }
+
+  // ---------------------------------------------------------------------
+  // Copy context: assemble every manifest narrative asset before modules boot.
+  // A module resolves its own namespace first (matched by path directory or
+  // module_id prefix, or an optional copyNamespace), then the merged fallback.
+  // ---------------------------------------------------------------------
+  const copyContext = {
+    ready: false,
+    expected_assets: 0,
+    loaded_assets: [],
+    namespaces: {},
+    narrativeByNamespace: {},
+    global: {},
+    conflicts: [],
+    errors: [],
+  };
+  let activeModule = null;
+  const moduleContexts = new WeakMap();
+
+  function deriveCopyNamespace(assetId, entry, relPath, data) {
+    const explicit = String(
+      (data && (data.copy_namespace || data.namespace || data.module_id || data.slice_id)) ||
+      (entry && (entry.copy_namespace || entry.namespace || entry.module_id)) || ""
+    ).trim();
+    if (explicit) return explicit;
+    const clean = String(relPath || "").replace(/\\\\/g, "/").replace(/^\\.\\//, "").split(/[?#]/)[0];
+    const match = clean.match(/(?:^|\\/)assets\\/data\\/([^/]+)\\//);
+    if (match) return match[1];
+    const id = String(assetId || "").replace(/^copy_/, "").replace(/_narrative$/, "");
+    return id || "default";
+  }
+
+  function mergeInteractionCopy(target, source, scope) {
+    if (!source || typeof source !== "object" || Array.isArray(source)) return;
+    Object.keys(source).forEach(function (key) {
+      const value = source[key];
+      if (typeof value !== "string" || !value.length) return;
+      if (!hasOwn(target, key)) {
+        target[key] = value;
+      } else if (target[key] !== value && copyContext.conflicts.length < 200) {
+        copyContext.conflicts.push({ namespace: scope, key: key });
+      }
+    });
+  }
+
+  async function assembleCopyContext() {
+    copyContext.ready = false;
+    copyContext.expected_assets = 0;
+    copyContext.loaded_assets = [];
+    copyContext.namespaces = {};
+    copyContext.narrativeByNamespace = {};
+    copyContext.global = {};
+    copyContext.conflicts = [];
+    copyContext.errors = [];
+    const loader = window.AssetLoader || null;
+    if (
+      !loader ||
+      typeof loader.loadManifest !== "function" ||
+      typeof loader.getJson !== "function" ||
+      typeof loader.listIds !== "function"
+    ) {
+      copyContext.errors.push("资源加载器不可用，无法装配叙事文案上下文。");
+    } else {
+      try {
+        await loader.loadManifest();
+      } catch (e) {
+        copyContext.errors.push("asset_manifest.json 加载失败：" + String(e && e.message || e));
+      }
+      if (!copyContext.errors.length) {
+        const candidates = [];
+        loader.listIds().forEach(function (assetId) {
+          let entry = typeof loader.getEntry === "function" ? loader.getEntry(assetId) : null;
+          if (typeof entry === "string") entry = { path: entry };
+          entry = entry && typeof entry === "object" ? entry : {};
+          const kind = String(entry.kind || "").toLowerCase();
+          const rel = String(entry.path || entry.file || "").replace(/\\\\/g, "/");
+          const looksNarrative =
+            kind === "narrative" ||
+            kind === "copy" ||
+            /^copy_/i.test(String(assetId || "")) ||
+            (kind === "json" && /(^|\\/)assets\\/data\\//i.test(rel));
+          if (looksNarrative) candidates.push({ assetId: assetId, entry: entry, rel: rel });
+        });
+        copyContext.expected_assets = candidates.length;
+        for (const candidate of candidates) {
+          try {
+            const data = await loader.getJson(candidate.assetId);
+            if (!data || typeof data !== "object" || Array.isArray(data)) {
+              copyContext.errors.push("叙事资产不是有效对象：" + candidate.assetId);
+              continue;
+            }
+            copyContext.loaded_assets.push(candidate.assetId);
+            if (!data.interaction_copy || typeof data.interaction_copy !== "object" || Array.isArray(data.interaction_copy)) {
+              copyContext.errors.push("叙事资产缺少 interaction_copy 对象：" + candidate.assetId);
+              continue;
+            }
+            const namespace = deriveCopyNamespace(candidate.assetId, candidate.entry, candidate.rel, data);
+            if (!hasOwn(copyContext.namespaces, namespace)) copyContext.namespaces[namespace] = {};
+            if (!hasOwn(copyContext.narrativeByNamespace, namespace)) {
+              copyContext.narrativeByNamespace[namespace] = Object.assign({}, data);
+            }
+            mergeInteractionCopy(copyContext.namespaces[namespace], data.interaction_copy, namespace);
+          } catch (e) {
+            copyContext.errors.push("读取叙事资产失败：" + candidate.assetId + "：" + String(e && e.message || e));
+          }
+        }
+        Object.keys(copyContext.namespaces).forEach(function (namespace) {
+          mergeInteractionCopy(copyContext.global, copyContext.namespaces[namespace], "global(" + namespace + ")");
+        });
+      }
+    }
+    copyContext.ready = true;
+    telemetry.copy_ready = true;
+    telemetry.copy_assets_expected = copyContext.expected_assets;
+    telemetry.copy_assets_loaded = copyContext.loaded_assets.length;
+    telemetry.copy_keys_loaded = Object.keys(copyContext.global).length;
+    telemetry.copy_conflicts = copyContext.conflicts.slice(0, 200);
+    telemetry.copy_errors = copyContext.errors.slice(0, 50);
+    return copyContext;
+  }
+
+  function copyNamespaceForModule(mod) {
+    if (!mod) return "";
+    const explicit = String(mod.copyNamespace || mod.narrativeNamespace || mod.copy_namespace || "").trim();
+    if (explicit && hasOwn(copyContext.namespaces, explicit)) return explicit;
+    const namespaces = Object.keys(copyContext.namespaces).sort(function (a, b) {
+      return b.length - a.length;
+    });
+    const moduleId = String(mod.module_id || mod.id || mod.name || "").toLowerCase();
+    if (!moduleId) return "";
+    for (const namespace of namespaces) {
+      const ns = namespace.toLowerCase();
+      if (moduleId === ns || moduleId.indexOf(ns + "_") === 0 || ns.indexOf(moduleId + "_") === 0) {
+        return namespace;
+      }
+    }
+    return "";
+  }
+
+  function copyMapForModule(mod) {
+    const namespace = copyNamespaceForModule(mod);
+    return namespace && hasOwn(copyContext.namespaces, namespace)
+      ? copyContext.namespaces[namespace]
+      : copyContext.global;
+  }
+
+  function formatCopy(template, params) {
+    if (!params || typeof params !== "object") return template;
+    return String(template).replace(/\\{([A-Za-z0-9_.-]+)\\}/g, function (match, name) {
+      return hasOwn(params, name) ? String(params[name]) : match;
+    });
+  }
+
+  function resolveInteractionCopyFor(mod, key, params) {
+    const textKey = key === undefined || key === null ? "" : String(key);
+    const namespace = copyNamespaceForModule(mod);
+    const namespaced = namespace ? copyContext.namespaces[namespace] : null;
+    let text = null;
+    if (namespaced && hasOwn(namespaced, textKey)) text = namespaced[textKey];
+    else if (hasOwn(copyContext.global, textKey)) text = copyContext.global[textKey];
+    if (typeof text === "string" && text.length) {
+      telemetry.copy_lookups += 1;
+      return formatCopy(text, params);
+    }
+    telemetry.copy_missing_lookups += 1;
+    const label = (mod ? safeModuleId(mod) + ":" : "") + textKey;
+    if (telemetry.copy_missing_keys.indexOf(label) === -1) telemetry.copy_missing_keys.push(label);
+    return textKey;
+  }
+
+  window.readInteractionCopy = function (key, params) {
+    return resolveInteractionCopyFor(activeModule, key, params);
+  };
+  window.read_interaction_copy = window.readInteractionCopy;
+
+  function withModuleContext(mod, fn) {
+    const previous = activeModule;
+    activeModule = mod;
+    try {
+      const result = fn();
+      if (result && typeof result.then === "function") {
+        return result.then(
+          function (value) {
+            activeModule = previous;
+            return value;
+          },
+          function (error) {
+            activeModule = previous;
+            throw error;
+          }
+        );
+      }
+      activeModule = previous;
+      return result;
+    } catch (error) {
+      activeModule = previous;
+      throw error;
+    }
+  }
+
+  function createSharedView(baseShared, mod) {
+    if (typeof Proxy === "undefined") return baseShared;
+    const namespace = copyNamespaceForModule(mod);
+    const copy = copyMapForModule(mod);
+    const baseNarrative =
+      (namespace && hasOwn(copyContext.narrativeByNamespace, namespace)
+        ? copyContext.narrativeByNamespace[namespace]
+        : {}) || {};
+    const narrative = Object.assign({}, baseNarrative, { interaction_copy: copy });
+    return new Proxy(baseShared, {
+      get: function (target, prop) {
+        if (prop === "interaction_copy") {
+          return hasOwn(target, prop) ? Reflect.get(target, prop, target) : copy;
+        }
+        if (prop === "narrative") {
+          const current = Reflect.get(target, prop, target);
+          if (current && typeof current === "object") {
+            const merged = Object.assign({}, current);
+            if (!merged.interaction_copy || typeof merged.interaction_copy !== "object") {
+              merged.interaction_copy = copy;
+            }
+            return merged;
+          }
+          return narrative;
+        }
+        return Reflect.get(target, prop, target);
+      },
+      set: function (target, prop, value) {
+        target[prop] = value;
+        return true;
+      },
+      has: function (target, prop) {
+        return prop === "interaction_copy" || prop === "narrative" || Reflect.has(target, prop);
+      },
+      ownKeys: function (target) {
+        const keys = Reflect.ownKeys(target);
+        ["narrative", "interaction_copy"].forEach(function (key) {
+          if (keys.indexOf(key) === -1) keys.push(key);
+        });
+        return keys;
+      },
+      getOwnPropertyDescriptor: function (target, prop) {
+        if ((prop === "interaction_copy" || prop === "narrative") && !hasOwn(target, prop)) {
+          return {
+            enumerable: true,
+            configurable: true,
+            writable: true,
+            value: prop === "interaction_copy" ? copy : narrative,
+          };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+  }
+
+  function getModuleContext(mod) {
+    if (!gameContext) return gameContext;
+    if (moduleContexts.has(mod)) return moduleContexts.get(mod);
+    const view = Object.create(gameContext);
+    view.shared = createSharedView(gameContext.shared, mod);
+    view.readInteractionCopy = function (key, params) {
+      return resolveInteractionCopyFor(mod, key, params);
+    };
+    view.read_interaction_copy = view.readInteractionCopy;
+    moduleContexts.set(mod, view);
+    return view;
+  }
+
+  // ---------------------------------------------------------------------
+  // Input bridge: modules declare physical bindings; the runtime converts
+  // real keyboard/pointer events into the SAME semantic actions consumed by
+  // gameplay handleInput (and by frozen runtime acceptance scenarios).
+  // ---------------------------------------------------------------------
+  const inputBindings = [];
+  let inputBindingErrors = [];
+
+  function bindingDevice(value) {
+    const raw = String(value || "").toLowerCase();
+    if (raw === "keyboard" || raw === "key" || raw === "keys") return "keyboard";
+    if (raw === "pointer" || raw === "mouse") return "pointer";
+    return "";
+  }
+
+  function recordBindingError(message) {
+    if (inputBindingErrors.length < 50) inputBindingErrors.push(String(message));
+  }
+
+  function keyDefaults(name) {
+    if (/^Key[A-Z]$/.test(name)) return { code: name, key: name.slice(3).toLowerCase() };
+    if (/^Digit[0-9]$/.test(name)) return { code: name, key: name.slice(5) };
+    const special = {
+      Space: " ",
+      Enter: "Enter",
+      Escape: "Escape",
+      Tab: "Tab",
+      Backspace: "Backspace",
+      ArrowLeft: "ArrowLeft",
+      ArrowRight: "ArrowRight",
+      ArrowUp: "ArrowUp",
+      ArrowDown: "ArrowDown",
+    };
+    if (hasOwn(special, name)) return { code: name, key: special[name] };
+    if (name.length === 1) {
+      const upper = name.toUpperCase();
+      return { code: /[A-Z]/.test(upper) ? "Key" + upper : "Digit" + upper, key: name };
+    }
+    return { code: name, key: null };
+  }
+
+  function addBinding(mod, spec, defaultDevice, defaultEvent, defaultCode, defaultKey) {
+    if (spec === undefined || spec === null) return;
+    if (Array.isArray(spec)) {
+      spec.forEach(function (item) {
+        addBinding(mod, item, defaultDevice, defaultEvent, defaultCode, defaultKey);
+      });
+      return;
+    }
+    if (typeof spec === "string") spec = { action: spec };
+    if (typeof spec !== "object") {
+      recordBindingError(safeModuleId(mod) + ": 输入绑定必须是动作名或描述对象。");
+      return;
+    }
+    const device = bindingDevice(spec.device || spec.kind || spec.type || defaultDevice);
+    if (!device) {
+      recordBindingError(safeModuleId(mod) + ": 输入绑定缺少 keyboard/pointer 设备类型。");
+      return;
+    }
+    const action = typeof (spec.action || spec.handler) === "string" ? String(spec.action || spec.handler).trim() : "";
+    if (!action) {
+      recordBindingError(safeModuleId(mod) + ": 输入绑定缺少语义动作 action。");
+      return;
+    }
+    const eventName = String(
+      spec.event || spec.on || defaultEvent || (device === "keyboard" ? "keydown" : "pointerdown")
+    ).toLowerCase();
+    if (device === "keyboard" && eventName !== "keydown" && eventName !== "keyup") {
+      recordBindingError(safeModuleId(mod) + ": keyboard 仅支持 keydown/keyup，收到 " + eventName);
+      return;
+    }
+    if (
+      device === "pointer" &&
+      ["pointerdown", "pointermove", "pointerup", "click", "dblclick", "wheel"].indexOf(eventName) === -1
+    ) {
+      recordBindingError(safeModuleId(mod) + ": 不支持的 pointer 事件 " + eventName);
+      return;
+    }
+    let codes = [];
+    let keys = [];
+    if (device === "keyboard") {
+      if (Array.isArray(spec.codes)) codes = spec.codes.slice();
+      if (spec.code !== undefined && spec.code !== null) codes.push(spec.code);
+      if (defaultCode !== undefined && defaultCode !== null) codes.push(defaultCode);
+      if (Array.isArray(spec.keys)) keys = spec.keys.slice();
+      if (spec.key !== undefined && spec.key !== null) keys.push(spec.key);
+      if (defaultKey !== undefined && defaultKey !== null) keys.push(defaultKey);
+      codes = codes.filter(function (item, index) { return item !== null && item !== undefined && codes.indexOf(item) === index; });
+      keys = keys.filter(function (item, index) { return item !== null && item !== undefined && keys.indexOf(item) === index; });
+      if (!codes.length && !keys.length) {
+        recordBindingError(safeModuleId(mod) + ": keyboard 绑定 " + action + " 缺少 code/key。");
+        return;
+      }
+    }
+    const payload =
+      spec.payload && typeof spec.payload === "object" && !Array.isArray(spec.payload)
+        ? Object.assign({}, spec.payload)
+        : {};
+    const base = {
+      mod: mod,
+      device: device,
+      event: eventName,
+      action: action,
+      repeat: spec.repeat !== false,
+      payload: payload,
+    };
+    if (typeof spec.button === "number") base.button = spec.button;
+    if (device === "keyboard") {
+      // `code` is the canonical physical key selector. Key-only aliases are
+      // accepted for convenience when a module author writes { key: "a" }.
+      if (codes.length) {
+        codes.forEach(function (code) {
+          inputBindings.push(Object.assign({}, base, { code: String(code), key: null }));
+        });
+      } else {
+        keys.forEach(function (key) {
+          inputBindings.push(Object.assign({}, base, { code: null, key: String(key) }));
+        });
+      }
+    } else {
+      inputBindings.push(base);
+    }
+  }
+
+  function addBindingGroup(mod, group, device) {
+    if (group === undefined || group === null) return;
+    if (Array.isArray(group)) {
+      group.forEach(function (item) { addBinding(mod, item, device, null, null, null); });
+      return;
+    }
+    if (typeof group !== "object") {
+      recordBindingError(safeModuleId(mod) + ": inputBindings." + device + " 必须是数组或映射对象。");
+      return;
+    }
+    Object.keys(group).forEach(function (name) {
+      if (device === "keyboard") {
+        const defaults = keyDefaults(name);
+        addBinding(mod, group[name], "keyboard", "keydown", defaults.code, defaults.key);
+      } else {
+        addBinding(mod, group[name], "pointer", name, null, null);
+      }
+    });
+  }
+
+  function normalizeAllBindings(modules) {
+    inputBindings.length = 0;
+    inputBindingErrors = [];
+    (modules || []).forEach(function (mod) {
+      const raw = mod && mod.inputBindings;
+      if (raw === undefined || raw === null) return;
+      if (Array.isArray(raw)) {
+        raw.forEach(function (item) { addBinding(mod, item, null, null, null, null); });
+        return;
+      }
+      if (typeof raw !== "object") {
+        recordBindingError(safeModuleId(mod) + ": inputBindings 必须是数组或对象。");
+        return;
+      }
+      if (typeof raw.action === "string" || raw.code !== undefined || raw.key !== undefined) {
+        addBinding(mod, raw, null, null, null, null);
+        return;
+      }
+      let grouped = false;
+      if (raw.keyboard !== undefined) { grouped = true; addBindingGroup(mod, raw.keyboard, "keyboard"); }
+      if (raw.keys !== undefined) { grouped = true; addBindingGroup(mod, raw.keys, "keyboard"); }
+      if (raw.pointer !== undefined) { grouped = true; addBindingGroup(mod, raw.pointer, "pointer"); }
+      if (raw.mouse !== undefined) { grouped = true; addBindingGroup(mod, raw.mouse, "pointer"); }
+      if (!grouped) {
+        Object.keys(raw).forEach(function (name) {
+          const defaults = keyDefaults(name);
+          addBinding(mod, raw[name], "keyboard", "keydown", defaults.code, defaults.key);
+        });
+      }
+    });
+    telemetry.input_binding_count = inputBindings.length;
+    telemetry.input_bindings = listInputBindings();
+    telemetry.input_binding_errors = inputBindingErrors.slice(0, 50);
+  }
+
+  function serializeInputBinding(binding) {
+    const out = {
+      module_id: safeModuleId(binding.mod),
+      device: binding.device,
+      event: binding.event,
+      action: binding.action,
+    };
+    if (binding.code !== null && binding.code !== undefined) out.code = String(binding.code);
+    if (binding.key !== null && binding.key !== undefined) out.key = String(binding.key);
+    if (typeof binding.button === "number") out.button = binding.button;
+    return out;
+  }
+
+  function listInputBindings() {
+    return inputBindings.map(serializeInputBinding);
+  }
+
+  function readModuleSnapshot(mod, view) {
+    const fn = mod.snapshot || mod.getSnapshot;
+    if (typeof fn !== "function") return { ok: false, value: null };
+    try {
+      const value = withModuleContext(mod, function () { return fn.call(mod, view); });
+      if (value && typeof value.then === "function") {
+        value.catch(function () {});
+        return { ok: false, value: null };
+      }
+      return { ok: true, value: value };
+    } catch (e) {
+      return { ok: false, value: null };
+    }
+  }
+
+  function callBoundAction(binding, evPayload) {
+    const mod = binding.mod;
+    const fn = mod && (mod.handleInput || mod.onInput);
+    if (typeof fn !== "function") {
+      recordBindingError(safeModuleId(mod) + ": 声明了输入动作 " + binding.action + " 却没有 handleInput。");
+      telemetry.input_bridge_errors = inputBindingErrors.slice(0, 50);
+      return false;
+    }
+    const view = getModuleContext(mod);
+    const payload = Object.assign({}, binding.payload || {}, evPayload || {});
+    const before = readModuleSnapshot(mod, view);
+    let result;
+    try {
+      result = withModuleContext(mod, function () {
+        return fn.call(mod, binding.action, payload, view);
+      });
+    } catch (e) {
+      if (telemetry.input_bridge_errors.length < 50) {
+        telemetry.input_bridge_errors.push(safeModuleId(mod) + ": " + binding.action + " 执行失败：" + String(e && e.message || e));
+      }
+      return false;
+    }
+    if (result && typeof result.then === "function") {
+      result.catch(function (e) {
+        if (telemetry.input_bridge_errors.length < 50) {
+          telemetry.input_bridge_errors.push(safeModuleId(mod) + ": " + binding.action + " 异步执行失败：" + String(e && e.message || e));
+        }
+      });
+    }
+    const after = readModuleSnapshot(mod, view);
+    let changed = false;
+    if (before.ok && after.ok) {
+      try {
+        changed = JSON.stringify(before.value) !== JSON.stringify(after.value);
+      } catch (e) { changed = false; }
+    }
+    telemetry.input_bridge_events += 1;
+    telemetry.bridged_actions[binding.action] = (telemetry.bridged_actions[binding.action] || 0) + 1;
+    if (changed) telemetry.input_bridge_effects += 1;
+    telemetry.last_bridged_input = {
+      module_id: safeModuleId(mod),
+      device: binding.device,
+      event: binding.event,
+      code: binding.code || "",
+      key: binding.key || "",
+      action: binding.action,
+      handled: result === true || !!(result && typeof result === "object" && result.ok === true),
+      changed: changed,
+    };
+    return true;
+  }
+
+  function dispatchBoundInput(device, eventName, ev) {
+    if (!gameContext || !inputBindings.length) return 0;
+    const payload = ev || {};
+    let invoked = 0;
+    inputBindings.forEach(function (binding) {
+      if (binding.device !== device || binding.event !== eventName) return;
+      if (device === "keyboard") {
+        if (binding.code !== null && binding.code !== undefined && binding.code !== payload.code) return;
+        if (binding.key !== null && binding.key !== undefined && binding.key !== payload.key) return;
+        if (payload.repeat && binding.repeat === false) return;
+      } else if (
+        typeof binding.button === "number" &&
+        typeof payload.button === "number" &&
+        binding.button !== payload.button
+      ) {
+        return;
+      }
+      if (callBoundAction(binding, payload)) invoked += 1;
+    });
+    return invoked;
+  }
+
   function dispatchInput(action, payload) {
     if (!gameContext) return;
     for (const mod of gameModules) {
       if (!mod || typeof mod !== "object") continue;
       const fn = mod.handleInput || mod.onInput;
-      if (typeof fn === "function") fn(action, payload, gameContext);
+      if (typeof fn === "function") {
+        withModuleContext(mod, function () { fn(action, payload, getModuleContext(mod)); });
+      }
     }
   }
 
@@ -282,11 +892,24 @@ _ENGINE_LOOP_JS = """(function () {
   function onKeyDown(ev) {
     keys.add(ev.code || ev.key);
     telemetry.input_events += 1;
-    dispatchInput("keydown", { code: ev.code || ev.key || "", key: ev.key || "" });
+    const payload = {
+      code: ev.code || ev.key || "",
+      key: ev.key || "",
+      repeat: !!ev.repeat,
+      altKey: !!ev.altKey,
+      ctrlKey: !!ev.ctrlKey,
+      metaKey: !!ev.metaKey,
+      shiftKey: !!ev.shiftKey,
+    };
+    dispatchInput("keydown", payload);
+    dispatchBoundInput("keyboard", "keydown", payload);
   }
 
   function onKeyUp(ev) {
     keys.delete(ev.code || ev.key);
+    const payload = { code: ev.code || ev.key || "", key: ev.key || "" };
+    dispatchInput("keyup", payload);
+    dispatchBoundInput("keyboard", "keyup", payload);
   }
 
   function attachCanvasPointer(canvas) {
@@ -298,20 +921,68 @@ _ENGINE_LOOP_JS = """(function () {
       pointer.down = true;
       pointer.clicks += 1;
       telemetry.input_events += 1;
-      dispatchInput("pointerdown", {
+      const payload = {
         x: pointer.x,
         y: pointer.y,
         clicks: pointer.clicks,
-      });
+        button: typeof ev.button === "number" ? ev.button : 0,
+        buttons: typeof ev.buttons === "number" ? ev.buttons : 0,
+        altKey: !!ev.altKey,
+        ctrlKey: !!ev.ctrlKey,
+        metaKey: !!ev.metaKey,
+        shiftKey: !!ev.shiftKey,
+      };
+      dispatchInput("pointerdown", payload);
+      dispatchBoundInput("pointer", "pointerdown", payload);
     });
     canvas.addEventListener("pointermove", (ev) => {
       const rect = canvas.getBoundingClientRect();
       pointer.x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width;
       pointer.y = ((ev.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height;
+      const payload = {
+        x: pointer.x,
+        y: pointer.y,
+        clicks: pointer.clicks,
+        button: typeof ev.button === "number" ? ev.button : 0,
+        buttons: typeof ev.buttons === "number" ? ev.buttons : 0,
+        altKey: !!ev.altKey,
+        ctrlKey: !!ev.ctrlKey,
+        metaKey: !!ev.metaKey,
+        shiftKey: !!ev.shiftKey,
+      };
+      dispatchBoundInput("pointer", "pointermove", payload);
     });
-    window.addEventListener("pointerup", () => {
+    canvas.addEventListener("click", (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const payload = {
+        x: ((ev.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width,
+        y: ((ev.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height,
+        clicks: pointer.clicks,
+        button: typeof ev.button === "number" ? ev.button : 0,
+      };
+      dispatchBoundInput("pointer", "click", payload);
+      if (ev.detail >= 2) dispatchBoundInput("pointer", "dblclick", payload);
+    });
+    window.addEventListener("pointerup", (ev) => {
       pointer.down = false;
+      const payload = {
+        x: pointer.x,
+        y: pointer.y,
+        clicks: pointer.clicks,
+        button: typeof ev.button === "number" ? ev.button : 0,
+      };
+      dispatchInput("pointerup", payload);
+      dispatchBoundInput("pointer", "pointerup", payload);
     });
+    canvas.addEventListener("wheel", (ev) => {
+      const payload = {
+        x: pointer.x,
+        y: pointer.y,
+        deltaX: Number(ev.deltaX) || 0,
+        deltaY: Number(ev.deltaY) || 0,
+      };
+      dispatchBoundInput("pointer", "wheel", payload);
+    }, { passive: true });
   }
 
   function defaultBootstrap() {
@@ -460,7 +1131,10 @@ _ENGINE_LOOP_JS = """(function () {
         }
         for (const mod of valid) {
           const fn = mod.reset || mod.initialize || mod.init;
-          if (typeof fn === "function") await fn.call(mod, gameContext);
+          if (typeof fn === "function") {
+            const view = getModuleContext(mod);
+            await withModuleContext(mod, function () { return fn.call(mod, view); });
+          }
         }
       },
       tick: async function (seconds) {
@@ -474,7 +1148,10 @@ _ENGINE_LOOP_JS = """(function () {
         for (let index = 0; index < steps; index += 1) {
           for (const mod of valid) {
             const fn = mod.update || mod.tick;
-            if (typeof fn === "function") await fn.call(mod, dt, gameContext);
+            if (typeof fn === "function") {
+              const view = getModuleContext(mod);
+              await withModuleContext(mod, function () { return fn.call(mod, dt, view); });
+            }
           }
         }
       },
@@ -483,7 +1160,10 @@ _ENGINE_LOOP_JS = """(function () {
         for (const mod of valid) {
           const fn = mod.acceptanceAct || mod.handleInput || mod.onInput;
           if (typeof fn === "function") {
-            const result = await fn.call(mod, action, payload, gameContext);
+            const view = getModuleContext(mod);
+            const result = await withModuleContext(mod, function () {
+              return fn.call(mod, action, payload, view);
+            });
             if (result === true) handled = true;
           }
         }
@@ -495,7 +1175,8 @@ _ENGINE_LOOP_JS = """(function () {
           const mod = valid[index];
           const fn = mod.snapshot || mod.getSnapshot;
           if (typeof fn !== "function") continue;
-          const raw = await fn.call(mod, gameContext);
+          const view = getModuleContext(mod);
+          const raw = await withModuleContext(mod, function () { return fn.call(mod, view); });
           if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
           for (const key of Object.keys(raw)) {
             if (!Object.prototype.hasOwnProperty.call(result, key)) result[key] = raw[key];
@@ -526,9 +1207,15 @@ _ENGINE_LOOP_JS = """(function () {
     keys,
     pointer,
     telemetry,
+    copy: copyContext,
+    listInputBindings: listInputBindings,
+    refreshInputBindings: function () {
+      normalizeAllBindings(gameModules);
+      return listInputBindings();
+    },
   };
 
-  function bootRegisteredModules() {
+  async function bootRegisteredModules() {
     const canvas =
       document.getElementById("game-canvas") || document.querySelector("canvas");
     const ctx = canvas ? canvas.getContext("2d") : null;
@@ -552,6 +1239,12 @@ _ENGINE_LOOP_JS = """(function () {
       shared: {},
       assets: window.AssetLoader || null,
       engine: window.EngineLoop || null,
+      readInteractionCopy: function (key, params) {
+        return resolveInteractionCopyFor(null, key, params);
+      },
+      read_interaction_copy: function (key, params) {
+        return resolveInteractionCopyFor(null, key, params);
+      },
       setScore: function (value) {
         const n = Number(value);
         telemetry.score = Number.isFinite(n) ? n : 0;
@@ -590,9 +1283,21 @@ _ENGINE_LOOP_JS = """(function () {
     telemetry.module_ids = valid.map(function (m, i) {
       return String(m.module_id || m.id || m.name || ("module_" + (i + 1)));
     });
+    await assembleCopyContext();
+    normalizeAllBindings(valid);
+    window.__GAMECRAFT_COPY_CONTEXT__ = copyContext;
+    if (copyContext.errors.length) {
+      console.warn("GAMECRAFT_COPY_CONTEXT 装配存在错误：" + copyContext.errors.join(" | "));
+    }
+    if (inputBindingErrors.length) {
+      console.warn("GAMECRAFT_INPUT_BINDINGS 声明存在错误：" + inputBindingErrors.join(" | "));
+    }
     for (const mod of valid) {
       const initFn = mod.init || mod.initialize;
-      if (typeof initFn === "function") initFn(gameContext);
+      if (typeof initFn === "function") {
+        const view = getModuleContext(mod);
+        await withModuleContext(mod, function () { return initFn.call(mod, view); });
+      }
     }
     if (window.__GAMECRAFT_ACCEPTANCE__ === undefined || window.__GAMECRAFT_ACCEPTANCE__ === null) {
       window.__GAMECRAFT_ACCEPTANCE__ = createAcceptanceFacade(valid);
@@ -602,14 +1307,18 @@ _ENGINE_LOOP_JS = """(function () {
         telemetry.module_updates += 1;
         for (const mod of valid) {
           const fn = mod.update || mod.tick;
-          if (typeof fn === "function") fn(dt, gameContext);
+          if (typeof fn === "function") {
+            withModuleContext(mod, function () { fn.call(mod, dt, getModuleContext(mod)); });
+          }
         }
       },
       function (dt) {
         telemetry.module_renders += 1;
         for (const mod of valid) {
           const fn = mod.render || mod.draw;
-          if (typeof fn === "function") fn(gameContext, dt);
+          if (typeof fn === "function") {
+            withModuleContext(mod, function () { fn.call(mod, getModuleContext(mod), dt); });
+          }
         }
         if (framesEl) framesEl.textContent = String(telemetry.frames);
       }
@@ -617,7 +1326,7 @@ _ENGINE_LOOP_JS = """(function () {
     return true;
   }
 
-  window.addEventListener("DOMContentLoaded", () => {
+  window.addEventListener("DOMContentLoaded", async () => {
     if (window.AssetLoader && typeof window.AssetLoader.loadManifest === "function") {
       window.AssetLoader.loadManifest().catch(() => {});
     }
@@ -627,7 +1336,7 @@ _ENGINE_LOOP_JS = """(function () {
     });
     if (gameModules.length > 0) {
       if (!running && !window.__GAMECRAFT_CUSTOM_LOOP__) {
-        bootRegisteredModules();
+        await bootRegisteredModules();
       }
       return;
     }
@@ -961,29 +1670,106 @@ async def _run_cdp_gate(
                 })()"""
             )
 
-            # Dispatch real CDP mouse click and keyboard inputs
+            # Dispatch real CDP mouse and keyboard inputs. Prefer the physical
+            # keys/buttons the page itself declared in inputBindings so the
+            # bridge is exercised through the same path a player uses.
             rect = (before or {}).get("canvasRect") or {"x": 200, "y": 200, "w": 300, "h": 200}
             cx = float(rect["x"]) + float(rect["w"]) * 0.5
             cy = float(rect["y"]) + float(rect["h"]) * 0.5
             await _send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy})
-            await _send(
-                "Input.dispatchMouseEvent",
-                {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
-            )
-            await asyncio.sleep(0.08)
-            await _send(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
-            )
+            before_tel = before.get("telemetry") if isinstance(before, dict) else None
+            declared_bindings = []
+            if isinstance(before_tel, dict) and isinstance(before_tel.get("input_bindings"), list):
+                declared_bindings = [b for b in before_tel["input_bindings"] if isinstance(b, dict)]
+            pointer_bindings = [b for b in declared_bindings if b.get("device") == "pointer"]
+            pointer_events = {str(b.get("event") or "") for b in pointer_bindings}
+            pointer_buttons = {int(b.get("button", 0)) for b in pointer_bindings}
+            if not pointer_buttons:
+                pointer_buttons = {0}
+            if pointer_events.intersection({"pointerdown", "pointerup", "click", "dblclick"}):
+                pointer_buttons.add(0)
+            if "dblclick" in pointer_events:
+                pointer_buttons.add(0)
+            button_names = {0: "left", 1: "middle", 2: "right"}
+            for button in sorted(pointer_buttons):
+                for click_count in ([1, 2] if "dblclick" in pointer_events and button == 0 else [1]):
+                    await _send(
+                        "Input.dispatchMouseEvent",
+                        {
+                            "type": "mousePressed",
+                            "x": cx,
+                            "y": cy,
+                            "button": button_names.get(button, "left"),
+                            "clickCount": click_count,
+                        },
+                    )
+                    await asyncio.sleep(0.08)
+                    await _send(
+                        "Input.dispatchMouseEvent",
+                        {
+                            "type": "mouseReleased",
+                            "x": cx,
+                            "y": cy,
+                            "button": button_names.get(button, "left"),
+                            "clickCount": click_count,
+                        },
+                    )
+                    await asyncio.sleep(0.06)
+            if "wheel" in pointer_events:
+                await _send(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseWheel", "x": cx, "y": cy, "deltaX": 0, "deltaY": 120},
+                )
+                await asyncio.sleep(0.08)
 
-            key_list = [("ArrowRight", "ArrowRight", 39), ("KeyD", "d", 68), ("Space", " ", 32)]
+            def _cdp_key(code: str, raw_key: str = "") -> tuple[str, str, int]:
+                if code.startswith("Key") and len(code) == 4:
+                    return code, (raw_key if len(raw_key) == 1 else code[3].lower()), ord(code[3].upper())
+                if code.startswith("Digit") and len(code) == 6 and code[5].isdigit():
+                    return code, code[5], ord(code[5])
+                table = {
+                    "Space": (" ", " ", 32),
+                    "Enter": ("Enter", "Enter", 13),
+                    "Escape": ("Escape", "Escape", 27),
+                    "Tab": ("Tab", "Tab", 9),
+                    "Backspace": ("Backspace", "Backspace", 8),
+                    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37),
+                    "ArrowUp": ("ArrowUp", "ArrowUp", 38),
+                    "ArrowRight": ("ArrowRight", "ArrowRight", 39),
+                    "ArrowDown": ("ArrowDown", "ArrowDown", 40),
+                }
+                if code in table:
+                    key, default_key, vk = table[code]
+                    return code, raw_key if raw_key else default_key, vk
+                return code, raw_key or code, 0
+
+            key_list: list[tuple[str, str, int]] = []
+            seen_codes: set[str] = set()
+
+            def _add_key(code: str, raw_key: str = "") -> None:
+                if not code or code in seen_codes:
+                    return
+                seen_codes.add(code)
+                triplet = _cdp_key(code, raw_key)
+                key_list.append((triplet[0], triplet[1], triplet[2]))
+
+            for binding in declared_bindings:
+                if binding.get("device") != "keyboard":
+                    continue
+                raw_code = str(binding.get("code") or binding.get("key") or "")
+                if raw_code:
+                    _add_key(raw_code, str(binding.get("key") or ""))
+            for code, key_val, vk in [("ArrowRight", "ArrowRight", 39), ("KeyD", "d", 68), ("Space", " ", 32)]:
+                if code not in seen_codes:
+                    seen_codes.add(code)
+                    key_list.append((code, key_val, vk))
             for scenario in scenarios:
                 for raw_key in scenario.get("keys") or []:
                     if isinstance(raw_key, str) and raw_key.strip():
                         k = raw_key.strip()
-                        key_list.append((k, k, 0))
+                        _add_key(k, k)
 
-            for code, key_val, vk in key_list[:8]:
+            for code, key_val, vk in key_list[:24]:
                 await _send(
                     "Input.dispatchKeyEvent",
                     {"type": "keyDown", "code": code, "key": key_val, "windowsVirtualKeyCode": vk},
@@ -1695,6 +2481,121 @@ class Html5CanvasPlugin(GameEnginePlugin):
             )
             if not c8:
                 errors.append(c8_detail)
+
+            # The runtime runs a real, player-operable game only when (a) the
+            # manifest's narrative copy is assembled before boot, (b) player-
+            # visible text is localized/readable instead of raw key names,
+            # and (c) real keyboard/pointer events are bridged into semantic
+            # gameplay actions that actually change snapshotted state.
+            if runtime_mode == "modules":
+                copy_ready = bool(after_tel_map.get("copy_ready"))
+                copy_expected = int(after_tel_map.get("copy_assets_expected") or 0)
+                copy_loaded = int(after_tel_map.get("copy_assets_loaded") or 0)
+                copy_keys = int(after_tel_map.get("copy_keys_loaded") or 0)
+                copy_missing = int(after_tel_map.get("copy_missing_lookups") or 0)
+                copy_errors = [str(item) for item in (after_tel_map.get("copy_errors") or [])]
+                c9 = (
+                    copy_ready
+                    and not copy_errors
+                    and copy_loaded >= copy_expected
+                    and copy_missing == 0
+                )
+                if c9:
+                    c9_detail = (
+                        f"叙事文案上下文已装配：{copy_loaded}/{copy_expected} 份资产，"
+                        f"{copy_keys} 个键，运行期缺键 {copy_missing} 次。"
+                    )
+                else:
+                    c9_parts = [
+                        f"ready={copy_ready}",
+                        f"assets={copy_loaded}/{copy_expected}",
+                        f"keys={copy_keys}",
+                        f"missing_lookups={copy_missing}",
+                    ]
+                    if copy_errors:
+                        c9_parts.append("errors=" + "; ".join(copy_errors[:3]))
+                    c9_detail = "叙事文案上下文未正确装配（" + "，".join(c9_parts) + "）。"
+                checks.append(BuildVerifyCheck(name="interaction_copy_context", passed=c9, detail=c9_detail))
+                if not c9:
+                    errors.append(c9_detail)
+
+                rendered_texts = [str(item) for item in (after_tel_map.get("rendered_texts") or [])]
+                visible_corpus = " ".join(
+                    [
+                        str(after.get("visibleTextJoined") or ""),
+                        hud_text,
+                        " ".join(rendered_texts),
+                    ]
+                )
+                raw_identifier_re = re.compile(
+                    r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])"
+                )
+                raw_leaks = sorted(set(raw_identifier_re.findall(visible_corpus)))
+                c10 = len(raw_leaks) == 0
+                checks.append(
+                    BuildVerifyCheck(
+                        name="interaction_copy_no_raw_keys",
+                        passed=c10,
+                        detail=(
+                            "玩家可见的 HUD/画布文本未出现内部键名或内部状态标识。"
+                            if c10
+                            else "玩家可见界面仍显示原始内部键名/状态标识：" + "、".join(raw_leaks[:8])
+                        ),
+                    )
+                )
+                if not c10:
+                    errors.append("玩家可见界面仍显示原始内部键名/状态标识：" + "、".join(raw_leaks[:8]))
+
+                bindings = [b for b in (after_tel_map.get("input_bindings") or []) if isinstance(b, dict)]
+                binding_errors = [str(item) for item in (after_tel_map.get("input_binding_errors") or [])]
+                declared_count = int(after_tel_map.get("input_binding_count") or len(bindings))
+                c11 = declared_count >= 1 and bool(bindings) and not binding_errors
+                if c11:
+                    summaries = []
+                    for b in bindings[:5]:
+                        physical = b.get("code") or b.get("key") or b.get("event") or "?"
+                        summaries.append(f"{b.get('module_id', '?')}:{physical}→{b.get('action', '?')}")
+                    c11_detail = f"已声明 {declared_count} 条真实输入绑定：" + "，".join(summaries)
+                else:
+                    c11_detail = (
+                        "玩家输入绑定缺失或无效："
+                        f"bindings={declared_count}，errors={'；'.join(binding_errors[:3]) or '无'}。"
+                    )
+                checks.append(
+                    BuildVerifyCheck(name="human_input_bridge_declared", passed=c11, detail=c11_detail)
+                )
+                if not c11:
+                    errors.append(c11_detail)
+
+                bridge_before = before_tel if isinstance(before_tel, dict) else {}
+                bridge_events = int(after_tel_map.get("input_bridge_events") or 0) - int(
+                    bridge_before.get("input_bridge_events") or 0
+                )
+                bridge_effects = int(after_tel_map.get("input_bridge_effects") or 0) - int(
+                    bridge_before.get("input_bridge_effects") or 0
+                )
+                bridge_errors = [str(item) for item in (after_tel_map.get("input_bridge_errors") or [])]
+                c12 = bridge_events > 0 and bridge_effects > 0 and not bridge_errors
+                if c12:
+                    actions = after_tel_map.get("bridged_actions") or {}
+                    c12_detail = (
+                        f"真实键鼠事件已桥接到语义玩法动作：{bridge_events} 次调用，"
+                        f"{bridge_effects} 次改变玩法状态（"
+                        + "，".join(f"{key}×{value}" for key, value in list(actions.items())[:6])
+                        + "）。"
+                    )
+                else:
+                    c12_detail = (
+                        "真实键鼠操作未产生可验证的玩法状态变化："
+                        f"bridged_events_delta={bridge_events}，effects_delta={bridge_effects}"
+                        + ("，errors=" + "；".join(bridge_errors[:3]) if bridge_errors else "")
+                        + "。"
+                    )
+                checks.append(
+                    BuildVerifyCheck(name="human_input_bridge_verified", passed=c12, detail=c12_detail)
+                )
+                if not c12:
+                    errors.append(c12_detail)
 
         for result in gate_data.get("wave_replay_results", []):
             check = BuildVerifyCheck.model_validate(result)

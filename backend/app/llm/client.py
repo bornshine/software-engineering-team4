@@ -170,19 +170,19 @@ class LLMClient:
         self._transport = transport or LLMTransport(settings)
         self._semaphore = asyncio.Semaphore(settings.llm_max_concurrency)
 
-    def _effective_avoid_families(
+    def _effective_avoid_model_ids(
         self,
         slot: str,
-        avoid_families: set[str] | None,
+        avoid_model_ids: set[str] | None,
     ) -> set[str]:
-        avoid = {f for f in (avoid_families or set()) if f}
+        avoid = {mid for mid in (avoid_model_ids or set()) if mid}
         if slot == "independent_qa":
             cfg = self._pool.get_config()
             emap = {e.model_id: e for e in cfg.entries}
             for prod_slot in ("system_code", "content_design"):
                 prod = emap.get(getattr(cfg.slots, prod_slot, ""))
                 if prod is not None:
-                    avoid.add(prod.family)
+                    avoid.add(prod.model_id)
         return avoid
 
     def list_fast_flash_models(
@@ -219,11 +219,12 @@ class LLMClient:
         *,
         project_id: str | None = None,
         avoid_families: set[str] | None = None,
+        avoid_model_ids: set[str] | None = None,
         temperature: float = 0.4,
     ) -> tuple[T, dict[str, Any]]:
         result, meta = await self._invoke(
             slot, system_prompt, user_prompt, schema=schema, project_id=project_id,
-            avoid_families=avoid_families, temperature=temperature,
+            avoid_model_ids=avoid_model_ids, temperature=temperature,
             reasoning_effort="low" if slot in ("creative_review", "fast_utility") else None,
         )
         return cast(T, result), meta
@@ -236,11 +237,12 @@ class LLMClient:
         *,
         project_id: str | None = None,
         avoid_families: set[str] | None = None,
+        avoid_model_ids: set[str] | None = None,
         temperature: float = 0.5,
     ) -> tuple[str, dict[str, Any]]:
         result, meta = await self._invoke(
             slot, system_prompt, user_prompt, project_id=project_id,
-            avoid_families=avoid_families, temperature=temperature,
+            avoid_model_ids=avoid_model_ids, temperature=temperature,
         )
         return cast(str, result), meta
 
@@ -305,6 +307,7 @@ class LLMClient:
         preferred: ModelEntry | None = None,
         project_id: str | None = None,
         avoid_families: set[str] | None = None,
+        avoid_model_ids: set[str] | None = None,
         temperature: float,
         reasoning_effort: str | None = None,
     ) -> tuple[T | str, dict[str, Any]]:
@@ -324,7 +327,7 @@ class LLMClient:
             for entry in self._pool.list_fallback_candidates(
                 slot,
                 exclude_ids=set(ordered),
-                avoid_families=self._effective_avoid_families(slot, avoid_families),
+                avoid_model_ids=self._effective_avoid_model_ids(slot, avoid_model_ids),
             )
             if entry.key_present
         )
@@ -396,26 +399,24 @@ class LLMClient:
                         retryable=False,
                     )
                     continue
-                try:
-                    self._pool.hot_switch_slot(slot, entry.model_id)
-                except Exception:  # pragma: no cover - binding update is best effort
-                    pass
             model_deadline = min(deadline, now + self._transport.model_timeout(entry))
             from_id = attempted[-1] if attempted else configured_id
             if project_id and from_id and from_id != entry.model_id:
                 self._event_bus.emit_event(
-                    project_id=project_id, layer="system", kind="model_switch", actor="model_pool",
-                    title="自动探活并热切换备用模型",
+                    project_id=project_id, layer="system", kind="model_fallback", actor="model_pool",
+                    title="本次请求使用备用模型",
                     message=(
-                        f"槽位 {slot} 已探活并热切换至 {entry.display_name}"
+                        f"槽位 {slot} 的本次请求改用备用模型 {entry.display_name}"
                         + (f"（探活 {probe_latency_ms:.0f}ms）" if probe_latency_ms is not None else "")
-                        + "，继续当前请求。"
+                        + f"；槽位绑定仍为 {configured_id}，未改写模型配置。"
                     ),
                     payload={
                         "slot": slot, "from_model_id": from_id, "to_model_id": entry.model_id,
+                        "configured_model_id": configured_id,
                         "to_display_name": entry.display_name, "to_family": entry.family,
                         "to_transport": entry.transport,
-                        "reason": "auto_probe_hot_switch",
+                        "scope": "request_only", "binding_changed": False,
+                        "reason": "auto_fallback_request_only",
                         "last_error": str(last_error)[:300] if last_error else "首选模型暂不可用",
                         "probe_latency_ms": probe_latency_ms,
                     },
@@ -497,6 +498,10 @@ class LLMClient:
                     "first_pass": model_first_pass and switch_count == 0, "repair_rounds": repair_round,
                     "transport_retries": model_retries, "switch_count": switch_count,
                     "switched_from": configured_id if switch_count else "",
+                    "fallback_used": switch_count > 0,
+                    "request_model_id": entry.model_id,
+                    "configured_slot_model_id": configured_id,
+                    "binding_changed": False,
                     **metrics,
                 }
 
@@ -519,12 +524,13 @@ class LLMClient:
         *,
         project_id: str | None = None,
         avoid_families: set[str] | None = None,
+        avoid_model_ids: set[str] | None = None,
     ) -> tuple[bool, str, str]:
         """Probe candidates and hot-switch slot for the global modal retry button.
 
         Returns (ok, model_id, message).
         """
-        effective_avoid = self._effective_avoid_families(slot, avoid_families)
+        effective_avoid_ids = self._effective_avoid_model_ids(slot, avoid_model_ids)
         cfg = self._pool.get_config()
         from_id = getattr(cfg.slots, slot, "")
         primary = self._pool.resolve_slot_model(slot)
@@ -538,7 +544,7 @@ class LLMClient:
             self._pool.list_fallback_candidates(
                 slot,
                 exclude_ids=tried_ids,
-                avoid_families=effective_avoid,
+                avoid_model_ids=effective_avoid_ids,
             )
         )
 

@@ -13,11 +13,20 @@ COPY_READ_INSTRUCTIONS = (
     "读取界面文案时使用 readInteractionCopy('键')（JavaScript）、"
     "read_interaction_copy(\"键\")（GDScript），或直接从 interaction_copy 用字面量键读取。"
     "这些函数由模块实现，读取加载好的 narrative.interaction_copy。"
-    "允许通过可追踪的本地函数参数、常量及常量表传递键，条件分支中的值必须能追溯到冻结键。"
+    "允许通过可追踪的本地函数参数、返回值、对象属性和局部变量传递键，所有可能到达读取点的分支都必须使用冻结键。"
     "事件名、内部状态和动作 ID 独立使用。"
 )
 
 _READERS = {"readInteractionCopy", "read_interaction_copy", "copyText", "copy_text"}
+_AUDIO_LOOKUPS = {
+    "playSound", "playAudio", "playSfx", "playSFX", "playBgm", "playVoice", "getAudio",
+    "play_sound", "play_audio", "play_sfx", "play_bgm", "play_voice", "get_audio",
+}
+_ASSET_LOOKUPS = _AUDIO_LOOKUPS | {
+    "getEntry", "getImage", "getJson", "resolvePath", "getTexture", "getAsset", "loadAsset",
+    "get_entry", "get_image", "get_json", "resolve_path", "get_texture", "get_asset", "load_asset",
+}
+_ASSET_ID = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
 _IDENTIFIER = re.compile(r"[a-zA-Z_$][a-zA-Z0-9_$]*")
 _INTERPOLATION = re.compile(r"\\[\s\S]|\$\{")
 _CODE_TOKENS = (
@@ -36,6 +45,14 @@ class CopyRead:
     key: str | None
     trace: tuple[str, ...] = field(default=(), compare=False)
     reason: str = field(default="", compare=False)
+
+
+@dataclass(frozen=True)
+class AssetRead:
+    asset_id: str
+    line: int
+    audio: bool
+    trace: tuple[str, ...]
 
 
 def _code_tokens(source: str, start: int, end: int, gdscript: bool) -> Iterator[re.Match[str]]:
@@ -133,6 +150,13 @@ class _Binding:
     function_scoped: bool
 
 
+@dataclass(frozen=True)
+class _Conditional:
+    arms: tuple[Span, ...]
+    end: int
+    exhaustive: bool
+
+
 class _CopyTrace:
     def __init__(self, source: str, gdscript: bool) -> None:
         self.gdscript = gdscript
@@ -207,6 +231,8 @@ class _CopyTrace:
             if self.tokens[at] in {";", ",", "}", ")", "]"}:
                 return at
             if at > start and self.lines[at] > self.lines[at - 1]:
+                if self.gdscript and self.tokens[at] in {"elif", "else"} and self._indent(at) <= self._indent(start):
+                    return at
                 if not {self.tokens[at], self.tokens[at - 1]} & continuation:
                     return at
         return len(self.tokens)
@@ -410,11 +436,20 @@ class _CopyTrace:
             right -= 1
         if self._token(left) != "{" or self.closing.get(left) != right - 1:
             return None
-        for key_at, end in self._split((left + 1, right - 1)):
+        for key_at, end in reversed(self._split((left + 1, right - 1))):
             token = self._token(key_at)
-            key = _key_argument([token]) or token
-            if key == name and self._token(key_at + 1) in {":", "="}:
-                return key_at + 2, end
+            if token == ".":  # An object spread can override an earlier field.
+                return None
+            key_end = key_at
+            if token == "[" and (close := self.closing.get(key_at)) is not None:
+                key = _key_argument(self.tokens[key_at + 1:close])
+                if key is None:
+                    return None
+                key_end = close
+            else:
+                key = _key_argument([token]) or token
+            if key == name and self._token(key_end + 1) in {":", "="}:
+                return key_end + 2, end
         return None
 
     def _branches(self, span: Span) -> tuple[Span, Span] | None:
@@ -433,8 +468,204 @@ class _CopyTrace:
                 return (question + 1, at), (at + 1, right)
         return None
 
+    def _statement_end(self, at: int, end: int) -> int:
+        if at >= end:
+            return end
+        if not self.gdscript and self._token(at) == "{" and at in self.closing:
+            return min(end, self.closing[at] + 1)
+        if self._token(at) == "if" and (conditional := self._conditional(at, end)):
+            return conditional.end
+        continuation = {".", "?.", "?", ":", "??", "||", "+", "=", ":="}
+        for token_at in self._top_level((at, end)):
+            token = self._token(token_at)
+            if token == ";":
+                return token_at + 1
+            if not self.gdscript and token_at > at and token in {"else", "}"}:
+                return token_at
+            if token_at > at and self.lines[token_at] > self.lines[token_at - 1]:
+                if self.gdscript and self._token(token_at - 1) == ":" and self._indent(token_at) > self._indent(at):
+                    return next((i for i in range(token_at, end) if self._indent(i) <= self._indent(at)), end)
+                if not {token, self._token(token_at - 1)} & continuation:
+                    return token_at
+        return end
+
+    def _conditional(self, at: int, end: int) -> _Conditional | None:
+        arms: list[Span] = []
+        header = at
+        exhaustive = False
+        while header < end:
+            keyword = self._token(header)
+            if self.gdscript:
+                colon = next((i for i in self._top_level((header + 1, end))
+                              if self._token(i) == ":" or self.lines[i] > self.lines[header]), None)
+                if colon is None or self._token(colon) != ":" or self.lines[colon] != self.lines[header]:
+                    return None
+                start = colon + 1
+                if start >= end:
+                    return None
+                if self.lines[start] == self.lines[header]:
+                    after = self._statement_end(start, end)
+                else:
+                    indent = self._indent(header)
+                    after = next((i for i in range(start, end) if self._indent(i) <= indent), end)
+                    if after == start:
+                        return None
+                arms.append((start, after))
+                exhaustive = keyword == "else"
+                if exhaustive or after >= end or self._indent(after) != self._indent(at) or self._token(after) not in {"elif", "else"}:
+                    return _Conditional(tuple(arms), after, exhaustive)
+                header = after
+                continue
+
+            if keyword == "if":
+                if self._token(header + 1) != "(" or (close := self.closing.get(header + 1)) is None:
+                    return None
+                start = close + 1
+            else:
+                start = header + 1
+                exhaustive = True
+            if start >= end:
+                return None
+            after = self._statement_end(start, end)
+            arms.append((start + 1, after - 1) if self._token(start) == "{" else (start, after))
+            if exhaustive or self._token(after) != "else" or after >= end:
+                return _Conditional(tuple(arms), after, exhaustive)
+            header = after + (self._token(after + 1) == "if")
+        return None
+
+    def _flow_values(
+        self, body: Span, read_at: int, writes: dict[int, Span | None], values: set[Span | None],
+    ) -> set[Span | None]:
+        at, end = body
+        while values and at < min(read_at, end):
+            if self._token(at) == "if" and (conditional := self._conditional(at, end)):
+                selected = next((arm for arm in conditional.arms if arm[0] <= read_at < arm[1]), None)
+                if selected is not None:
+                    return self._flow_values(selected, read_at, writes, values)
+                if read_at < conditional.end:
+                    return values | {value for point, value in writes.items() if at <= point < read_at}
+                outcomes = [self._flow_values(arm, arm[1], writes, values) for arm in conditional.arms]
+                values = set().union(*outcomes) if conditional.exhaustive else values.union(*outcomes)
+                at = conditional.end
+                continue
+            after = self._statement_end(at, end)
+            if self._token(at) in {"return", "throw"} and after <= read_at:
+                return set()
+            if at in writes:
+                values = {writes[at]}
+            # Writes hidden within loops, callbacks or expressions are possible, not unconditional.
+            values = values | {value for point, value in writes.items() if at < point < min(read_at, after)}
+            at = after
+        return values
+
+    def _field_assignment(self, at: int, member: str) -> tuple[int, bool] | None:
+        end = at + 1
+        if self._token(end) == "[":
+            close = self.closing.get(end)
+            if close is None:
+                return None
+            field = _key_argument(self.tokens[end + 1:close])
+            end = close + 1
+        elif self._token(end) in {".", "?."}:
+            field = self._token(end + 1)
+            end += 2
+        else:
+            return None
+        return (end, field is None) if field is None or field == member else None
+
+    def _aliased_field_write(self, binding: _Binding, ref: int, member: str) -> bool:
+        # A write via a local alias may change the object even if the base name was not reassigned.
+        pending = [binding]
+        seen = {binding}
+        while pending:
+            source = pending.pop()
+            name = self._token(source.at)
+            for use in self.names.get(name, ()):
+                if use >= ref or self._qualified(use) or self._binding(name, use) != source:
+                    continue
+                alias_name = self._token(use - 2)
+                if self._token(use - 1) == "=":
+                    for alias in self.bindings.get(alias_name, ()):
+                        if alias.value == (use, use + 1) and alias not in seen:
+                            seen.add(alias)
+                            pending.append(alias)
+                if source == binding:
+                    continue
+                assignment = self._field_assignment(use, member)
+                if assignment and (self._token(assignment[0]) in _ASSIGNMENTS or self._token(use - 1) == "delete"):
+                    return True
+        return False
+
+    def _binding_values(
+        self, binding: _Binding | None, ref: int, member: str | None, parameter_owner: _Function | None = None,
+    ) -> set[Span | None]:
+        if binding is not None and binding.at >= ref:
+            return {None}
+        initial = binding.value if binding is not None else None
+        if member is not None and initial is not None:
+            initial = self._field(initial, member)
+        values: set[Span | None] = {initial if initial is not None and initial[0] < initial[1] else None}
+        name = self._token(ref)
+        owner = self._owner(ref)
+        local_writes: dict[int, Span | None] = {}
+        uncertain_write = False
+        for at in self.names.get(name, ()):
+            if self._qualified(at) or self._binding(name, at) != binding:
+                continue
+            if binding is not None and at <= binding.at:
+                continue
+            if binding is None and self._parameter_owner(name, at) != parameter_owner:
+                continue
+            end = at + 1
+            dynamic = False
+            if self._token(end) in {".", "?.", "["}:
+                assignment = self._field_assignment(at, member) if member is not None else None
+                if assignment is None:
+                    continue
+                end, dynamic = assignment
+                field_write = True
+            else:
+                field_write = False
+            op = self._token(end)
+            if op not in _ASSIGNMENTS and self._token(at - 1) not in {"++", "--", "delete"}:
+                continue
+            if self._owner(at) != owner:
+                uncertain_write = True
+                continue
+            if at >= ref:
+                continue
+            rhs = (end + 1, self._expression_end(end + 1)) if op in {"=", ":="} else None
+            if rhs is not None and rhs[0] <= ref < rhs[1]:
+                continue  # The RHS reads the previous value before its own write.
+            if rhs is not None and member is not None and not field_write:
+                rhs = self._field(rhs, member)
+            if dynamic:
+                uncertain_write = True
+            else:
+                local_writes[at] = rhs
+        if local_writes:
+            start = owner.body[0] if owner is not None else 0
+            values = self._flow_values((start, owner.body[1] if owner else len(self.tokens)), ref, local_writes, values)
+        if binding is not None and member is not None and self._aliased_field_write(binding, ref, member):
+            uncertain_write = True
+        return values | ({None} if uncertain_write else set())
+
+    def _always_returns(self, body: Span) -> bool:
+        at, end = body
+        while at < end:
+            if self._token(at) in {"return", "throw"}:
+                return True
+            if self._token(at) == "if" and (conditional := self._conditional(at, end)):
+                if conditional.exhaustive and all(self._always_returns(arm) for arm in conditional.arms):
+                    return True
+                at = conditional.end
+            else:
+                at = self._statement_end(at, end)
+        return False
+
     def _trace(
         self, span: Span, line: int, trace: tuple[str, ...], seen: frozenset[Span] = frozenset(),
+        calls: tuple[tuple[_Function, int], ...] = (),
     ) -> Iterator[CopyRead]:
         span = self._unwrap(span)
         left, right = span
@@ -448,7 +679,7 @@ class _CopyTrace:
             return
         if branches := self._branches(span):
             for index, branch in enumerate(branches, 1):
-                yield from self._trace(branch, line, (*trace, f"第 {index} 个条件分支"), seen)
+                yield from self._trace(branch, line, (*trace, f"第 {index} 个条件分支"), seen, calls)
             return
         pieces: list[Span] = []
         start = left
@@ -460,7 +691,7 @@ class _CopyTrace:
             pieces.append((start, right))
             options: list[tuple[str, tuple[str, ...]]] = [("", trace)]
             for piece in pieces:
-                values = list(self._trace(piece, line, trace, seen))
+                values = list(self._trace(piece, line, trace, seen, calls))
                 for unresolved in values:
                     if unresolved.key is None:
                         yield unresolved
@@ -475,6 +706,27 @@ class _CopyTrace:
                 yield CopyRead(line, value, steps)
             return
         name = self._token(left)
+        callee = left + 2 if self._token(left + 1) in {".", "?."} else left
+        if (opening := self._call_open(callee)) is not None and self.closing[opening] == right - 1:
+            name = self._token(callee)
+            function = self._called_function(name, callee)
+            if function is not None:
+                start, end = function.body
+                returns = [
+                    (at + 1, min(end, self._expression_end(at + 1)))
+                    if at + 1 < end and self.lines[at] == self.lines[at + 1] else (at + 1, at + 1)
+                    for at in self.names.get("return", ()) if start <= at < end and self._owner(at) == function
+                ]
+                expression_body = self._token(start - 1) == "=>"
+                if expression_body:
+                    returns = [(start, end)]
+                for result in returns:
+                    step = f"第 {self.lines[left]} 行调用 {name}，返回值见第 {self.lines[min(result[0], end - 1)]} 行"
+                    yield from self._trace(result, line, (*trace, step), seen, (*calls, (function, callee)))
+                if not expression_body and not self._always_returns(function.body):
+                    yield CopyRead(line, None, trace, f"第 {self.lines[left]} 行调用 {name}，部分路径没有可确认的返回值")
+                return
+            name = self._token(left)
         member = self._member(span)
         if (right != left + 1 and not member) or not _IDENTIFIER.fullmatch(name):
             expression = " ".join(self.tokens[left:right])[:100]
@@ -483,29 +735,35 @@ class _CopyTrace:
         binding = self._binding(name, left)
         if binding is not None:
             binding_step = f"第 {self.lines[binding.at]} 行定义 {name}"
-            if binding.at >= left or binding.value[0] == binding.value[1]:
-                yield CopyRead(line, None, (*trace, binding_step), f"读取时无法确认 {name} 的初始化值")
-            elif (write := self._reassigned(binding)) is not None:
-                yield CopyRead(line, None, (*trace, binding_step), f"{name} 在第 {self.lines[write]} 行重新赋值")
-            elif member is not None:
-                fields = (
-                    (CopyRead(line, member, trace),) if isinstance(member, str)
-                    else self._trace(member, line, (*trace, f"解析 {name} 的访问下标"), seen)
-                )
-                for field_read in fields:
-                    if field_read.key is None:
-                        yield field_read
-                        continue
-                    if value := self._field(binding.value, field_read.key):
-                        step = f"第 {self.lines[value[0]]} 行常量表字段 {name}.{field_read.key}"
-                        yield from self._trace(value, line, (*field_read.trace, step), seen)
-                    else:
-                        yield CopyRead(line, None, (*field_read.trace, binding_step),
-                                       f"无法在常量表 {name} 中解析字段 {field_read.key!r}")
-            else:
-                yield from self._trace(binding.value, line, (*trace, binding_step), seen)
+            fields = (
+                (CopyRead(line, member, trace),) if isinstance(member, str) or member is None
+                else self._trace(member, line, (*trace, f"解析 {name} 的访问下标"), seen, calls)
+            )
+            for field in fields:
+                if member is not None and field.key is None:
+                    yield field
+                    continue
+                values = self._binding_values(binding, left, field.key)
+                label = name if field.key is None else f"{name}.{field.key}"
+                for value in sorted(v for v in values if v is not None):
+                    step = f"第 {self.lines[value[0]]} 行 {label} 的值来源"
+                    yield from self._trace(value, line, (*field.trace, binding_step, step), seen, calls)
+                if None in values:
+                    reason = (
+                        f"无法在 {name} 中解析字段 {field.key!r} 的所有赋值路径"
+                        if field.key is not None else f"无法确认 {name} 在读取前的所有赋值路径"
+                    )
+                    yield CopyRead(line, None, (*field.trace, binding_step), reason)
             return
         owner = self._parameter_owner(name, left)
+        if owner is not None and isinstance(member, str):
+            values = self._binding_values(None, left, member, owner)
+            for value in sorted(v for v in values if v is not None):
+                step = f"第 {self.lines[value[0]]} 行 {name}.{member} 的值来源"
+                yield from self._trace(value, line, (*trace, step), seen, calls)
+            if None in values:
+                yield CopyRead(line, None, trace, f"参数对象 {name}.{member} 在部分路径没有可确认的赋值")
+            return
         if owner is None or member:
             yield CopyRead(line, None, trace, f"找不到 {name!r} 的本文件初始化值")
             return
@@ -519,7 +777,8 @@ class _CopyTrace:
             yield CopyRead(line, None, trace, f"参数 {name} 在第 {self.lines[writes[0]]} 行重新赋值")
             return
         position = owner.params.index(name)
-        callers = self.callers.get(owner, ())
+        bound_caller = next((at for function, at in reversed(calls) if function == owner), None)
+        callers = (bound_caller,) if bound_caller is not None else self.callers.get(owner, ())
         if not callers:
             yield CopyRead(line, None, (*trace, f"{owner.name or '匿名函数'} 的参数 {name}"), "找不到可静态绑定的调用点，参数可能由外部调用或回调传入")
         for caller in callers:
@@ -527,7 +786,27 @@ class _CopyTrace:
             call_line = self.lines[caller]
             argument = arguments[position] if position < len(arguments) else owner.defaults[position] or (caller, caller)
             step = f"第 {call_line} 行调用 {self.tokens[caller]} 的第 {position + 1} 个参数"
-            yield from self._trace(argument, call_line, (*trace, step), seen)
+            yield from self._trace(argument, call_line, (*trace, step), seen, calls)
+
+    def asset_reads(self) -> list[AssetRead]:
+        results: dict[tuple[int, str, bool], AssetRead] = {}
+        for name, positions in self.calls.items():
+            for at in positions:
+                audio_play = name == "play" and self._qualified(at) and self._token(at - 2) == "audio"
+                if not audio_play and name not in _ASSET_LOOKUPS:
+                    continue
+                if self._called_function(name, at) is not None:
+                    continue  # The wrapper's resource calls are checked inside its body.
+                args = self._arguments(at)
+                if not args:
+                    continue
+                line = self.lines[at]
+                audio = audio_play or name in _AUDIO_LOOKUPS
+                for read in self._trace(args[0], line, (f"第 {line} 行调用 {name}",)):
+                    if read.key is not None and _ASSET_ID.fullmatch(read.key):
+                        key = (read.line, read.key, audio)
+                        results.setdefault(key, AssetRead(read.key, read.line, audio, read.trace))
+        return sorted(results.values(), key=lambda read: (read.line, read.asset_id))
 
     def reads(self) -> list[CopyRead]:
         results: dict[tuple[int, str | None, str], CopyRead] = {}
@@ -569,6 +848,10 @@ class _CopyTrace:
 
 def find_copy_reads(source: str, *, gdscript: bool = False) -> list[CopyRead]:
     return _CopyTrace(source, gdscript).reads()
+
+
+def find_asset_reads(source: str, *, gdscript: bool = False) -> list[AssetRead]:
+    return _CopyTrace(source, gdscript).asset_reads()
 
 
 def frozen_replacement_hint(key: str, frozen_texts: dict[str, str | None]) -> str:

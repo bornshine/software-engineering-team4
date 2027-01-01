@@ -10,6 +10,7 @@ import type {
 } from "../api/types";
 import { useWorkspace } from "../state/WorkspaceContext";
 import { useImpactConfirm } from "./ImpactConfirm";
+import { formatAdjudicationError } from "./l2/l2Helpers";
 import {
   autoQaLabel,
   candidateReviewLabel,
@@ -195,6 +196,7 @@ export function AttentionModal() {
   const adjCase: AdjudicationCase | undefined = l2State?.adjudication_cases.find(
     (c) => c.status === "open" && (!adjCaseId || c.case_id === adjCaseId)
   );
+  const revisionTarget = adjCase && l2State?.nodes.find((node) => node.node_id === adjCase.target_group_id);
 
   const selectDecision = (optionId: AdjudicationOption["option_id"]) => {
     if (submittingDecision) return;
@@ -219,18 +221,28 @@ export function AttentionModal() {
     setSubmittingDecision(true);
     try {
       if (optionId === "B_revise_spec" || optionId === "C_scope_tradeoff") {
+        const previewGroup = optionId === "B_revise_spec" && revisionTarget?.req_ids.length ? revisionTarget.node_id : undefined;
         const ok = await confirmImpact(
-          { action: "revision" },
+          { action: "revision", group_id: previewGroup },
           `${optionId === "C_scope_tradeoff" ? "受控改案并裁剪支线（方案 C）" : "受控改案（方案 B）"} · ${adjCase.case_id}`
         );
         if (!ok) return;
       }
       const next = await runAction(
-        () => apiClient.decideL2Adjudication(selectedProjectId, adjCase.case_id, {
-          option_id: optionId,
-          decision_note: note,
-          ...(addBudget ? { authorized_extra_minutes: unlimited ? null : minutes, unlimited } : {}),
-        }),
+        async () => {
+          try {
+            return await apiClient.decideL2Adjudication(selectedProjectId, adjCase.case_id, {
+              option_id: optionId,
+              decision_note: note,
+              ...(addBudget ? { authorized_extra_minutes: unlimited ? null : minutes, unlimited } : {}),
+            });
+          } catch (error) {
+            const message = formatAdjudicationError(error);
+            if (!message) throw error;
+            setDecisionError(message);
+            return null;
+          }
+        },
         "裁决执行失败"
       );
       if (next) {
@@ -315,9 +327,14 @@ export function AttentionModal() {
                   disabled={isBusy || !blockedGroup || payload.retry_available !== true}
                   onClick={async () => {
                     const next = await runAction(
-                      () => apiClient.rerunL3Group(selectedProjectId, blockedGroup, {
-                        expected_revision: l3State?.revision,
-                      }),
+                      async () => {
+                        const current = await refreshOverview(selectedProjectId);
+                        const pending = current?.attention_items.find((entry) => entry.item_id === item.item_id);
+                        if (!current || pending?.payload.retry_available !== true) return null;
+                        return apiClient.rerunL3Group(selectedProjectId, blockedGroup, {
+                          expected_revision: current.l3_revision,
+                        });
+                      },
                       "重试切片失败",
                     );
                     if (next) setL3State(next);
@@ -610,7 +627,7 @@ export function AttentionModal() {
                 <span>裁决批注（方案 B 必填）</span>
                 <input
                   className="studio-attn-input"
-                  placeholder="补充你的拍板说明……"
+                  placeholder="方案 B 请写明具体改法和改完后的验收标准"
                   value={decisionNote}
                   disabled={submittingDecision}
                   onChange={(e) => {
@@ -619,6 +636,9 @@ export function AttentionModal() {
                   }}
                 />
               </label>
+              {selectedOption === "B_revise_spec" && !!revisionTarget?.req_ids.length && (
+                <div className="panel-sub">方案 B 可修订「{revisionTarget.title}」的需求（{revisionTarget.req_ids.join("、")}）。</div>
+              )}
               {adjCase.budget && (
                 <div className="gov-chip-row" style={{ marginBottom: 6 }}>
                   <span className="gov-chip">

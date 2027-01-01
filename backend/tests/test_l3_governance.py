@@ -2322,6 +2322,92 @@ render(ui.caption(`${prefix}_ready`));
     ]
 
 
+def test_interaction_copy_traces_reaching_values_through_returns_and_assignments() -> None:
+    from app.services.interaction_copy import find_copy_reads
+
+    source = """function label(value) {
+  if (value) return 'label_high';
+  return 'label_low';
+}
+function panel(state, ready, count) {
+  if (ready) state.key = label(count);
+  else state['key'] = 'label_waiting';
+  state.unrelated = 'internal_value';
+  copyText(state.key);
+  const data = { key: 'superseded_value' };
+  if (ready) { data.key = 'title_ready'; } else { data.key = 'title_waiting'; }
+  copyText(data.key);
+  let local;
+  if (ready) local = 'note_ready';
+  else if (count) local = 'note_partial';
+  else local = 'note_waiting';
+  copyText(local);
+  local = 'later_write';
+  let maybe;
+  if (ready) maybe = 'known_key';
+  copyText(maybe);
+}
+const identity = (key) => key;
+copyText(identity('argument_key'));
+identity('unrelated_call');
+function sometimes() { if (ready) return 'valid_key'; }
+copyText(sometimes());
+"""
+    reads = find_copy_reads(source)
+    assert [(read.line, read.key) for read in reads] == [
+        (9, "label_high"), (9, "label_low"), (9, "label_waiting"),
+        (12, "title_ready"), (12, "title_waiting"),
+        (17, "note_ready"), (17, "note_partial"), (17, "note_waiting"),
+        (21, "known_key"), (21, None), (24, "argument_key"), (27, "valid_key"), (27, None),
+    ]
+    assert any("返回值" in step for step in reads[0].trace)
+    assert "所有赋值路径" in reads[9].reason
+    assert "没有可确认的返回值" in reads[-1].reason
+
+
+def test_interaction_copy_gdscript_tracks_branch_returns_but_preserves_unknown_loop_paths() -> None:
+    from app.services.interaction_copy import find_copy_reads
+
+    source = """func choose(ready, count):
+    var key: String
+    if ready:
+        key = "ready"
+    elif count:
+        key = "partial"
+    else:
+        key = "waiting"
+    return key
+func draw(ready, count):
+    read_interaction_copy(choose(ready, count))
+    var key: String
+    while ready:
+        key = "from_loop"
+    read_interaction_copy(key)
+"""
+    assert [(read.line, read.key) for read in find_copy_reads(source, gdscript=True)] == [
+        (11, "ready"), (11, "partial"), (11, "waiting"), (15, "from_loop"), (15, None),
+    ]
+
+
+def test_interaction_copy_excludes_exit_paths_and_keeps_aliased_mutation_unknown() -> None:
+    from app.services.interaction_copy import find_copy_reads
+
+    source = """function panel(ready) {
+  let key;
+  if (!ready) { return; }
+  else { key = 'ready'; }
+  copyText(key);
+  const model = { key: 'old_key' };
+  const alias = model;
+  alias.key = externalValue;
+  copyText(model.key);
+}
+"""
+    assert [(read.line, read.key) for read in find_copy_reads(source)] == [
+        (5, "ready"), (9, "old_key"), (9, None),
+    ]
+
+
 def test_mechanical_gate_svg_wave_enemy_numbers_match_system_table(tmp_path: Path) -> None:
     """[数值契约/显示状态] SVG 文本中明确的“第N波 + 敌人数M”必须与 WAVE_ENEMY_TABLE 一致，不误报无标签数字。"""
     from types import SimpleNamespace
@@ -3462,7 +3548,10 @@ def _seed_mechanical_sandbox(
     (sandbox / core_rel).write_text(
         'const CORE_HP = 100;\n'
         'function title(narrative) { return narrative.interaction_copy.hud_title; }\n'
-        'window.GAME = { hp: CORE_HP, sfx: ["sfx_collect"], title };\n',
+        'const assets = { cue: "sfx_collect", unused: "sfx_unused" };\n'
+        'function chosenCue() { return assets.cue; }\n'
+        'function play(game, id) { game.playSound(id); }\n'
+        'window.GAME = { hp: CORE_HP, collect(game) { play(game, chosenCue()); }, title };\n',
         encoding="utf-8",
     )
     (sandbox / narrative_rel).write_text(
@@ -3546,6 +3635,10 @@ def test_twk04_twk06_con07_frozen_slice_contract_mechanical_gates_are_determinis
     checks = run()
     assert checks["slice_contract_audio_registry"].passed is False
     assert "sfx_ghost" in checks["slice_contract_audio_registry"].detail
+    assert "调用 playSound" in checks["slice_contract_audio_registry"].detail
+    assert "sfx_unused" not in checks["slice_contract_audio_registry"].detail
+    core_path.write_text(original_core + 'window.AssetLoader.getImage("asset_missing_image");\n', encoding="utf-8")
+    assert "asset_missing_image" in run()["slice_contract_file_assets"].detail
     core_path.write_text(original_core, encoding="utf-8")
 
     # 2) 叙事资源缺键、多键和改写原文都归给叙事。
@@ -3569,7 +3662,7 @@ def test_twk04_twk06_con07_frozen_slice_contract_mechanical_gates_are_determinis
     assert reading["kind"] == "unregistered_copy_key"
     assert reading["owner_task_id"] == "task_pilot_sys"
     assert "'hudHint' 改为冻结键 'hud_hint'" in reading["evidence"]
-    assert "第 6 行调用 caption" in reading["evidence"]
+    assert "第 9 行调用 caption" in reading["evidence"]
     projection["owner_task_ids"] = [projection["owner_task_id"]]
     _, repaired = l3._apply_naming_autorepairs(sandbox_dir=sandbox, pkg=pkg, rows=defects)
     assert repaired == [projection]
@@ -3579,6 +3672,16 @@ def test_twk04_twk06_con07_frozen_slice_contract_mechanical_gates_are_determinis
     }
     assert [row["kind"] for row in l3._collect_copy_defects(pkg, sandbox, pkg.slice_contract)] == ["unregistered_copy_key"]
     nar_path.write_text(original_nar, encoding="utf-8")
+    branch_copy = original_core + (
+        'function choose(ready) { if (ready) return "hud_title"; return "hud_hint"; }\n'
+        'function show(state) { let key; if (state.visible) key = choose(state.ready); '
+        'else key = "hud_title"; copyText(key); }\n'
+    )
+    core_path.write_text(branch_copy, encoding="utf-8")
+    assert run()["slice_contract_copy_keys"].passed
+    core_path.write_text(branch_copy.replace('return "hud_hint"', 'return "hud_external"'), encoding="utf-8")
+    [bad_branch] = l3._collect_copy_defects(pkg, sandbox, pkg.slice_contract)
+    assert bad_branch["kind"] == "unregistered_copy_key" and "hud_external" in bad_branch["evidence"]
 
     # 3) 跨越工种共享的数值常量被改写。
     core_path.write_text(original_core.replace("CORE_HP = 100;", "CORE_HP = 80;"), encoding="utf-8")
@@ -3660,7 +3763,10 @@ async def test_twk04_twk08_structured_qa_defect_only_redoes_responsible_discipli
             return FakeLLMResult(
                 GeneratedCodePatch(edits=[{"before": "started: true", "after": "started: true, hp: 100"}])
                 if kwargs["schema"] is GeneratedCodePatch
-                else GeneratedCodeOutput(file_path="src/modules/core_game.js", code="window.GAME = { started: true };\n"),
+                else GeneratedCodeOutput(
+                    file_path="src/modules/core_game.js",
+                    code='const unused = "asset_unused";\nwindow.GAME = { started: true };\n',
+                ),
                 model_id="coder-real",
                 family="family_c",
             )
@@ -3691,6 +3797,20 @@ async def test_twk04_twk08_structured_qa_defect_only_redoes_responsible_discipli
             return FakeLLMResult(
                 QAReviewOutput(passed=False, summary="只剩试听提示", defects=[
                     QADefectItem(severity="warning", evidence="音色等待人工试听"),
+                    QADefectItem(
+                        file="assets/audio/sfx_collect.wav", requirement_id="ac_audio_listening",
+                        evidence="WAV 峰值偏低", evidence_kind="audio_measurement",
+                    ),
+                    QADefectItem(
+                        file="src/modules/core_game.js", requirement_id="ac_task_pilot_sys_1",
+                        evidence="未登记资产 ID asset_unused",
+                        code_excerpt='const unused = "asset_unused";',
+                    ),
+                    QADefectItem(
+                        file="src/modules/core_game.js", requirement_id="ac_audio_listening",
+                        evidence="按代码推测声音强度不足", code_excerpt='const unused = "asset_unused";',
+                    ),
+                    QADefectItem(file="src/modules/core_game.js", evidence="没有可引用的条款或代码证据"),
                 ]),
                 model_id="qa-real",
                 family="family_q",
@@ -3726,7 +3846,8 @@ async def test_twk04_twk08_structured_qa_defect_only_redoes_responsible_discipli
                 "id": "ac_task_pilot_sys_1",
                 "discipline": "system",
                 "text": "核心玩法循环必须可运行并可核对",
-            }
+            },
+            {"id": "ac_audio_listening", "discipline": "audio", "text": "三档提示音听感可辨。"},
         ],
     )
     projects.save_l2(pid, l2_state)
@@ -3748,6 +3869,11 @@ async def test_twk04_twk08_structured_qa_defect_only_redoes_responsible_discipli
     assert "缺少核心玩法循环" in system_prompts[1]
     assert "试听待确认，不进入程序返工" not in system_prompts[1]
     assert "音色等待人工试听" in state.receipts[-1].independent_qa.warnings
+    assert any("峰值偏低" in warning for warning in state.receipts[-1].independent_qa.warnings)
+    assert any("asset_unused" in warning for warning in state.receipts[-1].independent_qa.warnings)
+    assert any("声音强度不足" in warning for warning in state.receipts[-1].independent_qa.warnings)
+    assert any("没有可引用的条款" in warning for warning in state.receipts[-1].independent_qa.warnings)
+    assert not state.receipts[-1].technical_block
     qa_prompts = [
         kwargs["user_prompt"] for slot, kwargs in llm.calls if slot == "independent_qa"
     ]
@@ -3775,8 +3901,8 @@ async def test_twk04_con07_naming_only_defect_gets_repair_list_without_human_adj
 
     code_outputs = iter(
         [
-            'window.SFX = { ghost: "sfx_ghost" };\n',
-            'window.SFX = { collect: "sfx_collect" };\nwindow.GAME = { started: true };\n',
+            'window.GAME = { collect(game) { game.playSound("sfx_ghost"); } };\n',
+            'window.GAME = { collect(game) { game.playSound("sfx_collect"); }, started: true };\n',
         ]
     )
 
@@ -3983,7 +4109,65 @@ async def test_runtime_rework_checks_previously_passing_behavior_on_each_patch(t
 
 
 @pytest.mark.asyncio
-async def test_independent_review_retry_uses_identical_retained_candidate(
+async def test_frozen_audio_metrics_use_whole_wav_and_only_block_explicit_rules(tmp_path: Path) -> None:
+    import hashlib
+    import struct
+    import wave
+
+    from app.services.l3_engine import QAReviewOutput, update_manifest_entry
+    from test_l3_pipeline import FakeLLMResult
+
+    calls = 0
+
+    async def handler(slot: str, **kwargs: Any) -> Any:
+        assert slot == "independent_qa"
+        nonlocal calls
+        calls += 1
+        return FakeLLMResult(QAReviewOutput(passed=False, summary="音色主观不确定"), model_id="qa", family="review")
+
+    _, projects, _, _, scheduler, l3, pid = _build_env(tmp_path, execution_mode="real", llm_handler=handler)
+    _, _, l2, _ = projects.load_all(pid)
+    pilot = next(node for node in l2.nodes if node.is_pilot_slice)
+    pilot.slice_contract = _make_frozen_slice_contract(acceptance_clauses=[
+        {"id": "ac_audio_peak", "discipline": "audio", "text": "sfx_bell PCM16 峰值 <= sfx_chime；sfx_bell 时长 >= 6 秒"},
+        {"id": "ac_audio_listening", "discipline": "audio", "text": "风险音效应逐级增强，声部清晰可辨。"},
+    ])
+    projects.save_l2(pid, l2)
+    pkg = scheduler.build_wave_task_package(pid, pilot.node_id)
+    work = tmp_path / "audio-candidate"
+    work.mkdir()
+
+    def write_sound(asset_id: str, peak: int) -> Path:
+        path = work / f"{asset_id}.wav"
+        with wave.open(str(path), "wb") as track:
+            track.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            # Only the last sample violates the limit, beyond the old five-second window.
+            track.writeframes(b"\0\0" * 47999 + struct.pack("<h", peak))
+        update_manifest_entry(work / "asset_manifest.json", asset_id, path.name, "wav", asset_id)
+        return path
+
+    bell = write_sound("sfx_bell", 16000)
+    write_sound("sfx_chime", 8000)
+    review_args = dict(
+        project_id=pid, execution_mode="real", sandbox_dir=work, pkg=pkg,
+        changed_files=[bell.name], producer_families=["producer"],
+    )
+    failed = await l3._run_single_independent_qa(**review_args)
+    assert not failed.passed and calls == 0
+    assert [item["requirement_id"] for item in failed.defect_items] == ["ac_audio_peak"]
+    assert "16000" in failed.defects[0] and "8000" in failed.defects[0]
+    assert hashlib.sha256(bell.read_bytes()).hexdigest() in failed.defects[0]
+
+    write_sound("sfx_bell", 6000)
+    verified = await l3._run_single_independent_qa(**review_args)
+    assert verified.passed and calls == 1
+    assert not verified.defects and not verified.review_blocked
+    assert any("人工试听" in warning for warning in verified.warnings)
+    assert "ac_audio_peak" in verified.summary and "SHA-256" in verified.summary
+
+
+@pytest.mark.asyncio
+async def test_independent_review_retry_uses_identical_retained_candidate_by_model_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.services.l3_engine import GeneratedCodeOutput, QAReviewOutput, _MergeRejected
@@ -3999,9 +4183,14 @@ async def test_independent_review_retry_uses_identical_retained_candidate(
             nonlocal calls
             calls += 1
             return FakeLLMResult(GeneratedCodeOutput(file_path=rel, code=code), model_id="producer", family="producer")
+        # Both reviewer IDs are in the same family as the producer. The first
+        # retry is rejected because it is literally the same model ID; the
+        # second uses a distinct model ID and is accepted without family purity.
+        assert "producer" in (kwargs.get("avoid_model_ids") or [])
         return FakeLLMResult(
             QAReviewOutput(passed=True, summary="实物审校完成"),
-            model_id="reviewer", family="review" if independent_available else "producer",
+            model_id="reviewer" if independent_available else "producer",
+            family="producer",
         )
 
     settings, projects, _, _, _, l3, pid = _build_env(tmp_path, execution_mode="real", llm_handler=handler)

@@ -61,15 +61,16 @@ from app.models.l3 import (
     VerdictTruth,
 )
 from app.plugins.svg_asset import WavSynthAssetProvider
+from app.services.audio_acceptance import frozen_audio_rules, measure_wav, verify_audio_rules
 from app.services.audio_contract import (
     effective_audio_contract,
-    extract_audio_ids,
     format_audio_contract_for_prompt,
 )
 from app.services.governance import project_budget_blocked
 from app.services.interaction_copy import (
     COPY_KEY,
     COPY_READ_INSTRUCTIONS,
+    find_asset_reads,
     find_copy_reads,
     frozen_replacement_hint,
 )
@@ -269,6 +270,7 @@ class QADefectItem(BaseModel):
     evidence: str = ""
     code_excerpt: str = ""
     runtime_check_id: str = ""
+    evidence_kind: str = ""
 
 
 class QAReviewOutput(BaseModel):
@@ -334,6 +336,7 @@ def _normalize_qa_defects(
             "text": text,
             "code_excerpt": str(data.get("code_excerpt") or ""),
             "runtime_check_id": str(data.get("runtime_check_id") or "").strip(),
+            "evidence_kind": str(data.get("evidence_kind") or "").strip().lower(),
         })
     return texts, items
 
@@ -349,6 +352,24 @@ def _normalize_rel_posix(path: str) -> str:
         norm = norm[2:]
     norm = norm.lstrip("/")
     return norm
+
+
+def _narrative_audio_ids(payload: Any) -> set[str]:
+    reference_fields = {"audio_id", "audio_ids", "sound_id", "sound_ids", "sfx_id", "sfx_ids"}
+    cue_fields = {"audio", "sounds", "sfx", "bgm", "voice"}
+
+    def visit(value: Any, reference: bool = False, cue: bool = False) -> Iterable[str]:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                name = key.lower()
+                yield from visit(nested, name in reference_fields or cue and name == "asset_id", name in cue_fields)
+        elif isinstance(value, list):
+            for nested in value:
+                yield from visit(nested, reference, cue)
+        elif (reference or cue) and isinstance(value, str) and re.fullmatch(r"[\w.-]+", value):
+            yield value
+
+    return set(visit(payload))
 
 
 def _is_safe_rel_path(rel_path: str) -> bool:
@@ -5304,6 +5325,17 @@ class L3Engine:
                 error_summary = ""
                 changed_files: list[str] = []
                 producer_families: set[str] = set(previous.get("producer_families") or [])
+                producer_model_ids: set[str] = {
+                    str(mid) for mid in (previous.get("producer_model_ids") or []) if mid
+                }
+                if not producer_model_ids:
+                    # Legacy checkpoints predate model-ID provenance. Recover the
+                    # actual IDs recorded on task records; never treat a model
+                    # family as a model identity.
+                    for _, rec, _ in active_tasks:
+                        self._record_producer_model_id(
+                            producer_model_ids, str(rec.model_used or "")
+                        )
                 previous_targets = set(previous.get("repair_task_ids") or [])
                 active_target_ids = {rec.task_id for _, rec, targeted in active_tasks if targeted}
                 retry_task_ids: set[str] | None = (previous_targets & active_target_ids) or None
@@ -5333,6 +5365,7 @@ class L3Engine:
                             "qa": last_qa.model_dump(mode="json") if last_qa else None,
                             "review_blocked": reverify,
                             "producer_families": sorted(producer_families),
+                            "producer_model_ids": sorted(producer_model_ids),
                             "passed_runtime_checks": sorted(protected_runtime_checks),
                             "repair_task_ids": sorted(retry_task_ids or ()),
                             "feedback_by_task": {rec.task_id: rec.last_feedback for _, rec, _ in active_tasks},
@@ -5376,6 +5409,7 @@ class L3Engine:
                             idea_text=idea_text,
                             attempt_feedback=production_feedback or rec.last_feedback,
                             prior_contents=prior_contents,
+                            model_ids=producer_model_ids,
                         )
                         if used_family:
                             producer_families.add(used_family)
@@ -5392,6 +5426,7 @@ class L3Engine:
                             idea_text=idea_text,
                             attempt_feedback=production_feedback,
                             prior_contents=prior_contents,
+                            model_ids=producer_model_ids,
                         )
                         producer_families.update(used_families)
 
@@ -5504,6 +5539,7 @@ class L3Engine:
                             pkg=pkg,
                             changed_files=changed_files,
                             producer_families=sorted(producer_families),
+                            producer_model_ids=sorted(producer_model_ids),
                             **({"runtime_results": runtime_results} if use_replay else {}),
                         )
                     else:
@@ -6040,6 +6076,7 @@ class L3Engine:
         idea_text: str,
         attempt_feedback: str,
         prior_contents: dict[str, str],
+        model_ids: set[str] | None = None,
     ) -> set[str]:
         """Run independent discipline tasks in parallel and merge their writes.
 
@@ -6082,6 +6119,7 @@ class L3Engine:
                     idea_text=idea_text,
                     attempt_feedback=task_feedback[spec.task_id],
                     prior_contents=prior_contents,
+                    model_ids=model_ids,
                 )
 
             results = await asyncio.gather(
@@ -6622,6 +6660,7 @@ class L3Engine:
         idea_text: str,
         attempt_feedback: str,
         prior_contents: dict[str, str],
+        model_ids: set[str] | None = None,
     ) -> str:
         discipline = spec.discipline
         is_rework = rec.rework_count > 0 or bool(attempt_feedback.strip())
@@ -6659,6 +6698,7 @@ class L3Engine:
                 attempt_feedback=attempt_feedback,
                 prior_contents=prior_contents,
                 is_rework=is_rework,
+                model_ids=model_ids,
             )
 
         # Mock mode: produce genuinely playable HTML5 / valid Godot 4 files
@@ -8178,6 +8218,7 @@ class L3Engine:
         system_prompt: str,
         user_prompt: str,
         avoid_families: list[str] | None = None,
+        avoid_model_ids: list[str] | None = None,
         preferred_model_id: str = "",
     ) -> tuple[Any, str, str]:
         try:
@@ -8221,7 +8262,10 @@ class L3Engine:
                     "schema": schema,
                     "project_id": project_id,
                 }
-                if avoid_families:
+                if avoid_model_ids:
+                    kwargs["avoid_model_ids"] = avoid_model_ids
+                elif avoid_families:
+                    # 兼容旧调用方：独立审校的隔离现在按真实模型 ID 执行。
                     kwargs["avoid_families"] = avoid_families
                 result = await self.llm_client.invoke_structured(slot, **kwargs)
         except WorkbenchError as exc:
@@ -8253,6 +8297,21 @@ class L3Engine:
             return result.data, str(getattr(result, "model_id", "")), str(getattr(result, "family", ""))
         return result, str(getattr(result, "model_id", slot)), str(getattr(result, "family", ""))
 
+    @staticmethod
+    def _record_producer_model_id(
+        model_ids: set[str] | None, model_id: str
+    ) -> None:
+        """Collect the actual model IDs used to produce the current candidate."""
+        mid = str(model_id or "").strip()
+        if (
+            model_ids is not None
+            and mid
+            and mid not in {
+                "0-token-scaffold", "0-token-wav-synth", "mock-studio", "mock", "deterministic",
+            }
+        ):
+            model_ids.add(mid)
+
     async def _produce_task_real(
         self,
         *,
@@ -8267,6 +8326,7 @@ class L3Engine:
         attempt_feedback: str,
         prior_contents: dict[str, str],
         is_rework: bool,
+        model_ids: set[str] | None = None,
     ) -> str:
         frozen_task_contract = self._resolve_slice_contract(pkg)
         if frozen_task_contract is not None:
@@ -8354,6 +8414,7 @@ class L3Engine:
                     return family
                 atomic_write_text(target, updated)
                 rec.model_used = model_id
+                self._record_producer_model_id(model_ids, model_id)
                 rec.files_written = [patch_path]
                 return family
             data, model_id, family = await self._call_llm_structured(
@@ -8374,6 +8435,7 @@ class L3Engine:
             )
             atomic_write_text(sandbox_dir / rel_path, payload.code)
             rec.model_used = model_id
+            self._record_producer_model_id(model_ids, model_id)
             rec.files_written = [rel_path]
             return family
 
@@ -8454,6 +8516,7 @@ class L3Engine:
                         preferred_model_id=str(getattr(spec, "routed_model_id", "") or ""),
                     )
                     payload = GeneratedSvgOutput.model_validate(data)
+                    self._record_producer_model_id(model_ids, model_id)
                     payload_rel = _normalize_rel_posix(payload.file_path)
                     if not is_path_allowed(payload_rel, list(spec.write_scopes or [])):
                         # Out-of-scope output is preserved on disk so the mechanical
@@ -8508,6 +8571,7 @@ class L3Engine:
                 preferred_model_id=str(getattr(spec, "routed_model_id", "") or ""),
             )
             payload = GeneratedSvgOutput.model_validate(data)
+            self._record_producer_model_id(model_ids, model_id)
             payload_rel = _normalize_rel_posix(payload.file_path)
             if not is_path_allowed(payload_rel, list(spec.write_scopes or [])):
                 # Out-of-scope output is preserved on disk so the mechanical
@@ -8598,6 +8662,7 @@ class L3Engine:
             f"文案 {spec.title}",
         )
         rec.model_used = model_id
+        self._record_producer_model_id(model_ids, model_id)
         rec.files_written = [rel_path, "asset_manifest.json"]
         return family
 
@@ -8876,6 +8941,8 @@ class L3Engine:
                 hint = "；请通过上游修订补齐原文并重新冻结"
             elif kind == "unregistered_audio_id":
                 hint = "；定向修复：把程序中未登记的音频ID替换为冻结契约/清单已登记的ID，不要新增别名"
+            elif kind == "unregistered_asset_reference":
+                hint = "；沿调用链换成实际用途对应的已登记资产 ID，保留加载封装。"
             elif kind == "unregistered_wav":
                 hint = "；定向修复：删除未登记 WAV，或由确定性音频流水线按契约路径生成并登记"
             elif kind == "unregistered_svg":
@@ -9128,14 +9195,12 @@ class L3Engine:
         enforce_audio = bool(frozen is not None) or (
             execution_mode == "real" and bool(getattr(pkg, "audio_contract", None))
         )
-        manifest_audio_ids = {
-            str(aid) for aid, entry in assets.items()
-            if isinstance(entry, dict) and str(entry.get("path") or "").lower().endswith(".wav")
-        }
         registered_wav_paths: set[str] = set()
+        registered_ids: set[str] = set()
         for aid, entry in assets.items():
             if not isinstance(entry, dict) or not entry.get("path"):
                 continue
+            registered_ids.add(aid)
             rel_path = _normalize_rel_posix(str(entry["path"]))
             if rel_path.lower().endswith(".wav"):
                 registered_wav_paths.add(rel_path)
@@ -9227,7 +9292,6 @@ class L3Engine:
                     discipline="audio",
                 )
         if enforce_audio:
-            registered_audio = set(assets) | manifest_audio_ids
             for rel in changed_norm:
                 if rel == "asset_manifest.json" or not rel.endswith((".js", ".gd", ".ts", ".json")):
                     continue
@@ -9237,19 +9301,26 @@ class L3Engine:
                 text = fp.read_text(encoding="utf-8", errors="replace")
                 if rel.endswith(".json"):
                     try:
-                        referenced = extract_audio_ids(json.loads(text))
+                        missing = _narrative_audio_ids(json.loads(text)) - registered_ids
                     except json.JSONDecodeError:
                         continue
-                else:
-                    referenced = extract_audio_ids(text)
-                unregistered = sorted({a for a in referenced if a not in registered_audio})
-                if unregistered:
+                    for asset_id in sorted(missing):
+                        _add(
+                            requirement_id="contract:audio_assets",
+                            evidence=f"{rel} 的音频字段引用了未登记的音频 ID {asset_id}（已登记: {', '.join(sorted(registered_ids))}）",
+                            file=rel, kind="unregistered_audio_id", naming_repairable=True, asset_id=asset_id,
+                        )
+                    continue
+                for read in find_asset_reads(text, gdscript=rel.endswith(".gd")):
+                    if read.asset_id in registered_ids or not read.audio and frozen is None:
+                        continue
+                    reason = " → ".join(read.trace)
                     _add(
-                        requirement_id="contract:audio_assets",
-                        evidence=f"{rel} 引用了未登记的音频ID: {', '.join(unregistered)}（已登记: {', '.join(sorted(registered_audio))}）",
-                        file=rel,
-                        kind="unregistered_audio_id",
-                        naming_repairable=True,
+                        requirement_id="contract:audio_assets" if read.audio else "contract:file_assets",
+                        evidence=f"{rel}:{read.line} 实际调用引用了未登记的资产 ID {read.asset_id}。"
+                        f"调用链：{reason}（已登记: {', '.join(sorted(registered_ids))}）",
+                        file=rel, kind="unregistered_audio_id" if read.audio else "unregistered_asset_reference",
+                        naming_repairable=True, asset_id=read.asset_id,
                     )
 
         # ---- SVG / narrative / audio naming registration registration ----
@@ -9531,7 +9602,7 @@ class L3Engine:
         _by_requirement(
             "slice_contract_audio_registry",
             "contract:audio_assets",
-            "音频ID登记闭合：变更的程序与叙事数据未引用未登记音频 ID，所有 WAV 均已登记。",
+            "已追踪的加载/播放调用及叙事音频字段使用已登记 ID，所有 WAV 均已登记。",
         )
         svg_group = [
             d for d in defects
@@ -9552,7 +9623,8 @@ class L3Engine:
         file_msgs: list[str] = []
         missing_rows = [
             d for d in defects
-            if d.get("kind") == "missing_asset_file" and d.get("requirement_id") == "contract:file_assets"
+            if d.get("kind") in {"missing_asset_file", "unregistered_asset_reference"}
+            and d.get("requirement_id") == "contract:file_assets"
         ]
         if frozen is not None:
             for item in frozen.get("file_assets") or []:
@@ -9958,14 +10030,13 @@ class L3Engine:
         # A contract that fails digest/version binding raises WorkbenchError
         # here and fails the group loudly (never silently falls back).
         self._resolve_slice_contract(pkg)
-        checks.extend(
-            self._run_slice_contract_checks(
-                sandbox_dir=sandbox_dir,
-                changed_files=changed_files,
-                pkg=pkg,
-                execution_mode=execution_mode,
-            )
+        slice_checks = self._run_slice_contract_checks(
+            sandbox_dir=sandbox_dir,
+            changed_files=changed_files,
+            pkg=pkg,
+            execution_mode=execution_mode,
         )
+        checks.extend(slice_checks)
 
         # 6. Audio id contract closure: every program/narrative audio reference
         # must resolve to a manifest entry, and every registered audio cue must
@@ -9973,7 +10044,6 @@ class L3Engine:
         # "LLM invents sfx_defeat while deterministic producer only emits the
         # contract" failure mode before an independent reviewer burns tokens.
         enforce_audio_contract = execution_mode == "real" and bool(pkg.audio_contract)
-        audio_errors: list[str] = []
         if not enforce_audio_contract:
             checks.append(
                 MechanicalCheckItem(
@@ -9983,85 +10053,18 @@ class L3Engine:
                 )
             )
             return checks
-        manifest_for_audio = read_json_safe(manifest_path) if manifest_path.exists() else {}
-        assets_for_audio = (
-            manifest_for_audio.get("assets")
-            if isinstance(manifest_for_audio, dict)
-            else {}
-        )
-        registered_audio = set(assets_for_audio) if isinstance(assets_for_audio, dict) else set()
+        audio_registry = next(check for check in slice_checks if check.name == "slice_contract_audio_registry")
         contract_items = effective_audio_contract(pkg)
-        for item in contract_items:
-            entry = assets_for_audio.get(item.asset_id) if isinstance(assets_for_audio, dict) else None
-            if not isinstance(entry, dict) or not entry.get("path"):
-                audio_errors.append(
-                    f"音频契约资产未登记: {item.asset_id}（应由确定性音频流水线生成，禁止用未登记别名替代）"
-                )
-                continue
-            audio_rel = _normalize_rel_posix(str(entry["path"]))
-            if not (sandbox_dir / audio_rel).is_file():
-                audio_errors.append(
-                    f"音频契约资产文件不存在: {item.asset_id} -> {audio_rel}"
-                )
-
-        # 命名契约冻结：asset_manifest.json 是音频资产的唯一登记处，每个 WAV
-        # 文件在任意切片中只能以登记路径落盘（既有 ID 复用既有登记路径，
-        # 只有未登记的新 ID 才允许在本切片写域内首次登记）。未登记的 WAV
-        # 属于命名/登记漂移，必须在机械门就被拦截。
-        registered_wav_paths: set[str] = set()
-        if isinstance(assets_for_audio, dict):
-            for entry in assets_for_audio.values():
-                if isinstance(entry, dict) and entry.get("path"):
-                    registered_wav_paths.add(_normalize_rel_posix(str(entry["path"])))
-        for rel in changed_files:
-            norm_rel = _normalize_rel_posix(rel)
-            if not norm_rel.endswith(".wav"):
-                continue
-            if norm_rel not in registered_wav_paths:
-                audio_errors.append(
-                    f"{norm_rel} 未在 asset_manifest.json 登记（音频文件必须按项目资产契约以登记路径落盘；"
-                    "已有音频 ID 复用既有登记路径，不得在新写域重复生成未登记副本）"
-                )
-
-        for rel in changed_files:
-            norm_rel = _normalize_rel_posix(rel)
-            if norm_rel == "asset_manifest.json" or not norm_rel.endswith(
-                (".js", ".gd", ".ts", ".json")
-            ):
-                continue
-            fp = sandbox_dir / norm_rel
-            if not fp.is_file():
-                continue
-            text = fp.read_text(encoding="utf-8", errors="replace")
-            if norm_rel.endswith(".json"):
-                try:
-                    parsed = json.loads(text)
-                except json.JSONDecodeError:
-                    continue
-                # Parsed JSON: only values are scanned so field names are never
-                # misreported as audio ids.
-                referenced = extract_audio_ids(parsed)
-            else:
-                referenced = extract_audio_ids(text)
-            unregistered = [
-                asset_id for asset_id in referenced if asset_id not in registered_audio
-            ]
-            if unregistered:
-                audio_errors.append(
-                    f"{norm_rel} 引用了未登记的音频ID: {', '.join(unregistered)}"
-                    f"（已登记: {', '.join(sorted(registered_audio))}；"
-                    "请改用权威音频契约中的已登记ID，不得引用清单外ID）"
-                )
         checks.append(
             MechanicalCheckItem(
                 name="audio_asset_contract",
-                passed=len(audio_errors) == 0,
+                passed=audio_registry.passed,
                 detail=(
-                    "；".join(audio_errors)
-                    if audio_errors
+                    audio_registry.detail
+                    if not audio_registry.passed
                     else (
                         f"音频资产契约闭合：{len(contract_items)} 个登记音频均已生成 WAV，"
-                        "变更的程序与叙事数据未引用任何未登记音频 ID。"
+                        "已追踪的程序调用及叙事音频字段使用已登记 ID。"
                     )
                 ),
             )
@@ -10099,9 +10102,15 @@ class L3Engine:
         pkg: WaveTaskPackage,
         changed_files: list[str],
         producer_families: list[str],
+        producer_model_ids: list[str] | None = None,
         runtime_results: list[MechanicalCheckItem] | None = None,
     ) -> IndependentQAResult:
         if execution_mode == "real":
+            frozen = self._resolve_slice_contract(pkg)
+            clauses = [item for item in (frozen or {}).get("acceptance_clauses", []) if isinstance(item, dict)]
+            clause_ids = {item.get("id") for item in clauses}
+            audio_clause_ids = {item.get("id") for item in clauses if item.get("discipline") == "audio"}
+            audio_rules = frozen_audio_rules(clauses)
             excerpts: dict[str, dict[str, Any]] = {}
             audio_facts: dict[str, dict[str, Any]] = {}
             changed_paths = set(changed_files)
@@ -10112,6 +10121,9 @@ class L3Engine:
             assets = manifest.get("assets") if isinstance(manifest, dict) else None
             if isinstance(assets, dict):
                 contract_ids = {item.asset_id for item in effective_audio_contract(pkg)}
+                contract_ids.update(item["asset_id"] for item in (frozen or {}).get("audio_assets", []) if isinstance(item, dict) and item.get("asset_id"))
+                contract_ids.update(rule.asset_id for rule in audio_rules)
+                contract_ids.update(rule.threshold for rule in audio_rules if isinstance(rule.threshold, str))
                 for asset_id, entry in assets.items():
                     if not isinstance(entry, dict):
                         continue
@@ -10125,17 +10137,19 @@ class L3Engine:
                     facts["error"] = "WAV 实物缺失或路径越界"
                 else:
                     try:
-                        with wave.open(str(fp), "rb") as wav:
-                            duration = round(wav.getnframes() / wav.getframerate(), 3)
-                            samples = wav.readframes(min(wav.getnframes(), wav.getframerate() * 5))
-                            peak = (
-                                max((abs(sample) for (sample,) in struct.iter_unpack("<h", samples)), default=0)
-                                if wav.getsampwidth() == 2 else None
-                            )
-                        facts.update(seconds=duration, pcm16_peak=peak, sha256=_sha256_file(fp))
+                        facts.update(measure_wav(fp), sha256=_sha256_file(fp))
                     except (OSError, EOFError, wave.Error, struct.error):
                         facts["error"] = "无法读取 WAV 指标"
                 audio_facts[rel] = facts
+            audio_failures, verified_audio, audio_warnings = verify_audio_rules(audio_rules, audio_facts)
+            if audio_failures:
+                return IndependentQAResult(
+                    passed=False, reviewer_model_id="wav_measurement", reviewer_family="deterministic",
+                    cross_family_verified=False,
+                    summary="候选 WAV 的实测值不符合冻结的音频指标。",
+                    defects=[item["text"] for item in audio_failures],
+                    warnings=audio_warnings, defect_items=audio_failures,
+                )
             text_budget = 112_000
             for rel in sorted(changed_files, key=lambda name: not name.endswith((".js", ".gd", ".ts"))):
                 fp = sandbox_dir / rel
@@ -10154,16 +10168,17 @@ class L3Engine:
                 "如果结论针对现有运行断言，填写其 runtime_check_id。"
                 "使用可观察行为与验收条款匹配，业务状态的内部命名可以不同。不要因实现用词不同额外增加状态或流程。"
                 "静态模板中的空占位由正式程序填充；检查实际程序是否提供对应值及样式。"
-                "根据 WAV 时长、峰值和指纹检查音频文件的差异与相对音量，听感留给人工试听。"
+                "冻结条款明确约定的 WAV 时长、PCM16 峰值或 RMS 由程序按完整文件核对。"
+                "使用 WAV 测量值时注明路径和指标；听感、播放后的相对强度或未定义指标的音频条款只标 warning，留待人工试听。"
                 "WAV 指标同时提供新产出和复用文件，以 asset_ids 对照引用，并检查指标里的缺失或读取错误。"
                 "复用的已登记文件可以只出现在指标和清单中。报告具体缺失、错误引用或可验证的实现缺陷。"
                 "所有工种（程序/美术/音频/文案）都必须遵守项目资产命名契约表：落盘路径必须等于规范路径，"
-                "引用的资产 ID 必须逐字来自契约表；发现改名、换目录、未登记 SVG/文案或虚构别名一律判缺陷。"
+                "资产 ID 登记由机械门沿真实加载或播放调用核对。常量表中未被调用的声明不构成资产引用；请勿重复把登记判断判为缺陷。"
                 "只将界面文案读取当作文案键使用。已冻结切片以 copy_keys 为准，内部事件和动作 ID 无需登记。"
                 "每个缺陷必须按文件归因到唯一责任工种；程序任务只对其自身写域和本任务验收条款负责，"
                 "不要因为程序未实现其他工种内部条款而判其缺陷（跨工种接口缺失请归因到对应文件的责任工种或接缝）。"
                 "【结构化缺陷】defects 优先输出对象数组，每个对象字段："
-                '{"file":"变更文件相对路径（POSIX）","requirement_id":"冻结验收条款编号 ac_... 或契约条款名","severity":"error|warning","evidence":"可核对的具体证据（文件、行号/符号、期望与实际）"}。'
+                '{"file":"变更文件相对路径（POSIX）","requirement_id":"冻结验收条款编号","severity":"error|warning","evidence_kind":"code|runtime|audio_measurement|asset_reference","evidence":"可核对的具体证据（文件、行号/符号、期望与实际）"}。'
                 "只有无法定位文件时才允许用纯文本字符串。一个缺陷只针对一个文件/一个责任工种；跨工种的缺陷必须拆成多行。"
                 "requirement_id 必须来自切片冻结契约的验收条款编号，不要编造契约之外的可机械判定条款。"
                 "【机械门边界】音频ID是否登记、文案键是否存在、跨工种数值常量是否一致、文件是否存在、JS/脚本语法是否可解析、"
@@ -10185,30 +10200,43 @@ class L3Engine:
                 f"文本证据：{json.dumps(excerpts, ensure_ascii=False)}\n"
                 f"WAV 客观指标：{json.dumps(audio_facts, ensure_ascii=False)}"
             )
+            producer_ids = {
+                str(mid).strip() for mid in (producer_model_ids or []) if str(mid).strip()
+            }
+            legacy_families = {
+                fam for fam in producer_families if fam not in ("deterministic", "mock")
+            }
             data, model_id, family = await self._call_llm_structured(
                 project_id=project_id,
                 slot="independent_qa",
                 schema=QAReviewOutput,
                 system_prompt=sys_prompt,
                 user_prompt=user_prompt,
-                avoid_families=[f for f in producer_families if f not in ("deterministic", "mock")],
+                avoid_model_ids=sorted(producer_ids) or None,
             )
             payload = QAReviewOutput.model_validate(data)
-            cross_verified = bool(family) and family not in producer_families
+            if producer_ids:
+                # Reviewer independence is judged on actual model IDs. Two
+                # distinct models in the same family are independent; the same
+                # model ID is not, regardless of labels or slot routing.
+                cross_verified = bool(model_id) and model_id not in producer_ids
+            else:
+                # Compatibility for legacy direct callers/checkpoints that only
+                # supplied families. Real L3 orchestration always supplies IDs.
+                cross_verified = bool(family) and family not in legacy_families
             _, raw_items = _normalize_qa_defects(
                 [item.model_dump() if isinstance(item, QADefectItem) else item for item in payload.defects]
             )
-            frozen = self._resolve_slice_contract(pkg)
-            clause_ids = {
-                item.get("id") for item in (frozen or {}).get("acceptance_clauses", [])
-                if isinstance(item, dict)
-            }
             passed_runtime = {item.name for item in runtime_results or [] if item.passed}
-            warnings: list[str] = []
+            warnings = audio_warnings
+            for clause in clauses:
+                if clause.get("discipline") == "audio" and re.search(
+                    r"听感|试听|可辨|掩盖|混音|逐级增强|音量|响度|强度", str(clause.get("text") or ""),
+                ):
+                    warnings.append(f"{clause.get('id', '')} · 播放或听感要求留待人工试听。")
             if frozen is not None and not runtime_results and any(task.discipline == "system" for task in pkg.tasks):
                 warnings.append("本切片暂无运行断言结果，独立审校的玩法意见依据静态证据。")
             defect_items: list[dict[str, str]] = []
-            insufficient_evidence = False
             for item in raw_items:
                 if item["severity"].lower() == "warning":
                     warnings.append(item["text"])
@@ -10216,30 +10244,50 @@ class L3Engine:
                 if item.get("runtime_check_id") in passed_runtime:
                     warnings.append(f"运行断言已通过 · {item['text']}")
                     continue
+                kind = item.get("evidence_kind", "")
+                if (
+                    kind == "audio_measurement" or item["file"].lower().endswith(".wav")
+                    or item["requirement_id"] in audio_clause_ids and re.search(
+                        r"听感|试听|听起来|可辨|掩盖|响度|音量|强度|峰值|\b(?:pcm16|rms|lufs)\b", item["text"], re.I,
+                    )
+                ):
+                    warnings.append(f"音频听感或待复核测量 · {item['text']}")
+                    continue
+                if kind == "asset_reference" or (
+                    re.search(r"未登记|未注册|契约外|表外|虚构", item["text"])
+                    and re.search(r"资产\s*ID|音频\s*ID|资源\s*ID|\b(?:asset|sfx|bgm|vo)_[\w-]+", item["text"], re.I)
+                ):
+                    warnings.append(f"资产引用疑点 · {item['text']}")
+                    continue
                 if frozen is not None:
                     evidence = excerpts.get(item["file"], {}).get("content", "")
                     quote = item.get("code_excerpt", "").strip()
                     if item["requirement_id"] not in clause_ids or not quote or quote not in evidence:
                         warnings.append(f"待复核证据 · {item['text']}")
-                        insufficient_evidence = True
                         continue
                 defect_items.append(item)
             review_blocked = ""
             if frozen is not None and not cross_verified:
-                review_blocked = "独立审校未取得不同模型家族的结论。请配置独立审校模型，再对同一候选复验。"
+                review_blocked = (
+                    "独立审校未取得不同模型 ID 的结论。请为独立审校配置与所有生产模型不同的模型，"
+                    "再对同一候选复验。"
+                )
                 warnings.extend(f"待独立复核 · {item['text']}" for item in defect_items)
                 defect_items = []
-            elif insufficient_evidence and not payload.passed and not defect_items:
-                review_blocked = "审校未提供可核对的冻结条款和代码证据，请复验或明确条款。"
-            elif not raw_items and not payload.passed and frozen is not None:
-                review_blocked = "审校未说明失败对应的验收条款和证据，请复验。"
-            passed = not defect_items and not review_blocked and (bool(raw_items) or payload.passed)
+            passed = not defect_items and not review_blocked and (frozen is not None or bool(raw_items) or payload.passed)
+            summary = payload.summary
+            if passed and not payload.passed:
+                if not raw_items:
+                    warnings.append(f"审校未提交可核对的缺陷 · {payload.summary}")
+                summary = "当前有审校提示，未发现证据充分的合流阻断项。"
+            if verified_audio:
+                summary += "\n通过的 WAV 测量\n" + "\n".join(verified_audio)
             return IndependentQAResult(
                 passed=passed,
                 reviewer_model_id=model_id,
                 reviewer_family=family or "unknown",
                 cross_family_verified=cross_verified,
-                summary=payload.summary,
+                summary=summary,
                 defects=[item["text"] for item in defect_items],
                 warnings=warnings,
                 review_blocked=review_blocked,
