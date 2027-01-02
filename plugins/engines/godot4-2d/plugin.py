@@ -31,6 +31,7 @@ from engine_plugins.contracts import (
 )
 from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TechProfile
 from se_contracts.state_owner import atomic_write_text
+from se_contracts.tech_scaffold import render_engine_theme_tokens
 
 RULE_RUNTIME_TEMPLATE = r'''extends RefCounted
 ## Platform shared rule runtime (single source of truth) for Godot 4.
@@ -1382,7 +1383,7 @@ window/size/viewport_height=720
 
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
-environment/defaults/default_clear_color=Color(0.078, 0.094, 0.122, 1)
+environment/defaults/default_clear_color=__CLEAR_COLOR__
 '''
 
 ICON_SVG = (
@@ -1405,6 +1406,21 @@ TOOL_FILES = {
 
 def _quote_cmd(exe: str) -> str:
     return f'"{exe}"' if " " in exe else exe
+
+
+def _godot_clear_color(visual_style_contract: Optional[Dict[str, Any]]) -> str:
+    """Derive Godot default_clear_color from contract stage_bg (neutral fallback)."""
+    stage_bg = "#ECEBE5"
+    if isinstance(visual_style_contract, dict):
+        palette = visual_style_contract.get("palette_tokens")
+        if isinstance(palette, dict):
+            raw = str(palette.get("stage_bg") or "").strip()
+            if re.fullmatch(r"#[0-9A-Fa-f]{6}", raw):
+                stage_bg = raw
+    r = int(stage_bg[1:3], 16) / 255.0
+    g = int(stage_bg[3:5], 16) / 255.0
+    b = int(stage_bg[5:7], 16) / 255.0
+    return f"Color({r:.4f}, {g:.4f}, {b:.4f}, 1)"
 
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
@@ -2413,11 +2429,25 @@ class Godot4Plugin(GameEnginePlugin):
         # 沿用标准 game/ 目录，使 Godot res:// 根（game/）直接对应平台契约路径。
         return None
 
-    def inject_harness(self, session: SessionState, workspace: Path) -> List[str]:
+    def inject_harness(
+        self,
+        session: SessionState,
+        workspace: Path,
+        *,
+        visual_style_contract: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
         workspace = Path(workspace)
         game_dir = workspace / "game"
         game_dir.mkdir(parents=True, exist_ok=True)
         modified: List[str] = []
+        theme_rel, theme_content = render_engine_theme_tokens(
+            "godot4-2d", visual_style_contract
+        )
+        theme_target = workspace / theme_rel
+        if isinstance(visual_style_contract, dict) or not theme_target.is_file():
+            theme_target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(theme_target, theme_content)
+            modified.append(theme_rel)
         # TECH 骨架可能写出大写系统路径；与内置 web-canvas-ts 共用同一小写归一化。
         modified.extend(normalize_system_skeleton_paths(workspace))
 
@@ -2429,8 +2459,11 @@ class Godot4Plugin(GameEnginePlugin):
 
         # 2. 仅在缺失时创建 Godot 工程骨架，保留执行层 AI 已产出的自定义内容
         title = str(getattr(session, "project_id", "") or "godot-game")
+        clear_color = _godot_clear_color(visual_style_contract)
         skeleton_files = {
-            "game/project.godot": PROJECT_GODOT_TEMPLATE.replace("__TITLE__", title),
+            "game/project.godot": PROJECT_GODOT_TEMPLATE.replace(
+                "__TITLE__", title
+            ).replace("__CLEAR_COLOR__", clear_color),
             "game/scenes/main.tscn": MAIN_TSCN_TEMPLATE,
             "game/src/main.gd": MAIN_GD_TEMPLATE.replace("__TITLE__", title),
             "game/icon.svg": ICON_SVG,
@@ -2440,6 +2473,19 @@ class Godot4Plugin(GameEnginePlugin):
             if not target.is_file():
                 atomic_write_text(target, content)
                 modified.append(rel)
+        if isinstance(visual_style_contract, dict):
+            project_path = workspace / "game" / "project.godot"
+            if project_path.is_file():
+                project_text = project_path.read_text(encoding="utf-8", errors="replace")
+                legacy_line = "environment/defaults/default_clear_color=Color(0.078, 0.094, 0.122, 1)"
+                if legacy_line in project_text:
+                    updated = project_text.replace(
+                        legacy_line,
+                        f"environment/defaults/default_clear_color={clear_color}",
+                    )
+                    if updated != project_text:
+                        atomic_write_text(project_path, updated)
+                        modified.append("game/project.godot")
 
         # 3. 保证 game/package.json 存在（L1 TECH 产物契约与元数据兼容）
         pkg_path = workspace / "game" / "package.json"

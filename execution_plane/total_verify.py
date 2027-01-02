@@ -2284,7 +2284,33 @@ def _verify_in_worktree(
 
     # 4. BOOTSTRAP harness injection / production module binding + generated.
     if group_kind == "bootstrap":
-        harness_files = inject_authoritative_replay_harness(session, workdir)
+        from se_contracts.visual_contract import compile_visual_style_contract
+
+        art_gc = getattr(
+            getattr(bundle, "art_requirements", None), "global_constraints", None
+        )
+        visual_gdd_summary: Dict[str, Any] = {}
+        try:
+            visual_gdd_summary["scope_tier"] = getattr(bundle.manifest, "scope_tier", "")
+            sys_gc = getattr(bundle.system_requirements, "global_constraints", {}) or {}
+            nfr = sys_gc.get("non_functional_targets", {}) if isinstance(sys_gc, dict) else {}
+            if isinstance(nfr, dict):
+                for key in ("min_supported_resolution", "base_aspect_ratio"):
+                    if key in nfr:
+                        visual_gdd_summary[key] = nfr[key]
+        except Exception:
+            visual_gdd_summary = {}
+        visual_contract = compile_visual_style_contract(
+            art_gc,
+            gdd_summary=visual_gdd_summary,
+            engine=getattr(getattr(session, "tech_profile", None), "engine_plugin_id", None),
+        )
+        try:
+            harness_files = inject_authoritative_replay_harness(
+                session, workdir, visual_style_contract=visual_contract
+            )
+        except TypeError:
+            harness_files = inject_authoritative_replay_harness(session, workdir)
         manager.write_contracts_to_main(session, workspace=workdir)
         for rel in (*CONTRACT_PATHS, *harness_files, *_PLATFORM_MANAGED_RUNTIME_RELS):
             _register_managed_file(workdir, rel, expected_files, managed_outputs)

@@ -15,6 +15,9 @@
 
 import { canonInput, createRuntime } from "./rule_runtime.mjs";
 
+// 与 se_contracts/limits.py HTML5_DRAWN_ASSETS_TELEMETRY_MAX 保持一致。
+const DRAWN_ASSETS_MAX_ENTRIES = 128;
+
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -792,6 +795,216 @@ function deriveActiveGameState(state, customMapper = null) {
   return "ready";
 }
 
+function positiveNumber(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+function parseManagedRect(rect) {
+  if (Array.isArray(rect)) {
+    return {
+      x: Number(rect[0]) || 0,
+      y: Number(rect[1]) || 0,
+      w: Number(rect[2]) || 0,
+      h: Number(rect[3]) || 0,
+    };
+  }
+  if (isPlainObject(rect)) {
+    return {
+      x: Number(rect.x) || 0,
+      y: Number(rect.y) || 0,
+      w: Number(rect.w ?? rect.width) || 0,
+      h: Number(rect.h ?? rect.height) || 0,
+    };
+  }
+  return { x: 0, y: 0, w: 0, h: 0 };
+}
+
+function resolveManagedItem(item, options) {
+  let record = null;
+  let entry = null;
+  let image = null;
+  if (item && typeof item === "object" && item.image) {
+    record = item;
+    entry = isPlainObject(item.entry) ? item.entry : item;
+    image = item.image;
+  } else if (
+    options &&
+    options.mediaBank &&
+    typeof options.mediaBank.findArt === "function"
+  ) {
+    record = options.mediaBank.findArt(item) || null;
+    if (record) {
+      entry = isPlainObject(record.entry) ? record.entry : record;
+      image = record.image || null;
+    }
+  }
+  if (!entry && isPlainObject(item)) entry = item;
+  if (!entry) entry = {};
+  if (!image && item && typeof item === "object" && item.image) image = item.image;
+  return { record, entry, image };
+}
+
+function managedAssetLayer(entry, options) {
+  const explicit = options.layer ?? entry.layer ?? "";
+  if (explicit) return String(explicit);
+  const role = String(options.role ?? entry.role ?? entry.kind ?? entry.category ?? "").toLowerCase();
+  if (/background|backdrop|(?:^|[^a-z])bg(?:[^a-z]|$)/.test(role)) return "background";
+  if (/hud|ui|badge|button|icon/.test(role)) return "hud";
+  if (/modal|settlement|result|dialog/.test(role)) return "modal_settlement";
+  if (/fx|vfx|effect|overlay|transient|flash|stamp|burst/.test(role)) return "motion_vfx";
+  if (/underlay|grid|track|rail/.test(role)) return "playfield_underlay";
+  return "core_entities";
+}
+
+function managedAssetLifecycle(entry, options, layer) {
+  const explicit = options.lifecycle ?? entry.lifecycle ?? entry.life_cycle ?? "";
+  if (explicit) return String(explicit);
+  const role = String(options.role ?? entry.role ?? entry.kind ?? entry.category ?? "").toLowerCase();
+  if (layer === "background" || /background|backdrop|(?:^|[^a-z])bg(?:[^a-z]|$)/.test(role)) {
+    return "permanent";
+  }
+  if (/fx|vfx|effect|overlay|transient|flash|stamp|burst/.test(role)) return "event_transient";
+  if (entry.binds || entry.when || entry.variant || entry.state) return "state_bound";
+  return "permanent";
+}
+
+function resolveDrawnTelemetry(options) {
+  if (options && options.telemetry && typeof options.telemetry === "object") {
+    return options.telemetry;
+  }
+  const win = options && options.win !== undefined
+    ? options.win
+    : (typeof globalThis.window !== "undefined" ? globalThis.window : null);
+  if (win && typeof win === "object") {
+    if (!isPlainObject(win.__SE_RUNTIME_TELEMETRY__)) {
+      win.__SE_RUNTIME_TELEMETRY__ = {};
+    }
+    return win.__SE_RUNTIME_TELEMETRY__;
+  }
+  return null;
+}
+
+function recordDrawnAsset(telemetry, payload) {
+  if (!telemetry || typeof telemetry !== "object") return null;
+  if (!Array.isArray(telemetry.drawnAssets)) telemetry.drawnAssets = [];
+  const list = telemetry.drawnAssets;
+  const key = `${payload.id}|${payload.file}|${payload.layer}`;
+  const existingIdx = list.findIndex(
+    (item) => item && `${item.id}|${item.file}|${item.layer}` === key,
+  );
+  if (existingIdx >= 0) {
+    list[existingIdx] = payload;
+  } else {
+    list.push(payload);
+    while (list.length > DRAWN_ASSETS_MAX_ENTRIES) list.shift();
+  }
+  return payload;
+}
+
+/**
+ * 受管资产绘制：默认 contain 保持原始宽高比（防 96x96 拉成 960x540 畸变），
+ * cover 仅用于显式 background 层；每次真实绘制写入
+ * window.__SE_RUNTIME_TELEMETRY__.drawnAssets（有界去重）。
+ */
+export function drawManagedAsset(ctx, item, rect, options = {}) {
+  if (!ctx || typeof ctx.drawImage !== "function") return null;
+  const resolved = resolveManagedItem(item, options);
+  const image = resolved.image;
+  if (!image || !isImageDrawable(image)) return null;
+  const entry = resolved.entry || {};
+  const box = parseManagedRect(rect);
+  const rw = Number(box.w);
+  const rh = Number(box.h);
+  if (!(rw > 0) || !(rh > 0)) return null;
+
+  const layer = managedAssetLayer(entry, options);
+  const lifecycle = managedAssetLifecycle(entry, options, layer);
+  let nw = positiveNumber(image.naturalWidth);
+  let nh = positiveNumber(image.naturalHeight);
+  const entrySize = entry.size_px || entry.size;
+  if (Array.isArray(entrySize) && entrySize.length === 2) {
+    if (!nw) nw = positiveNumber(entrySize[0]);
+    if (!nh) nh = positiveNumber(entrySize[1]);
+  }
+  if (nw && !nh) nh = nw;
+  if (!nw && nh) nw = nh;
+  if (!nw || !nh) {
+    nw = rw;
+    nh = rh;
+  }
+
+  let fit = String(options.fit ?? entry.fit ?? "contain").toLowerCase();
+  if (fit !== "cover") fit = "contain";
+  const role = String(options.role ?? entry.role ?? entry.kind ?? "").toLowerCase();
+  if (fit === "cover" && layer !== "background" && options.allowCover !== true && !/background/.test(role)) {
+    fit = "contain";
+  }
+
+  let dx = box.x;
+  let dy = box.y;
+  let dw = rw;
+  let dh = rh;
+  if (fit === "cover") {
+    const rectRatio = rw / rh;
+    const natRatio = nw / nh;
+    let sx = 0;
+    let sy = 0;
+    let sw = nw;
+    let sh = nh;
+    if (natRatio > rectRatio) {
+      sw = nh * rectRatio;
+      sx = (nw - sw) / 2;
+    } else {
+      sh = nw / rectRatio;
+      sy = (nh - sh) / 2;
+    }
+    ctx.drawImage(image, sx, sy, sw, sh, box.x, box.y, rw, rh);
+  } else {
+    const scale = Math.min(rw / nw, rh / nh);
+    dw = nw * scale;
+    dh = nh * scale;
+    dx = box.x + (rw - dw) / 2;
+    dy = box.y + (rh - dh) / 2;
+    ctx.drawImage(image, dx, dy, dw, dh);
+  }
+
+  const naturalRatio = nw / nh;
+  const drawnRatio = dh > 0 ? dw / dh : naturalRatio;
+  const aspectDistortion = naturalRatio > 0 && drawnRatio > 0
+    ? Math.round(Math.max(drawnRatio / naturalRatio, naturalRatio / drawnRatio) * 1000) / 1000
+    : 1;
+  const file = String(
+    entry.file ?? entry.path ?? resolved.record?.url ?? entry.src ?? "",
+  ).trim();
+  const id = String(
+    entry.asset_id ?? entry.id ?? entry.name ?? (file ? fileBasename(file) : ""),
+  ).trim();
+  const payload = {
+    id,
+    file,
+    naturalW: Math.round(nw * 1000) / 1000,
+    naturalH: Math.round(nh * 1000) / 1000,
+    drawnW: Math.round(dw * 1000) / 1000,
+    drawnH: Math.round(dh * 1000) / 1000,
+    layer,
+    lifecycle,
+    aspectDistortion,
+  };
+  const telemetry = resolveDrawnTelemetry(options);
+  recordDrawnAsset(telemetry, payload);
+  return {
+    ...payload,
+    fit,
+    rect: {
+      x: fit === "cover" ? box.x : dx,
+      y: fit === "cover" ? box.y : dy,
+      w: dw,
+      h: dh,
+    },
+  };
+}
+
 function firstDefinedValue(state, keys) {
   for (const k of keys) {
     if (state[k] !== undefined && state[k] !== null) return state[k];
@@ -878,6 +1091,7 @@ export function createPlayableGameHost(options = {}) {
     audioLoadedCount: 0,
     audioDecodedCount: 0,
     audioPlayedCount: 0,
+    drawnAssets: [],
     activeGameState: deriveActiveGameState(state, customDeriveGameState),
   };
 
@@ -1101,11 +1315,19 @@ export function createPlayableGameHost(options = {}) {
     return { state, emitted, dt_ms: safeDtMs };
   }
 
-  function drawMediaSprite(ctx, record, x, y, w, h) {
+  function drawMediaSprite(ctx, record, x, y, w, h, drawOptions = {}) {
     if (record && record.image && isImageDrawable(record.image)) {
-      ctx.drawImage(record.image, x, y, w, h);
-      telemetry.renderedSvgCount += 1;
-      return true;
+      const drawn = drawManagedAsset(ctx, record, { x, y, w, h }, {
+        fit: drawOptions.fit || "contain",
+        layer: drawOptions.layer,
+        lifecycle: drawOptions.lifecycle,
+        telemetry,
+        win,
+      });
+      if (drawn) {
+        telemetry.renderedSvgCount += 1;
+        return true;
+      }
     }
     return false;
   }
@@ -1134,7 +1356,13 @@ export function createPlayableGameHost(options = {}) {
       const bgRec = mediaBank.findArt({ role: "background" })
         || mediaBank.findArt({ category: "background" })
         || mediaBank.findArt({ tag: "background" });
-      if (bgRec) drewBg = drawMediaSprite(ctx, bgRec, 0, 0, width, height);
+      if (bgRec) {
+        drewBg = drawMediaSprite(ctx, bgRec, 0, 0, width, height, {
+          fit: "cover",
+          layer: "background",
+          lifecycle: "permanent",
+        });
+      }
     }
     if (!drewBg) {
       ctx.fillStyle = "#181d2a";

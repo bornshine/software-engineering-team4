@@ -403,6 +403,48 @@ def run_step4_audit(
                     fix="移除该可见文案条目并在 narrative_requirements.explicit_na_refs 声明无需叙事交付。",
                 )
 
+    # 9. 视觉风格契约色板自检（仅在 L1 显式提供 palette_tokens 时强制；
+    #    旧夹具缺该字段保持向后兼容，不阻断历史 handoff）。
+    art_tbl = step3.reduced_requirements.get("art", {})
+    art_gc = (
+        art_tbl.get("global_constraints")
+        if isinstance(art_tbl, dict) and isinstance(art_tbl.get("global_constraints"), dict)
+        else (getattr(getattr(skeleton, "root", None), "art_global_constraints", None) or {})
+    )
+    art_palette_ok = True
+    if isinstance(art_gc, dict) and art_gc.get("palette_tokens"):
+        from se_contracts.visual_contract import validate_and_normalize_palette
+
+        palette_result = validate_and_normalize_palette(
+            art_gc.get("palette_tokens"),
+            art_gc.get("contrast_baseline"),
+        )
+        for violation in palette_result.get("violations", []) or []:
+            code = str(violation.get("code") or "invalid")
+            if code == "contrast_below_baseline":
+                art_palette_ok = False
+                pair = str(violation.get("pair") or "")
+                ratio = violation.get("ratio")
+                min_ratio = violation.get("min_ratio")
+                _add(
+                    "4A_MECHANICAL",
+                    "ART_PALETTE_CONTRAST_TOO_LOW",
+                    "requirements/art",
+                    (
+                        f"美术色板 {pair} 的对比度仅 {ratio}:1，低于可读性基线 {min_ratio}:1。"
+                    ),
+                    fix="加深前景文字/强调色或提亮页面/舞台/卡片背景，使正文对比度≥4.5:1、控件强调色≥3.0:1。",
+                )
+            else:
+                art_palette_ok = False
+                _add(
+                    "4A_MECHANICAL",
+                    "ART_PALETTE_INVALID",
+                    "requirements/art",
+                    str(violation.get("message") or "美术色板 palette_tokens 存在非法 hex 或缺失标准键。"),
+                    fix="在 art_global_constraints.palette_tokens 中补齐 11 个标准键并使用 #RRGGBB 十六进制颜色。",
+                )
+
     # ---- 4B：异构单轮轻量体验与保真体检 ----
     def _clip(val: Any, limit: int) -> str:
         text = " ".join(str(val or "").split())
@@ -535,6 +577,7 @@ def run_step4_audit(
         "feasibility_cold_reader_audit": other_checks_ok,
         "tree_path_canonical": tree_path_canonical_ok,
         "zero_text_consistent": zero_text_consistent_ok,
+        "art_palette_contrast_ok": art_palette_ok,
     }
 
     return Step4AuditReport(

@@ -367,14 +367,49 @@ NAR_PRODUCTION_PROMPT = (
 
 
 ART_PRODUCTION_PROMPT = (
-    "美术采用极简几何 SVG，以少量基础形状、统一线宽和契约色板构成清晰轮廓，"
+    "美术交付遵守上下文 visual_style_contract（render_mode/palette_tokens/layout_spec）："
+    "几何/程序化题材可采用极简几何 SVG，以少量基础形状、统一线宽和契约色板构成清晰轮廓，"
     "保留负空间，用形状或明暗变化区分状态，保持系列视觉节奏一致。"
     "按 output_contract 交付，逐项核对 index.yaml 中的路径、格式、尺寸、req 覆盖及全部状态变体。"
     "【同物体多态主体轮廓守恒硬约束】同一物理对象的多状态变体（如开关灯 on/off、门 open/closed、按钮 idle/pressed）"
     "必须保持相同的主体几何形状、中心锚点与核心比例，仅通过在主体上增减发光环、放射短线、高光、拨杆位移或局部标记来区分状态，"
     "严禁在不同状态间切换成完全无关的物体轮廓（例如关灯是圆形、开灯变成横向光束）。"
     "每件 SVG 必须有可区分的状态语义（轮廓/明暗/色板差异写进 intent），禁止三件同构仅改尺寸；index.yaml 每项写明 state/intent 对应需求状态。"
+    "index.yaml 每项必须明确 role（background/prop_sprite/fx_transient/ui_badge 或契约角色）、"
+    "layer（background/playfield_underlay/core_entities/motion_vfx/hud/modal_settlement）"
+    "与 lifecycle（permanent/state_bound/event_transient），并写清 binds/when 触发条件；"
+    "瞬态特效（flash_overlay/stamp_miss/burst 等）严禁遗漏 binds 与 lifecycle=event_transient，"
+    "否则会被下游误判为常驻资产。"
 )
+
+_ART_RENDER_MODE_GUIDANCE = {
+    "procedural_vector": (
+        "【render_mode=procedural_vector】本作采用程序化矢量渲染为主线：美术只交付少量高完成度"
+        "装饰纹理/图标 SVG（0–6 件，每件交代 role/layer/lifecycle 与 binds），不要硬凑几十个"
+        "“1–4 个原语极简简笔画 SVG”；动态主体、光效、HUD 细化由 INTEG-RUNTIME 按 visual_style_contract 程序化渲染。"
+    ),
+    "raster_sprite": (
+        "【render_mode=raster_sprite】本作以具象透明底 PNG/WebP 精灵与背景图为主：按 visual_style_contract "
+        "的 palette_tokens 与角色规范交付完整轮廓和细节，不得用 1–4 个几何原语简笔画敷衍；"
+        "每件仍需在 index.yaml 写明 role/layer/lifecycle 与 binds。"
+    ),
+    "hybrid": (
+        "【render_mode=hybrid】混合模式：Hero 角色/场景/卡面走具象精灵图，HUD/网格/动效走程序化矢量；"
+        "逐件在 index.yaml 标明 role/layer/lifecycle 与 binds，禁止跨角色重复产出同功能资产。"
+    ),
+}
+
+
+def art_production_prompt(ctx=None):
+    """ART 生产提示：保持公共口径并按 visual_style_contract.render_mode 分流指导。"""
+    contract = ctx.get("visual_style_contract") if isinstance(ctx, dict) else None
+    mode = ""
+    if isinstance(contract, dict):
+        mode = str(contract.get("render_mode") or "").strip().lower()
+    branch = _ART_RENDER_MODE_GUIDANCE.get(
+        mode, _ART_RENDER_MODE_GUIDANCE["procedural_vector"]
+    )
+    return ART_PRODUCTION_PROMPT + branch
 
 
 def _audio_prompt(ctx, *, review=False):

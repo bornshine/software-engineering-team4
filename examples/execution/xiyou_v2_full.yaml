@@ -49,5 +49,6 @@ groups:
         write_scope:
           - game/src/main.js
           - game/index.html
+          - game/styles.css
           - game/src/modules/
           - game/tests/integration/

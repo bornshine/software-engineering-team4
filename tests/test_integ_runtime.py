@@ -50,6 +50,7 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
         self.assertEqual(WRITE_SCOPE, [
             "game/src/main.js",
             "game/index.html",
+            "game/styles.css",
             "game/src/modules/",
             "game/tests/integration/",
         ])
@@ -63,6 +64,8 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
             "game/src/modules/gdd-ship/runtime_core.js", WRITE_SCOPE))
         self.assertTrue(is_path_allowed(
             "game/tests/integration/runtime.test.mjs", WRITE_SCOPE))
+        self.assertTrue(is_path_allowed("game/styles.css", WRITE_SCOPE))
+        self.assertFalse(is_path_allowed("game/styles/theme_tokens.css", WRITE_SCOPE))
         for forbidden in (
             "game/src/systems/sys-001/sys-001_system.json",
             "game/src/systems/sys-002/sys-002_system.json",

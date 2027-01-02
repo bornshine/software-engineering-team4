@@ -741,6 +741,22 @@ class MockRuntimeAdapter:
                 "art_global_constraints": {
                     "visual_direction": "中小体量 2D 风格化分层视觉（低饱和背景 + 强功能色聚焦）",
                     "camera_framing": "固定 2D 舞台透视，前景交互区与中景角色强图底分离",
+                    "render_mode": "procedural_vector",
+                    "palette_tokens": {
+                        "page_bg": "#181A1F",
+                        "stage_bg": "#181A1F",
+                        "surface_card": "#20242C",
+                        "surface_border": "#333B49",
+                        "ink_primary": "#EAE7DF",
+                        "ink_muted": "#B9C2CC",
+                        "accent_primary": "#D4B475",
+                        "accent_secondary": "#4E8B82",
+                        "accent_highlight": "#E8D9A8",
+                        "accent_danger": "#D96C5F",
+                        "grid_line": "#2E3644",
+                    },
+                    "feedback_language": "命中/成功以短促高光与轻位移反馈，失误/失败以克制警示色和短暂印记反馈，不遮挡主判定区。",
+                    "no_obstruction_rule": "核心判定区、主操作按钮与关键读数不得被浮字、特效覆盖层或结算弹窗遮挡。",
                     "color_palette": {
                         "primary_bg": "#181A1F",
                         "ink_structural": "#EAE7DF",

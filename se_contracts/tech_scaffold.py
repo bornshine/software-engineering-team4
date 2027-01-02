@@ -39,6 +39,11 @@ from .entry_contract import (
     map_phase_token_to_entry_state,
 )
 from .state_owner import atomic_write_text
+from .visual_contract import (
+    compile_visual_style_contract,
+    render_godot_theme_tokens_gd,
+    render_theme_tokens_css,
+)
 from .write_scope import is_path_allowed
 
 SUPPORTED_WEB_ENGINES: Tuple[str, ...] = ("html5-web", "web-canvas-ts")
@@ -71,7 +76,21 @@ LEGACY_RUN_SMOKE_TESTS_TEMPLATE_SHA256 = frozenset({
 #: AI/用户改写过的样式绝不覆盖）。
 LEGACY_STYLES_CSS_TEMPLATE_SHA256 = frozenset({
     "41f5cefe7668d253d1d10e797ec9be87106053368f27af7270a21f5394acfdeb",
+    # Item46 Phase 1A 之前的暗色硬编码模板（game/styles.css 写域开放前）
+    "7a76142bbe77fe4bb3b10773052b9de7d5ec4fb8e10e630679a307ce58dd6da2",
+    # 早期 960px 固定画布与当前模板组合的历史等价形态（回归测试构造）
+    "5ea96777200ac621213770034b44093e965b3c003a5f09008d639e5901dd95d7",
+    # html5-web 插件早期骨架 fallback 样式（与上述同属旧版受管模板）
+    "dbd79c2116448202219adc49e2ed1be58eeb5c009ce13b4024fb4ad13218055b",
 })
+#: Item46 Phase 1A 之前的 html5_media_runtime.mjs 模板（未提供 drawManagedAsset /
+#: drawnAssets 遥测）；仅命中历史内容哈希时允许受管刷新，AI/用户改写文件绝不覆盖。
+LEGACY_HTML5_MEDIA_RUNTIME_TEMPLATE_SHA256 = frozenset({
+    "c06a2a022f547ae2589d568d88ff72a512b67def60369a30485eabdab2bf5baa",
+})
+#: 兼容别名（便于审计/测试按模板名直接引用同一白名单）。
+LEGACY_STYLES_CSS_SHA256 = LEGACY_STYLES_CSS_TEMPLATE_SHA256
+LEGACY_HTML5_MEDIA_RUNTIME_SHA256 = LEGACY_HTML5_MEDIA_RUNTIME_TEMPLATE_SHA256
 REPLAY_TEST_TEMPLATE_MARKER = "// Contract and authoritative replay harness interface test (node:test)."
 BUILD_MJS_TEMPLATE_MARKER = "// Zero-dependency offline TypeScript-to-ESM builder (Node 20/22/24)."
 RUN_TESTS_TEMPLATE_MARKER = "// Zero-dependency Node test runner for web-canvas-ts projects."
@@ -348,11 +367,21 @@ def _render_contract_registry_js(contract: Dict[str, Any], engine_id: str) -> st
 
 
 def _render_index_html(
-    title: str, engine_id: str, initial_state: str = ENTRY_INITIAL_STATE
+    title: str,
+    engine_id: str,
+    initial_state: str = ENTRY_INITIAL_STATE,
+    *,
+    chrome_mode: str = "minimal_integrated",
 ) -> str:
     safe_title = html.escape(title, quote=True)
     safe_engine = html.escape(engine_id, quote=True)
     initial = initial_state if initial_state in ENTRY_STATES else ENTRY_INITIAL_STATE
+    minimal = str(chrome_mode or "").strip().lower() == "minimal_integrated"
+    engine_class = "hud-engine sr-only" if minimal else "hud-engine"
+    phase_class = "hud-phase sr-only" if minimal else "hud-phase"
+    state_class = "hud-state hud-state-minimal" if minimal else "hud-state"
+    engine_extra = ' aria-hidden="true"' if minimal else ""
+    phase_extra = ' aria-hidden="true"' if minimal else ""
     return (
         "<!doctype html>\n"
         "<html lang=\"zh-CN\">\n"
@@ -360,6 +389,7 @@ def _render_index_html(
         "  <meta charset=\"utf-8\" />\n"
         "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n"
         f"  <title>{safe_title}</title>\n"
+        "  <link rel=\"stylesheet\" href=\"./styles/theme_tokens.css\" />\n"
         "  <link rel=\"stylesheet\" href=\"./styles.css\" />\n"
         "</head>\n"
         "<body>\n"
@@ -367,12 +397,12 @@ def _render_index_html(
         "    <header id=\"hud\" class=\"game-hud\">\n"
         "      <div class=\"hud-meta\">\n"
         f"        <h1 class=\"hud-title\">{safe_title}</h1>\n"
-        f"        <span class=\"hud-engine\">{safe_engine}</span>\n"
+        f"        <span class=\"{engine_class}\"{engine_extra}>{safe_engine}</span>\n"
         "      </div>\n"
         "      <div class=\"hud-controls\">\n"
         "        <button data-testid=\"game-start\" type=\"button\" class=\"hud-start\">开始</button>\n"
-        f"        <output data-testid=\"game-state\" data-game-state=\"{initial}\" class=\"hud-state\">{initial}</output>\n"
-        "        <output id=\"game-phase\" data-game-phase=\"boot\" class=\"hud-phase\">boot</output>\n"
+        f"        <output data-testid=\"game-state\" data-game-state=\"{initial}\" class=\"{state_class}\">{initial}</output>\n"
+        f"        <output id=\"game-phase\" data-game-phase=\"boot\" class=\"{phase_class}\"{phase_extra}>boot</output>\n"
         "      </div>\n"
         "    </header>\n"
         "    <section class=\"stage-wrap\">\n"
@@ -388,19 +418,20 @@ def _render_index_html(
 
 def _render_styles_css() -> str:
     return (
+        "/* Managed scaffold stylesheet: consumes theme_tokens.css variables with accessible fallbacks. */\n"
         ":root {\n"
-        "  color-scheme: dark;\n"
-        "  font-family: \"Segoe UI\", \"Microsoft YaHei\", system-ui, sans-serif;\n"
-        "  background: #10151c;\n"
-        "  color: #edf2f7;\n"
+        "  color-scheme: light dark;\n"
+        "  font-family: var(--se-font-ui, \"Segoe UI\", \"Microsoft YaHei\", system-ui, sans-serif);\n"
+        "  background: var(--se-page-bg, #F4F3EF);\n"
+        "  color: var(--se-ink-primary, #1F2628);\n"
         "}\n"
         "* { box-sizing: border-box; }\n"
         "html, body {\n"
         "  margin: 0;\n"
         "  min-height: 100vh;\n"
         "  overflow-y: auto;\n"
-        "  background: #10151c;\n"
-        "  color: #edf2f7;\n"
+        "  background: var(--se-page-bg, #F4F3EF);\n"
+        "  color: var(--se-ink-primary, #1F2628);\n"
         "}\n"
         ".game-shell {\n"
         "  min-height: 100vh;\n"
@@ -418,31 +449,51 @@ def _render_styles_css() -> str:
         "  justify-content: space-between;\n"
         "  gap: 12px;\n"
         "  padding: 12px 16px;\n"
-        "  border: 1px solid #2a3444;\n"
+        "  border: 1px solid var(--se-surface-border, #B9B6AC);\n"
         "  border-radius: 10px;\n"
-        "  background: #171f2a;\n"
+        "  background: var(--se-surface-card, #E3E1D9);\n"
+        "  color: var(--se-ink-primary, #1F2628);\n"
         "}\n"
         ".hud-meta { display: flex; flex-direction: column; gap: 2px; }\n"
-        ".hud-title { margin: 0; font-size: 20px; letter-spacing: 0.02em; }\n"
-        ".hud-engine { font-size: 12px; color: #90a4bd; }\n"
+        ".hud-title { margin: 0; font-size: var(--se-title-px, 20px); letter-spacing: 0.02em; }\n"
+        ".hud-engine { font-size: 12px; color: var(--se-ink-muted, #4E5C60); }\n"
         ".hud-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }\n"
         ".hud-start {\n"
         "  padding: 8px 18px;\n"
-        "  border: 1px solid #4c82c3;\n"
+        "  border: 1px solid var(--se-accent-primary, #2E6F7E);\n"
         "  border-radius: 8px;\n"
-        "  background: #23476f;\n"
-        "  color: #f4f7fb;\n"
+        "  background: var(--se-accent-primary, #2E6F7E);\n"
+        "  color: var(--se-page-bg, #F4F3EF);\n"
         "  font-size: 14px;\n"
         "  cursor: pointer;\n"
         "}\n"
-        ".hud-start:hover { background: #2c5787; }\n"
+        ".hud-start:hover { background: var(--se-accent-secondary, #4A7D6B); }\n"
         ".hud-state, .hud-phase {\n"
         "  padding: 6px 10px;\n"
         "  border-radius: 6px;\n"
-        "  border: 1px solid #2a3444;\n"
-        "  background: #10151c;\n"
+        "  border: 1px solid var(--se-surface-border, #B9B6AC);\n"
+        "  background: var(--se-stage-bg, #ECEBE5);\n"
         "  font-size: 13px;\n"
-        "  color: #c8d6e5;\n"
+        "  color: var(--se-ink-primary, #1F2628);\n"
+        "}\n"
+        ".hud-state-minimal {\n"
+        "  padding: 2px 6px;\n"
+        "  border-color: transparent;\n"
+        "  background: transparent;\n"
+        "  color: var(--se-ink-muted, #4E5C60);\n"
+        "  font-size: 11px;\n"
+        "  opacity: 0.78;\n"
+        "}\n"
+        ".sr-only {\n"
+        "  position: absolute;\n"
+        "  width: 1px;\n"
+        "  height: 1px;\n"
+        "  padding: 0;\n"
+        "  margin: -1px;\n"
+        "  overflow: hidden;\n"
+        "  clip: rect(0, 0, 0, 0);\n"
+        "  white-space: nowrap;\n"
+        "  border: 0;\n"
         "}\n"
         ".stage-wrap { display: flex; justify-content: center; width: 100%; }\n"
         "#game-canvas {\n"
@@ -452,13 +503,13 @@ def _render_styles_css() -> str:
         "  height: auto;\n"
         "  display: block;\n"
         "  border-radius: 10px;\n"
-        "  border: 1px solid #2a3444;\n"
-        "  background: #141b24;\n"
+        "  border: 1px solid var(--se-surface-border, #B9B6AC);\n"
+        "  background: var(--se-stage-bg, #ECEBE5);\n"
         "}\n"
         ".hud-log {\n"
         "  min-height: 28px;\n"
         "  font-size: 13px;\n"
-        "  color: #9cb0c7;\n"
+        "  color: var(--se-ink-muted, #4E5C60);\n"
         "}\n"
     )
 
@@ -1474,10 +1525,41 @@ def build_deterministic_web_tech_scaffold(session: Any, bundle: Any, ctx: Dict[s
         entry_initial_state = ENTRY_INITIAL_STATE
     title = _resolve_project_title(session, bundle)
     project_id = contract["meta"]["project_id"]
+    art_constraints = (
+        getattr(getattr(bundle, "art_requirements", None), "global_constraints", None)
+        if bundle is not None
+        else None
+    )
+    gdd_summary: Dict[str, Any] = {}
+    try:
+        gdd_summary["scope_tier"] = getattr(bundle.manifest, "scope_tier", "")
+        sys_gc = getattr(bundle.system_requirements, "global_constraints", {}) or {}
+        nfr = sys_gc.get("non_functional_targets", {}) if isinstance(sys_gc, dict) else {}
+        if isinstance(nfr, dict):
+            for key in ("min_supported_resolution", "base_aspect_ratio"):
+                if key in nfr:
+                    gdd_summary[key] = nfr[key]
+    except Exception:
+        gdd_summary = {}
+    visual_contract = compile_visual_style_contract(
+        art_constraints,
+        gdd_summary=gdd_summary,
+        engine=engine_id,
+    )
+    chrome_mode = str(
+        (visual_contract.get("layout_spec") or {}).get("chrome_mode")
+        or "minimal_integrated"
+    )
 
     candidates: List[Tuple[str, str]] = [
         ("game/package.json", _render_package_json(project_id, engine_id)),
-        ("game/index.html", _render_index_html(title, engine_id, entry_initial_state)),
+        (
+            "game/index.html",
+            _render_index_html(
+                title, engine_id, entry_initial_state, chrome_mode=chrome_mode
+            ),
+        ),
+        ("game/styles/theme_tokens.css", render_theme_tokens_css(visual_contract)),
         ("game/styles.css", _render_styles_css()),
         ("game/src/contracts/contract_registry.js", _render_contract_registry_js(contract, engine_id)),
         ("game/data/state_event_contract.yaml", _render_state_event_contract_yaml(contract)),
@@ -1564,6 +1646,44 @@ def derive_scaffold_initial_state(session: Any) -> str:
     except Exception:
         return ENTRY_INITIAL_STATE
     return derived if derived in ENTRY_STATES else ENTRY_INITIAL_STATE
+
+
+def engine_theme_tokens_rel(engine: Any = None) -> str:
+    """Return the managed theme-token file path for the engine family."""
+    return (
+        "game/resources/theme_tokens.gd"
+        if "godot" in str(engine or "").lower()
+        else "game/styles/theme_tokens.css"
+    )
+
+
+def render_engine_theme_tokens(
+    engine: Any = None,
+    visual_style_contract: Any = None,
+) -> Tuple[str, str]:
+    """Render (rel_path, content) theme tokens from a compiled contract."""
+    contract = (
+        visual_style_contract
+        if isinstance(visual_style_contract, dict)
+        else compile_visual_style_contract(None, engine=engine)
+    )
+    rel = engine_theme_tokens_rel(engine)
+    if rel.endswith(".gd"):
+        return rel, render_godot_theme_tokens_gd(contract)
+    return rel, render_theme_tokens_css(contract)
+
+
+def write_engine_theme_tokens(
+    workspace: Path,
+    engine: Any = None,
+    visual_style_contract: Any = None,
+) -> Optional[str]:
+    """Deterministically write the managed theme token file into workspace."""
+    rel, content = render_engine_theme_tokens(engine, visual_style_contract)
+    target = Path(workspace) / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(target, content)
+    return rel
 
 
 def refresh_managed_template_file(

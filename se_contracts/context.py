@@ -15,6 +15,11 @@ from .deliverable_specs import (
 from .entry_contract import entry_contract_prompt
 from .integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
+from .visual_contract import (
+    compact_visual_style_contract,
+    compile_visual_style_contract,
+    summarize_art_global_constraints,
+)
 
 logger = logging.getLogger("se_contracts.context")
 
@@ -1499,6 +1504,50 @@ def pack_task_context(
         if req_sc_inputs:
             out_contract["required_scenario_inputs"] = req_sc_inputs
 
+    # Item 46 Phase 1A：统一视觉风格契约跨层贯通（TECH-001 / ART /
+    # INTEG-RUNTIME / QA-FINAL 共享同一份轻量 visual_style_contract；同时向
+    # INTEG-RUNTIME 与 QA-FINAL 透传精简的 art_global_constraints 摘要）。
+    is_runtime_integ = (
+        task.kind == TaskKind.SYS
+        and task.task_id == RUNTIME_INTEG_TASK_ID
+        and not task.req_id
+    )
+    visual_roles = (
+        task.kind in (TaskKind.TECH, TaskKind.ART, TaskKind.QA_FINAL)
+        or is_runtime_integ
+    )
+    visual_contract_payload: Optional[Dict[str, Any]] = None
+    art_gc_summary: Optional[Dict[str, Any]] = None
+    if visual_roles:
+        art_gc_raw = (
+            getattr(bundle.art_requirements, "global_constraints", None)
+            if getattr(bundle, "art_requirements", None) is not None
+            else None
+        )
+        gdd_summary: Dict[str, Any] = {}
+        try:
+            gdd_summary["scope_tier"] = getattr(bundle.manifest, "scope_tier", "")
+            sys_gc = getattr(bundle.system_requirements, "global_constraints", {}) or {}
+            nfr = sys_gc.get("non_functional_targets", {}) if isinstance(sys_gc, dict) else {}
+            if isinstance(nfr, dict):
+                for key in (
+                    "min_supported_resolution",
+                    "base_aspect_ratio",
+                    "target_frame_rate_hz",
+                ):
+                    if key in nfr:
+                        gdd_summary[key] = nfr[key]
+        except Exception:
+            gdd_summary = {}
+        compiled_visual = compile_visual_style_contract(
+            art_gc_raw,
+            gdd_summary=gdd_summary,
+            engine=_engine,
+        )
+        visual_contract_payload = compact_visual_style_contract(compiled_visual)
+        if is_runtime_integ or task.kind == TaskKind.QA_FINAL:
+            art_gc_summary = summarize_art_global_constraints(art_gc_raw)
+
     payload = {
         "task_id": task.task_id,
         "kind": task.kind.value,
@@ -1529,6 +1578,10 @@ def pack_task_context(
         },
         "injected_faults": list(session.demo_faults.get(task.task_id, [])),
     }
+    if visual_contract_payload is not None:
+        payload["visual_style_contract"] = visual_contract_payload
+    if art_gc_summary:
+        payload["art_global_constraints_summary"] = art_gc_summary
     if understanding_echo is not None:
         payload["understanding_echo"] = understanding_echo
     if system_interaction_rules:

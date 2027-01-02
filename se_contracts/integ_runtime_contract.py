@@ -42,6 +42,7 @@ INTEG_RUNTIME_AC4_TEXT = (
 WRITE_SCOPE: List[str] = [
     "game/src/main.js",
     "game/index.html",
+    "game/styles.css",
     "game/src/modules/",
     "game/tests/integration/",
 ]
@@ -197,12 +198,50 @@ FORBIDDEN_PATHS: List[str] = [
     "game/src/generated/",
     "game/src/platform/",
     "game/tools/",
+    "game/styles/theme_tokens.css",
     "game/contracts/",
     "contracts/",
     "game/package.json",
     "game/data/",
     "game/assets/",
 ]
+
+#: 统一视觉风格契约在 INTEG-RUNTIME 生产/审校侧的单一权威口径
+#: （HTML5 / Godot 共用，零项目特判）。
+VISUAL_CONTRACT_RUNTIME_GUIDANCE = (
+    "遵守上下文 visual_style_contract（render_mode / palette_tokens / layout_spec / "
+    "asset_role_rules / motion_feedback）：HTML 族在 game/styles.css 消费 "
+    "game/styles/theme_tokens.css 的 --se-* CSS 变量并保持回退对比度可读；"
+    "Godot 消费 game/resources/theme_tokens.gd 常量；"
+    "严禁在 background 层全屏拉伸非背景/瞬态精灵；"
+    "禁止向玩家裸露原始引擎代号或 ST_/EVT_/IN_ 等内部标识符；"
+    "按 art_manifest_compact 中每件资产的 role/layer/lifecycle 与 binds/when 正确绑定绘制，"
+    "瞬态特效不得常驻。"
+)
+
+VISUAL_CONTRACT_RUNTIME_RULES = (
+    "【视觉风格契约硬要求（visual_style_contract/v1）】"
+    "1) 严格读取上下文 visual_style_contract：按 render_mode 选择渲染路线（procedural_vector / "
+    "raster_sprite / hybrid），色板只用 palette_tokens，布局遵循 layout_spec 安全区与 chrome_mode；"
+    "2) HTML 族页面在 game/styles.css 消费 game/styles/theme_tokens.css 定义的 --se-page-bg / "
+    "--se-stage-bg / --se-surface-card / --se-surface-border / --se-ink-primary / --se-ink-muted / "
+    "--se-accent-primary 等 CSS 变量，禁止硬编码与主题冲突的深黑条配深色字，禁止在 index.html 用"
+    "局部内联样式覆盖主题变量；game/styles/theme_tokens.css 为平台受管只读文件，禁止改写；"
+    "Godot 消费 game/resources/theme_tokens.gd 主题常量；"
+    "3) 按 art_manifest_compact 的 role/layer/lifecycle 与 binds/when 通用绑定绘制：background 层的"
+    "全屏图仅限 role=background 且 fit=cover 的常驻背景，严禁把非背景/瞬态精灵在 background 层全屏"
+    "拉伸（优先用 html5_media_runtime.mjs 的 drawManagedAsset 保持原始宽高比，默认 contain）；"
+    "瞬态特效（lifecycle=event_transient）只能在对应事件/状态触发时绘制并写遥测 drawnAssets；"
+    "4) 若 forbid_raw_engine_tokens_in_visible_ui 为 true，可见 UI 与画布文本严禁裸露原始引擎代号、"
+    "ST_/EVT_/IN_ 内部标识符、TODO/undefined/NaN 或纯英文状态码（READY/PLAYING/WON/LOST）。"
+)
+
+VISUAL_CONTRACT_RUNTIME_REVIEW = (
+    "视觉风格契约审校：是否遵守 visual_style_contract（render_mode/palette_tokens/layout_spec）；"
+    "HTML 是否在 game/styles.css 消费 --se-* CSS 变量、未硬编码深黑条配深色字；"
+    "是否按 art_manifest_compact 的 role/layer/lifecycle 与 binds/when 绑定，"
+    "有无在 background 层全屏拉伸非背景/瞬态精灵；可见 UI 有无裸露原始引擎代号或 ST_/EVT_/IN_ 标识符；"
+)
 
 GODOT_FORBIDDEN_PATHS: List[str] = [
     "game/src/systems/",
@@ -253,6 +292,8 @@ def is_runtime_managed_forbidden(path: Any) -> bool:
     rel = rel.lstrip("/")
     if not rel:
         return False
+    if rel == "game/styles/theme_tokens.css":
+        return True
     name = rel.rsplit("/", 1)[-1]
     if name == "module_binding.json" or name.endswith("_system.json"):
         return True
@@ -432,6 +473,7 @@ def guidance_note_for(params: Dict[str, Any]) -> str:
         "INTEG-RUNTIME 正式联调包：" + systems
         + "只消费 *_system.json / generated 索引 / module_binding，禁止改写它们；"
         "反馈选择按索引 binds/when 通用解析，禁止硬编码 line/asset id。"
+        + VISUAL_CONTRACT_RUNTIME_GUIDANCE
         + GENERIC_2D_QUALITY_GUIDANCE
     )
 

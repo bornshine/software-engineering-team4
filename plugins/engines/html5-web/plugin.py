@@ -29,6 +29,7 @@ from se_contracts.state_owner import atomic_write_text
 from se_contracts.integ_runtime_contract import RUNTIME_MEDIA_GUIDANCE
 from se_contracts.tech_scaffold import (
     derive_scaffold_initial_state,
+    render_engine_theme_tokens,
     refresh_managed_scaffold_files,
 )
 
@@ -59,17 +60,18 @@ INDEX_HTML_TEMPLATE = r'''<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>__TITLE__ · HTML5 Game</title>
+  <link rel="stylesheet" href="./styles/theme_tokens.css" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <main id="game-root">
     <header id="hud">
       <h1>__TITLE__</h1>
-      <p>HTML5 · Canvas 2D · Vanilla JS (Zero-build)</p>
+      <p class="sr-only" aria-hidden="true">HTML5 · Canvas 2D · Vanilla JS (Zero-build)</p>
     </header>
     <section id="hud-controls">
       <button data-testid="game-start" type="button">开始</button>
-      <output data-testid="game-state" data-game-state="playing">playing</output>
+      <output data-testid="game-state" data-game-state="playing" class="hud-state-minimal">playing</output>
     </section>
     <canvas id="game-canvas" width="1280" height="720"></canvas>
   </main>
@@ -79,25 +81,56 @@ INDEX_HTML_TEMPLATE = r'''<!doctype html>
 '''
 
 STYLES_CSS = r''':root {
-  color-scheme: dark;
-  font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  color-scheme: light dark;
+  font-family: var(--se-font-ui, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif);
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; min-height: 100%; background: #11151c; color: #f3ede0; }
+html, body {
+  margin: 0;
+  min-height: 100vh;
+  overflow-y: auto;
+  background: var(--se-page-bg, #F4F3EF);
+  color: var(--se-ink-primary, #1F2628);
+}
 #game-root { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 18px; }
 #hud { text-align: center; }
 #hud h1 { margin: 0 0 4px; font-size: 22px; letter-spacing: 0.04em; }
-#hud p { margin: 0; color: #9fb0c3; font-size: 13px; }
+#hud p { margin: 0; color: var(--se-ink-muted, #4E5C60); font-size: 13px; }
 #hud-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; }
-#hud-controls button, #hud-controls output { padding: 8px 16px; font-size: 14px; }
+#hud-controls button {
+  padding: 8px 16px;
+  font-size: 14px;
+  border: 1px solid var(--se-accent-primary, #2E6F7E);
+  border-radius: 8px;
+  background: var(--se-accent-primary, #2E6F7E);
+  color: var(--se-page-bg, #F4F3EF);
+  cursor: pointer;
+}
+#hud-controls button:hover { background: var(--se-accent-secondary, #4A7D6B); }
+#hud-controls output {
+  font-size: 13px;
+  color: var(--se-ink-muted, #4E5C60);
+}
+.hud-state-minimal { padding: 2px 6px; opacity: 0.78; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 #game-canvas {
   width: auto;
   max-width: min(100%, 1280px);
   max-height: calc(100vh - 220px);
   height: auto;
   border-radius: 10px;
-  border: 1px solid #2c3748;
-  background: #14181f;
+  border: 1px solid var(--se-surface-border, #B9B6AC);
+  background: var(--se-stage-bg, #ECEBE5);
 }
 '''
 
@@ -791,11 +824,24 @@ class HTML5WebPlugin(GameEnginePlugin):
     ) -> Optional[List[str]]:
         return None
 
-    def inject_harness(self, session: SessionState, workspace: Path) -> List[str]:
+    def inject_harness(
+        self,
+        session: SessionState,
+        workspace: Path,
+        *,
+        visual_style_contract: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
         workspace = Path(workspace)
         game_dir = workspace / "game"
         game_dir.mkdir(parents=True, exist_ok=True)
         modified: List[str] = []
+        theme_rel, theme_content = render_engine_theme_tokens(
+            "html5-web", visual_style_contract
+        )
+        theme_target = workspace / theme_rel
+        if isinstance(visual_style_contract, dict) or not theme_target.is_file():
+            atomic_write_text(theme_target, theme_content)
+            modified.append(theme_rel)
         # TECH 骨架可能写出大写系统路径；与内置 web-canvas-ts 共用同一小写归一化。
         modified.extend(normalize_system_skeleton_paths(workspace))
 

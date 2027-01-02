@@ -253,6 +253,188 @@ class ArtRequirements(BaseModel):
     stage_deliverables: List[ArtDeliverable]
 
 
+# ---------------------------------------------------------------------------
+# 统一视觉风格契约（visual_style_contract/v1，Item 46 Phase 1A 单一事实源）
+# ---------------------------------------------------------------------------
+
+VISUAL_STYLE_CONTRACT_SCHEMA_VERSION = "visual_style_contract/v1"
+RENDER_MODES = ("procedural_vector", "raster_sprite", "hybrid")
+VISUAL_PALETTE_TOKEN_KEYS = (
+    "page_bg",
+    "stage_bg",
+    "surface_card",
+    "surface_border",
+    "ink_primary",
+    "ink_muted",
+    "accent_primary",
+    "accent_secondary",
+    "accent_highlight",
+    "accent_danger",
+    "grid_line",
+)
+VISUAL_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+VISUAL_DEFAULT_PALETTE_TOKENS: Dict[str, str] = {
+    "page_bg": "#F4F3EF",
+    "stage_bg": "#ECEBE5",
+    "surface_card": "#E3E1D9",
+    "surface_border": "#B9B6AC",
+    "ink_primary": "#1F2628",
+    "ink_muted": "#4E5C60",
+    "accent_primary": "#2E6F7E",
+    "accent_secondary": "#4A7D6B",
+    "accent_highlight": "#3AA6B9",
+    "accent_danger": "#B3423A",
+    "grid_line": "#D6D3C9",
+}
+VISUAL_DEFAULT_CONTRAST_BASELINE: Dict[str, float] = {
+    "normal_text_min_ratio": 4.5,
+    "large_text_min_ratio": 3.0,
+    "ui_control_min_ratio": 3.0,
+}
+VISUAL_DEFAULT_LAYOUT_SPEC: Dict[str, Any] = {
+    "reference_resolution": [1280, 720],
+    "stage_aspect_ratio": "16:9",
+    "chrome_mode": "minimal_integrated",
+    "forbid_raw_engine_tokens_in_visible_ui": True,
+    "safe_zones": {
+        "top_hud": {"y_range": [0.0, 0.14]},
+        "core_playfield": {"y_range": [0.16, 0.82]},
+        "bottom_controls": {"y_range": [0.84, 1.0]},
+    },
+    "max_persistent_hud_elements": 4,
+}
+VISUAL_DEFAULT_TYPOGRAPHY: Dict[str, Any] = {
+    "font_stack": "\"Microsoft YaHei\", \"PingFang SC\", \"Segoe UI\", system-ui, sans-serif",
+    "mono_stack": "\"JetBrains Mono\", \"Cascadia Mono\", ui-monospace, monospace",
+    "title_px": 20,
+    "hud_px": 16,
+    "caption_px": 13,
+}
+VISUAL_DEFAULT_LAYER_Z_ORDER: List[str] = [
+    "background",
+    "playfield_underlay",
+    "core_entities",
+    "motion_vfx",
+    "hud",
+    "modal_settlement",
+]
+VISUAL_DEFAULT_ASSET_ROLE_RULES: Dict[str, Dict[str, str]] = {
+    "fullscreen_bg": {"layer": "background", "fit": "cover", "lifecycle": "permanent"},
+    "prop_sprite": {
+        "layer": "core_entities",
+        "fit": "contain_keep_aspect",
+        "lifecycle": "state_bound",
+    },
+    "fx_transient": {
+        "layer": "motion_vfx",
+        "fit": "anchor_no_fullscreen_stretch",
+        "lifecycle": "event_transient",
+    },
+    "ui_badge": {"layer": "hud", "fit": "contain_keep_aspect", "lifecycle": "state_bound"},
+}
+VISUAL_DEFAULT_MOTION_FEEDBACK: Dict[str, Any] = {
+    "positive_ms": [120, 300],
+    "negative_ms": [250, 600],
+    "screen_flash_max_alpha": 0.28,
+}
+
+
+def validate_hex_color(value: str, field_name: str = "color") -> str:
+    text = str(value or "").strip()
+    if not VISUAL_HEX_COLOR_RE.fullmatch(text):
+        raise ValueError(f"{field_name} 必须是 #RRGGBB 格式的十六进制颜色，实际为 {value!r}。")
+    return text.upper()
+
+
+class VisualPaletteTokens(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    page_bg: str
+    stage_bg: str
+    surface_card: str
+    surface_border: str
+    ink_primary: str
+    ink_muted: str
+    accent_primary: str
+    accent_secondary: str
+    accent_highlight: str
+    accent_danger: str
+    grid_line: str
+
+    @model_validator(mode="after")
+    def _validate_colors(self) -> "VisualPaletteTokens":
+        for key in VISUAL_PALETTE_TOKEN_KEYS:
+            validate_hex_color(getattr(self, key), key)
+        return self
+
+
+class VisualContrastBaseline(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    normal_text_min_ratio: float = 4.5
+    large_text_min_ratio: float = 3.0
+    ui_control_min_ratio: float = 3.0
+
+
+class VisualLayoutSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reference_resolution: List[int] = Field(default_factory=lambda: [1280, 720])
+    stage_aspect_ratio: str = "16:9"
+    chrome_mode: str = "minimal_integrated"
+    forbid_raw_engine_tokens_in_visible_ui: bool = True
+    safe_zones: Dict[str, Any] = Field(default_factory=dict)
+    max_persistent_hud_elements: int = 4
+
+
+class VisualTypography(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    font_stack: str = VISUAL_DEFAULT_TYPOGRAPHY["font_stack"]
+    mono_stack: str = VISUAL_DEFAULT_TYPOGRAPHY["mono_stack"]
+    title_px: int = 20
+    hud_px: int = 16
+    caption_px: int = 13
+
+
+class VisualAssetRoleRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    layer: str
+    fit: str
+    lifecycle: str
+
+
+class VisualMotionFeedback(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    positive_ms: List[int] = Field(default_factory=lambda: [120, 300])
+    negative_ms: List[int] = Field(default_factory=lambda: [250, 600])
+    screen_flash_max_alpha: float = 0.28
+
+
+class VisualStyleContract(BaseModel):
+    """统一视觉风格契约（TECH/ART/INTEG-RUNTIME/QA-FINAL 共享唯一事实源）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["visual_style_contract/v1"] = (
+        VISUAL_STYLE_CONTRACT_SCHEMA_VERSION
+    )
+    render_mode: Literal["procedural_vector", "raster_sprite", "hybrid"] = "procedural_vector"
+    render_mode_rationale: str = ""
+    palette_tokens: VisualPaletteTokens
+    contrast_baseline: VisualContrastBaseline = Field(default_factory=VisualContrastBaseline)
+    layout_spec: VisualLayoutSpec = Field(default_factory=VisualLayoutSpec)
+    typography: VisualTypography = Field(default_factory=VisualTypography)
+    layer_z_order: List[str] = Field(default_factory=lambda: list(VISUAL_DEFAULT_LAYER_Z_ORDER))
+    asset_role_rules: Dict[str, VisualAssetRoleRule] = Field(default_factory=dict)
+    motion_feedback: VisualMotionFeedback = Field(default_factory=VisualMotionFeedback)
+    compiled_from_defaults: bool = False
+    contrast_audit: Optional[Dict[str, Any]] = None
+
+
 class AudioDeliverable(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

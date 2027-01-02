@@ -90,6 +90,10 @@ def _extract_project_thresholds(session: SessionState, bundle: HandoffBundle, ch
         str(k): str(v).upper()
         for k, v in bundle.art_requirements.global_constraints.get("color_palette", {}).items()
     }
+    palette_tokens = bundle.art_requirements.global_constraints.get("palette_tokens")
+    if isinstance(palette_tokens, dict) and palette_tokens:
+        for token_key, token_value in palette_tokens.items():
+            palette.setdefault(f"token.{token_key}", str(token_value).upper())
     reuse_groups = {
         item.req_id: item.reuse_group
         for item in bundle.art_requirements.stage_deliverables

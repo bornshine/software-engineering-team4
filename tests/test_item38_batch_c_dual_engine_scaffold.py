@@ -542,6 +542,11 @@ class TemplateCleanlinessAndSourceOfTruthTests(unittest.TestCase):
         self.assertIn('data-testid="game-state"', index_html)
         self.assertIn('data-game-state="playing"', index_html)
         self.assertIn("./src/main.js", index_html)
+        self.assertIn("./styles/theme_tokens.css", index_html)
+        self.assertIn("var(--se-page-bg", module.STYLES_CSS)
+        self.assertNotIn("#10151c", module.STYLES_CSS)
+        self.assertTrue(tech_scaffold.LEGACY_STYLES_CSS_TEMPLATE_SHA256)
+        self.assertTrue(tech_scaffold.LEGACY_HTML5_MEDIA_RUNTIME_TEMPLATE_SHA256)
 
         authoritative = REPLAY_TEMPLATE.read_text(encoding="utf-8")
         self.assertEqual(module.FALLBACK_REPLAY_TEMPLATE, authoritative)
@@ -589,7 +594,9 @@ class TemplateCleanlinessAndSourceOfTruthTests(unittest.TestCase):
             templates[f"godot4-2d.{name}"] = value
 
         session, bundle, ctx = _minimal_web_ts_scaffold_inputs()
-        for entry in build_deterministic_web_tech_scaffold(session, bundle, ctx)["files"]:
+        scaffold_files = build_deterministic_web_tech_scaffold(session, bundle, ctx)["files"]
+        self.assertIn("game/styles/theme_tokens.css", {entry["path"] for entry in scaffold_files})
+        for entry in scaffold_files:
             templates[f"web-canvas-ts.scaffold:{entry['path']}"] = entry["content"]
 
         for label, content in templates.items():

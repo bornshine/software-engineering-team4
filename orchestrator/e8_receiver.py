@@ -85,14 +85,50 @@ def _cleanup_build_caches(workdir: Path) -> List[str]:
     return removed
 
 
-def _inject_bootstrap_harness(manager, session: SessionState, workdir: Path) -> List[str]:
+def _inject_bootstrap_harness(
+    manager,
+    session: SessionState,
+    workdir: Path,
+    bundle: Any = None,
+) -> List[str]:
     """Bootstrap injection order: plugin harness first, then authoritative contracts.
 
     ``inject_authoritative_replay_harness`` may upgrade runtime_harness (e.g. Godot
     CLI path or engine replay command); writing contracts first would persist the
     stale pre-injection profile into contracts/tech_profile.yaml.
     """
-    harness_files = inject_authoritative_replay_harness(session, workdir)
+    visual_contract = None
+    if bundle is not None:
+        from se_contracts.visual_contract import compile_visual_style_contract
+
+        art_gc = getattr(
+            getattr(bundle, "art_requirements", None), "global_constraints", None
+        )
+        gdd_summary: Dict[str, Any] = {}
+        try:
+            gdd_summary["scope_tier"] = getattr(bundle.manifest, "scope_tier", "")
+            sys_gc = getattr(bundle.system_requirements, "global_constraints", {}) or {}
+            nfr = sys_gc.get("non_functional_targets", {}) if isinstance(sys_gc, dict) else {}
+            if isinstance(nfr, dict):
+                for key in ("min_supported_resolution", "base_aspect_ratio"):
+                    if key in nfr:
+                        gdd_summary[key] = nfr[key]
+        except Exception:
+            gdd_summary = {}
+        visual_contract = compile_visual_style_contract(
+            art_gc,
+            gdd_summary=gdd_summary,
+            engine=getattr(getattr(session, "tech_profile", None), "engine_plugin_id", None),
+        )
+    try:
+        if visual_contract is not None:
+            harness_files = inject_authoritative_replay_harness(
+                session, workdir, visual_style_contract=visual_contract
+            )
+        else:
+            harness_files = inject_authoritative_replay_harness(session, workdir)
+    except TypeError:
+        harness_files = inject_authoritative_replay_harness(session, workdir)
     manager.write_contracts_to_main(session, workspace=workdir)
     return list(harness_files or [])
 
@@ -1004,7 +1040,7 @@ def receive_e8_package(
             # 3. For BOOTSTRAP (TECH-001): ensure contracts/ and inject authoritative scenario_replay.mjs (Option 4A)
             if group_kind == "bootstrap":
                 # 先注入插件 harness（可能升级 tech_profile.runtime_harness），再写 contracts。
-                harness_files = _inject_bootstrap_harness(manager, session, workdir)
+                harness_files = _inject_bootstrap_harness(manager, session, workdir, bundle)
                 for rel in (*CONTRACT_PATHS, *harness_files):
                     fp = workdir / rel
                     if fp.is_file():

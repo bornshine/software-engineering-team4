@@ -14,6 +14,7 @@ from se_contracts.schemas import HandoffBundle, SessionState, TechProfile
 from se_contracts.state_owner import atomic_write_text
 from se_contracts.tech_scaffold import (
     derive_scaffold_initial_state,
+    render_engine_theme_tokens,
     refresh_managed_scaffold_files,
 )
 
@@ -153,8 +154,22 @@ class WebCanvasTsPlugin(GameEnginePlugin):
             },
         )
 
-    def inject_harness(self, session: SessionState, workspace: Path) -> List[str]:
+    def inject_harness(
+        self,
+        session: SessionState,
+        workspace: Path,
+        *,
+        visual_style_contract: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
         modified: List[str] = []
+        theme_rel, theme_content = render_engine_theme_tokens(
+            "web-canvas-ts", visual_style_contract
+        )
+        theme_target = workspace / theme_rel
+        if isinstance(visual_style_contract, dict) or not theme_target.is_file():
+            theme_target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(theme_target, theme_content)
+            modified.append(theme_rel)
         # TECH bootstrap skeleton may have used uppercase system paths; normalize
         # to the lowercase SYS write domain before commit/verification.
         modified.extend(normalize_system_skeleton_paths(workspace))

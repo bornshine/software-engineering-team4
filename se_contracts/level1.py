@@ -674,6 +674,13 @@ def run_level1_checks(
             palette = {
                 str(v).strip().upper() for v in palette_values if str(v).strip()
             }
+            palette_tokens_raw = global_constraints.get("palette_tokens")
+            if isinstance(palette_tokens_raw, dict):
+                palette.update(
+                    str(v).strip().upper()
+                    for v in palette_tokens_raw.values()
+                    if str(v).strip()
+                )
             dict_items = [entry for entry in items if isinstance(entry, dict)]
             any_explicit_reuse_group = any(
                 str(entry.get("reuse_group") or "").strip() for entry in dict_items

@@ -68,6 +68,7 @@ from ._service_helpers import (
 )
 from ._service_prompts import (
     ART_PRODUCTION_PROMPT,
+    art_production_prompt,
     BOOTSTRAP_REVIEW_INSTRUCTIONS,
     BOOTSTRAP_TECH_PRODUCE_RULES,
     GODOT_SYS_PRODUCE_RULES,
@@ -2222,7 +2223,7 @@ class _ServiceProduceMixin:
                             + _svc().scenario_prompt_section(ctx.get("scenarios_readonly"))
                             + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech)
                             + scope_override
-                            + (ART_PRODUCTION_PROMPT if task.kind == TaskKind.ART else "")
+                            + (art_production_prompt(ctx) if task.kind == TaskKind.ART else "")
                             + _svc()._audio_prompt(ctx)
                             + ("若覆盖总工程中的现有文件，files 条目必须明确声明从 "
                                "total_write_scope_base_sha256 读取的 base_sha256。"

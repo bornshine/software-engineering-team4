@@ -26,6 +26,7 @@ import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+import yaml
 
 from se_contracts.entry_contract import (
     check_godot_entry_contract,
@@ -56,6 +57,9 @@ from se_contracts.integ_runtime_contract import (
     RUNTIME_MEDIA_GUIDANCE,
     TASK_ID,
     TITLE,
+    VISUAL_CONTRACT_RUNTIME_GUIDANCE,
+    VISUAL_CONTRACT_RUNTIME_REVIEW,
+    VISUAL_CONTRACT_RUNTIME_RULES,
     WRITE_SCOPE,
     acceptance_criteria_for,
     default_guidance_for,
@@ -70,6 +74,13 @@ from se_contracts.integ_runtime_contract import (
     required_files_for,
     required_test_files_for,
     runtime_write_scope,
+)
+from se_contracts.limits import (
+    ART_MANIFEST_BINDS_CHARS,
+    ART_MANIFEST_COMPACT_CHARS,
+    ART_MANIFEST_COMPACT_MAX_ENTRIES,
+    ART_MANIFEST_FIELD_CHARS,
+    clip_head_tail,
 )
 
 logger = logging.getLogger(__name__)
@@ -368,6 +379,7 @@ def produce_rules_for(
         )
     return (
         GENERIC_2D_QUALITY_RULES
+        + VISUAL_CONTRACT_RUNTIME_RULES
         + "硬性要求（INTEG-RUNTIME 联调，全部满足）：把已合入内容与 generated "
         "索引接进运行时入口，不再写 SYS 系统。integ_reference 是总工程 head "
         "只读摘录，以它核对接口形状，不臆造文件/导出名；未覆盖接口按契约与"
@@ -435,6 +447,7 @@ def review_note_for(params: Dict[str, Any]) -> str:
         if params.get("engine_family") == "godot" else "")
     return (
         GENERIC_2D_QUALITY_REVIEW
+        + VISUAL_CONTRACT_RUNTIME_REVIEW
         + "本任务是 INTEG-RUNTIME 运行时联调包（静态审阅口径）：逐项核对——"
         + finish
         + systems
@@ -459,7 +472,7 @@ def scope_override_for(engine: Any = None) -> str:
         f"本任务授权写域仅为：{'、'.join(runtime_write_scope(engine))}。"
         "返回的每个 files[].path 必须位于上述写域内（文件项只允许该文件本身）；"
         "系统声明 *_system.json、generated 索引、module_binding、contracts、"
-        "package.json 等写域外文件一律不要产出，只读取消费。"
+        "package.json 与 game/styles/theme_tokens.css 等写域外文件一律不要产出，只读取消费。"
     )
 
 
@@ -519,13 +532,16 @@ def group_entry(*, business_milestones: Sequence[str], engine: Any = None) -> Di
 _REFERENCE_GLOBS = (
     "game/src/systems/*/*_system.json",
     "game/src/generated/*.json",
+    "game/src/generated/art_index.yaml",
     "game/src/modules/*/module_binding.json",
 )
 #: 写域目录项：目录下全部文件进摘录原文（模块 runtime_core 与集成测试
 #: 曾因上限被截断/漏出，改版凭记忆重产反复回归）。module_binding.json 是
 #: 合流器受管文件、禁写，只以 JSON 摘要出现在只读消费面，不进写域原文清单。
 _REFERENCE_WRITE_DIRS = ("game/src/modules/", "game/tests/integration/")
-_REFERENCE_FIXED = ["game/src/main.js", "game/index.html"]
+#: Item46 Phase 1A：game/styles.css 纳入 Web 联调写域，联调参考摘录同样暴露其
+#: 当前原文（存在才摘录），避免改写样式表时看不到既有主题变量消费。
+_REFERENCE_FIXED = ["game/src/main.js", "game/index.html", "game/styles.css"]
 #: 参考摘录上限：此前单文件 16000 / 总量 110000 且 JSON 整份注入是联调
 #: 生产超时（reasoning 近 10 万字符）主因；精简版单文件 8000/总量 48000
 #: 又把 runtime_core（20350 字符）与两集成测试（17203/8745）截断/漏掉，
@@ -618,6 +634,226 @@ def _summarize_json(value: Any, depth: int = 0) -> Any:
     return value
 
 
+_ART_MANIFEST_BASENAMES = frozenset({"art_index.json", "art_index.yaml", "art_index.yml"})
+
+
+def _art_manifest_items(art_data: Any) -> List[Dict[str, Any]]:
+    if isinstance(art_data, list):
+        return [item for item in art_data if isinstance(item, dict)]
+    if not isinstance(art_data, dict):
+        return []
+    for key in ("items", "assets", "entries", "art_assets", "files"):
+        value = art_data.get(key)
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+        if isinstance(value, dict):
+            out: List[Dict[str, Any]] = []
+            for item_key, item_value in value.items():
+                if isinstance(item_value, dict):
+                    row = dict(item_value)
+                    row.setdefault("id", item_key)
+                    out.append(row)
+            return out
+    return []
+
+
+def _art_entry_layer(role: str, entry: Dict[str, Any]) -> str:
+    explicit = str(entry.get("layer") or "").strip()
+    if explicit:
+        return explicit
+    low = role.lower()
+    if any(token in low for token in ("background", "backdrop", "bg")):
+        return "background"
+    if any(token in low for token in ("hud", "ui", "badge", "button", "icon")):
+        return "hud"
+    if any(token in low for token in ("modal", "settlement", "result", "dialog")):
+        return "modal_settlement"
+    if any(token in low for token in ("fx", "vfx", "effect", "overlay", "transient", "flash", "stamp")):
+        return "motion_vfx"
+    if any(token in low for token in ("underlay", "grid", "track", "rail")):
+        return "playfield_underlay"
+    return "core_entities"
+
+
+def _art_entry_lifecycle(role: str, entry: Dict[str, Any]) -> str:
+    explicit = str(entry.get("lifecycle") or entry.get("life_cycle") or "").strip()
+    if explicit:
+        return explicit
+    low = role.lower()
+    if any(token in low for token in ("background", "backdrop", "bg")):
+        return "permanent"
+    if any(token in low for token in ("fx", "vfx", "effect", "overlay", "transient", "flash", "stamp", "burst")):
+        return "event_transient"
+    if entry.get("binds") or entry.get("when") or entry.get("variant") or entry.get("state"):
+        return "state_bound"
+    return "permanent"
+
+
+def _art_entry_size_px(entry: Dict[str, Any]) -> Any:
+    raw = (
+        entry.get("size_px")
+        or entry.get("size")
+        or entry.get("dimensions")
+        or entry.get("resolution")
+    )
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            return [int(raw[0]), int(raw[1])]
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw, dict):
+        try:
+            w = int(raw.get("w") if raw.get("w") is not None else raw.get("width"))
+            h = int(raw.get("h") if raw.get("h") is not None else raw.get("height"))
+            return [w, h]
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw, str) and raw.strip():
+        return clip_head_tail(raw.strip(), int(ART_MANIFEST_FIELD_CHARS))
+    try:
+        w = int(entry.get("width"))
+        h = int(entry.get("height"))
+        return [w, h]
+    except (TypeError, ValueError):
+        return None
+
+
+def _art_binds_summary(entry: Dict[str, Any]) -> str:
+    fragments: List[str] = []
+    binds = entry.get("binds")
+    if isinstance(binds, dict):
+        if binds.get("state_id") is not None:
+            if binds.get("value") is not None:
+                fragments.append(f"state:{binds.get('state_id')}={binds.get('value')}")
+            elif isinstance(binds.get("state_range"), dict):
+                sr = binds["state_range"]
+                fragments.append(
+                    f"range:{sr.get('state_id') or binds.get('state_id')}:"
+                    f"{sr.get('min')}~{sr.get('max')}"
+                )
+            else:
+                fragments.append(f"state:{binds.get('state_id')}")
+        if binds.get("state_range") is not None and not any(
+            f.startswith("range:") for f in fragments
+        ):
+            sr = binds.get("state_range")
+            if isinstance(sr, dict):
+                fragments.append(
+                    f"range:{sr.get('state_id') or binds.get('state_id')}:"
+                    f"{sr.get('min')}~{sr.get('max')}"
+                )
+        trigger = binds.get("event_trigger")
+        if isinstance(trigger, dict) and trigger.get("event_id"):
+            fragments.append(f"evt:{trigger.get('event_id')}")
+        elif isinstance(trigger, str) and trigger.strip():
+            fragments.append(f"evt:{trigger.strip()}")
+        elif binds.get("event_id"):
+            fragments.append(f"evt:{binds.get('event_id')}")
+    when = entry.get("when")
+    if isinstance(when, dict):
+        cond = when.get("state_condition")
+        if isinstance(cond, dict) and cond.get("state_id") is not None:
+            values = cond.get("values")
+            if isinstance(values, (list, tuple)):
+                fragments.append(f"when:{cond.get('state_id')}~{','.join(str(v) for v in values[:4])}")
+            else:
+                fragments.append(f"when:{cond.get('state_id')}")
+        trigger = when.get("event_trigger")
+        if isinstance(trigger, dict) and trigger.get("event_id"):
+            fragments.append(f"when:evt={trigger.get('event_id')}")
+    if not fragments:
+        for key in ("state", "state_id", "variant"):
+            if entry.get(key) not in (None, ""):
+                fragments.append(f"{key}:{entry.get(key)}")
+                break
+    text = ";".join(fragments) if fragments else "unbound"
+    return clip_head_tail(text, int(ART_MANIFEST_BINDS_CHARS))
+
+
+def build_art_manifest_compact(art_data: Any) -> str:
+    """Build a compact, complete per-asset manifest for INTEG-RUNTIME context.
+
+    Each row carries ``{id, file, role, layer, lifecycle, size_px, binds_summary}``
+    so the runtime integrator can bind every asset by role/layer/lifecycle
+    without the generic 2-sample JSON truncation.
+    """
+    items = _art_manifest_items(art_data)
+    max_entries = int(ART_MANIFEST_COMPACT_MAX_ENTRIES)
+    budget = int(ART_MANIFEST_COMPACT_CHARS)
+    field_limit = int(ART_MANIFEST_FIELD_CHARS)
+    rows: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(items[:max_entries]):
+        entry_id = str(
+            entry.get("id")
+            or entry.get("asset_id")
+            or entry.get("name")
+            or entry.get("key")
+            or f"asset-{idx + 1}"
+        ).strip()
+        file_rel = str(
+            entry.get("file")
+            or entry.get("path")
+            or entry.get("src")
+            or entry.get("output")
+            or ""
+        ).strip()
+        role = str(
+            entry.get("role")
+            or entry.get("kind")
+            or entry.get("category")
+            or entry.get("type")
+            or "prop_sprite"
+        ).strip()
+        rows.append(
+            {
+                "id": clip_head_tail(entry_id, field_limit),
+                "file": clip_head_tail(file_rel, field_limit),
+                "role": clip_head_tail(role, field_limit),
+                "layer": clip_head_tail(_art_entry_layer(role, entry), field_limit),
+                "lifecycle": clip_head_tail(_art_entry_lifecycle(role, entry), field_limit),
+                "size_px": _art_entry_size_px(entry),
+                "binds_summary": _art_binds_summary(entry),
+            }
+        )
+    header = f"[art_manifest_compact 结构摘要 v1] total={len(items)} shown={len(rows)}"
+    rendered: List[str] = []
+    used = len(header) + 4
+    for row in rows:
+        row_json = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+        extra = len(row_json) + (1 if rendered else 0)
+        if rendered and used + extra > budget:
+            break
+        rendered.append(row_json)
+        used += extra
+    omitted = len(items) - len(rendered)
+    text = header + " [" + ",".join(rendered) + "]"
+    if omitted > 0:
+        text += f" …(+{omitted} more)"
+    if len(text) > budget:
+        text = clip_head_tail(text, budget)
+    return text
+
+
+def _is_art_manifest_rel(rel: str) -> bool:
+    clean = str(rel or "").replace("\\", "/").rstrip("/")
+    return clean.rsplit("/", 1)[-1].lower() in _ART_MANIFEST_BASENAMES
+
+
+def _reference_excerpt_for(rel: str, text: str, cap: int) -> str:
+    if _is_art_manifest_rel(rel):
+        parsed: Any = None
+        try:
+            if rel.lower().endswith(".json"):
+                parsed = json.loads(text)
+            else:
+                parsed = yaml.safe_load(text)
+        except Exception:
+            parsed = None
+        if parsed is not None:
+            return build_art_manifest_compact(parsed)
+    return _reference_excerpt(rel, text, cap)
+
+
 def _reference_excerpt(rel: str, text: str, cap: int) -> str:
     """单文件摘录：JSON 给结构摘要文本，其余给原文截断。"""
     if rel.endswith(".json"):
@@ -694,7 +930,7 @@ def collect_reference(
             if norm in seen or not (root / norm).is_file():
                 return
             seen.add(norm)
-            if norm.lower().endswith(".json"):
+            if norm.lower().endswith(".json") or _is_art_manifest_rel(norm):
                 readonly_json_rels.append(norm)
             else:
                 readonly_source_rels.append(norm)
@@ -769,17 +1005,40 @@ def collect_reference(
             text = _read(rel)
             if text is None:
                 continue
-            summary = _reference_excerpt(rel, text, _JSON_SUMMARY_CAP)
+            if _is_art_manifest_rel(rel):
+                summary = _reference_excerpt_for(
+                    rel, text, int(ART_MANIFEST_COMPACT_CHARS)
+                )
+            else:
+                summary = _reference_excerpt(rel, text, _JSON_SUMMARY_CAP)
             json_entries.append((rel, text, summary))
         json_used = 0
         if json_entries:
             json_pool = min(
                 _READONLY_JSON_CAP, sum(len(summary) for _, _, summary in json_entries)
             )
-            json_caps = _allocate_excerpt_caps(
-                [len(summary) for _, _, summary in json_entries], json_pool
+            remaining_pool = json_pool
+            art_caps: Dict[str, int] = {}
+            for rel, _text, summary in json_entries:
+                if not _is_art_manifest_rel(rel):
+                    continue
+                desired = min(len(summary), int(ART_MANIFEST_COMPACT_CHARS))
+                cap = min(desired, remaining_pool)
+                art_caps[rel] = cap
+                remaining_pool -= cap
+            other_entries = [
+                (rel, text, summary)
+                for rel, text, summary in json_entries
+                if rel not in art_caps
+            ]
+            other_caps = _allocate_excerpt_caps(
+                [len(summary) for _, _, summary in other_entries], remaining_pool
             )
-            for (rel, text, summary), cap in zip(json_entries, json_caps):
+            other_cap_map = {
+                rel: cap for (rel, _text, _summary), cap in zip(other_entries, other_caps)
+            }
+            for rel, text, summary in json_entries:
+                cap = art_caps.get(rel, other_cap_map.get(rel, 0))
                 if cap <= 0:
                     continue
                 if len(summary) <= cap:

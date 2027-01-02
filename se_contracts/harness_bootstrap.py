@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List, Optional
 
 from .schemas import SessionState
 from .state_owner import atomic_write_text
+from .tech_scaffold import render_engine_theme_tokens
 
 __all__ = [
     "TEMPLATE_PATH",
@@ -57,7 +58,12 @@ def inject_rule_runtime_assets(workspace: Path) -> List[str]:
     return modified
 
 
-def inject_authoritative_replay_harness(session: SessionState, workspace: Path) -> List[str]:
+def inject_authoritative_replay_harness(
+    session: SessionState,
+    workspace: Path,
+    *,
+    visual_style_contract: Optional[Dict[str, Any]] = None,
+) -> List[str]:
     """Delegate harness injection to the active GameEnginePlugin.
 
     显式引擎插件无法解析时直接抛错，不再静默降级到内置 web-canvas-ts 空壳夹具。
@@ -87,8 +93,28 @@ def inject_authoritative_replay_harness(session: SessionState, workspace: Path) 
                 "ERR_ENGINE_PLUGIN_UNAVAILABLE",
                 f"技术档案指定的引擎插件不可用: {engine_plugin_id} ({exc.message})",
             ) from exc
-        plugin_returned = list(plugin.inject_harness(session, workspace) or [])
+        try:
+            plugin_returned = list(
+                plugin.inject_harness(
+                    session, workspace, visual_style_contract=visual_style_contract
+                )
+                or []
+            )
+        except TypeError:
+            plugin_returned = list(plugin.inject_harness(session, workspace) or [])
         modified.extend(plugin_returned)
+
+    # 统一主题派生文件（HTML: game/styles/theme_tokens.css；Godot:
+    # game/resources/theme_tokens.gd）：显式传入契约时刷新，否则仅在缺失时补建。
+    theme_engine = engine_plugin_id or "web-canvas-ts"
+    theme_rel, theme_content = render_engine_theme_tokens(
+        theme_engine, visual_style_contract
+    )
+    theme_target = Path(workspace) / theme_rel
+    if isinstance(visual_style_contract, dict) or not theme_target.is_file():
+        theme_target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(theme_target, theme_content)
+        modified.append(theme_rel)
 
     # 所有非 Godot（HTML 家族）引擎都必须具备平台共享运行时与媒体宿主。
     # 幂等写盘，统一合并返回清单，避免“插件返回非空便提前 return”漏掉

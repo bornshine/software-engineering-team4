@@ -937,12 +937,22 @@ def draft_skeleton_and_run_roundtable(
         f"{micro_2d_rule(boundary.scope_tier, MICRO_2D_SKELETON_RULE)}"
         f"{ZERO_PLAYER_TEXT_RULE if getattr(boundary, 'zero_player_text', False) else ''}"
         f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
+        "art_global_constraints 必须输出机器可读的 render_mode（procedural_vector/raster_sprite/hybrid）"
+        "与 11 个标准 hex 键的 palette_tokens（page_bg/stage_bg/surface_card/surface_border/ink_primary/"
+        "ink_muted/accent_primary/accent_secondary/accent_highlight/accent_danger/grid_line），"
+        "浅底配深墨字、深底配浅字，正文前景与背景对比度至少 4.5:1、强调/危险色至少 3.0:1；"
+        "并写清 visual_theme、feedback_language 与 no_obstruction_rule。"
         '严格只输出一个合法 JSON 对象（严禁额外未知字段）：'
         '{"milestone_scope": str, "core_loop_overview": str, '
         '"root": {"commercial_positioning": str, "ten_sec_store_pitch": str, "core_experience_promise": str, '
         '"shared_entities": [{"entity_id": str, "name": str, "role_summary": str}], '
         '"system_global_constraints": dict, "narrative_global_constraints": dict, '
-        '"art_global_constraints": dict, "audio_global_constraints": dict}, '
+        '"art_global_constraints": {"visual_theme": str, "render_mode": "procedural_vector"|"raster_sprite"|"hybrid", '
+        '"palette_tokens": {"page_bg": "#RRGGBB", "stage_bg": "#RRGGBB", "surface_card": "#RRGGBB", '
+        '"surface_border": "#RRGGBB", "ink_primary": "#RRGGBB", "ink_muted": "#RRGGBB", '
+        '"accent_primary": "#RRGGBB", "accent_secondary": "#RRGGBB", "accent_highlight": "#RRGGBB", '
+        '"accent_danger": "#RRGGBB", "grid_line": "#RRGGBB"}, "feedback_language": str, '
+        '"no_obstruction_rule": str, ...}, "audio_global_constraints": dict}, '
         '"symbol_registry": {"states": [{"id": str, "value_type": str, "owner_sys": str, "meaning": str}], '
         '"events": [{"id": str, "owner_sys": str, "meaning": str}], '
         '"inputs": [{"id": str, "owner_sys": str, "description": str}]}, '

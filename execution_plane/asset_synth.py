@@ -26,7 +26,14 @@ from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorErr
 from se_contracts.write_scope import is_path_allowed
 
 SIZE_RE = re.compile(r"(\d+)\s*[xX×]\s*(\d+)")
-DEFAULT_PALETTE = ["#2B1B3D", "#E8C547", "#D94E4E", "#F4EFE6", "#5E8C61"]
+#: 无视觉契约（仅旧无契约单测/历史项目）时的中性低饱和兜底色板；
+#: 不再使用紫/黄/红硬编码默认色板污染画风。
+DEFAULT_PALETTE = ["#EDEAE2", "#1F2628", "#2E6F7E", "#4A7D6B", "#7C8A8F"]
+_VISUAL_PALETTE_TOKEN_ORDER = (
+    "stage_bg", "page_bg", "ink_primary", "ink_muted",
+    "accent_primary", "accent_secondary", "accent_highlight",
+    "accent_danger", "surface_card", "surface_border", "grid_line",
+)
 
 
 # --- 结构化 state 枚举（P0-1 M05 量化门） -----------------------------------
@@ -337,29 +344,36 @@ def _state_svg_lines(state: str, w: int, h: int, colors: List[str],
         ]
     if state == "idle":
         return [body, f'  <circle cx="{cx}" cy="{cy}" r="{max(3, min(w, h) // 7)}" fill="{accent}" />']
-    # 未知 state：哈希确定性变体（多边形边数/辐条数/底点数/转角均由 state 名决定）
-    seed = int(hashlib.sha256(state.encode("utf-8")).hexdigest()[:8], 16)
-    sides = 3 + seed % 5
-    spokes = 3 + (seed >> 3) % 6
-    dots = 1 + (seed >> 6) % 4
-    rot = (seed % 72) * 5
-    pts = " ".join(
-        f"{int(cx + r * math.cos(math.radians(rot + k * 360 / sides)))},"
-        f"{int(cy + r * math.sin(math.radians(rot + k * 360 / sides)))}"
-        for k in range(sides)
-    )
-    lines = [f'  <polygon points="{pts}" fill="{primary}" fill-opacity="0.8" stroke="{accent}" stroke-width="2" />']
-    for k in range(spokes):
-        ang = math.radians(rot + k * 360 / spokes)
-        lines.append(
-            f'  <line x1="{cx}" y1="{cy}" x2="{int(cx + r * 1.45 * math.cos(ang))}" '
-            f'y2="{int(cy + r * 1.45 * math.sin(ang))}" stroke="{highlight}" stroke-width="2" />'
-        )
-    for k in range(dots):
-        lines.append(
-            f'  <circle cx="{int(w * (0.2 + 0.6 * (k + 1) / (dots + 1)))}" cy="{int(h * 0.92)}" '
-            f'r="{max(2, min(w, h) // 40)}" fill="{accent}" />'
-        )
+    # 未知 state：禁止哈希随机多边形+射线插棍子；保持共享主体轮廓，在轮廓内
+    # 底部叠加干净受控的确定性状态指示点阵（固定 5 格，几何类型由状态名决定）。
+    digest = hashlib.sha256(state.encode("utf-8")).hexdigest()
+    lines = [body]
+    glyph_size = max(2, min(w, h) // 16)
+    base_y = max(glyph_size + 2, int(h * 0.82))
+    for i in range(5):
+        gx = int(w * (0.18 + 0.16 * i))
+        gx = max(glyph_size + 2, min(w - glyph_size - 2, gx))
+        gy = min(h - glyph_size - 2, base_y)
+        kind = int(digest[i], 16) % 4
+        if kind == 0:
+            lines.append(f'  <circle cx="{gx}" cy="{gy}" r="{glyph_size}" fill="{accent}" />')
+        elif kind == 1:
+            lines.append(
+                f'  <rect x="{gx - glyph_size}" y="{gy - glyph_size}" '
+                f'width="{glyph_size * 2}" height="{glyph_size * 2}" '
+                f'rx="{max(1, glyph_size // 3)}" fill="{highlight}" />'
+            )
+        elif kind == 2:
+            lines.append(
+                f'  <polygon points="{gx},{gy - glyph_size} {gx + glyph_size},{gy} '
+                f'{gx},{gy + glyph_size} {gx - glyph_size},{gy}" '
+                f'fill="{primary}" stroke="{accent}" stroke-width="1" />'
+            )
+        else:
+            lines.append(
+                f'  <circle cx="{gx}" cy="{gy}" r="{glyph_size}" '
+                f'fill="none" stroke="{accent}" stroke-width="2" />'
+            )
     return lines
 
 
@@ -1330,6 +1344,52 @@ def synthesize_single_asset(
     return out_path
 
 
+def _valid_palette_colors(raw: Any) -> List[str]:
+    colors: List[str] = []
+    if isinstance(raw, dict):
+        values = list(raw.values())
+    elif isinstance(raw, (list, tuple)):
+        values = list(raw)
+    else:
+        values = []
+    for value in values:
+        text = str(value or "").strip()
+        if re.fullmatch(r"#[0-9A-Fa-f]{6}", text):
+            upper = text.upper()
+            if upper not in colors:
+                colors.append(upper)
+    return colors
+
+
+def resolve_art_palette(ctx: Dict[str, Any]) -> List[str]:
+    """Resolve ART palette with priority: visual_style_contract > L1 constraints > neutral."""
+    vsc = ctx.get("visual_style_contract")
+    if isinstance(vsc, dict):
+        tokens = vsc.get("palette_tokens")
+        if isinstance(tokens, dict):
+            ordered = [
+                tokens.get(key)
+                for key in _VISUAL_PALETTE_TOKEN_ORDER
+                if tokens.get(key) is not None
+            ]
+            colors = _valid_palette_colors(ordered)
+            if colors:
+                return colors
+            colors = _valid_palette_colors(tokens)
+            if colors:
+                return colors
+        colors = _valid_palette_colors(vsc.get("palette"))
+        if colors:
+            return colors
+    gc = ctx.get("discipline_global_constraints")
+    if isinstance(gc, dict):
+        for key in ("palette_tokens", "color_palette", "palette"):
+            colors = _valid_palette_colors(gc.get(key))
+            if colors:
+                return colors
+    return list(DEFAULT_PALETTE)
+
+
 def materialize_assets(
     *,
     kind: str,
@@ -1368,11 +1428,8 @@ def materialize_assets(
         raise OrchestratorError("ERR_ASSET_SYNTH", f"意图清单 {idx_rel} 缺少非空 items 列表。")
 
     produced: Dict[str, Path] = {}
-    gc = ctx.get("discipline_global_constraints") or {}
-
     if kind == "ART":
-        palette_map = gc.get("color_palette") or {}
-        palette = [str(v).upper() for v in palette_map.values()] if isinstance(palette_map, dict) else list(DEFAULT_PALETTE)
+        palette = resolve_art_palette(ctx)
         reuse_group = req.get("reuse_group")
         default_base_frame = f"{slug.upper()}-BASE"
         if reuse_group:

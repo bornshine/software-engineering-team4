@@ -1802,6 +1802,8 @@ def _managed_platform_template_hashes() -> Dict[str, frozenset]:
         _add_hash("game/tools/run_smoke_tests.mjs", h)
     for h in getattr(tech_scaffold, "LEGACY_BUILD_MJS_TEMPLATE_SHA256", ()):
         _add_hash("game/tools/build.mjs", h)
+    for h in getattr(tech_scaffold, "LEGACY_HTML5_MEDIA_RUNTIME_TEMPLATE_SHA256", ()):
+        _add_hash("game/src/platform/html5_media_runtime.mjs", h)
 
     # Optional html5-web / godot4-2d plugin templates (best-effort, zero hard coupling).
     repo_root = Path(__file__).resolve().parent.parent
