@@ -367,6 +367,9 @@ class TestE8GroupSmokeScope(unittest.TestCase):
 
     def _seed_main_workspace(self) -> None:
         ws = self.engine.workspace_mgr.main_workspace(PROJECT)
+        sys001_input = next(
+            i.id for i in self.session.state_events.inputs if i.req_id == "SYS-001"
+        )
         harness = ws / "game" / "tools" / "scenario_replay.mjs"
         harness.parent.mkdir(parents=True, exist_ok=True)
         harness.write_text("// stale replay harness\n", encoding="utf-8", newline="\n")
@@ -408,7 +411,7 @@ class TestE8GroupSmokeScope(unittest.TestCase):
                             "req_id": "SYS-001",
                             "covers": ["SYS-001-AC1"],
                             "initial_state": {"ST_WATER_CURSE_STAGE": 0},
-                            "steps": [{"frame": 1, "actions": [{"input": "IN_CONCEAL_DISGUISE"}]}],
+                            "steps": [{"frame": 1, "actions": [{"input": sys001_input}]}],
                             "expect": {
                                 "final_state": {"ST_WATER_CURSE_STAGE": 1},
                                 "events_include": ["EVT_DRINK_RIVER_WATER"],
@@ -427,14 +430,17 @@ class TestE8GroupSmokeScope(unittest.TestCase):
         self.assertTrue(git._run_git(["commit", "-m", "Seed stale harness and scenario"])[0])
 
     def _production_delivery(self) -> tuple[dict, dict, dict]:
+        sys001_input = next(
+            i.id for i in self.session.state_events.inputs if i.req_id == "SYS-001"
+        )
         impl = {
             "req_id": "SYS-001",
-            "inputs": ["IN_CONCEAL_DISGUISE"],
+            "inputs": [sys001_input],
             "states": ["ST_WATER_CURSE_STAGE"],
             "events": ["EVT_DRINK_RIVER_WATER"],
             "transitions": [
                 {
-                    "on_input": "IN_CONCEAL_DISGUISE",
+                    "on_input": sys001_input,
                     "when_state": {"ST_WATER_CURSE_STAGE": {"eq": 0}},
                     "set_state": {"ST_WATER_CURSE_STAGE": 1},
                     "emit_events": ["EVT_DRINK_RIVER_WATER"],

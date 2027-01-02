@@ -762,7 +762,7 @@ def filter_truncated_symbols(
 ) -> List[str]:
     """Drop unknown tokens that are strict prefixes of a declared contract symbol.
 
-    Prevents prose-truncation artifacts (e.g. ``ST_DOOR_PR`` from ``ST_DOOR_PROGRESS``)
+    Prevents prose-truncation artifacts (e.g. ``ST_LONG_STA`` from ``ST_LONG_STATE``)
     from causing false missing-symbol failures while preserving genuinely undeclared
     symbols (e.g. ``EVT_MISSING_TEST``) so real contract gaps still FAIL.
     """

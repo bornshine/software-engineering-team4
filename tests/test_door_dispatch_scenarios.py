@@ -34,5 +34,21 @@ class DoorScenarios(unittest.TestCase):
                 None, item, contract, Path(tmp), is_mock_mode=False, qa_config={"api_key": "fake"})
             self.assertEqual(author.call_count, 2)
             self.assertTrue(author.call_args.kwargs["force_revision_note"])
-            self.assertEqual({s.expect.final_state["door_progress"] for s in specs}, {0, 1})
-            self.assertEqual([s.steps[0].actions[0]["input"] for s in specs], ["RELEASE", "PRESS", "DRIVE"])
+            self.assertTrue(specs)
+            # 契约驱动兜底：每个 AC 都被覆盖，所有动作输入均来自本系统契约，且通过
+            # 通用 schema/归属/覆盖策略校验（不再依赖任何遗留项目专属场景模板）。
+            self.assertEqual(
+                {f"{req}-AC{i}" for i in range(1, len(item.acceptance_criteria) + 1)},
+                {ac for spec in specs for ac in spec.covers},
+            )
+            allowed_inputs = {i.id for i in contract.inputs if i.req_id == req}
+            for spec in specs:
+                for step in spec.steps:
+                    for action in step.actions:
+                        if "input" in action:
+                            self.assertIn(action["input"], allowed_inputs)
+            runner.validate_scenarios(specs, item, contract)
+            self.assertEqual(
+                runner.assert_scenario_coverage(specs, item, contract)["status"],
+                "complete",
+            )

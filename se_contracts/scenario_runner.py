@@ -746,6 +746,154 @@ def _input_driven_scenario(
     )
 
 
+def _deterministic_scenarios_for_sys(
+    sys_item: SystemDeliverable,
+    contract: StateEventsContract,
+) -> List[ScenarioSpec]:
+    """契约驱动的通用确定性场景生成（零项目特判）。
+
+    覆盖验收策略要求：逐 AC 正向闭环、数值状态上下界、阶段/结算推进、
+    存读档往返与负向抑制。所有状态/事件/输入 ID 均取自本系统归属的
+    state-event 契约与需求声明，不引用任何具体项目名称或数值约定。
+    """
+    req_id = sys_item.req_id
+    ac_ids = [f"{req_id}-AC{i}" for i in range(1, len(sys_item.acceptance_criteria) + 1)]
+    owned = task_owned_contract_symbols(sys_item, contract)
+    declared_inputs = {i.id for i in contract.inputs}
+    declared_states = {s.id for s in contract.states}
+    declared_events = {e.id for e in contract.events}
+    owned_inputs = [str(x) for x in (owned.get("inputs") or []) if str(x) in declared_inputs]
+    owned_events = [str(x) for x in (owned.get("events") or []) if str(x) in declared_events]
+    owned_states = [str(x) for x in (owned.get("states") or []) if str(x) in declared_states]
+    if not ac_ids:
+        return []
+
+    scenarios: List[ScenarioSpec] = []
+    next_num = 1
+
+    def _next_scenario_id() -> str:
+        nonlocal next_num
+        sid = f"{req_id}-S{next_num:02d}"
+        next_num += 1
+        return sid
+
+    # 1) 每个 AC 一个通用 input 驱动正向场景（mock 回放必须由真实 transitions 产出事件）。
+    if owned_inputs and owned_events:
+        for ac_id in ac_ids:
+            spec = _input_driven_scenario(req_id, ac_id, _next_scenario_id(), sys_item, contract)
+            if spec is not None:
+                scenarios.append(spec)
+
+    # 2) 数值状态上下界：初值置于边界且终值断言同一显式边界，由真实 input 驱动。
+    bounds = {
+        sid: (lo, hi)
+        for sid, (lo, hi) in state_bounds(sys_item).items()
+        if sid in declared_states and sid in set(owned_states) and lo != hi
+    }
+    if bounds and owned_inputs and owned_events:
+        for target in ("low", "high"):
+            boundary_state = {
+                sid: (lo if target == "low" else hi) for sid, (lo, hi) in bounds.items()
+            }
+            scenarios.append(
+                ScenarioSpec(
+                    scenario_id=_next_scenario_id(),
+                    req_id=req_id,
+                    covers=[ac_ids[0]],
+                    initial_state=dict(boundary_state),
+                    steps=[ScenarioStep(frame=1, actions=[{"input": owned_inputs[0]}])],
+                    expect=ScenarioExpect(
+                        final_state=dict(boundary_state),
+                        events_include=[owned_events[0]],
+                        events_exclude=[],
+                    ),
+                )
+            )
+
+    reqs = derive_coverage_requirements(sys_item, contract)
+
+    # 3) 阶段/日切推进与结算分支：满足 required_days 次阶段输入并断言业务事件。
+    if reqs.get("phase_required") and owned_events:
+        phase_ids = [
+            str(pid) for pid in (reqs.get("phase_input_ids") or []) if str(pid) in declared_inputs
+        ]
+        if phase_ids:
+            days = max(int(reqs.get("required_days") or 0), 1)
+            scenarios.append(
+                ScenarioSpec(
+                    scenario_id=_next_scenario_id(),
+                    req_id=req_id,
+                    covers=[ac_ids[0]],
+                    initial_state={},
+                    steps=[
+                        ScenarioStep(frame=day, actions=[{"input": phase_ids[0]}])
+                        for day in range(1, days + 1)
+                    ],
+                    expect=ScenarioExpect(
+                        final_state={},
+                        events_include=[owned_events[0]],
+                        events_exclude=[],
+                    ),
+                )
+            )
+
+    # 4) 存读档往返一致性场景。
+    if reqs.get("save_load_required") and owned_inputs and owned_events:
+        scenarios.append(
+            ScenarioSpec(
+                scenario_id=_next_scenario_id(),
+                req_id=req_id,
+                covers=[ac_ids[0]],
+                initial_state={},
+                steps=[
+                    ScenarioStep(frame=1, actions=[{"op": "save", "slot": "slot_a"}]),
+                    ScenarioStep(frame=2, actions=[{"input": owned_inputs[0]}]),
+                    ScenarioStep(frame=3, actions=[{"op": "load", "slot": "slot_a"}]),
+                ],
+                expect=ScenarioExpect(
+                    final_state={},
+                    events_include=[owned_events[0]],
+                    events_exclude=[],
+                ),
+            )
+        )
+
+    # 5) 负向抑制场景：优先排除非正向事件；单事件系统用 mode=inhibited 精准抑制。
+    if reqs.get("negative_required") and owned_inputs:
+        declared_event_list = [e.id for e in contract.events]
+        excluded = next(
+            (
+                ev for ev in declared_event_list
+                if not owned_events or ev != owned_events[0]
+            ),
+            next((ev for ev in declared_event_list if ev not in owned_events), None),
+        )
+        if excluded is None:
+            excluded = owned_events[0] if owned_events else (
+                declared_event_list[0] if declared_event_list else None
+            )
+        if excluded:
+            if owned_events and excluded == owned_events[0]:
+                action = {"input": owned_inputs[0], "mode": "inhibited"}
+            else:
+                action = {"input": owned_inputs[0]}
+            scenarios.append(
+                ScenarioSpec(
+                    scenario_id=_next_scenario_id(),
+                    req_id=req_id,
+                    covers=[ac_ids[-1]],
+                    initial_state={},
+                    steps=[ScenarioStep(frame=1, actions=[action])],
+                    expect=ScenarioExpect(
+                        final_state={},
+                        events_include=[],
+                        events_exclude=[excluded],
+                    ),
+                )
+            )
+    return scenarios
+
+
 def _looks_truncated_json(content: str) -> bool:
     """Detect unbalanced JSON containers when a gateway omits finish_reason."""
     text = str(content or "").strip()
@@ -1709,95 +1857,6 @@ def _author_scenarios_via_llm(
     )
 
 
-#: 遗留题材确定性场景生成白名单：仅对已识别的旧西游/开门项目启用其专属
-#: 场景模板；其他题材统一走契约驱动的通用场景生成器（不假设游戏专属状态名）。
-LEGACY_XIYOU_SCENARIO_PROFILE = "legacy-xiyou-scenario-profile/v1"
-
-
-def _scenario_profile(item: SystemDeliverable, contract: StateEventsContract) -> str:
-    states = {str(s.id) for s in item.exposed_state_ids}
-    inputs = {str(i.source_text) for i in contract.inputs if i.req_id == item.req_id}
-    inputs |= {str(i.id) for i in contract.inputs if i.req_id == item.req_id}
-    tokens = ("IN_PRESS", "IN_RELEASE", "se_drive", "IN_SE_DRIVE", "IN_SUBMIT",
-              "IN_ADVANCE_PHASE", "IN_CONCEAL", "IN_SPRING_SAMPLE")
-    if {"ST_WATER_CURSE_STAGE", "ST_COURT_SUSPICION"} & states:
-        return "legacy_xiyou"
-    if ({"door_progress", "door_resistance"} & states) and any(tok in inp for inp in inputs for tok in tokens):
-        return "legacy_xiyou"
-    return "generic"
-
-
-def _door_progress_cases(item: SystemDeliverable, contract: StateEventsContract) -> List[ScenarioSpec]:
-    """Only bind the known press/release semantics, never guess from numeric bounds alone.
-
-    遗留题材白名单用例（见 LEGACY_XIYOU_SCENARIO_PROFILE）。"""
-    inputs = {i.source_text: i.id for i in contract.inputs if i.req_id == item.req_id}
-    if not (
-        {"IN_PRESS", "IN_RELEASE", "se_drive"} <= inputs.keys()
-        and state_bounds(item).get("door_progress") == (0, 1)
-        and "se_state" in {s.id for s in item.exposed_state_ids}
-        and "EVT_DOOR_OPENED" in {e.id for e in item.emitted_event_ids}
-    ):
-        return []
-    criteria = item.acceptance_criteria
-    signatures = ("初始值为playing", "door_progress逐渐增长", "door_progress开始减少",
-                  "EVT_DOOR_OPENED", "se_drive(action=finish)")
-    if len(criteria) != len(signatures) or not all(k in ac for k, ac in zip(signatures, criteria)):
-        return []
-    req = item.req_id
-    cases = []
-    for idx, (action, start, end, acs) in enumerate([
-        ("IN_RELEASE", 0.5, 0, [1, 3]),
-        ("IN_PRESS", 0, 1, [2, 4]),
-        ("se_drive", 0, 1, [5]),
-    ], 1):
-        command = {"input": inputs[action]}
-        if action == "se_drive":
-            command["mode"] = "finish"
-        cases.append(ScenarioSpec(
-            scenario_id=f"{req}-S{idx:02d}", req_id=req,
-            covers=[f"{req}-AC{i}" for i in acs],
-            initial_state={"door_progress": start},
-            steps=[ScenarioStep(frame=1, actions=[command])],
-            expect=ScenarioExpect(
-                final_state={"door_progress": end, "se_state": "won" if end else "playing"},
-                events_include=["EVT_DOOR_OPENED"] if end else [],
-                events_exclude=[] if end else ["EVT_DOOR_OPENED"],
-            ),
-        ))
-    return cases
-
-
-def _rhythm_penalty_cases(item: SystemDeliverable, contract: StateEventsContract) -> List[ScenarioSpec]:
-    """按压时长惩罚的确定性场景：mode=similar 才惩罚（与生产者/QA 约定一致）。
-
-    通用 input-driven 场景无 mode，期望惩罚事件与 mode 约定自相矛盾，
-    生产者无法同时满足回放与 L2 QA，故此处显式编码 mode 分支。
-    """
-    inputs = {i.source_text: i.id for i in contract.inputs if i.req_id == item.req_id}
-    states = {s.id for s in item.exposed_state_ids}
-    events = {e.id for e in item.emitted_event_ids}
-    if not ({"IN_PRESS", "IN_RELEASE"} <= inputs.keys()
-            and "door_resistance" in states and "EVT_RHYTHM_PENALTY" in events):
-        return []
-    req = item.req_id
-    cases = []
-    for idx, _ac in enumerate(item.acceptance_criteria, start=1):
-        cases.append(ScenarioSpec(
-            scenario_id=f"{req}-S{idx:02d}", req_id=req,
-            covers=[f"{req}-AC{idx}"],
-            initial_state={"door_resistance": 1.0},
-            steps=[
-                ScenarioStep(frame=1, actions=[{"input": inputs["IN_PRESS"]}]),
-                ScenarioStep(frame=2, actions=[{"input": inputs["IN_RELEASE"], "mode": "similar"}]),
-            ],
-            expect=ScenarioExpect(
-                final_state={"door_resistance": 2.0},
-                events_include=["EVT_RHYTHM_PENALTY"], events_exclude=[]),
-        ))
-    return cases
-
-
 def _audit_scenarios_semantic_conflicts(
     sys_item: SystemDeliverable,
     contract: StateEventsContract,
@@ -1963,7 +2022,7 @@ def author_scenarios_for_sys(
     """
     §8.1：由独立 QA 会话编写声明式验收场景（不读取作者代码），写入 game/tests/scenarios/<req_id>/。
     - 真实模式（is_mock_mode=False 且配置 QA Key）：调独立 QA 模型生成并经硬契约校验；
-    - Mock / 离线模式：按契约确定性生成（兼容西游女儿国与任意新项目）。
+    - Mock / 离线模式：纯契约驱动的通用确定性场景生成（零项目特判）。
     """
     req_id = sys_item.req_id
     scenarios: List[ScenarioSpec] = []
@@ -2194,196 +2253,7 @@ def author_scenarios_for_sys(
             error_out.append("未配置 QA 模型密钥，使用确定性场景兜底。")
 
     if not scenarios:
-        if _scenario_profile(sys_item, contract) == "legacy_xiyou":
-            scenarios = _door_progress_cases(sys_item, contract) or _rhythm_penalty_cases(sys_item, contract)
-
-    legacy_profile = _scenario_profile(sys_item, contract) == "legacy_xiyou"
-    if not scenarios:
-        req_inputs = [i for i in contract.inputs if i.req_id == req_id]
-        first_input = req_inputs[0].id if req_inputs else None
-        second_input = req_inputs[1].id if len(req_inputs) > 1 else first_input
-        exposed_states = [s.id for s in sys_item.exposed_state_ids]
-        emitted_events = [e.id for e in sys_item.emitted_event_ids]
-        all_contract_events = {e.id for e in contract.events}
-
-        for idx, _ac_text in enumerate(sys_item.acceptance_criteria, start=1):
-            ac_id = f"{req_id}-AC{idx}"
-            scen_id = f"{req_id}-S{idx:02d}"
-
-            if legacy_profile and "ST_WATER_CURSE_STAGE" in exposed_states and idx == 1:
-                # AC1 因果：先误饮（注入 EVT_DRINK_RIVER_WATER，0→1）再两次隐瞒（→3）。
-                # 不断言注入事件本身（避免恒真回显），只断言终态。
-                conceal = first_input or "IN_CHOOSE_CONCEAL"
-                spec = ScenarioSpec(
-                    scenario_id=scen_id,
-                    req_id=req_id,
-                    covers=[ac_id],
-                    initial_state={"ST_WATER_CURSE_STAGE": 0},
-                    steps=[
-                        ScenarioStep(frame=1, actions=[{"inject_event": "EVT_DRINK_RIVER_WATER"}]),
-                        ScenarioStep(frame=2, actions=[{"input": conceal}]),
-                        ScenarioStep(frame=3, actions=[{"input": conceal}]),
-                    ],
-                    expect=ScenarioExpect(
-                        final_state={"ST_WATER_CURSE_STAGE": 3},
-                        events_include=[],
-                        events_exclude=[],
-                    ),
-                )
-            elif legacy_profile and "ST_WATER_CURSE_STAGE" in exposed_states and "EVT_BREAK_CURSE" in emitted_events:
-                # AC2 同帧并发：落胎泉试样破咒与暴露事件同帧，破咒优先、暴露被抑制。
-                excl = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in all_contract_events else []
-                break_input = second_input or first_input or "IN_SPRING_SAMPLE_SAMPLE"
-                _actions = [{"input": break_input}]
-                if excl:
-                    _actions.append({"inject_event": "EVT_DEBATE_EXPOSED"})
-                spec = ScenarioSpec(
-                    scenario_id=scen_id,
-                    req_id=req_id,
-                    covers=[ac_id],
-                    initial_state={"ST_WATER_CURSE_STAGE": 3},
-                    steps=[ScenarioStep(frame=1, actions=_actions)],
-                    expect=ScenarioExpect(
-                        final_state={"ST_WATER_CURSE_STAGE": 0},
-                        events_include=["EVT_BREAK_CURSE"],
-                        events_exclude=excl,
-                    ),
-                )
-            elif legacy_profile and "ST_COURT_SUSPICION" in exposed_states and idx == 1:
-                spec = ScenarioSpec(
-                    scenario_id=scen_id,
-                    req_id=req_id,
-                    covers=[ac_id],
-                    initial_state={"ST_COURT_SUSPICION": 10},
-                    steps=[
-                        ScenarioStep(frame=1, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "valid_proof"}]),
-                        ScenarioStep(frame=2, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
-                        ScenarioStep(frame=3, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
-                        ScenarioStep(frame=4, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
-                        ScenarioStep(frame=5, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
-                    ],
-                    expect=ScenarioExpect(
-                        final_state={"ST_COURT_SUSPICION": 100},
-                        events_include=["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in emitted_events else [],
-                        events_exclude=[],
-                    ),
-                )
-            elif legacy_profile and "ST_COURT_SUSPICION" in exposed_states and idx == 2:
-                # AC2 存读档：疑心值推进到 45 后存档，继续推到 70，再读档必须回到 45；
-                # 同时断言不误触发暴露事件。op 是回放协议的一等动作，不是实现产物。
-                submit = first_input or "IN_SUBMIT_EVIDENCE"
-                excl = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in all_contract_events else []
-                spec = ScenarioSpec(
-                    scenario_id=scen_id,
-                    req_id=req_id,
-                    covers=[ac_id],
-                    initial_state={"ST_COURT_SUSPICION": 20},
-                    steps=[
-                        ScenarioStep(frame=1, actions=[{"input": submit, "mode": "bad_forged"}]),
-                        ScenarioStep(frame=2, actions=[{"op": "save", "slot": "slot_a"}]),
-                        ScenarioStep(frame=3, actions=[{"input": submit, "mode": "bad_forged"}]),
-                        ScenarioStep(frame=4, actions=[{"op": "load", "slot": "slot_a"}]),
-                    ],
-                    expect=ScenarioExpect(
-                        final_state={"ST_COURT_SUSPICION": 45},
-                        events_include=[],
-                        events_exclude=excl,
-                    ),
-                )
-            else:
-                # 通用系统：仅用契约声明的 input 驱动实现，断言实现必须发出其声明的业务事件；
-                # 绝不生成 inject_event + events_include 同事件的恒真回显场景。
-                # 无法构造可证伪断言时跳过（后续 validate_scenarios 因 AC 未覆盖而明确失败）。
-                spec = _input_driven_scenario(req_id, ac_id, scen_id, sys_item, contract)
-                if spec is None:
-                    continue
-
-            scenarios.append(spec)
-
-        if legacy_profile and "ST_COURT_SUSPICION" in exposed_states and len(sys_item.acceptance_criteria) >= 2:
-            # L2-3: 显式覆盖数值下界、上界、跨 7 日阶段推进与第 7 日结算分支。
-            # 这些场景都带 input 驱动和终态/禁忌事件断言，不能只靠 S01 一路加到 100。
-            submit = first_input or "IN_SUBMIT_EVIDENCE"
-            phase = second_input or "IN_ADVANCE_PHASE_SWITCH_PHASE"
-            excl = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in all_contract_events else []
-            inc = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in emitted_events else []
-            base_idx = len(scenarios) + 1
-            ac1_id = f"{req_id}-AC1"
-            scenarios.extend([
-                ScenarioSpec(
-                    scenario_id=f"{req_id}-S{base_idx:02d}",
-                    req_id=req_id,
-                    covers=[ac1_id],
-                    initial_state={"ST_COURT_SUSPICION": 10},
-                    steps=[ScenarioStep(frame=1, actions=[{"input": submit, "mode": "valid_proof"}])],
-                    expect=ScenarioExpect(final_state={"ST_COURT_SUSPICION": 0}, events_exclude=excl),
-                ),
-                ScenarioSpec(
-                    scenario_id=f"{req_id}-S{base_idx + 1:02d}",
-                    req_id=req_id,
-                    covers=[ac1_id],
-                    initial_state={"ST_COURT_SUSPICION": 90},
-                    steps=[ScenarioStep(frame=1, actions=[{"input": submit, "mode": "bad_forged"}])],
-                    expect=ScenarioExpect(
-                        final_state={"ST_COURT_SUSPICION": 100},
-                        events_include=inc,
-                        events_exclude=[],
-                    ),
-                ),
-                ScenarioSpec(
-                    scenario_id=f"{req_id}-S{base_idx + 2:02d}",
-                    req_id=req_id,
-                    covers=[ac1_id],
-                    initial_state={"ST_COURT_SUSPICION": 20},
-                    steps=[
-                        *[ScenarioStep(frame=day, actions=[{"input": phase}]) for day in range(1, 8)],
-                        ScenarioStep(frame=8, actions=[{"input": submit, "mode": "valid_proof"}]),
-                    ],
-                    expect=ScenarioExpect(final_state={"ST_COURT_SUSPICION": 5}, events_exclude=excl),
-                ),
-            ])
-
-        # 离线确定性兜底负向场景补齐：当需求声明禁止/抑制/不触发规则且尚无合法反向场景时，
-        # 构造带本系统 owned_inputs 与 events_exclude 的反向场景（单事件系统附加 mode=inhibited，
-        # 与 MockWorker 规则的 mode=normal 协同通过三端回放）。
-        cov_reqs = derive_coverage_requirements(sys_item, contract)
-        if cov_reqs.get("negative_required") and not any(_is_negative(sc) for sc in scenarios):
-            owned_inputs = list(task_owned_contract_symbols(sys_item, contract).get("inputs") or [])
-            contract_event_ids = [e.id for e in contract.events]
-            if owned_inputs and contract_event_ids:
-                first_emitted = emitted_events[0] if emitted_events else None
-                other_events = [ev for ev in contract_event_ids if ev != first_emitted]
-                if other_events:
-                    excluded_ev = other_events[0]
-                    neg_action: Dict[str, str] = {"input": owned_inputs[0]}
-                else:
-                    excluded_ev = contract_event_ids[0]
-                    neg_action = {"input": owned_inputs[0], "mode": "inhibited"}
-                neg_ac = f"{req_id}-AC1"
-                for ac_idx, ac_txt in enumerate(sys_item.acceptance_criteria, start=1):
-                    if any(h in str(ac_txt or "") for h in _NEGATIVE_HINTS):
-                        neg_ac = f"{req_id}-AC{ac_idx}"
-                        break
-                existing_ids = {sc.scenario_id for sc in scenarios}
-                next_num = len(scenarios) + 1
-                neg_scen_id = f"{req_id}-S{next_num:02d}"
-                while neg_scen_id in existing_ids:
-                    next_num += 1
-                    neg_scen_id = f"{req_id}-S{next_num:02d}"
-                scenarios.append(
-                    ScenarioSpec(
-                        scenario_id=neg_scen_id,
-                        req_id=req_id,
-                        covers=[neg_ac],
-                        initial_state={st: 0 for st in exposed_states},
-                        steps=[ScenarioStep(frame=1, actions=[neg_action])],
-                        expect=ScenarioExpect(
-                            final_state={},
-                            events_include=[],
-                            events_exclude=[excluded_ev],
-                        ),
-                    )
-                )
+        scenarios = _deterministic_scenarios_for_sys(sys_item, contract)
 
     validate_scenarios(scenarios, sys_item, contract)
     coverage = assert_scenario_coverage(scenarios, sys_item, contract)
@@ -2850,74 +2720,6 @@ def _apply_generic_transition_rules(
     return state, emitted
 
 
-def _apply_builtin_demo_rules(sc: ScenarioSpec) -> Tuple[Dict[str, Any], List[str]]:
-    """Mock 通道内置演示规则（实现 JSON 完全未声明 transitions 时的演示项目参考模拟）。
-
-    证据语义与通用解释器一致：inject_event 只是输入刺激，可触发内置状态机响应，
-    但绝不进入 emitted；emitted 只记录内置实现逻辑真正产生的事件（如疑心满溢触发
-    EVT_DEBATE_EXPOSED、落胎泉试样输入触发 EVT_BREAK_CURSE）。
-    """
-    state = dict(sc.initial_state)
-    emitted: List[str] = []
-    broken_curse = False
-    saved_states: Dict[str, Tuple[Dict[str, Any], bool]] = {}
-    for step in sc.steps:
-        injected: Set[str] = set()
-        produced: Set[str] = set()
-        for act in step.actions:
-            act_op = str(act.get("op") or "").strip().lower()
-            act_slot = str(act.get("slot") or "").strip()
-            if act_op == "save" and act_slot:
-                # 存读档只快照“已暴露状态 + 内部破咒锁”，不产生业务事件。
-                saved_states[act_slot] = (dict(state), broken_curse)
-                continue
-            if act_op == "load" and act_slot:
-                if act_slot in saved_states:
-                    snap_state, snap_broken = saved_states[act_slot]
-                    state = dict(snap_state)
-                    broken_curse = snap_broken
-                continue
-            if "inject_event" in act:
-                injected.add(act["inject_event"])
-            act_input = act.get("input", "")
-            if act_input.startswith("IN_CONCEAL") or act_input.startswith("IN_CHOOSE_CONCEAL"):
-                if "ST_WATER_CURSE_STAGE" in state and not broken_curse:
-                    cur = int(state["ST_WATER_CURSE_STAGE"])
-                    nxt = min(3, cur + 1)
-                    state["ST_WATER_CURSE_STAGE"] = nxt
-                    if nxt >= 3:
-                        produced.add("EVT_DEBATE_EXPOSED")
-            elif act_input.startswith("IN_SPRING_SAMPLE"):
-                if "ST_WATER_CURSE_STAGE" in state:
-                    broken_curse = True
-                    state["ST_WATER_CURSE_STAGE"] = 0
-                    produced.add("EVT_BREAK_CURSE")
-            elif "IN_SUBMIT" in act_input and "ST_COURT_SUSPICION" in state:
-                mode = act.get("mode", "bad_forged")
-                delta = -15 if mode == "valid_proof" else 25
-                cur = int(state["ST_COURT_SUSPICION"])
-                nxt = max(0, min(100, cur + delta))
-                state["ST_COURT_SUSPICION"] = nxt
-                if nxt >= 100:
-                    produced.add("EVT_DEBATE_EXPOSED")
-        # 注入事件仅作为输入刺激：内置状态机可响应（ADR-001 破咒优先 / 误饮初染），
-        # 但不得作为 emitted 的实现证据（防止 inject_event 回显假绿）。
-        if "EVT_BREAK_CURSE" in injected:
-            broken_curse = True
-            if "ST_WATER_CURSE_STAGE" in state:
-                state["ST_WATER_CURSE_STAGE"] = 0
-        elif "EVT_DRINK_RIVER_WATER" in injected:
-            if (
-                "ST_WATER_CURSE_STAGE" in state
-                and not broken_curse
-                and int(state["ST_WATER_CURSE_STAGE"]) == 0
-            ):
-                state["ST_WATER_CURSE_STAGE"] = 1
-        for ev in sorted(produced):
-            emitted.append(ev)
-    return state, emitted
-
-
 def _expected_state_matches(actual: Any, expected_v: Any) -> bool:
     """Compare scenario actual state value against expected value.
 
@@ -3087,8 +2889,8 @@ def run_scenarios_replay_with_evidence(
     declared_events = _normalize_contract_id_list(
         impl_data.get("events"), field="events", req_id=req_id, diagnostics=diagnostics
     )
-    # 显式声明 transitions（即使为空列表）时严格按实现规则解释；仅当实现 JSON 完全未声明
-    # transitions 时才启用内置演示规则（mock 演示项目参考实现）。
+    # 显式声明 transitions（即使为空列表）时严格按实现规则解释；未声明 transitions
+    # 的实现不具备可执行规则，任何场景断言都必须按未证实拒绝（禁止内置项目状态机兜底）。
     has_declared_transitions = "transitions" in impl_data
     raw_transitions = impl_data.get("transitions")
     declared_transitions = raw_transitions if isinstance(raw_transitions, list) else []
@@ -3123,18 +2925,28 @@ def run_scenarios_replay_with_evidence(
                     f"{sc.scenario_id}: 系统实现 {req_id} 缺少可执行 transitions，"
                     "无法证明场景断言（禁止空实现回放假绿）"
                 )
+        missing_transitions = (not has_declared_transitions) and (
+            bool(sc.expect.final_state)
+            or bool(sc.expect.events_include)
+            or any(str(e or "").strip() for e in (sc.expect.events_exclude or []))
+        )
+        if missing_transitions:
+            sc_errors.append(
+                f"{sc.scenario_id}: 系统实现 {req_id} 未声明可执行 transitions，"
+                "无法证明场景断言（禁止内置项目状态机兜底）"
+            )
         for step in sc.steps:
             for act in step.actions:
                 if "input" in act and declared_inputs and _canonical_input_id(act["input"]) not in declared_inputs:
                     sc_errors.append(f"{sc.scenario_id}: 系统实现未声明输入 {act['input']}")
 
         injected_events = sorted(_scenario_injected_events(sc))
-        structural_rejected = bool(tautology_reason) or empty_transitions
+        structural_rejected = bool(tautology_reason) or empty_transitions or missing_transitions
         if structural_rejected:
             # 与 HTML/Godot 一致：结构性拒绝（恒真/空 transitions）不应用规则，
             # 保持初态与空事件输出，verdict 为失败。
             state, emitted = dict(sc.initial_state), []
-        elif has_declared_transitions:
+        else:
             raw_impl_initial = impl_data.get("initial_state")
             impl_initial_defaults = raw_impl_initial if isinstance(raw_impl_initial, dict) else {}
             raw_frame_policy = impl_data.get("frame_policy")
@@ -3145,8 +2957,6 @@ def run_scenarios_replay_with_evidence(
                 frame_policy=impl_frame_policy,
                 eval_mode=impl_data.get("eval_mode", ""),
             )
-        else:
-            state, emitted = _apply_builtin_demo_rules(sc)
 
         for k, expected_v in sc.expect.final_state.items():
             actual = state.get(k)
@@ -3200,7 +3010,7 @@ def run_scenarios_replay(
     """
     §5.5 确定性场景回放测试桩（双通道）：
     1. 真实模式（is_mock_mode=False）且存在 replay_cmd：直接调用游戏工程自己的真实回放命令桩；
-    2. 离线/Mock 模式或结构化 JSON 规格：优先执行通用数据驱动 transitions 规则表，兼容内置演示规则。
+    2. 离线/Mock 模式或结构化 JSON 规格：仅执行通用数据驱动 transitions 规则表，无内置项目演示状态机。
     """
     ok, errs, _ = run_scenarios_replay_with_evidence(
         scenarios,

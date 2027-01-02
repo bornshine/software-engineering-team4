@@ -138,6 +138,9 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
 
     def _seed_main_workspace(self) -> None:
         ws = self.engine.workspace_mgr.main_workspace(PROJECT)
+        sys001_input = next(
+            i.id for i in self.session.state_events.inputs if i.req_id == "SYS-001"
+        )
         harness = ws / "game" / "tools" / "scenario_replay.mjs"
         harness.parent.mkdir(parents=True, exist_ok=True)
         harness.write_text(STALE_HARNESS, encoding="utf-8", newline="\n")
@@ -164,7 +167,7 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
             "req_id": "SYS-001",
             "covers": ["SYS-001-AC1"],
             "initial_state": {"ST_WATER_CURSE_STAGE": 0},
-            "steps": [{"frame": 1, "actions": [{"input": "IN_CONCEAL_DISGUISE"}]}],
+            "steps": [{"frame": 1, "actions": [{"input": sys001_input}]}],
             "expect": {
                 "final_state": {"ST_WATER_CURSE_STAGE": 1},
                 "events_include": ["EVT_DRINK_RIVER_WATER"],
@@ -192,18 +195,22 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
 
     def test_production_e8_refreshes_harness_before_l1_and_when_state_eq_passes(self) -> None:
         self._seed_main_workspace()
+        sys001_inputs = [
+            i.id for i in self.session.state_events.inputs if i.req_id == "SYS-001"
+        ]
+        sys001_input = sys001_inputs[0]
         self.session.tech_profile.runtime_harness["scenario_replay"] = (
             "node tools/scenario_replay.mjs {scenario_file}"
         )
 
         impl = {
             "req_id": "SYS-001",
-            "inputs": ["IN_CONCEAL_DISGUISE", "IN_SPRING_SAMPLE_SAMPLE"],
+            "inputs": sys001_inputs,
             "states": ["ST_WATER_CURSE_STAGE"],
             "events": ["EVT_DRINK_RIVER_WATER", "EVT_BREAK_CURSE"],
             "transitions": [
                 {
-                    "on_input": "IN_CONCEAL_DISGUISE",
+                    "on_input": sys001_input,
                     "when_state": {"ST_WATER_CURSE_STAGE": {"eq": 0}},
                     "set_state": {"ST_WATER_CURSE_STAGE": 1},
                     "emit_events": ["EVT_DRINK_RIVER_WATER"],

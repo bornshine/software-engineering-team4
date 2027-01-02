@@ -4317,7 +4317,7 @@ def evaluate_l2_contract_grounding(
                 static_files.append({"path": rel})
         # 声明加载门只要求真实存在的声明：推导清单取 ctx 注入的
         # system_req_ids（缺失时尝试从 bundle.system_requirements 推导；
-        # 仍缺失时传 []，避免回退静态门历史西游 sys-001/002 默认值），
+        # 仍缺失时传 []，静态门不再回退任何固定项目默认声明），
         # 存在清单取候选工作区（总工程+候选合流树）实际 *_system.json 与
         # manifest 中声明路径的并集。handoff 有 SYS 需求但声明未生产/合流
         # 时豁免加载并以 warnings 留痕，否则 INTEG 永远无法通过

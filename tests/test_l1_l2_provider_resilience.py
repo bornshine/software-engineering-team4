@@ -30,7 +30,7 @@ from se_contracts.handoff import load_handoff_bundle
 from se_contracts.integration_workspace import _format_smoke_failure_summary
 from se_contracts.level2_qa import _ENDPOINT_PARAM_CAPS, _call_l2_qa_model
 from se_llm.http_client import reset_endpoint_param_caps
-from se_contracts.scenario_runner import _author_one_seam_scenario_via_llm, _scenario_profile
+from se_contracts.scenario_runner import _author_one_seam_scenario_via_llm
 from se_contracts.schemas import (
     EventContractItem,
     InputActionDef,
@@ -544,7 +544,14 @@ class TestScenarioAuthorSeamAndProfileFixes(unittest.TestCase):
         self.assertEqual(seen_payloads[0].get("max_tokens"), 8192)
         self.assertNotIn("reasoning_effort", seen_payloads[1])
 
-    def test_scenario_profile_does_not_misclassify_generic_se_state_as_legacy(self) -> None:
+    def test_legacy_scenario_profile_removed_and_generic_contract_has_no_project_templates(self) -> None:
+        from se_contracts import scenario_runner
+
+        self.assertFalse(hasattr(scenario_runner, "LEGACY_XIYOU_SCENARIO_PROFILE"))
+        self.assertFalse(hasattr(scenario_runner, "_scenario_profile"))
+        self.assertFalse(hasattr(scenario_runner, "_door_progress_cases"))
+        self.assertFalse(hasattr(scenario_runner, "_rhythm_penalty_cases"))
+        self.assertFalse(hasattr(scenario_runner, "_apply_builtin_demo_rules"))
         bundle = load_handoff_bundle(FIXTURE)
         sys_item = bundle.system_requirements.stage_deliverables[0].model_copy(
             update={
@@ -560,7 +567,8 @@ class TestScenarioAuthorSeamAndProfileFixes(unittest.TestCase):
             events=[],
             inputs=[InputActionDef(id="IN_SE_DRIVE", req_id="SYS-GENERIC", source_text="se_drive")],
         )
-        self.assertEqual(_scenario_profile(sys_item, contract), "generic")
+        scenarios = scenario_runner._deterministic_scenarios_for_sys(sys_item, contract)
+        self.assertEqual(scenarios, [])
 
 
 if __name__ == "__main__":

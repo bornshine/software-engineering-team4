@@ -37,77 +37,21 @@ WorkerResult = ProducerResult
 def _mock_sys_transitions(
     states: List[str], events: List[str], inputs: List[str]
 ) -> List[Dict[str, Any]]:
-    """生成与确定性验收场景语义一致的 mock 状态迁移规则表（仅使用契约内标识符）。"""
-    rules: List[Dict[str, Any]] = []
-    first_input = inputs[0] if inputs else None
-    second_input = inputs[1] if len(inputs) > 1 else None
+    """纯契约驱动的 mock 状态迁移规则表（仅使用契约内标识符，零项目特判）。
+
+    每个声明输入都能触发该系统的首个声明事件；未显式约定 mode 的动作按
+    单一 mode 向后兼容匹配，mode=inhibited 的负向场景不会命中正向规则。
+    场景边界/阶段/存读档断言由场景自身初始状态与契约驱动，不依赖项目专属
+    数值约定或状态机名称。
+    """
+    del states  # 契约状态仅用于场景断言；mock 规则不写死任何特定状态转移
     first_event = events[0] if events else None
-    if "ST_WATER_CURSE_STAGE" in states and first_input:
-        # AC1 因果与确定性场景对齐：先误饮 0→1，再两次隐瞒 →3 并触发暴露。
-        rules.append(
-            {
-                "on_event": "EVT_DRINK_RIVER_WATER",
-                "when_state": {"ST_WATER_CURSE_STAGE": 0},
-                "set_state": {"ST_WATER_CURSE_STAGE": 1},
-            }
-        )
-        rules.append(
-            {
-                "on_input": first_input,
-                "set_state": {"ST_WATER_CURSE_STAGE": "+1"},
-                "clamp": {"ST_WATER_CURSE_STAGE": [0, 3]},
-            }
-        )
-        if "EVT_DEBATE_EXPOSED" in events:
-            rules.append(
-                {
-                    "on_input": first_input,
-                    "when_state": {"ST_WATER_CURSE_STAGE": 3},
-                    "emit_events": ["EVT_DEBATE_EXPOSED"],
-                }
-            )
-        if second_input and "EVT_BREAK_CURSE" in events:
-            rules.append(
-                {
-                    "on_input": second_input,
-                    "set_state": {"ST_WATER_CURSE_STAGE": 0},
-                    "emit_events": ["EVT_BREAK_CURSE"],
-                }
-            )
-    if "ST_COURT_SUSPICION" in states and first_input:
-        rules.append(
-            {
-                "on_input": first_input,
-                "mode": "valid_proof",
-                "set_state": {"ST_COURT_SUSPICION": "-15"},
-                "clamp": {"ST_COURT_SUSPICION": [0, 100]},
-            }
-        )
-        bad_rule: Dict[str, Any] = {
-            "on_input": first_input,
-            "mode": "bad_forged",
-            "set_state": {"ST_COURT_SUSPICION": "+25"},
-            "clamp": {"ST_COURT_SUSPICION": [0, 100]},
-        }
-        rules.append(bad_rule)
-        if "EVT_DEBATE_EXPOSED" in events:
-            # 需求：只有疑心值达到/超过 100 的当帧才暴露；45→70 等中间值
-            # 不得触发。规则按顺序求值，此规则读取上一条 bad_rule 更新后的
-            # 状态（clamp 后 >=100 等价于 ==100）。
-            rules.append(
-                {
-                    "on_input": first_input,
-                    "mode": "bad_forged",
-                    "when_state": {"ST_COURT_SUSPICION": {"gte": 100}},
-                    "emit_events": ["EVT_DEBATE_EXPOSED"],
-                }
-            )
-    if not rules and first_event:
-        # 通用项目：契约输入驱动实现发出其声明的首个业务事件（mode=normal 兼容正向无 mode 场景，
-        # 同时让单事件离线反向场景以 mode=inhibited 精准验证事件抑制）。
-        for inp in inputs:
-            rules.append({"on_input": inp, "mode": "normal", "emit_events": [first_event]})
-    return rules
+    if not first_event:
+        return []
+    return [
+        {"on_input": inp, "mode": "normal", "emit_events": [first_event]}
+        for inp in inputs
+    ]
 
 
 def _build_silent_wav_bytes(duration_sec: float = 1.2, sample_rate: int = 16000) -> bytes:
@@ -283,7 +227,7 @@ class MockWorker:
                     files=[],
                     scenario_dispute={
                         "scenario_id": f"{task_id}-S01",
-                        "reason": "作者质疑验收场景预期状态未考虑同帧破咒优先 ADR-001。",
+                        "reason": "作者质疑验收场景预期状态未考虑同帧优先级与确定性约束。",
                     },
                     summary="提出场景争议",
                     api_calls=1,
@@ -860,8 +804,8 @@ class MockWorker:
             + 'import { createRuntime } from "./platform/rule_runtime.mjs";\n'
             + "export { createRuntime };\n"
             "export const systems = [];\n"
-            "export function adaptPoll(entries, state) {\n"
-            "  return entries.map((entry) => {\n"
+            "export function normalizeInputEntries(entries, state) {\n"
+            "  return (entries || []).map((entry) => {\n"
             "    state.nextSeq = Math.max(state.nextSeq || 0, (entry.seq || 0) + 1);\n"
             "    return { input: entry.id, seq: entry.seq };\n"
             "  });\n"
@@ -918,31 +862,65 @@ class MockWorker:
             "  </body>\n"
             "</html>\n"
         )
+        req = ctx.get("requirement") if isinstance(ctx.get("requirement"), dict) else {}
+        sys_ids = [
+            str(x).strip()
+            for x in (req.get("system_req_ids") or [])
+            if str(x).strip()
+        ]
+        if not sys_ids:
+            integ_params = ctx.get("integ_params") if isinstance(ctx.get("integ_params"), dict) else {}
+            sys_ids = [
+                str(x).strip()
+                for x in (integ_params.get("system_req_ids") or [])
+                if str(x).strip()
+            ]
+        decl_lines: List[str] = []
+        decl_checks: List[str] = []
+        for idx, rid in enumerate(sys_ids):
+            slug = rid.lower()
+            rel = f"../../src/systems/{slug}/{slug}_system.json"
+            decl_lines.append(
+                f'const decl_{idx} = loadDecl({json.dumps(rel, ensure_ascii=False)});'
+            )
+            decl_checks.append(
+                f"if (decl_{idx} && !Array.isArray(decl_{idx}.transitions)) process.exit(1);"
+            )
+        contract = ctx.get("state_event_contract") if isinstance(ctx.get("state_event_contract"), dict) else {}
+        state_ids = [
+            str(st.get("id"))
+            for st in (contract.get("states") or [])
+            if isinstance(st, dict) and st.get("id")
+        ]
+        input_ids = [
+            str(inp.get("id"))
+            for inp in (contract.get("inputs") or [])
+            if isinstance(inp, dict) and inp.get("id")
+        ]
+        sample_state = json.dumps(state_ids[0] if state_ids else "ST_EXAMPLE")
+        sample_input = json.dumps(input_ids[0] if input_ids else "IN_EXAMPLE")
         test_mjs = (
             _mock_header("//", "INTEG-RUNTIME integration test generated by MockWorker")
             + 'import { existsSync, readFileSync } from "node:fs";\n'
-            'import { adaptPoll, resolveAssetPath, selectFeedback } from "../../src/main.js";\n'
-            # 与正式口径一致：只加载真实 *_system.json，禁内嵌自造声明
-            # （静态门假声明检查）；mock 环境声明文件可能不在候选树内，
-            # 存在才解析校验形状。
+            'import { normalizeInputEntries, resolveAssetPath, selectFeedback } from "../../src/main.js";\n'
+            # 与正式口径一致：只加载项目真实 *_system.json，禁内嵌自造声明。
             "const loadDecl = (rel) => {\n"
             "  const url = new URL(rel, import.meta.url);\n"
             '  return existsSync(url) ? JSON.parse(readFileSync(url, "utf8")) : null;\n'
             "};\n"
-            'const sys001 = loadDecl("../../src/systems/sys-001/sys-001_system.json");\n'
-            'const sys002 = loadDecl("../../src/systems/sys-002/sys-002_system.json");\n'
-            "for (const decl of [sys001, sys002]) {\n"
-            "  if (decl && !Array.isArray(decl.transitions)) process.exit(1);\n"
-            "}\n"
-            "const state = { ST_EXAMPLE: 1, nextSeq: 0 };\n"
-            'const adapted = adaptPoll([{ id: "IN_EXAMPLE", seq: 1 }], state);\n'
-            'if (adapted[0].input !== "IN_EXAMPLE" || adapted[0].seq !== 1) process.exit(1);\n'
-            'if (resolveAssetPath("game/assets/art/x.svg") !== "assets/art/x.svg") process.exit(1);\n'
-            "const picked = selectFeedback(\n"
-            '  [{ line_id: "L1", when: { state_condition: { state_id: "ST_EXAMPLE", values: [1] } } }],\n'
-            "  state, null);\n"
-            "if (picked.length !== 1) process.exit(1);\n"
-            'console.log("integ runtime mock integration ok");\n'
+            + "\n".join(decl_lines)
+            + ("\n" if decl_lines else "")
+            + "\n".join(decl_checks)
+            + ("\n" if decl_checks else "")
+            + f"const state = {{ {sample_state}: 1, nextSeq: 0 }};\n"
+            + f"const entries = normalizeInputEntries([{{ id: {sample_input}, seq: 1 }}], state);\n"
+            + f"if (entries[0].input !== {sample_input} || entries[0].seq !== 1) process.exit(1);\n"
+            + 'if (resolveAssetPath("game/assets/art/x.svg") !== "assets/art/x.svg") process.exit(1);\n'
+            + "const picked = selectFeedback(\n"
+            + f"  [{{ line_id: \"L1\", when: {{ state_condition: {{ state_id: {sample_state}, values: [1] }} }} }}],\n"
+            + "  state, null);\n"
+            + "if (picked.length !== 1) process.exit(1);\n"
+            + 'console.log("integ runtime mock integration ok");\n'
         )
         smoke_mjs = (
             _mock_header("//", "INTEG-RUNTIME DOM smoke generated by MockWorker")
@@ -992,8 +970,6 @@ class MockWorker:
             "business_rules": req.get("business_rules", []),
             "edge_cases": req.get("edge_cases", []),
             "adr_followed": [a["adr_id"] for a in ctx.get("adr_entries", [])],
-            # 默认支持从需求原文参数驱动行为（包括 v1.1.0 阈值变更）
-            "rule_params": {"suspicion_warn_threshold": 50 if "50" in "".join(req.get("business_rules", [])) else 60},
         }
         impl_path.write_text(json.dumps(impl_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -1028,13 +1004,16 @@ class MockWorker:
         for st in contract_states:
             st_id = str(st["id"])
             covered_state_ids.add(st_id)
-            if "0..3" in st.get("value_type", ""):
-                vals = [1, 2, 3]
+            state_text = f"{st.get('value_type', '')} {st.get('meaning', '')}"
+            range_match = re.search(r"(\d+)\s*(?:\.\.|~|～|-)\s*(\d+)", state_text)
+            if range_match:
+                lo, hi = int(range_match.group(1)), int(range_match.group(2))
+                vals = sorted({lo, (lo + hi) // 2, hi}) if lo <= hi else [10, 50, 85]
             else:
                 vals = [10, 50, 85]
             for v in vals:
                 txt = _nar_safe_text(
-                    f"此间因果印记已至第{v}阶，殿前一言一行皆须谨慎。",
+                    f"当前状态 {st_id} 的数值为 {v}，对应剧情表现同步更新。",
                     limit,
                     forbidden_lines,
                 )
@@ -1076,7 +1055,7 @@ class MockWorker:
                     "line_id": f"{req_id}-L{seq:02d}",
                     "req_id": req_id,
                     "speaker": "旁白",
-                    "text": _nar_safe_text(f"仪轨既定，应象而行（触发 {ev}）。", limit, forbidden_lines),
+                    "text": _nar_safe_text(f"事件 {ev} 已触发，对应剧情表现同步更新。", limit, forbidden_lines),
                     "when": {"event_trigger": {"event_id": ev}},
                     "order": seq,
                 }
@@ -1121,7 +1100,7 @@ class MockWorker:
         bg = colors[0]
         ink = colors[1] if len(colors) > 1 else colors[0]
         accent = colors[2] if len(colors) > 2 else ink
-        curse = colors[3] if len(colors) > 3 else accent
+        accent2 = colors[3] if len(colors) > 3 else accent
 
         items: List[Dict[str, Any]] = []
         created: List[Path] = []
@@ -1132,7 +1111,7 @@ class MockWorker:
             svg_text = (
                 f'<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">\n'
                 f'  <rect width="256" height="256" fill="{bg}" />\n'
-                f'  <circle cx="128" cy="128" r="{42 + idx * 14}" fill="{curse}" fill-opacity="{opacity}" stroke="{ink}" stroke-width="4" />\n'
+                f'  <circle cx="128" cy="128" r="{42 + idx * 14}" fill="{accent2}" fill-opacity="{opacity}" stroke="{ink}" stroke-width="4" />\n'
                 f'  <circle cx="128" cy="128" r="18" fill="{accent}" fill-opacity="0.85" />\n'
                 f"</svg>\n"
             )

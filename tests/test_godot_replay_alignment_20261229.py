@@ -264,6 +264,10 @@ class TestE8ReceiverRegistersGodotRuleRuntimeSibling(unittest.TestCase):
             session = engine.get_session(PROJECT)
             bundle = engine._get_bundle(session)
             task = session.tasks["SYS-001"]
+            sys001_inputs = [
+                i.id for i in session.state_events.inputs if i.req_id == "SYS-001"
+            ]
+            sys001_input = sys001_inputs[0]
 
             ws = engine.workspace_mgr.main_workspace(PROJECT)
             scenario = {
@@ -272,7 +276,7 @@ class TestE8ReceiverRegistersGodotRuleRuntimeSibling(unittest.TestCase):
                 "req_id": "SYS-001",
                 "covers": ["SYS-001-AC1"],
                 "initial_state": {"ST_WATER_CURSE_STAGE": 0},
-                "steps": [{"frame": 1, "actions": [{"input": "IN_CONCEAL_DISGUISE"}]}],
+                "steps": [{"frame": 1, "actions": [{"input": sys001_input}]}],
                 "expect": {
                     "final_state": {"ST_WATER_CURSE_STAGE": 1},
                     "events_include": ["EVT_DRINK_RIVER_WATER"],
@@ -301,12 +305,12 @@ class TestE8ReceiverRegistersGodotRuleRuntimeSibling(unittest.TestCase):
 
             impl = {
                 "req_id": "SYS-001",
-                "inputs": ["IN_CONCEAL_DISGUISE", "IN_SPRING_SAMPLE_SAMPLE"],
+                "inputs": sys001_inputs,
                 "states": ["ST_WATER_CURSE_STAGE"],
                 "events": ["EVT_DRINK_RIVER_WATER", "EVT_BREAK_CURSE"],
                 "transitions": [
                     {
-                        "on_input": "IN_CONCEAL_DISGUISE",
+                        "on_input": sys001_input,
                         "when_state": {"ST_WATER_CURSE_STAGE": {"eq": 0}},
                         "set_state": {"ST_WATER_CURSE_STAGE": 1},
                         "emit_events": ["EVT_DRINK_RIVER_WATER"],

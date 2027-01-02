@@ -190,7 +190,7 @@ def _sys_input_ids(ctx):
         is_requirement_input_id(value) for value in inputs
     ):
         return list(dict.fromkeys(inputs))
-    # 当 requirement.inputs 含自然语言动作描述（如 "对外验收开门调用 se_drive(action)..."）
+    # 当 requirement.inputs 含自然语言动作描述（如 "对外验收入口调用 se_drive(action)..."）
     # 时，回退从 state_event_contract.inputs 提取规范化 ID 列表（保序去重，兼容 dict 与 str）。
     contract = ctx.get("state_event_contract") if isinstance(ctx.get("state_event_contract"), dict) else {}
     contract_inputs = contract.get("inputs")
@@ -496,4 +496,3 @@ def _add_godot_metadata(result, ctx, project_id):
     metadata = {"name": project_id, "private": True,
                 "godot": {"main_scene": "res://scenes/main.tscn", "language": "gdscript"}}
     files.append({"path": path, "content": json.dumps(metadata)})
-

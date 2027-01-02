@@ -137,7 +137,7 @@ def _clean_text(value: Any, limit: int) -> str:
     if len(text) <= limit:
         return text.strip()
     cut = limit
-    # Avoid chopping ASCII identifiers (e.g. ST_DOOR_PROGRESS -> ST_DOOR_PR) in half.
+    # Avoid chopping ASCII identifiers (e.g. ST_LONG_STATE -> ST_LONG_STA) in half.
     if cut > 0 and re.match(r"[A-Za-z0-9_]", text[cut - 1]) and re.match(r"[A-Za-z0-9_]", text[cut]):
         while cut > 0 and re.match(r"[A-Za-z0-9_]", text[cut - 1]):
             cut -= 1
