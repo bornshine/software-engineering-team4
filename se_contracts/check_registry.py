@@ -90,6 +90,10 @@ def _extract_project_thresholds(session: SessionState, bundle: HandoffBundle, ch
         str(k): str(v).upper()
         for k, v in bundle.art_requirements.global_constraints.get("color_palette", {}).items()
     }
+    palette_tokens = bundle.art_requirements.global_constraints.get("palette_tokens")
+    if isinstance(palette_tokens, dict) and palette_tokens:
+        for token_key, token_value in palette_tokens.items():
+            palette.setdefault(f"token.{token_key}", str(token_value).upper())
     reuse_groups = {
         item.req_id: item.reuse_group
         for item in bundle.art_requirements.stage_deliverables
@@ -490,10 +494,19 @@ EXTENDED_CHECKS: Dict[str, Dict[str, Any]] = {
 #   改标签文字/改 id 不能冒充状态差异；
 # - 元素集合、归一几何、属性结构三路多重集距离加权得 0~1 分数。
 
+import math as _math
 import xml.etree.ElementTree as _ET
 from collections import Counter as _Counter
 
 _SVG_IGNORED_TAGS = {"title", "desc", "metadata", "style", "defs"}
+_SVG_BODY_TAGS = {"circle", "ellipse", "rect", "polygon", "path", "polyline"}
+_PAIRED_OBJECT_STATE_SETS = (
+    frozenset({"on", "off"}),
+    frozenset({"open", "closed"}),
+    frozenset({"locked", "unlocked"}),
+    frozenset({"idle", "hover", "pressed", "disabled", "damaged"}),
+    frozenset({"empty", "half", "full", "charging"}),
+)
 _SVG_COLOR_ATTRS = {"fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"}
 _SVG_APPEARANCE_ATTRS = _SVG_COLOR_ATTRS | {
     "opacity", "fill-opacity", "stroke-opacity", "fill-rule", "clip-rule",
@@ -548,6 +561,112 @@ def _svg_normalize_value(attr: str, value: str, cw: float, ch: float) -> str:
     return "/".join(str(n) for n in norm)
 
 
+def _svg_num_first(raw: Any, default: float = 0.0) -> float:
+    m = _SVG_NUM_RE.search(str(raw or ""))
+    return float(m.group(0)) if m else default
+
+
+def _svg_body_descriptor(tag: str, kept: Dict[str, str], cw: float, ch: float) -> Optional[Dict[str, Any]]:
+    """提取 SVG 主体图元的归一化几何描述（中心点与包络尺寸），用于多态主体轮廓连续性守恒检测。"""
+    if tag not in _SVG_BODY_TAGS or cw <= 0 or ch <= 0:
+        return None
+    if tag == "circle":
+        cx = _svg_num_first(kept.get("cx"), cw * 0.5) / cw
+        cy = _svg_num_first(kept.get("cy"), ch * 0.5) / ch
+        r = _svg_num_first(kept.get("r"), 0.0)
+        if r <= 0:
+            return None
+        return {"tag": "circle", "family": "round", "cx": cx, "cy": cy, "w": (2.0 * r) / cw, "h": (2.0 * r) / ch}
+    if tag == "ellipse":
+        cx = _svg_num_first(kept.get("cx"), cw * 0.5) / cw
+        cy = _svg_num_first(kept.get("cy"), ch * 0.5) / ch
+        rx = _svg_num_first(kept.get("rx"), 0.0)
+        ry = _svg_num_first(kept.get("ry"), 0.0)
+        if rx <= 0 or ry <= 0:
+            return None
+        return {"tag": "ellipse", "family": "round", "cx": cx, "cy": cy, "w": (2.0 * rx) / cw, "h": (2.0 * ry) / ch}
+    if tag == "rect":
+        x = _svg_num_first(kept.get("x"), 0.0)
+        y = _svg_num_first(kept.get("y"), 0.0)
+        w = _svg_num_first(kept.get("width"), 0.0)
+        h = _svg_num_first(kept.get("height"), 0.0)
+        if w <= 0 or h <= 0:
+            return None
+        return {"tag": "rect", "family": "box", "cx": (x + w * 0.5) / cw, "cy": (y + h * 0.5) / ch, "w": w / cw, "h": h / ch}
+    if tag in ("polygon", "polyline"):
+        nums = [float(n) for n in _SVG_NUM_RE.findall(str(kept.get("points") or ""))]
+        if len(nums) < 4:
+            return None
+        xs = nums[0::2]
+        ys = nums[1::2]
+        if not xs or not ys:
+            return None
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        return {
+            "tag": tag,
+            "family": "poly",
+            "cx": ((min_x + max_x) * 0.5) / cw,
+            "cy": ((min_y + max_y) * 0.5) / ch,
+            "w": max(0.0, max_x - min_x) / cw,
+            "h": max(0.0, max_y - min_y) / ch,
+        }
+    if tag == "path":
+        nums = [float(n) for n in _SVG_NUM_RE.findall(str(kept.get("d") or ""))]
+        if len(nums) >= 2:
+            xs = nums[0::2]
+            ys = nums[1::2]
+            min_x, max_x = min(xs), max(xs)
+            min_y, max_y = min(ys), max(ys)
+            return {
+                "tag": "path",
+                "family": "path",
+                "cx": ((min_x + max_x) * 0.5) / cw,
+                "cy": ((min_y + max_y) * 0.5) / ch,
+                "w": max(0.01, max_x - min_x) / cw,
+                "h": max(0.01, max_y - min_y) / ch,
+            }
+        return {"tag": "path", "family": "path", "cx": 0.5, "cy": 0.5, "w": 0.5, "h": 0.5}
+    return None
+
+
+def _is_paired_object_state(sa: str, sb: str) -> bool:
+    pair = {str(sa or "").strip().lower(), str(sb or "").strip().lower()}
+    if len(pair) != 2:
+        return False
+    return any(pair <= grp for grp in _PAIRED_OBJECT_STATE_SETS)
+
+
+def evaluate_base_silhouette_continuity(sig_a: Dict[str, Any], sig_b: Dict[str, Any]) -> Dict[str, Any]:
+    """检测同物理对象两态是否共享基底轮廓（拦截如灰圆变红绿光束的物体身份断裂）。"""
+    bodies_a = list(sig_a.get("bodies") or [])
+    bodies_b = list(sig_b.get("bodies") or [])
+    if not bodies_a or not bodies_b:
+        return {"consistent": True, "shared_anchors": 0, "reason": "无可比主体图元"}
+    shared = 0
+    for ba in bodies_a:
+        for bb in bodies_b:
+            if ba["family"] != bb["family"]:
+                continue
+            center_shift = _math.hypot(ba["cx"] - bb["cx"], ba["cy"] - bb["cy"])
+            w_ratio = min(ba["w"], bb["w"]) / max(ba["w"], bb["w"], 1e-6)
+            h_ratio = min(ba["h"], bb["h"]) / max(ba["h"], bb["h"], 1e-6)
+            if center_shift <= 0.18 and w_ratio >= 0.45 and h_ratio >= 0.45:
+                shared += 1
+                break
+    consistent = shared > 0
+    return {
+        "consistent": consistent,
+        "shared_anchors": shared,
+        "body_counts": [len(bodies_a), len(bodies_b)],
+        "reason": (
+            f"共享 {shared} 处主体几何轮廓锚点，形体连续。"
+            if consistent
+            else "两态主体轮廓断裂（无共享核心主体图元/锚点位置与形状类型完全割裂，疑似变成无关物体）。"
+        ),
+    }
+
+
 def parse_svg_structure(svg_text: str) -> Optional[Dict[str, Any]]:
     """解析 SVG 为结构签名；解析失败返回 None。"""
     try:
@@ -560,6 +679,7 @@ def parse_svg_structure(svg_text: str) -> Optional[Dict[str, Any]]:
     elements: _Counter = _Counter()
     geometry: _Counter = _Counter()
     attr_structure: _Counter = _Counter()
+    bodies: List[Dict[str, Any]] = []
     for el in root.iter():
         tag = _svg_local(el.tag)
         if not tag or tag == "svg" or tag in _SVG_IGNORED_TAGS:
@@ -579,11 +699,15 @@ def parse_svg_structure(svg_text: str) -> Optional[Dict[str, Any]]:
         # 属性结构同样排除颜色/opacity：仅改色（含增删 opacity）差异度须为 0
         attr_structure[(tag, tuple(k for k, _ in geom))] += 1
         geometry[(tag, geom)] += 1
+        body_desc = _svg_body_descriptor(tag, kept, cw, ch)
+        if body_desc is not None:
+            bodies.append(body_desc)
     return {
         "elements": elements,
         "geometry": geometry,
         "attr_structure": attr_structure,
         "element_count": int(sum(elements.values())),
+        "bodies": bodies,
     }
 
 
@@ -599,42 +723,55 @@ def svg_structural_diff(
     svg_b: str,
     *,
     min_score: float = ART_STATE_DIFF_MIN_SCORE,
+    check_silhouette: bool = False,
 ) -> Dict[str, Any]:
-    """两件 SVG 的结构差异度（0=同构，1=完全不同）与可执行反馈。"""
+    """两件 SVG 的结构差异度（0=同构，1=完全不同）、基底轮廓连续性与可执行反馈。"""
     sig_a = parse_svg_structure(svg_a)
     sig_b = parse_svg_structure(svg_b)
     if sig_a is None or sig_b is None:
         return {
             "score": 0.0, "passed": False, "min_score": min_score,
             "element_distance": 0.0, "geometry_distance": 0.0, "attr_distance": 0.0,
+            "silhouette_consistent": False,
             "feedback": "SVG 无法解析为合法 XML，无法做结构差异预检；先修复 SVG 语法。",
         }
     elem_d = _counter_distance(sig_a["elements"], sig_b["elements"])
     geom_d = _counter_distance(sig_a["geometry"], sig_b["geometry"])
     attr_d = _counter_distance(sig_a["attr_structure"], sig_b["attr_structure"])
     score = round(0.45 * elem_d + 0.40 * geom_d + 0.15 * attr_d, 4)
-    passed = score >= min_score
-    if passed:
-        feedback = f"结构差异度 {score:.2f} ≥ 阈值 {min_score:.2f}，状态可辨。"
-    elif score == 0.0:
+    sil = evaluate_base_silhouette_continuity(sig_a, sig_b)
+    diff_passed = score >= min_score
+    sil_ok = (not check_silhouette) or bool(sil["consistent"])
+    passed = diff_passed and sil_ok
+    if not diff_passed:
+        if score == 0.0:
+            feedback = (
+                "结构差异度 0.00：两状态同构（仅改尺寸/仅改色/仅改标签不计差异）。"
+                "请保留主体轮廓，在该状态增加/删减发光环、放射短线、高光、刻度或虚线框等状态专属视觉标记后再提交。"
+            )
+        else:
+            feedback = (
+                f"结构差异度 {score:.2f} < 阈值 {min_score:.2f}"
+                f"（元素距离 {elem_d:.2f} / 几何距离 {geom_d:.2f} / 属性距离 {attr_d:.2f}）："
+                "差异太小，玩家难以分辨状态。请保留主体轮廓，在该状态增加/删减发光环、高光、刻度或虚线框等状态专属视觉标记，"
+                "不要只挪动单个元素或只改颜色/尺寸。"
+            )
+    elif not sil_ok:
         feedback = (
-            "结构差异度 0.00：两状态同构（仅改尺寸/仅改色/仅改标签不计差异）。"
-            "须为每个 state 增加独有元素（如虚线轮廓/光线/裂纹/徽记）、"
-            "改变构图（元素增减或位置重排）或改变形状类型后再提交。"
+            f"主体轮廓断裂（结构差异度 {score:.2f}，共享主体锚点 {sil['shared_anchors']}）："
+            "同物理对象两态变成完全无关的物体形状（例如圆形变成光束）。"
+            "请保留相同的主体几何轮廓与中心锚点，仅通过增减发光环、高光、放射短线或状态指示标记区分两态。"
         )
     else:
-        feedback = (
-            f"结构差异度 {score:.2f} < 阈值 {min_score:.2f}"
-            f"（元素距离 {elem_d:.2f} / 几何距离 {geom_d:.2f} / 属性距离 {attr_d:.2f}）："
-            "差异太小，玩家难以分辨状态。增加该 state 独有元素、删改共享元素或重排构图，"
-            "不要只挪动单个元素或只改颜色/尺寸。"
-        )
+        feedback = f"结构差异度 {score:.2f} ≥ 阈值 {min_score:.2f}，状态可辨且主体轮廓连续。"
     return {
         "score": score, "passed": passed, "min_score": min_score,
         "element_distance": round(elem_d, 4),
         "geometry_distance": round(geom_d, 4),
         "attr_distance": round(attr_d, 4),
         "element_counts": [sig_a["element_count"], sig_b["element_count"]],
+        "silhouette_consistent": bool(sil["consistent"]),
+        "silhouette_shared_anchors": int(sil["shared_anchors"]),
         "feedback": feedback,
     }
 
@@ -643,8 +780,9 @@ def evaluate_art_state_pairs(
     items: List[Dict[str, Any]],
     *,
     min_score: float = ART_STATE_DIFF_MIN_SCORE,
+    check_silhouette: bool = True,
 ) -> Dict[str, Any]:
-    """对同组不同 state 的 SVG 逐对量化。
+    """对同组不同 state 的 SVG 逐对量化（含同物体成对态的基底轮廓守恒检查）。
 
     items 每项: {asset_id, state, file, svg_text, group}。group 缺省同组；
     state 缺失或相同的一对不比较（计 skipped），无可比对时 applicable=False。
@@ -662,12 +800,18 @@ def evaluate_art_state_pairs(
             if not sa or not sb or sa == sb:
                 skipped += 1
                 continue
-            diff = svg_structural_diff(str(a.get("svg_text") or ""), str(b.get("svg_text") or ""),
-                                       min_score=min_score)
+            enforce_sil = check_silhouette and _is_paired_object_state(sa, sb)
+            diff = svg_structural_diff(
+                str(a.get("svg_text") or ""),
+                str(b.get("svg_text") or ""),
+                min_score=min_score,
+                check_silhouette=enforce_sil,
+            )
             pair = {
                 "asset_ids": [str(a.get("asset_id") or ""), str(b.get("asset_id") or "")],
                 "states": [sa, sb],
                 "files": [str(a.get("file") or ""), str(b.get("file") or "")],
+                "silhouette_checked": enforce_sil,
                 **diff,
             }
             pairs.append(pair)

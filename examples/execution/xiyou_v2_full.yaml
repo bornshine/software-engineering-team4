@@ -49,9 +49,6 @@ groups:
         write_scope:
           - game/src/main.js
           - game/index.html
-          - game/src/modules/input_handler.js
-          - game/src/modules/contract_registry.js
-          - game/src/modules/game_state.js
-          - game/src/modules/renderer.js
-          - game/src/modules/gdd-m01/
+          - game/styles.css
+          - game/src/modules/
           - game/tests/integration/

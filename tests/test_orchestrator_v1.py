@@ -41,7 +41,7 @@ from orchestrator.dag_builder import build_task_graph
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from orchestrator.server import OrchestratorHTTPServer
-from orchestrator.verifier.level2_qa import build_l2_review_messages, collect_artifact_excerpts
+from se_contracts.level2_qa import build_l2_review_messages, collect_artifact_excerpts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_V1 = REPO_ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
@@ -449,11 +449,8 @@ class TestOrchestratorV1(unittest.TestCase):
                 self.assertEqual(runtime["writable_paths"], [
                     "game/src/main.js",
                     "game/index.html",
-                    "game/src/modules/input_handler.js",
-                    "game/src/modules/contract_registry.js",
-                    "game/src/modules/game_state.js",
-                    "game/src/modules/renderer.js",
-                    "game/src/modules/gdd-m01/",
+                    "game/styles.css",
+                    "game/src/modules/",
                     "game/tests/integration/",
                 ])
                 self.assertEqual(

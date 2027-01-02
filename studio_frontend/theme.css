@@ -22,27 +22,46 @@
   --text: #f2efe8;
   --text-sub: #d6d3cb;
   --text-dim: #b4b2aa;
-  --text-muted: #98968e;
-  --text-faint: #75736c;
+  --text-muted: #a19f97;
+  --text-faint: #78766f;
 
   --gold: #d4b475;
   --gold-bright: #e5ca93;
   --gold-soft: rgba(212, 180, 117, 0.13);
-  --gold-border: rgba(212, 180, 117, 0.62);
+  --gold-border: rgba(212, 180, 117, 0.68);
   --gold-border-soft: rgba(212, 180, 117, 0.34);
+  --gold-frame: rgba(212, 180, 117, 0.20);
+  --gold-ink: #151412;
 
   --ok: #6cb88c;
+  --ok-text: #96ddb3;
   --ok-soft: rgba(108, 184, 140, 0.13);
   --warn: #cfa058;
+  --warn-text: #f0c97e;
   --warn-soft: rgba(207, 160, 88, 0.13);
   --danger: #c45a45;
+  --danger-text: #f0a695;
   --danger-soft: rgba(196, 90, 69, 0.15);
   --steel: #7ba1b7;
+  --steel-text: #a7cce2;
   --steel-soft: rgba(123, 161, 183, 0.14);
+  --celadon: #6ca69e;
+  --celadon-text: #a9ded6;
+  --celadon-soft: rgba(108, 166, 158, 0.14);
+  --plum: #b18eb8;
+  --plum-text: #d3b8d9;
+  --plum-soft: rgba(177, 142, 184, 0.15);
 
-  --radius-card: 15px;
-  --radius-panel: 13px;
-  --radius-btn: 9px;
+  --radius-card: 16px;
+  --radius-panel: 14px;
+  --radius-control: 12px;
+  --radius-btn: 10px;
+  --radius-chip: 8px;
+  --radius-pill: 999px;
+  --shadow-card: 0 14px 34px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.045) inset;
+  --shadow-modal: 0 24px 72px rgba(0, 0, 0, 0.68);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-card: cubic-bezier(0.22, 1, 0.36, 1);
   --font-sans: "Noto Sans SC", "PingFang SC", "DengXian", "Microsoft YaHei UI", sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
 }

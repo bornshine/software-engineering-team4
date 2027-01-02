@@ -6,12 +6,13 @@ import copy
 import json
 import logging
 from contextlib import closing
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from se_contracts.hashing import delivery_index_matches, stable_json_sha256
+from se_contracts.hashing import delivery_index_matches, delivery_index_sha256, stable_json_sha256
 from se_contracts.integration import INTEGRATION_OWNER_EXECUTION
+from se_contracts.limits import MAX_AUTO_AUTHORIZATION_RENEWALS
 from se_contracts.release_plan import l3_task_edges
-from se_contracts.schemas import ArtifactFile, OrchestratorError, TaskKind
+from se_contracts.schemas import ArtifactFile, OrchestratorError, TaskKind, TaskStatus
 from se_contracts.write_scope import intersect_write_scopes, is_path_allowed
 
 from .revision import artifact_input, fingerprint_items
@@ -28,6 +29,29 @@ logger = logging.getLogger("execution_plane.service")
 
 class _ServiceRemoteMixin:
     """Remote protocol bridge, E1/E8 delivery & receipt ingestion, and plan migration adoption."""
+
+    @staticmethod
+    def _preserve_qa_final_rework_checklists(new_group, old_group):
+        """Carry persisted QA-FINAL rework checklists across L2 re-authorization.
+
+        ``_apply_rework_carryover`` rebuilds items from the fresh dispatch, so
+        fields it does not know about (including the persisted QA-FINAL
+        checklist) would otherwise be dropped before the next production round.
+        """
+        if not isinstance(new_group, dict) or not isinstance(old_group, dict):
+            return new_group
+        old_items = old_group.get("items") if isinstance(old_group.get("items"), dict) else {}
+        new_items = new_group.get("items") if isinstance(new_group.get("items"), dict) else {}
+        for tid, new_item in new_items.items():
+            if not isinstance(new_item, dict):
+                continue
+            old_item = old_items.get(tid)
+            if not isinstance(old_item, dict):
+                continue
+            checklist = old_item.get("qa_final_rework_checklist")
+            if checklist:
+                new_item["qa_final_rework_checklist"] = copy.deepcopy(checklist)
+        return new_group
 
     def remote_role(self, session):
         key = (session.project_id, session.spec_version)
@@ -200,7 +224,7 @@ class _ServiceRemoteMixin:
                            actor="system_auto_recovery")
             return False
         count = int(attempts.get(key_name, 0))
-        if count >= 2:
+        if count >= MAX_AUTO_AUTHORIZATION_RENEWALS:
             record = {
                 "actor": "system_auto_recovery", "action": "escalate_human",
                 "reason": "auto_renewal_limit_exceeded", "group_id": gid,
@@ -279,6 +303,7 @@ class _ServiceRemoteMixin:
                         replay = self._receive_remote(db, key, session, bundle, sequence, event, attachment, digest)
                     # The inbox record, state and audit event have committed.
                     self._flush_total_rework_invalidations()
+                    self._flush_carried_materializations()
                     duplicates += int(replay)
                     received += int(not replay)
                     self.remote.ack(path, key, event["event_id"], digest)
@@ -490,11 +515,37 @@ class _ServiceRemoteMixin:
             elif ctrl_action == "PAUSE":
                 plan["paused_by_orchestrator"] = True
                 plan["pause_reason"] = str(payload.get("reason") or "编排器暂停派单")
+                plan.pop("paused_by_cancel_inflight", None)
             elif ctrl_action == "RESUME":
                 plan["paused_by_orchestrator"] = False
                 plan.pop("pause_reason", None)
+                plan.pop("paused_by_cancel_inflight", None)
+                for g in plan["dispatched"].values():
+                    g.pop("cancelled_inflight", None)
+            elif ctrl_action == "CANCEL_INFLIGHT":
+                # 可恢复的在途取消（由 L2 cancel_running 触发）：回收全部在途 EXECUTING claim，
+                # 递增 authorization_generation 令旧 lease 失效，并写入可恢复暂停标记
+                # paused_by_orchestrator=True（绝不设置永久 plan["revoked"]=True）。
+                plan["paused_by_orchestrator"] = True
+                plan["pause_reason"] = str(payload.get("reason") or "已取消当前在途执行任务")
+                plan["paused_by_cancel_inflight"] = True
+                plan["authorization_generation"] = (
+                    int(plan.get("authorization_generation") or 0) + 1)
+                for g in plan["dispatched"].values():
+                    had_inflight = False
+                    for item in g["items"].values():
+                        if item.get("claim") is not None or item.get("state") == "EXECUTING":
+                            had_inflight = True
+                        item["claim"] = None
+                        if item["state"] == "EXECUTING":
+                            item["state"] = "QUEUED"
+                            item["state_revision"] += 1
+                    if had_inflight and not g.get("delivery"):
+                        g["cancelled_inflight"] = True
+                    g["state_revision"] += 1
             elif ctrl_action == "REVOKE_SPEC":
                 plan["revoked"] = True
+                plan.pop("paused_by_cancel_inflight", None)
                 # New authorization generation: claims stamped with the old
                 # generation can neither be re-claimed nor submitted.
                 plan["authorization_generation"] = (
@@ -554,6 +605,16 @@ class _ServiceRemoteMixin:
         group = plan["dispatched"].get(gid)
         active = self._confirmed_active(session, plan)
         if kind == "group_dispatched":
+            # 若仅因 CANCEL_INFLIGHT 暂停（非永久 REVOKE_SPEC、非显式 PAUSE），同版本收到
+            # 合法新一轮派单时自动解除暂停并继续接单。
+            if (
+                not plan.get("revoked")
+                and plan.get("paused_by_cancel_inflight")
+                and event.get("emitted_by") == "orchestrator"
+            ):
+                plan["paused_by_orchestrator"] = False
+                plan.pop("pause_reason", None)
+                plan.pop("paused_by_cancel_inflight", None)
             # 接单 gate (item 4): a paused/revoked plan takes no new grants.
             self._require_not_paused_or_revoked(plan, "接单")
             replaced_group = group
@@ -583,8 +644,21 @@ class _ServiceRemoteMixin:
                         and directive.get("criteria_change_id") == change["change_id"]
                         and directive.get("failed_task_ids") == [change["task_id"]],
                         "CCR 后的新授权必须与已批准的调标范围一致。")
+            valid_spec_upgrade = bool(
+                session.parent_version
+                and session.parent_version != session.spec_version
+                and not plan.get("revoked")
+                and (
+                    bundle.diff_summary is None
+                    or (
+                        bundle.diff_summary.from_version == session.parent_version
+                        and bundle.diff_summary.to_version == session.spec_version
+                    )
+                )
+            )
             require(
-                not session.parent_version and (group is None or change or self._redispatchable_group(group)),
+                (not session.parent_version or valid_spec_upgrade)
+                and (group is None or change or self._redispatchable_group(group)),
                 "已有授权或规格升级，请使用新的试点通道。",
             )
             require(event["emitted_by"] == "orchestrator" and not self._group_waiting(session, draft["groups"][gid], active),
@@ -599,7 +673,22 @@ class _ServiceRemoteMixin:
                         and set(directive.get("failed_task_ids") or ()) == set(revocation["task_ids"]),
                         "E1 返工授权与本组撤回回执不符。")
             elif not change and (prior_delivery.get("e8_audit") or {}).get("status") != "TECH_REJECTED":
-                self._require_unowned_tasks(session, [draft["groups"][gid]])
+                upgrade_ignored = set()
+                if valid_spec_upgrade:
+                    carried_ids = set((attachment.get("carried_reused_tasks") or {}).keys()) | set(
+                        payload.get("reused_task_ids") or ()
+                    )
+                    for _tid in draft["groups"][gid]["task_ids"]:
+                        _t = session.tasks.get(_tid)
+                        if _t is None:
+                            continue
+                        if (
+                            _tid in carried_ids
+                            or getattr(_t, "delta_tag", None) in ("REUSED", "DIRTY_RERUN", "NEW", "RETAINED")
+                            or (_t.state == TaskStatus.SKIPPED and bool(getattr(getattr(_t, "skip", None), "waiver", False)))
+                        ):
+                            upgrade_ignored.add(_tid)
+                self._require_unowned_tasks(session, [draft["groups"][gid]], ignore_task_ids=upgrade_ignored)
             entry = draft["groups"][gid]
             is_v2_grant = isinstance(attachment.get("task_contexts"), dict)
             is_bootstrap = entry.get("group_kind") == "bootstrap"
@@ -641,13 +730,31 @@ class _ServiceRemoteMixin:
             acceptance = (published or {}).get("acceptance") or {}
             if (acceptance.get("acceptance_basis") or {}).get("acceptance_contract"):
                 from se_contracts.acceptance_contract import contract_context
+                from se_contracts.context import filter_compile_warnings_for_task
 
                 contexts = attachment.get("task_contexts") or {}
                 for tid in entry["task_ids"]:
                     ctx = contexts.get(tid) or {}
                     expected = contract_context(published, tid)
-                    require(all(ctx.get(k) == v for k, v in expected.items()),
-                            f"E1 验收契约与发布计划不符: {tid}")
+                    task_ref = session.tasks.get(tid) if isinstance(getattr(session, "tasks", None), dict) else None
+                    req_id = getattr(task_ref, "req_id", None) or ctx.get("req_id")
+                    for field_name, value in expected.items():
+                        if field_name == "acceptance_contract_compile_warnings":
+                            # L2 packs task contexts with compile warnings filtered to
+                            # current-task + global scope; compare against the same
+                            # filtered view (or the unfiltered contract warnings) while
+                            # every other acceptance contract field stays strict.
+                            filtered = filter_compile_warnings_for_task(
+                                value, task_id=tid, req_id=req_id,
+                            )
+                            observed_warnings = ctx.get(field_name)
+                            require(
+                                observed_warnings == filtered or observed_warnings == value,
+                                f"E1 验收契约与发布计划不符: {tid}",
+                            )
+                        else:
+                            require(ctx.get(field_name) == value,
+                                    f"E1 验收契约与发布计划不符: {tid}")
                 group["acceptance_binding"] = {
                     "plan_sha256": published["plan_sha256"],
                     "acceptance_basis_sha256": acceptance["acceptance_basis_sha256"],
@@ -704,6 +811,7 @@ class _ServiceRemoteMixin:
                 self._apply_rework_carryover(
                     group, replaced_group, payload.get("rework_directive")
                 )
+                self._preserve_qa_final_rework_checklists(group, replaced_group)
                 if change:
                     group["criteria_change_requests"] = copy.deepcopy(replaced_group["criteria_change_requests"])
             self._merge_guidance_notes(group, attachment)
@@ -722,6 +830,144 @@ class _ServiceRemoteMixin:
             )
             if registered_slice:
                 group["budget_slice"] = registered_slice
+            carried_meta = payload.get("carried_baseline") if isinstance(payload.get("carried_baseline"), dict) else {}
+            carried_creds = (
+                attachment.get("carried_reused_tasks")
+                if isinstance(attachment.get("carried_reused_tasks"), dict)
+                else {}
+            )
+            if carried_creds:
+                full_reused = bool(carried_meta.get("full_group_reused"))
+                hydrated_tids, _hydrated_arts = self._hydrate_carried_reused_items(
+                    db,
+                    key,
+                    session,
+                    bundle,
+                    plan,
+                    group,
+                    carried_creds,
+                    full_group_reused=full_reused,
+                )
+                from_spec = str(
+                    carried_meta.get("from_spec_version")
+                    or attachment.get("parent_version")
+                    or session.parent_version
+                    or ""
+                )
+                group["carried_from_spec"] = from_spec
+                group["carried_reused_task_ids"] = sorted(hydrated_tids)
+                if full_reused:
+                    waived_tids = {
+                        tid for tid in entry["task_ids"]
+                        if tid in session.tasks
+                        and session.tasks[tid].state == TaskStatus.SKIPPED
+                        and bool(getattr(getattr(session.tasks[tid], "skip", None), "waiver", False))
+                    }
+                    require(
+                        set(entry["task_ids"]) <= (set(hydrated_tids) | waived_tids),
+                        "全复用组存在未通过验真的复用任务，拒绝激活。",
+                    )
+                    package = self._package_index(group)
+                    pkg_sha = delivery_index_sha256(package)
+                    cand_id = str(uuid4())
+                    delivered_arts = {
+                        tid: item["versions"][-1]
+                        for tid, item in group["items"].items()
+                        if item.get("versions")
+                    }
+                    merger = self._get_total_merger() if hasattr(self, "_get_total_merger") else None
+                    if self.integration_owner == INTEGRATION_OWNER_EXECUTION and merger is not None:
+                        # Defer TotalMerger SQLite write until after BEGIN IMMEDIATE commits
+                        # (avoids SQLite write-lock deadlock and lets TotalMerger read the
+                        # newly committed v1.1.0 execution_plans row).
+                        group["carried_materialization_pending"] = {
+                            "from_spec": from_spec,
+                            "group_entry": {
+                                **entry,
+                                "release_authorization": {
+                                    "authorization_id": auth,
+                                    "revision_seq": plan["revision_seq"],
+                                    "graph_sha256": plan.get("graph_sha256"),
+                                    "carried_from_spec": from_spec,
+                                },
+                            },
+                            "carried_reused_tasks": copy.deepcopy(carried_creds),
+                            "plan_groups": copy.deepcopy(plan.get("groups")),
+                            "authorization_id": auth,
+                            "revision_seq": plan["revision_seq"],
+                            "package": package,
+                            "package_sha256": pkg_sha,
+                            "candidate_id": cand_id,
+                            "artifacts": delivered_arts,
+                        }
+                        pending_q = getattr(self, "_pending_carried_materializations", None)
+                        if pending_q is None:
+                            pending_q = []
+                            self._pending_carried_materializations = pending_q
+                        pending_q.append((key, gid, session, bundle))
+                    else:
+                        merged_at = _svc().utc_now_iso()
+                        first_cred = next(iter(carried_creds.values()))
+                        verified_hashes = {
+                            f["path"]: f["sha256"]
+                            for item in group["items"].values()
+                            if item.get("versions")
+                            for f in item["versions"][-1].get("files") or []
+                        }
+                        receipt_body = {
+                            "schema_version": "carried_merge_receipt/v1",
+                            "project_id": session.project_id,
+                            "spec_version": session.spec_version,
+                            "from_spec_version": from_spec,
+                            "group_id": gid,
+                            "authorization_id": auth,
+                            "revision_seq": int(plan["revision_seq"]),
+                            "candidate_id": cand_id,
+                            "package_sha256": pkg_sha,
+                            "reused_task_ids": sorted(hydrated_tids),
+                            "integration_base": str(first_cred.get("candidate_commit") or ""),
+                            "candidate_commit": str(first_cred.get("candidate_commit") or ""),
+                            "candidate_tree": str(first_cred.get("candidate_tree") or first_cred.get("candidate_commit") or ""),
+                            "verified_file_hashes": dict(verified_hashes),
+                            "tree_files": dict(verified_hashes),
+                            "merged_at": merged_at,
+                            "verification_mode": str(first_cred.get("verification_mode") or "carried_baseline"),
+                        }
+                        carried_receipt = {
+                            **receipt_body,
+                            "receipt_sha256": stable_json_sha256(receipt_body),
+                        }
+                        group["candidate"] = {**package, "candidate_id": cand_id, "package_sha256": pkg_sha}
+                        group["delivery"] = {
+                            **group["candidate"],
+                            "status": "MILESTONE_ACTIVE",
+                            "delivered_at": carried_receipt["merged_at"],
+                            "activated_at": carried_receipt["merged_at"],
+                            "milestone_id": group["checkpoint"],
+                            "candidate_commit": carried_receipt["candidate_commit"],
+                            "candidate_tree": carried_receipt["candidate_tree"],
+                            "integration_base": carried_receipt["integration_base"],
+                            "tree_files": carried_receipt["tree_files"],
+                            "carried_from_spec": from_spec,
+                            "carried_merge_receipt": carried_receipt,
+                            "total_package_status": "MERGED",
+                            "total_submission": "submitted",
+                            "v6_delivered_emitted_for": pkg_sha,
+                        }
+                        self._emit(
+                            db,
+                            key,
+                            group,
+                            "task_package_delivered",
+                            {
+                                **group["delivery"],
+                                "status": "DELIVERED",
+                                "carried_merge_receipt": carried_receipt,
+                            },
+                            "execution",
+                            "human_director",
+                            attachment={"artifacts": delivered_arts},
+                        )
             plan["dispatched"][gid] = group
         else:
             require(group is not None and sequence > group.get("remote_event_seq", 0)
@@ -957,8 +1203,95 @@ class _ServiceRemoteMixin:
                 db.rollback()
                 raise
         self._flush_total_rework_invalidations()
+        self._flush_carried_materializations()
         return {"received": not replay, "duplicate": bool(replay), "sequence": sequence,
                 "event_id": event["event_id"]}
+
+    def _flush_carried_materializations(self):
+        """Materialize queued full-reused groups in TotalMerger outside SQLite BEGIN IMMEDIATE."""
+        pending_q = getattr(self, "_pending_carried_materializations", None)
+        if not pending_q:
+            return
+        batch = list(pending_q)
+        pending_q.clear()
+        merger = self._get_total_merger() if hasattr(self, "_get_total_merger") else None
+        for key, gid, session, bundle in batch:
+            with closing(self._connect()) as db:
+                plan = self._load(db, key)
+            group = (plan or {}).get("dispatched", {}).get(gid)
+            pending = (group or {}).get("carried_materialization_pending")
+            if not isinstance(pending, dict) or merger is None:
+                continue
+            try:
+                mat = merger.materialize_carried_group(
+                    key[0],
+                    key[1],
+                    parent_version=pending["from_spec"],
+                    group_id=gid,
+                    group_entry=pending["group_entry"],
+                    carried_reused_tasks=pending["carried_reused_tasks"],
+                    plan_groups=pending.get("plan_groups"),
+                    session=session,
+                    bundle=bundle,
+                    authorization_id=pending["authorization_id"],
+                    revision_seq=pending["revision_seq"],
+                    package_sha256=pending["package_sha256"],
+                    candidate_id=pending["candidate_id"],
+                )
+            except Exception as exc:
+                # Materialization failed (e.g. hash mismatch / unmerged parent):
+                # remove the pending grant so L2 falls back cleanly to dirty rerun.
+                with closing(self._connect()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    plan_cur = self._load(db, key)
+                    if plan_cur and gid in (plan_cur.get("dispatched") or {}):
+                        plan_cur["dispatched"].pop(gid, None)
+                        self._save(db, key, plan_cur)
+                raise OrchestratorError("ERR_EXEC_CONFLICT", f"复用基线物化失败 ({gid}): {exc}") from exc
+
+            carried_receipt = mat["carried_merge_receipt"]
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                plan_cur = self._load(db, key)
+                if not plan_cur or gid not in (plan_cur.get("dispatched") or {}):
+                    continue
+                g_cur = plan_cur["dispatched"][gid]
+                g_cur.pop("carried_materialization_pending", None)
+                pkg_sha = pending["package_sha256"]
+                cand_id = pending["candidate_id"]
+                g_cur["candidate"] = {**pending["package"], "candidate_id": cand_id, "package_sha256": pkg_sha}
+                g_cur["delivery"] = {
+                    **g_cur["candidate"],
+                    "status": "MILESTONE_ACTIVE",
+                    "delivered_at": carried_receipt["merged_at"],
+                    "activated_at": carried_receipt["merged_at"],
+                    "milestone_id": g_cur["checkpoint"],
+                    "candidate_commit": carried_receipt["candidate_commit"],
+                    "candidate_tree": carried_receipt["candidate_tree"],
+                    "integration_base": carried_receipt["integration_base"],
+                    "tree_files": carried_receipt["tree_files"],
+                    "carried_from_spec": pending["from_spec"],
+                    "carried_merge_receipt": carried_receipt,
+                    "total_package_status": "MERGED",
+                    "total_submission": "submitted",
+                    "v6_delivered_emitted_for": pkg_sha,
+                }
+                g_cur["state_revision"] += 1
+                self._emit(
+                    db,
+                    key,
+                    g_cur,
+                    "task_package_delivered",
+                    {
+                        **g_cur["delivery"],
+                        "status": "DELIVERED",
+                        "carried_merge_receipt": carried_receipt,
+                    },
+                    "execution",
+                    "human_director",
+                    attachment={"artifacts": pending["artifacts"]},
+                )
+                self._save(db, key, plan_cur)
 
     def poll_protocol_events(self, session, after_seq=0, limit=100):
         """Return unacknowledged execution-side protocol messages for L2 (has_more + optional mac)."""
@@ -1042,4 +1375,3 @@ class _ServiceRemoteMixin:
                     )
                     return {"rejected": True, "acknowledged": True, "sequence": seq, "reason": reason_text}
         return {"rejected": False, "acknowledged": False}
-

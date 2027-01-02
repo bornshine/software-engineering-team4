@@ -300,8 +300,11 @@
 
   const state = {
     meta: null,
+    errorCatalog: {},
+    errorCatalogLoaded: false,
     projects: [],
     currentProjectId: null,
+    missingInL1ProjectId: "",
     session: null,
     directorReview: null,
     reader: null,
@@ -313,6 +316,16 @@
     humanNoteTarget: "auto",
     step4SelectedRoundIdx: null,
     viewStep: "step0",
+    lastSyncLabel: "",
+    syncState: "idle", // "idle" | "ok" | "offline"
+    l1SyncTimer: null,
+    l1SyncInFlight: false,
+    step3PollTimer: null,
+    step3PollProjectId: null,
+    step3Progress: null,
+    pileBQueue: [],
+    pileBRunning: false,
+    pileBActiveId: "",
     pageMode: "workspace", // "workspace" | "models"
     modelsLayer: "deliberation",
     modelsProjectId: null,
@@ -324,6 +337,15 @@
     soundOn: true,
     sse: null,
     liveSse: null,
+    liveSseCloseTimer: null,
+    studioLayerActive: (() => {
+      if (typeof window === "undefined" || window.parent === window) return true;
+      try {
+        return Boolean(window.frameElement?.classList?.contains("active"));
+      } catch (_) {
+        return true;
+      }
+    })(),
     chatOpen: false,
     chatMinimizedByUser: false,
     chatMessages: [],
@@ -405,9 +427,21 @@
   function toast(msg, kind = "") {
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
-    el.textContent = msg;
+    const span = document.createElement("span");
+    span.className = "toast-text";
+    span.textContent = msg;
+    el.appendChild(span);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "toast-close";
+    closeBtn.setAttribute("aria-label", "关闭提示");
+    closeBtn.textContent = "×";
+    closeBtn.onclick = () => el.remove();
+    el.appendChild(closeBtn);
     $("toast-root").appendChild(el);
-    setTimeout(() => el.remove(), 3400);
+    if (kind !== "err") {
+      setTimeout(() => el.remove(), 3400);
+    }
   }
 
   const API_BASE = window.location.pathname.startsWith("/deliberation") ? "/deliberation" : "";
@@ -508,7 +542,15 @@
     }
     const res = await fetch(withApiBase(url), opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || `请求失败 (${res.status})`);
+    if (!res.ok) {
+      const code = data.error_code || extractErrorCode(data.message || "");
+      const raw = code ? `[${code}] ${data.message || ""}` : data.message || `请求失败 (${res.status})`;
+      const err = new Error(data.user_message || formatHumanErrorText(raw));
+      err.errorCode = code;
+      err.rawMessage = data.message || "";
+      err.details = data.details || {};
+      throw err;
+    }
     return data;
   }
 
@@ -525,6 +567,96 @@
       throw new Error([data.message || `跨层请求失败 (${res.status})`, fields].filter(Boolean).join(" · "));
     }
     return data;
+  }
+
+  /* ---------------- 报错说人话（统一错误字典） ---------------- */
+  const ERROR_CATALOG_FALLBACK = {
+    ERR_STEP2_MERGE_REWRITE_FAILED: {
+      title: "系统这边出了点技术问题（方案合稿）",
+      meaning: "主策划合稿返回的内容格式或结构没通过检查。系统已经自动重新跑了几次，你的原方案没有被改坏。",
+      action: "如果仍看到这条提示，说明自动重跑后还没成功：请再点一次「合稿」重新跑，或把项目编号和报错编号反馈给维护者。",
+      layer: "L1",
+    },
+  };
+
+  function extractErrorCode(text) {
+    const m = String(text || "").match(/ERR_[A-Z0-9_]+/);
+    return m ? m[0] : "";
+  }
+
+  function errorEntry(code) {
+    if (!code) return null;
+    return state.errorCatalog[code] || ERROR_CATALOG_FALLBACK[code] || null;
+  }
+
+  function humanizeErrorPayload(raw) {
+    const text = String(raw || "").trim();
+    const code = extractErrorCode(text);
+    const entry = errorEntry(code);
+    if (entry) {
+      return {
+        code,
+        known: true,
+        title: entry.title || "",
+        meaning: entry.meaning || "",
+        action: entry.action || "",
+        technical: text,
+      };
+    }
+    const cleaned = text
+      .replace(/^\[?ERR_[A-Z0-9_]+\]?\s*:?\s*/i, "")
+      .replace(/Traceback[\s\S]*$/i, "")
+      .trim();
+    return {
+      code,
+      known: false,
+      title: "",
+      meaning: cleaned || text || "操作没有完成，请稍后重试。",
+      action: "",
+      technical: text,
+    };
+  }
+
+  function formatHumanErrorText(raw) {
+    const h = humanizeErrorPayload(raw);
+    if (!h.known) return h.meaning || "操作没有完成，请稍后重试。";
+    let out = `${h.title}：${h.meaning}`;
+    if (h.action) out += ` 你可以：${h.action}`;
+    return out;
+  }
+
+  function renderHumanErrorBanner(raw, prefix = "") {
+    const h = humanizeErrorPayload(raw);
+    if (!h.known) {
+      return `<div class="err-banner">${prefix ? `<strong>${esc(prefix)}：</strong>` : ""}${esc(h.meaning)}</div>`;
+    }
+    const tech = h.code && !h.technical.includes(h.code) ? `[${h.code}] ${h.technical}` : h.technical;
+    return `<div class="err-banner">
+      ${prefix ? `<div style="font-weight:600;margin-bottom:4px;">${esc(prefix)}</div>` : ""}
+      <div style="font-weight:700;">${esc(h.title)}</div>
+      <div style="margin-top:4px;line-height:1.7;">${esc(h.meaning)}</div>
+      ${h.action ? `<div style="margin-top:6px;line-height:1.7;"><strong>你可以：</strong>${esc(h.action)}</div>` : ""}
+      <details style="margin-top:8px;">
+        <summary style="cursor:pointer;color:var(--text-muted);font-size:12px;">技术详情（反馈问题时附上）</summary>
+        <div style="margin-top:6px;font-family:var(--font-mono,monospace);font-size:11.5px;color:var(--text-muted);word-break:break-word;white-space:pre-wrap;">${esc(tech)}</div>
+      </details>
+    </div>`;
+  }
+
+  async function loadErrorCatalog() {
+    try {
+      const res = await fetch(withApiBase("/api/error-catalog"), { headers: { Accept: "application/json" } });
+      if (!res.ok) return;
+      const data = await res.json();
+      const map = {};
+      for (const entry of data.entries || []) {
+        if (entry && entry.code) map[entry.code] = entry;
+      }
+      state.errorCatalog = map;
+      state.errorCatalogLoaded = true;
+    } catch (_) {
+      /* 字典加载失败时继续用本地兜底与后端中文提示 */
+    }
   }
 
   function attachCardGlint(root) {
@@ -591,10 +723,15 @@
     data,
     { autoFollowStage = true, triggerDeal = false, userSelected = false, fromStudio = false, preserveViewStep = null } = {}
   ) {
+    state.missingInL1ProjectId = "";
     state.session = data.session;
     state.directorReview = data.director_review || null;
     state.reader = data.reader || null;
     state.designBoards = data.design_boards || [];
+    if (state.currentProjectId && state.currentProjectId !== data.session.project_id) {
+      stopStep3ProgressPoll();
+      state.step3Progress = null;
+    }
     state.currentProjectId = data.session.project_id;
     const hit = state.projects.find((p) => p.project_id === data.session.project_id);
     if (hit) {
@@ -1322,6 +1459,7 @@
 
   function startLiveWait(initialSpeaker, initialText, { openDrawer = true } = {}) {
     stopDiscussionReplay();
+    connectLiveStream();
     state.chatTyping = {
       [initialSpeaker.speaker_key || "lead_designer"]: {
         speaker_key: initialSpeaker.speaker_key || "lead_designer",
@@ -1338,6 +1476,7 @@
   function finishLiveWait() {
     state.chatTyping = {};
     renderChatDock();
+    disconnectLiveStream();
   }
 
   function handleLiveEvent(msg) {
@@ -1365,12 +1504,38 @@
     }
   }
 
+  function disconnectLiveStream({ immediate = false } = {}) {
+    if (state.liveSseCloseTimer) {
+      clearTimeout(state.liveSseCloseTimer);
+      state.liveSseCloseTimer = null;
+    }
+    if (!state.liveSse) return;
+    if (immediate) {
+      state.liveSse.close();
+      state.liveSse = null;
+      return;
+    }
+    state.liveSseCloseTimer = setTimeout(() => {
+      state.liveSseCloseTimer = null;
+      if (state.liveSse) {
+        state.liveSse.close();
+        state.liveSse = null;
+      }
+    }, 400);
+  }
+
   function connectLiveStream() {
+    if (state.liveSseCloseTimer) {
+      clearTimeout(state.liveSseCloseTimer);
+      state.liveSseCloseTimer = null;
+    }
+    if (new URLSearchParams(location.search).get("nosse") === "1") return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (state.liveSse && state.liveSse.readyState !== 2) return;
     if (state.liveSse) {
       state.liveSse.close();
       state.liveSse = null;
     }
-    if (new URLSearchParams(location.search).get("nosse") === "1") return;
     try {
       const es = new EventSource(withApiBase(`/api/live/stream?channel=${encodeURIComponent(STREAM_ID)}`));
       ["phase", "typing", "message", "done"].forEach((evName) => {
@@ -1455,15 +1620,11 @@
   }
 
   function connectSSE(projectId) {
+    // 已停用无监听器的常驻事件流，避免占满 HTTP/1.1 同源 6 连接池；
+    // L1 状态同步统一由 startL1SyncPolling() 与 step3/progress 轮询负责。
     if (state.sse) {
       state.sse.close();
       state.sse = null;
-    }
-    if (!projectId || new URLSearchParams(location.search).get("nosse") === "1") return;
-    try {
-      state.sse = new EventSource(withApiBase(`/api/projects/${encodeURIComponent(projectId)}/events/stream`));
-    } catch (_) {
-      /* 忽略 */
     }
   }
 
@@ -1484,6 +1645,19 @@
     switcher.classList.toggle("open", state.projectMenuOpen);
     trigger.setAttribute("aria-expanded", String(state.projectMenuOpen));
     menu.classList.toggle("hidden", !state.projectMenuOpen);
+  }
+
+  function formatDevHours(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(1)));
+  }
+
+  function devHoursBadgeHtml(session, fallbackHours = null) {
+    const raw = session?.boundary?.target_dev_hours ?? fallbackHours;
+    const label = formatDevHours(raw);
+    if (!label) return "";
+    return `<span class="dev-hours-badge" title="立项时设定的项目规定开发工期上限">⏱ 规定工期：${esc(label)} 小时</span>`;
   }
 
   /* ---------------- 顶栏 ---------------- */
@@ -1546,7 +1720,20 @@
     }
 
     const s = state.session;
-    metaSub.textContent = showVersion && s ? s.spec_version : "";
+    if (showVersion && s) {
+      const stInfo = projectStageLabel(s.stage);
+      const syncSuffix =
+        state.syncState === "offline"
+          ? " · 后端离线"
+          : state.lastSyncLabel
+            ? ` · 已同步 ${state.lastSyncLabel}`
+            : "";
+      const hoursLabel = formatDevHours(s.boundary?.target_dev_hours);
+      const hoursSuffix = hoursLabel ? ` · ⏱ 规定工期：${hoursLabel} 小时` : "";
+      metaSub.textContent = `${s.spec_version} · ${stInfo.text}${hoursSuffix}${syncSuffix}`;
+    } else {
+      metaSub.textContent = "";
+    }
 
     const nav = $("step-nav");
     nav.innerHTML = "";
@@ -1598,6 +1785,13 @@
       renderModelsPage(stage);
       return;
     }
+    if (state.pageMode !== "workspace" || !state.session || state.viewStep !== "step3" || state.step3PollProjectId !== state.currentProjectId) {
+      stopStep3ProgressPoll();
+    }
+    if (state.missingInL1ProjectId && !state.session) {
+      renderMissingInL1Notice(stage, state.missingInL1ProjectId);
+      return;
+    }
     if (!state.session || state.viewStep === "step0") renderStep0(stage);
     else if (state.viewStep === "step1") renderStep1(stage);
     else if (state.viewStep === "step2") renderStep2(stage);
@@ -1606,10 +1800,50 @@
     else renderStep5(stage);
   }
 
+  function renderMissingInL1Notice(container, missingPid) {
+    const label = esc(missingPid);
+    container.innerHTML = `
+      <section class="l1-missing-card" role="status">
+        <span class="l1-missing-badge">暂无策划会话</span>
+        <h2 class="l1-missing-title">当前选中的项目「${label}」在策划构思中暂无会话记录</h2>
+        <p class="l1-missing-desc">（来自外部导入或夹具）你可以切换去「02 制作排程 / 03 执行产出」查看，或直接新建一个游戏策划。</p>
+        <div class="l1-missing-actions">
+          <button type="button" class="primary-btn" id="btn-l1-missing-new">✦ 新建游戏策划</button>
+          ${IN_STUDIO ? `
+            <button type="button" class="quiet-btn" id="btn-l1-missing-go-l2">前往 02 制作排程 →</button>
+            <button type="button" class="quiet-btn" id="btn-l1-missing-go-l3">前往 03 执行产出 →</button>
+          ` : ""}
+        </div>
+      </section>
+    `;
+    const newBtn = $("btn-l1-missing-new");
+    if (newBtn) {
+      newBtn.onclick = () => {
+        state.missingInL1ProjectId = "";
+        state.currentProjectId = "";
+        state.session = null;
+        state.pageMode = "workspace";
+        state.viewStep = "step0";
+        saveL1ViewPrefs({ creating_new: true });
+        renderAll();
+        emitL1State();
+      };
+    }
+    const goL2 = $("btn-l1-missing-go-l2");
+    if (goL2) {
+      goL2.onclick = () => notifyStudio("studio:switch-layer", { layer: "orchestrator", project_id: missingPid });
+    }
+    const goL3 = $("btn-l1-missing-go-l3");
+    if (goL3) {
+      goL3.onclick = () => notifyStudio("studio:switch-layer", { layer: "execution", project_id: missingPid });
+    }
+  }
+
   /* ---------------- Step 0 · 写灵感（零废话、零重复标题） ---------------- */
   function renderStep0(container) {
     let optOpen = false;
     let pickedPillars = [];
+    let selectedHoursPreset = "";
 
     container.innerHTML = `
       <section class="step0-wrap">
@@ -1628,6 +1862,22 @@
             class="hero-textarea"
             placeholder="例如：雨夜复古当铺，客人来典当记忆换情报，我每收下一段回忆都会忘掉一件自己的往事……"
           ></textarea>
+
+          <div class="dev-time-bar" id="s0-dev-time-bar" role="group" aria-label="项目规定时间（开发工期）">
+            <span class="dev-time-label">⏱ 项目规定时间</span>
+            <div class="dev-time-chips">
+              <button type="button" class="dev-time-chip active" data-hours="">不限</button>
+              <button type="button" class="dev-time-chip" data-hours="12">12h<span class="dtc-sub">极速原型</span></button>
+              <button type="button" class="dev-time-chip" data-hours="24">24h<span class="dtc-sub">1天</span></button>
+              <button type="button" class="dev-time-chip" data-hours="48">48h<span class="dtc-sub">2天</span></button>
+              <button type="button" class="dev-time-chip" data-hours="72">72h<span class="dtc-sub">3天</span></button>
+              <button type="button" class="dev-time-chip" data-hours="custom">自定义</button>
+            </div>
+            <div class="dev-time-custom hidden" id="s0-dev-time-custom-wrap">
+              <input id="s0-dev-hours-custom" class="input dev-time-input" type="number" min="1" max="2000" step="1" placeholder="1~2000" aria-label="自定义开发工期小时数" />
+              <span class="dev-time-unit">小时</span>
+            </div>
+          </div>
 
           <div id="s0-opt-panel" class="opt-panel hidden">
             <div class="field-grid cols-3">
@@ -1742,7 +1992,8 @@
       const summaryParts = [];
       if (pickedPillars.length) summaryParts.push(pickedPillars.map((p) => PILLAR_ZH[p]).join(" > "));
       if (negCount) summaryParts.push(`${negCount} 条避坑`);
-      $("s0-opt-summary").textContent = summaryParts.length ? ` · ${summaryParts.join(" · ")}` : "";
+      const optSummaryEl = $("s0-opt-summary");
+      if (optSummaryEl) optSummaryEl.textContent = summaryParts.length ? ` · ${summaryParts.join(" · ")}` : "";
     }
     renderPillarChips();
     const negInputEl = $("s0-negatives");
@@ -1763,63 +2014,143 @@
         .catch(() => {});
     }
 
-    $("s0-opt-toggle").onclick = () => {
-      optOpen = !optOpen;
-      $("s0-opt-panel").classList.toggle("hidden", !optOpen);
-      $("s0-opt-caret").textContent = optOpen ? "▾" : "▸";
-    };
+    const devTimeBar = $("s0-dev-time-bar");
+    const devTimeCustomWrap = $("s0-dev-time-custom-wrap");
+    const devTimeCustomInput = $("s0-dev-hours-custom");
+    if (devTimeBar) {
+      devTimeBar.querySelectorAll(".dev-time-chip").forEach((chip) => {
+        chip.onclick = () => {
+          playTone("pick");
+          selectedHoursPreset = chip.dataset.hours ?? "";
+          devTimeBar.querySelectorAll(".dev-time-chip").forEach((c) => {
+            c.classList.toggle("active", c === chip);
+          });
+          const isCustom = selectedHoursPreset === "custom";
+          if (devTimeCustomWrap) devTimeCustomWrap.classList.toggle("hidden", !isCustom);
+          if (isCustom && devTimeCustomInput) devTimeCustomInput.focus();
+        };
+      });
+    }
 
-    $("s0-fill-demo").onclick = () => {
-      playTone("pick");
-      $("s0-nl").value =
-        "想做一款雨夜复古当铺 2D 独立游戏《雨夜记忆当铺》，顾客拿珍贵回忆来典当换情报，但我每收下一段回忆就必须忘掉一件关于自己的真相。";
-      if (optOpen) $("s0-name").value = "雨夜记忆当铺";
-    };
+    const optToggleBtn = $("s0-opt-toggle");
+    if (optToggleBtn) {
+      optToggleBtn.onclick = () => {
+        optOpen = !optOpen;
+        $("s0-opt-panel")?.classList.toggle("hidden", !optOpen);
+        const caretEl = $("s0-opt-caret");
+        if (caretEl) caretEl.textContent = optOpen ? "▾" : "▸";
+      };
+    }
 
-    $("s0-submit").onclick = async () => {
-      const text = $("s0-nl").value.trim();
-      if (!text) {
-        toast("先随便写几句游戏想法吧", "err");
-        $("s0-nl").focus();
-        return;
-      }
-      const btn = $("s0-submit");
-      btn.disabled = true;
-      btn.textContent = "AI 团队头脑风暴中…";
-      state.chatMessages = [];
-      startLiveWait({ speaker_key: "lead_designer", speaker_name: "主策划", suit: "★" }, "正在阅读你的想法并召集发牌小组…", { openDrawer: true });
-      try {
+    const fillDemoBtn = $("s0-fill-demo");
+    if (fillDemoBtn) {
+      fillDemoBtn.onclick = () => {
+        playTone("pick");
+        const nlEl = $("s0-nl");
+        if (nlEl) {
+          nlEl.value =
+            "想做一款雨夜复古当铺 2D 独立游戏《雨夜记忆当铺》，顾客拿珍贵回忆来典当换情报，但我每收下一段回忆就必须忘掉一件关于自己的真相。";
+        }
+        const nameEl = $("s0-name");
+        if (optOpen && nameEl) nameEl.value = "雨夜记忆当铺";
+      };
+    }
+
+    const submitS0Btn = $("s0-submit");
+    if (submitS0Btn) {
+      submitS0Btn.onclick = async () => {
+        // 在任何 await / 重渲染之前一次性快照全部 Step 0 表单值，避免切步销毁 DOM 后读取 null.value
+        const nlEl = $("s0-nl");
+        const text = (nlEl?.value || "").trim();
+        if (!text) {
+          toast("先随便写几句游戏想法吧", "err");
+          nlEl?.focus();
+          return;
+        }
+        const projectName = ($("s0-name")?.value || "").trim();
+        const scopeTier = $("s0-scope")?.value || "standard";
+        const ideationMode = $("s0-ideation")?.value || "auto";
+        const inputMode = $("s0-input-mode")?.value || "natural_language";
         const negList = ($("s0-negatives")?.value || "")
           .split(/[，,\n；;]+/)
           .map((x) => x.trim())
           .filter(Boolean);
         const refProj = ($("s0-ref-project")?.value || "").trim() || null;
-        const inputMode = $("s0-input-mode")?.value || "natural_language";
-        const data = await api("POST", "/api/projects", {
-          project_name: $("s0-name").value.trim(),
-          input_mode: inputMode,
-          raw_paragraph: text,
-          seed_idea: text,
-          negatives: negList,
-          scope_tier: $("s0-scope").value,
-          ideation_mode: $("s0-ideation").value,
-          lead_pillars: pickedPillars.length ? pickedPillars : null,
-          reference_or_parent_project: refProj,
-          preferred_engine_plugin: ($("s0-engine-plugin")?.value || "").trim() || null,
-        });
-        finishLiveWait();
-        await refreshProjectsList();
-        applySessionPayload(data, { autoFollowStage: true, triggerDeal: true, userSelected: true });
-        const modeLabel = IDEATION_ZH[data.session.boundary?.ideation_mode] || "多角度发散脑洞";
-        const isAuto = $("s0-ideation").value === "auto";
-        toast(isAuto ? `已按你的想法自动采用「${modeLabel}」` : `已生成「${modeLabel}」创意牌`, "ok");
-      } catch (err) {
-        finishLiveWait();
-        toast(err.message, "err");
-        btn.disabled = false;
-        btn.textContent = "生成创意牌 →";
-      }
-    };
+        const preferredEnginePlugin = ($("s0-engine-plugin")?.value || "").trim() || null;
+        const selectedPillars = pickedPillars.length ? [...pickedPillars] : null;
+        let targetDevHours = null;
+        if (selectedHoursPreset === "custom") {
+          const rawHours = (devTimeCustomInput?.value || "").trim();
+          const parsedHours = Number(rawHours);
+          if (!rawHours || !Number.isFinite(parsedHours) || parsedHours < 1 || parsedHours > 2000) {
+            toast("请输入 1~2000 之间的规定工期小时数", "err");
+            devTimeCustomInput?.focus();
+            return;
+          }
+          targetDevHours = parsedHours;
+        } else if (selectedHoursPreset !== "") {
+          targetDevHours = Number(selectedHoursPreset);
+        }
+        // 开工前模型就绪检查（仅 live 模式拦截，mock/离线/接口不可达时静默放行）
+        if (state.meta?.mode !== "mock") {
+          try {
+            const poolData = await api("GET", "/api/settings/model-pool");
+            const poolIsMock = Boolean(
+              poolData?.force_mock || poolData?.pool_mode === "mock" || poolData?.effective_mode === "mock"
+            );
+            if (!poolIsMock && poolData && Array.isArray(poolData.models)) {
+              const liveEnabled = poolData.models.filter((m) => {
+                if (!m || m.enabled === false) return false;
+                const adapter = String(m.adapter || "").toLowerCase();
+                const modelName = String(m.model || "").trim().toLowerCase();
+                return adapter !== "mock" && modelName !== "" && !modelName.startsWith("mock");
+              });
+              if (liveEnabled.length === 0) {
+                toast("请先在顶栏「模型中心」配置并测通可用模型后再开始创作", "err");
+                return;
+              }
+            }
+          } catch (_) {
+            // 接口不可达或测试桩环境：优雅放行，不阻塞演示或单测
+          }
+        }
+        const btn = $("s0-submit") || submitS0Btn;
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "AI 团队头脑风暴中…";
+        }
+        state.chatMessages = [];
+        startLiveWait({ speaker_key: "lead_designer", speaker_name: "主策划", suit: "★" }, "正在阅读你的想法并召集发牌小组…", { openDrawer: true });
+        try {
+          const data = await api("POST", "/api/projects", {
+            project_name: projectName,
+            input_mode: inputMode,
+            raw_paragraph: text,
+            seed_idea: text,
+            negatives: negList,
+            scope_tier: scopeTier,
+            ideation_mode: ideationMode,
+            lead_pillars: selectedPillars,
+            reference_or_parent_project: refProj,
+            preferred_engine_plugin: preferredEnginePlugin,
+            target_dev_hours: targetDevHours,
+          });
+          finishLiveWait();
+          await refreshProjectsList();
+          applySessionPayload(data, { autoFollowStage: true, triggerDeal: true, userSelected: true });
+          const modeLabel = IDEATION_ZH[data.session.boundary?.ideation_mode] || "多角度发散脑洞";
+          const isAuto = ideationMode === "auto";
+          toast(isAuto ? `已按你的想法自动采用「${modeLabel}」` : `已生成「${modeLabel}」创意牌`, "ok");
+        } catch (err) {
+          finishLiveWait();
+          toast(err.message, "err");
+          if (btn && btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = "生成创意牌 →";
+          }
+        }
+      };
+    }
   }
 
   /* ---------------- Step 1 · 逐维顺序定调 + 同维度随机 Roll + 跨 Roll 融合区 ---------------- */
@@ -2132,6 +2463,7 @@
       <div class="stage-bar">
         <div class="stage-bar-left">
           <div class="pillar-stepper">${stepperHtml}</div>
+          ${devHoursBadgeHtml(s)}
           <span class="stage-tag" title="「${curZh}」视角池：${pillarAngleMeta.regular || 30} 个常规视角 + ${pillarAngleMeta.wildcard || 18} 个脑洞视角">第 ${ps.reroll_count + 1} 次 Roll · 「${curZh}」已看 ${seenCount}/${totalAnglesForPillar} 视角（${pillarAngleMeta.regular || 30} 常规 + ${pillarAngleMeta.wildcard || 18} 脑洞）</span>
         </div>
         <div class="stage-bar-tools">
@@ -2467,7 +2799,7 @@
         <div class="game-card gold-card" style="padding:22px 24px;">
           <div class="ds-head"><span class="ds-badge">流程已保留进度</span></div>
           <p class="panel-hint" style="margin-top:10px; line-height:1.7;">各维度方向已锁定并保存，但主策划起草骨架 v0 未成功：</p>
-          <div class="err-banner" style="margin:12px 0; word-break:break-word;">${esc(err)}</div>
+          <div style="margin:12px 0;">${renderHumanErrorBanner(err)}</div>
           <button class="primary-btn" id="btn-retry-draft">重新起草大纲 v0</button>
         </div>
       </div>
@@ -2616,7 +2948,7 @@
               `
               : "";
 
-            const renderSide = (prop, tag) => {
+            const renderSide = (prop, tag, sideKey) => {
               const claimFull = humanizeText(prop.proposed_alternative);
               const claimShort = shortText(claimFull, 64);
               const problemFull = humanizeText(prop.failure_reason);
@@ -2633,8 +2965,11 @@
                   </details>
                 `
                 : "";
+              const directBtn = sideKey
+                ? `<button class="quiet-btn gold-outline btn-xs" style="margin-top:10px; align-self:flex-start;" data-pb-direct="${esc(c.conflict_id)}" data-pb-side="${sideKey}" title="不等待 AI，直接采用这一方主张作为定案">✓ 直接采用这一方</button>`
+                : "";
               return `
-                <div class="duel-side-card">
+                <div class="duel-side-card" style="display:flex; flex-direction:column;">
                   <div class="opinion-head">
                     <span class="opinion-role">${ROLE_SUIT[prop.reviewer_role] || ""} ${esc(ROLE_ZH[prop.reviewer_role] || prop.reviewer_role)}</span>
                     <span class="sev-pill soft">${esc(tag)}</span>
@@ -2642,6 +2977,7 @@
                   <div class="opinion-kicker">主张</div>
                   <div class="opinion-body">${esc(claimShort)}</div>
                   ${more}
+                  ${c.status !== "RESOLVED" ? directBtn : ""}
                 </div>
               `;
             };
@@ -2650,19 +2986,19 @@
             if (leftP && rightP) {
               arenaHtml = `
                 <div class="duel-arena">
-                  ${renderSide(leftP, "一方")}
+                  ${renderSide(leftP, "一方", "left")}
                   <div class="duel-vs">VS</div>
-                  ${renderSide(rightP, "另一方")}
+                  ${renderSide(rightP, "另一方", "right")}
                 </div>
               `;
             } else if (leftP) {
               arenaHtml = `
                 <div class="duel-arena">
-                  ${renderSide(leftP, "提出方")}
+                  ${renderSide(leftP, "提出方", "left")}
                   <div class="duel-vs">?</div>
                   <div class="duel-side-card">
                     <div class="opinion-head"><span class="opinion-role">★ 主策划</span><span class="sev-pill soft">拿不准</span></div>
-                    <div class="opinion-body">这件事需要大家一起定，或者由你来二选一。</div>
+                    <div class="opinion-body">这件事需要大家一起定，或者由你直接拍板。</div>
                   </div>
                 </div>
               `;
@@ -2704,25 +3040,37 @@
             const decisionFull = humanizeText(c.final_decision);
             const decisionShort = shortText(decisionFull, 130);
             const resolvedMore = c.status === "RESOLVED" ? moreDetailsHtml(decisionFull, decisionShort, "展开完整决定") : "";
+            const qPos = state.pileBQueue.findIndex((item) => item.conflict_id === c.conflict_id);
+            const isBusy = state.pileBActiveId === c.conflict_id;
+            const queueBadge = isBusy
+              ? `<span class="sev-pill soft">处理中…</span>`
+              : qPos >= 0
+                ? `<span class="sev-pill soft">⏳ 排队中 (${qPos + 1})</span>`
+                : "";
             return `
               <div class="game-card ${c.status !== "RESOLVED" ? "gold-card" : ""} duel-table">
                 ${reasonHtml}
                 ${arenaHtml}
                 ${abHtml}
                 <div class="duel-exits">
+                  ${queueBadge}
                   ${
                     c.status === "RESOLVED"
                       ? `<span class="sev-pill ok">✓ ${esc(EXIT_ZH[c.exit_type] || "已解决")}</span><div class="opinion-body" style="flex:1; min-width:220px;">${esc(decisionShort)}</div>`
                       : c.status === "OPEN"
                         ? `
-                          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-left:auto;">
-                            <button class="quiet-btn gold-outline" data-pb="${esc(c.conflict_id)}" data-exit="COMPROMISE_THIRD_WAY" title="让两边各退一步，合成一个新做法">折中处理</button>
-                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="PILLAR_WEIGHT_RULING" title="按最优先的方向直接定，并记进决策记录">按核心方向拍板</button>
-                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="HUMAN_AB_CHOICE" title="整理成两个带代价对比的选项，让你来选">让我二选一</button>
+                          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-left:auto; align-items:center;">
+                            <button class="quiet-btn gold-outline" data-pb="${esc(c.conflict_id)}" data-exit="COMPROMISE_THIRD_WAY" ${isBusy || qPos >= 0 ? "disabled" : ""} title="让两边各退一步，合成一个新做法">折中处理</button>
+                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="PILLAR_WEIGHT_RULING" ${isBusy || qPos >= 0 ? "disabled" : ""} title="按最优先的方向直接定，并记进决策记录">按核心方向拍板</button>
+                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="HUMAN_AB_CHOICE" ${isBusy || qPos >= 0 ? "disabled" : ""} title="整理成两个带代价对比的选项，让你来选">让我二选一</button>
                           </div>
                         `
                         : `<span class="panel-hint" style="color:var(--gold);">点选上方「方案 A」或「方案 B」</span>`
                   }
+                </div>
+                <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
+                  <input class="input" data-pb-custom-input="${esc(c.conflict_id)}" placeholder="${c.status === "RESOLVED" ? "想改定案？直接写新的决定…" : "或自己直接写定案（免等 AI）…"}" style="flex:1; min-width:220px; padding:6px 10px; font-size:12px;" />
+                  <button type="button" class="quiet-btn btn-xs" data-pb-custom-btn="${esc(c.conflict_id)}">${c.status === "RESOLVED" ? "重改定案" : "直接定案"}</button>
                 </div>
                 ${resolvedMore}
               </div>
@@ -2837,6 +3185,7 @@
         <div class="stage-bar">
           <div class="stage-bar-left">
             <h2>评审方案</h2>
+            ${devHoursBadgeHtml(s)}
             <span class="stage-tag">${
               isFrozen
                 ? "大纲已锁定"
@@ -2868,6 +3217,7 @@
           </div>
           <p class="pitch-text">${esc(pitchShow)}</p>
           ${pitchFull !== pitchShow ? `<details class="opinion-more"><summary>展开完整简介</summary><div class="opinion-more-body">${esc(pitchFull)}</div></details>` : ""}
+          ${coreLoopPlain ? `<div class="pitch-loop-hero"><div class="opinion-kicker" style="margin-bottom:4px; color:var(--gold-bright);">一局怎么玩 · 玩家流程体验</div><p style="margin:0; line-height:1.6; color:var(--text);">${esc(coreLoopPlain)}</p><div class="flow-strip"><span>① 开局上手</span><span>→</span><span>② 核心操作与即时反馈</span><span>→</span><span>③ 爽点 / 风险抉择</span><span>→</span><span>④ 结算与重开</span></div></div>` : ""}
           ${promiseShow ? `<p class="pitch-promise"><span class="pitch-promise-label">核心体验</span>${esc(promiseShow)}</p>` : ""}
           ${alignFeedbackPlain ? `<div class="pitch-feedback-note"><span class="pitch-feedback-label">你的补充</span>${esc(alignFeedbackPlain)}</div>` : ""}
           <div class="pitch-align-bar">
@@ -2928,7 +3278,7 @@
                         <div style="display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap;">
                           <div style="flex:1; min-width:240px;">
                             <strong>${ROLE_SUIT[r] || "✦"} ${esc(ROLE_ZH[r] || r)}</strong>
-                            <div class="panel-hint" style="margin-top:4px; word-break:break-word;">${esc(reviewErrors[r] || "模型评审调用失败或超时")}</div>
+                            <div class="panel-hint" style="margin-top:4px; word-break:break-word;">${esc(formatHumanErrorText(reviewErrors[r] || "模型评审调用失败或超时"))}</div>
                           </div>
                           <button class="quiet-btn gold-outline" data-retry-review="${esc(r)}">重试该评审员</button>
                         </div>
@@ -2940,7 +3290,7 @@
             `
             : ""
         }
-        ${s2.last_error ? `<div class="err-banner" style="margin-top:12px;">最近一次流程错误：${esc(s2.last_error)}</div>` : ""}
+        ${s2.last_error ? `<div style="margin-top:12px;">${renderHumanErrorBanner(s2.last_error, "最近一次流程错误")}</div>` : ""}
 
         <div>
           <div class="section-label-row">
@@ -3142,34 +3492,83 @@
       };
     });
 
-    container.querySelectorAll("[data-pb]").forEach((btn) => {
-      btn.onclick = async () => {
-        playTone("fuse");
-        try {
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step2/pile-b`, {
-            conflict_id: btn.dataset.pb,
-            preferred_exit: btn.dataset.exit,
-          });
-          applySessionPayload(data, { autoFollowStage: false });
-        } catch (err) {
-          toast(err.message, "err");
+    const enqueuePileB = (payload, okMsg = "") => {
+      const cid = payload.conflict_id;
+      if (state.pileBActiveId === cid || state.pileBQueue.some((x) => x.payload.conflict_id === cid)) {
+        toast("这条分歧已在排队处理中，请稍候", "");
+        return;
+      }
+      state.pileBQueue.push({ conflict_id: cid, payload, okMsg, project_id: s.project_id });
+      renderAll();
+      void drainPileBQueue();
+    };
+
+    const drainPileBQueue = async () => {
+      if (state.pileBRunning) return;
+      state.pileBRunning = true;
+      try {
+        while (state.pileBQueue.length) {
+          const item = state.pileBQueue.shift();
+          state.pileBActiveId = item.conflict_id;
+          renderAll();
+          try {
+            const data = await api(
+              "POST",
+              `/api/projects/${encodeURIComponent(item.project_id)}/step2/pile-b`,
+              item.payload
+            );
+            applySessionPayload(data, { autoFollowStage: false });
+            if (item.okMsg) toast(item.okMsg, "ok");
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            state.pileBActiveId = "";
+          }
         }
+      } finally {
+        state.pileBRunning = false;
+        renderAll();
+      }
+    };
+
+    container.querySelectorAll("[data-pb]").forEach((btn) => {
+      btn.onclick = () => {
+        playTone("fuse");
+        enqueuePileB({ conflict_id: btn.dataset.pb, preferred_exit: btn.dataset.exit }, "已处理该处分歧");
+      };
+    });
+
+    container.querySelectorAll("[data-pb-direct]").forEach((btn) => {
+      btn.onclick = () => {
+        playTone("stamp");
+        enqueuePileB(
+          { conflict_id: btn.dataset.pbDirect, direct_side: btn.dataset.pbSide },
+          "已直接采用该方主张"
+        );
+      };
+    });
+
+    container.querySelectorAll("[data-pb-custom-btn]").forEach((btn) => {
+      btn.onclick = () => {
+        const cid = btn.dataset.pbCustomBtn;
+        const inp = container.querySelector(`[data-pb-custom-input="${cid}"]`);
+        const text = (inp?.value || "").trim();
+        if (!text) {
+          toast("请先输入你的定案内容", "err");
+          return;
+        }
+        playTone("stamp");
+        enqueuePileB({ conflict_id: cid, custom_decision: text }, "已保存你的定案");
       };
     });
 
     container.querySelectorAll("[data-ab-conf]").forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         playTone("stamp");
-        try {
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step2/pile-b`, {
-            conflict_id: btn.dataset.abConf,
-            human_choice: btn.dataset.abOpt,
-          });
-          applySessionPayload(data, { autoFollowStage: false });
-          toast(`已选定方案 ${btn.dataset.abOpt}`, "ok");
-        } catch (err) {
-          toast(err.message, "err");
-        }
+        enqueuePileB(
+          { conflict_id: btn.dataset.abConf, human_choice: btn.dataset.abOpt },
+          `已选定方案 ${btn.dataset.abOpt}`
+        );
       };
     });
 
@@ -3610,6 +4009,196 @@
   }
 
   /* ---------------- Step 3 · 展开设计 ---------------- */
+  function stopStep3ProgressPoll() {
+    if (state.step3PollTimer) {
+      clearTimeout(state.step3PollTimer);
+      state.step3PollTimer = null;
+    }
+    state.step3PollProjectId = null;
+  }
+
+  function shortStep3Model(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "备用模型";
+    return s.includes("/") ? s.split("/").pop() : s;
+  }
+
+  function humanizeStep3Error(raw) {
+    const text = formatHumanErrorText(raw);
+    if (!text || text === "操作没有完成，请稍后重试。") return "生成详细设计时遇到中断，请稍后重试。";
+    return text;
+  }
+
+  function renderStep3ProgressHtml(prog) {
+    if (!prog || prog.status === "idle") return "";
+    const status = prog.status || "running";
+    const pct = Math.max(0, Math.min(100, Math.round(Number(prog.percent || 0))));
+    const elapsed = Math.max(0, Math.round(Number(prog.elapsed_sec || 0)));
+    const sysDone = Number(prog.systems_done || 0);
+    const sysTot = Number(prog.systems_total || 0);
+    const scnDone = Number(prog.scenes_done || 0);
+    const scnTot = Number(prog.scenes_total || 0);
+    const echoDone = Number(prog.echoes_done || 0);
+    const echoTot = Number(prog.echoes_total || 4);
+    const copyDone = Boolean(prog.copywriting_done);
+    const copyStateText = copyDone
+      ? "已完成"
+      : prog.phase === "copywriting" || (prog.active_workers || []).some((w) => String(w).includes("文案") || String(w).includes("叙事"))
+      ? "进行中"
+      : "待开始";
+    const phaseLabel =
+      status === "error"
+        ? "生成已中断"
+        : status === "done"
+        ? "全部完成"
+        : prog.phase_label || "并行撰写中";
+    const workers = Array.isArray(prog.active_workers) ? prog.active_workers.filter(Boolean) : [];
+    const failovers = Array.isArray(prog.failovers) ? prog.failovers : [];
+
+    const workersHtml = workers.length
+      ? `<div class="s3-progress-workers">${workers
+          .map(
+            (w) =>
+              `<span class="s3-worker-chip"><span class="s3-worker-dot" aria-hidden="true"></span>${esc(w)}</span>`
+          )
+          .join("")}</div>`
+      : "";
+
+    const failoversHtml = failovers.length
+      ? `<div class="s3-progress-failovers">${failovers
+          .slice(-4)
+          .map(
+            (f) =>
+              `<span class="s3-failover-pill">已自动切模：${esc(shortStep3Model(f.from_model))} → ${esc(shortStep3Model(f.to_model))}</span>`
+          )
+          .join("")}</div>`
+      : "";
+
+    const errorHtml =
+      status === "error"
+        ? `<div class="s3-progress-error"><strong>本次生成未完成：</strong>${esc(humanizeStep3Error(prog.error))}</div>`
+        : "";
+
+    const milestoneText =
+      status === "error"
+        ? "你可以检查模型连接后点击右上角「重试生成详细设计」。"
+        : prog.current_label || "正在推进详细设计生成…";
+
+    return `
+      <div class="s3-progress-head">
+        <div class="s3-progress-title-row">
+          <span class="s3-progress-phase ${status === "error" ? "is-err" : status === "done" ? "is-done" : "is-run"}">${esc(phaseLabel)}</span>
+          <span class="s3-progress-elapsed">已耗时 ${elapsed}s</span>
+        </div>
+        <span class="s3-progress-pct">${pct}%</span>
+      </div>
+      <div class="s3-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+        <div class="s3-progress-fill ${status === "running" ? "is-animated" : ""} ${status === "error" ? "is-err" : ""}" style="width:${pct}%"></div>
+      </div>
+      <div class="s3-progress-metrics">
+        <span class="s3-metric-pill ${sysTot > 0 && sysDone >= sysTot ? "is-done" : ""}">系统 ${sysDone}/${sysTot}</span>
+        <span class="s3-metric-pill ${scnTot > 0 && scnDone >= scnTot ? "is-done" : ""}">场景 ${scnDone}/${scnTot}</span>
+        <span class="s3-metric-pill ${copyDone ? "is-done" : ""}">文案主笔（${copyStateText}）</span>
+        <span class="s3-metric-pill ${echoTot > 0 && echoDone >= echoTot ? "is-done" : ""}">理解回读 ${echoDone}/${echoTot}</span>
+      </div>
+      ${workersHtml}
+      <div class="s3-progress-milestone">${esc(milestoneText)}</div>
+      ${failoversHtml}
+      ${errorHtml}
+    `;
+  }
+
+  function updateStep3ProgressPanel(prog) {
+    const panel = $("step3-progress-panel");
+    const btn = $("btn-run-step3");
+    if (!panel) return;
+    if (!prog || prog.status === "idle") {
+      panel.classList.add("hidden");
+      panel.innerHTML = "";
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "生成详细设计 →";
+      }
+      return;
+    }
+    panel.classList.remove("hidden");
+    panel.classList.toggle("is-error", prog.status === "error");
+    panel.innerHTML = renderStep3ProgressHtml(prog);
+    if (btn) {
+      if (prog.status === "running") {
+        btn.disabled = true;
+        btn.textContent = "各专家并行撰写中…";
+      } else if (prog.status === "error") {
+        btn.disabled = false;
+        btn.textContent = "重试生成详细设计 →";
+      } else {
+        btn.disabled = false;
+        btn.textContent = "生成详细设计 →";
+      }
+    }
+  }
+
+  function startStep3ProgressPoll(pid) {
+    stopStep3ProgressPoll();
+    state.step3PollProjectId = pid;
+    connectLiveStream();
+
+    const tick = async () => {
+      if (
+        state.pageMode !== "workspace" ||
+        state.viewStep !== "step3" ||
+        state.currentProjectId !== pid ||
+        state.step3PollProjectId !== pid
+      ) {
+        stopStep3ProgressPoll();
+        disconnectLiveStream();
+        return;
+      }
+      try {
+        const prog = await api("GET", `/api/projects/${encodeURIComponent(pid)}/step3/progress`);
+        if (
+          state.pageMode !== "workspace" ||
+          state.viewStep !== "step3" ||
+          state.currentProjectId !== pid ||
+          state.step3PollProjectId !== pid
+        ) {
+          return;
+        }
+        state.step3Progress = prog;
+        if (prog.status === "done") {
+          stopStep3ProgressPoll();
+          updateStep3ProgressPanel(prog);
+          const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
+          finishLiveWait();
+          applySessionPayload(data, { autoFollowStage: true });
+          toast("详细设计已生成", "ok");
+          return;
+        }
+        if (prog.status === "error") {
+          stopStep3ProgressPoll();
+          finishLiveWait();
+          updateStep3ProgressPanel(prog);
+          toast(humanizeStep3Error(prog.error), "err");
+          return;
+        }
+        if (prog.status === "idle") {
+          stopStep3ProgressPoll();
+          disconnectLiveStream();
+          updateStep3ProgressPanel(prog);
+          return;
+        }
+        updateStep3ProgressPanel(prog);
+        state.step3PollTimer = setTimeout(tick, 1200);
+      } catch (_) {
+        if (state.step3PollProjectId === pid && state.viewStep === "step3" && state.currentProjectId === pid) {
+          state.step3PollTimer = setTimeout(tick, 2000);
+        }
+      }
+    };
+
+    state.step3PollTimer = setTimeout(tick, 1200);
+  }
+
   function renderStep3(container) {
     const s = state.session;
     const skel = s.step2.frozen_skeleton;
@@ -3631,6 +4220,7 @@
           <div class="stage-bar">
             <div class="stage-bar-left">
               <h2>展开详细设计</h2>
+              ${devHoursBadgeHtml(s)}
               <span class="stage-tag">${skel.systems.length} 个核心系统 · ${skel.world_regions.reduce((a, r) => a + r.leaves.length, 0)} 个关键场景</span>
             </div>
             <div class="stage-bar-tools">
@@ -3639,6 +4229,7 @@
             </div>
           </div>
           ${openNotesRibbonHtml(s, "生成详细设计与文案包时会优先落实你的发言")}
+          <div id="step3-progress-panel" class="s3-progress-panel hidden" aria-live="polite"></div>
           <div class="game-card gold-card outline-preview-card">
             <div class="outline-cols">
               <div class="outline-group">
@@ -3653,26 +4244,88 @@
           </div>
         </div>
       `;
+
+      const pid = s.project_id;
+      if (state.step3Progress && state.step3Progress.project_id === pid && state.step3Progress.status !== "idle") {
+        updateStep3ProgressPanel(state.step3Progress);
+        if (state.step3Progress.status === "running") {
+          startStep3ProgressPoll(pid);
+        }
+      }
+
+      // 页面刷新或切回 Step 3 时，自动探查后端是否已有运行中的生成任务并接续进度条
+      void (async () => {
+        try {
+          const prog = await api("GET", `/api/projects/${encodeURIComponent(pid)}/step3/progress`);
+          if (state.viewStep !== "step3" || state.currentProjectId !== pid || state.pageMode !== "workspace") return;
+          if (prog && prog.status === "running") {
+            state.step3Progress = prog;
+            updateStep3ProgressPanel(prog);
+            startStep3ProgressPoll(pid);
+          } else if (prog && prog.status === "error") {
+            state.step3Progress = prog;
+            updateStep3ProgressPanel(prog);
+          } else if (prog && prog.status === "done") {
+            const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
+            if (Object.keys(data?.session?.step3?.system_fills || {}).length > 0) {
+              applySessionPayload(data, { autoFollowStage: true });
+            }
+          }
+        } catch (_) {
+          /* 忽略探活失败，保留手动按钮 */
+        }
+      })();
+
       $("btn-run-step3").onclick = async () => {
         const el = $("btn-run-step3");
         el.disabled = true;
         el.textContent = "各专家并行撰写中…";
         playTone("deal");
-        startLiveWait({ speaker_key: "specialist:system", speaker_name: "系统专家", suit: "⬡" }, "正在召集各部门同时展开系统规则与场景细节…", { openDrawer: true });
+        startLiveWait(
+          { speaker_key: "specialist:system", speaker_name: "系统专家", suit: "⬡" },
+          "正在召集各部门同时展开系统规则与场景细节…",
+          { openDrawer: true }
+        );
         try {
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step3/fill`, {});
+          const res = await api("POST", `/api/projects/${encodeURIComponent(pid)}/step3/fill`, { async: true });
+          if (res && res.accepted && res.progress) {
+            state.step3Progress = res.progress;
+            updateStep3ProgressPanel(res.progress);
+            startStep3ProgressPoll(pid);
+            return;
+          }
           finishLiveWait();
-          applySessionPayload(data, { autoFollowStage: true });
+          applySessionPayload(res, { autoFollowStage: true });
           toast("详细设计已生成", "ok");
         } catch (err) {
           finishLiveWait();
-          el.disabled = false;
-          el.textContent = "生成详细设计 →";
-          toast(err.message, "err");
+          const errProg = {
+            project_id: pid,
+            status: "error",
+            phase: "error",
+            phase_label: "生成已中断",
+            percent: 0,
+            elapsed_sec: 0,
+            systems_done: 0,
+            systems_total: skel.systems.length,
+            scenes_done: 0,
+            scenes_total: skel.world_regions.reduce((a, r) => a + r.leaves.length, 0),
+            copywriting_done: false,
+            echoes_done: 0,
+            echoes_total: 4,
+            active_workers: [],
+            failovers: [],
+            error: err.message,
+          };
+          state.step3Progress = errProg;
+          updateStep3ProgressPanel(errProg);
+          toast(humanizeStep3Error(err.message), "err");
         }
       };
       return;
     }
+
+    stopStep3ProgressPoll();
 
     const sysTierMap = Object.fromEntries(skel.systems.map((x) => [x.sys_id, x.focus_tier]));
     const sysCards = Object.values(s3.system_fills)
@@ -3765,6 +4418,7 @@
         <div class="stage-bar">
           <div class="stage-bar-left">
             <h2>详细设计</h2>
+            ${devHoursBadgeHtml(s)}
             <span class="stage-tag">点击卡片看详情</span>
           </div>
           <div class="stage-bar-tools">
@@ -4169,6 +4823,7 @@
         <div class="stage-bar">
           <div class="stage-bar-left">
             <h2>质量体检</h2>
+            ${devHoursBadgeHtml(s)}
             <span class="stage-tag">${report.passed ? "9/9 项全部通过" : `${report.issues.length} 项待修`} · 前5分钟新概念 ${report.first_5min_new_concepts}/3 · 重点模块 ${report.anchor_module_count ?? 0}/2 · 已修补 ${patchRounds} 轮</span>
           </div>
           <div class="stage-bar-tools">
@@ -4390,9 +5045,15 @@
             <button class="quiet-btn" id="btn-view-bundle">查看方案文档</button>
             <button class="quiet-btn gold-outline" id="btn-open-delta">局部修改出新版</button>
           </div>
-          <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="quiet-btn" id="btn-push-to-orch-review">送入待确认引擎</button>
-            <button class="primary-btn" id="btn-push-to-orch">✦ 送入制作并启动编排 →</button>
+          <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+            ${
+              IN_STUDIO
+                ? `<button class="quiet-btn" id="btn-push-to-orch-review">送入待确认引擎</button>
+                   <button class="primary-btn" id="btn-push-to-orch">✦ 送入制作并启动编排 →</button>`
+                : `<span class="panel-hint" style="font-size:12px;">请通过 Studio 统一工作台访问，即可送入制作排程（L2）</span>
+                   <button class="quiet-btn" id="btn-push-to-orch-review" disabled title="需通过 Studio 工作台访问">送入待确认引擎</button>
+                   <button class="primary-btn" id="btn-push-to-orch" disabled title="需通过 Studio 工作台访问">✦ 送入制作并启动编排 →</button>`
+            }
           </div>
         </div>
       `
@@ -4429,6 +5090,7 @@
           <div class="pitch-head">
             <div class="pitch-head-left">
               <span class="ds-badge">游戏速览 · ${esc(s.spec_version)}</span>
+              ${devHoursBadgeHtml(s, rev.target_dev_hours)}
               ${s.parent_version ? `<span class="panel-hint">继承自 ${esc(s.parent_version)}</span>` : ""}
             </div>
             <div class="pitch-head-right">
@@ -4545,11 +5207,7 @@
     if (deltaBtn) deltaBtn.onclick = () => openDeltaRfcModal();
     const pushToOrch = async ({ autoStart, triggerBtn, idleLabel }) => {
       if (!IN_STUDIO) {
-        openModal(
-          "策划方案已定稿",
-          "方案文件已导出，可在统一工作台中继续进入制作排程",
-          `<div class="kv-card"><div class="k">导出目录</div><div class="v"><code>${esc(s.frozen_handoff_dir || "")}</code></div></div>`
-        );
+        toast("请通过 Studio 统一工作台访问以送入制作排程", "err");
         return;
       }
       triggerBtn.disabled = true;
@@ -4567,16 +5225,37 @@
           load_mode: res.load_mode,
           auto_started: Boolean(res.auto_started),
           dispatched_groups: res.dispatched_groups || [],
+          l3_loaded: res.l3_loaded,
+          l3_configured: res.l3_configured,
+          l3_error: res.l3_error || "",
+          scenario_approval_required: Boolean(res.scenario_approval_required),
+          dispatch_blockers: res.dispatch_blockers || [],
+          dispatch_job_id: res.dispatch_job_id || "",
         });
-        const dispMsg = (res.dispatched_groups || []).length
-          ? `，已派发 ${res.dispatched_groups.join("、")}`
-          : "";
-        toast(
-          res.auto_started
-            ? `已启动第二层编排（${res.spec_version}${dispMsg}）`
-            : `已送入制作排程（${res.spec_version}），请确认引擎方案`,
-          "ok"
-        );
+        const blockers = Array.isArray(res.dispatch_blockers)
+          ? res.dispatch_blockers
+              .map((b) => (typeof b === "string" ? b : (b?.message || b?.reason || b?.code || JSON.stringify(b))))
+              .filter(Boolean)
+          : (res.dispatch_blockers && typeof res.dispatch_blockers === "object"
+              ? Object.entries(res.dispatch_blockers).map(([k, v]) => `${k}: ${typeof v === "string" ? v : (v?.message || JSON.stringify(v))}`)
+              : []);
+        const dispGroups = Array.isArray(res.dispatched_groups) ? res.dispatched_groups : [];
+        const dispMsg = dispGroups.length ? `，已派发 ${dispGroups.join("、")}` : "";
+
+        if (res.l3_loaded === false && res.l3_configured !== false) {
+          toast(`已送入第二层（${res.spec_version || ""}），但执行层尚未加载该项目：${res.l3_error || "执行层尚未加载该项目"}`, "err");
+        } else if (res.scenario_approval_required) {
+          const blkText = blockers.length ? `（阻塞项：${blockers.slice(0, 2).join("；")}）` : "";
+          toast(`已送入第二层（${res.spec_version || ""}），需先在制作排程完成 G2 验收场景审批后才会开始生产${blkText}`, "err");
+        } else if (blockers.length > 0) {
+          toast(`已送入第二层（${res.spec_version || ""}），但派发受阻：${blockers.slice(0, 3).join("；")}`, "err");
+        } else if (res.dispatch_job_id) {
+          toast(`已提交编排派发任务（${String(res.dispatch_job_id).slice(0, 8)}），正在后台准备...`, "ok");
+        } else if (res.auto_started) {
+          toast(`已启动第二层编排（${res.spec_version || ""}${dispMsg}）`, "ok");
+        } else {
+          toast(`已送入制作排程（${res.spec_version || ""}），请确认引擎方案`, "ok");
+        }
       } catch (err) {
         toast(err.message, "err");
       } finally {
@@ -4640,6 +5319,7 @@
         <div class="kv-card"><div class="k">你的原始想法</div><div class="v">${esc(b.seed_idea)}</div></div>
         <div class="kv-card"><div class="k">项目设定</div><div class="v">
           规模：${esc(SCOPE_ZH[b.scope_tier] || b.scope_tier)}<br/>
+          ${formatDevHours(b.target_dev_hours) ? `规定工期：${esc(formatDevHours(b.target_dev_hours))} 小时<br/>` : ""}
           优先方向：${(b.lead_pillars || []).map((x) => PILLAR_ZH[x] || x).join(" > ")}<br/>
           叙事浓度：${esc(NARRATIVE_WEIGHT_ZH[b.narrative_weight_tier] || b.narrative_weight_tier || "-")}<br/>
           创意方式：${esc(IDEATION_ZH[b.ideation_mode] || b.ideation_mode)} · ${b.input_mode === "form" ? "表单模式" : "自然语言模式"}
@@ -4896,10 +5576,18 @@
   function openDeltaRfcModal(prefill = null) {
     const s = state.session;
     const allReqs = [];
+    const reqsByDiscipline = {};
     for (const d of ["system", "narrative", "art", "audio"]) {
-      for (const item of s.step3.reduced_requirements[d]?.stage_deliverables || []) allReqs.push(item.req_id);
+      for (const item of s.step3?.reduced_requirements?.[d]?.stage_deliverables || []) {
+        const rid = String(item?.req_id || "").trim();
+        if (!rid) continue;
+        allReqs.push(rid);
+        if (!reqsByDiscipline[d]) reqsByDiscipline[d] = rid;
+      }
     }
-    const defaultImpact = allReqs.includes("SYS-002") ? "SYS-002, AUD-002" : allReqs.slice(0, 2).join(", ");
+    const defaultImpact =
+      [reqsByDiscipline.system, reqsByDiscipline.audio].filter(Boolean).join(", ") ||
+      allReqs.slice(0, 2).join(", ");
     let v2Payload = prefill && hasRfcV2Fields(prefill) ? { ...prefill } : null;
 
     const rfcIdVal = prefill?.request_id || `CR-${Date.now().toString().slice(-6)}`;
@@ -4907,8 +5595,8 @@
     const rfcReqsVal = Array.isArray(prefill?.impacted_req_ids)
       ? prefill.impacted_req_ids.join(", ")
       : prefill?.impacted_req_ids || defaultImpact;
-    const rfcProbVal = prefill?.problem_statement || "试玩反馈高危警示偏晚，玩家误以为仍处于安全区。";
-    const rfcDeltaVal = prefill?.requested_delta || "将高危警示与紧绷音乐轨切入阈值从 60 下调至 50。";
+    const rfcProbVal = prefill?.problem_statement || "";
+    const rfcDeltaVal = prefill?.requested_delta || "";
     const rfcSourceVal = DELTA_SOURCE_ZH[prefill?.trigger_source] ? prefill.trigger_source : "playtest_feedback";
 
     const sourceOptionsHtml = Object.entries(DELTA_SOURCE_ZH)
@@ -4945,7 +5633,7 @@
           </div>
           <div class="field full">
             <label>涉及的任务编号（点击下方标签可快速勾选）</label>
-            <input id="rfc-reqs" class="input" value="${esc(rfcReqsVal)}" />
+            <input id="rfc-reqs" class="input" value="${esc(rfcReqsVal)}" placeholder="${allReqs.length ? "点击下方标签，或输入受影响的需求编号（逗号分隔）" : "输入受影响的需求编号（逗号分隔）"}" />
             ${
               allReqs.length
                 ? `<div class="rfc-req-picker" id="rfc-req-picker">${allReqs
@@ -4954,8 +5642,8 @@
                 : ""
             }
           </div>
-          <div class="field full"><label>发现了什么问题</label><textarea id="rfc-prob" class="input" rows="2">${esc(rfcProbVal)}</textarea></div>
-          <div class="field full"><label>打算怎么改</label><textarea id="rfc-delta" class="input" rows="3">${esc(rfcDeltaVal)}</textarea></div>
+          <div class="field full"><label>发现了什么问题</label><textarea id="rfc-prob" class="input" rows="2" placeholder="描述当前版本暴露的具体问题或试玩反馈">${esc(rfcProbVal)}</textarea></div>
+          <div class="field full"><label>打算怎么改</label><textarea id="rfc-delta" class="input" rows="3" placeholder="说明希望如何调整需求或验收标准">${esc(rfcDeltaVal)}</textarea></div>
         </div>
         <div class="form-footer">
           <span class="panel-hint" id="rfc-schema-hint">${v2Payload ? "将携带 change_request/v2 能力边界基线提交" : "小幅微调会自动更新对应文档并生成对比清单"}</span>
@@ -5020,17 +5708,23 @@
         try {
           const parsed = JSON.parse(raw);
           if (!parsed || typeof parsed !== "object") throw new Error("需要 JSON 对象");
-          if (parsed.request_id && $("rfc-id")) $("rfc-id").value = parsed.request_id;
-          if (parsed.trigger_source && DELTA_SOURCE_ZH[parsed.trigger_source] && $("rfc-source")) {
-            $("rfc-source").value = parsed.trigger_source;
+          const rfcIdEl = $("rfc-id");
+          if (parsed.request_id && rfcIdEl) rfcIdEl.value = parsed.request_id;
+          const rfcSourceEl = $("rfc-source");
+          if (parsed.trigger_source && DELTA_SOURCE_ZH[parsed.trigger_source] && rfcSourceEl) {
+            rfcSourceEl.value = parsed.trigger_source;
           }
-          if (parsed.delta_tier && $("rfc-tier")) $("rfc-tier").value = parsed.delta_tier;
-          if (Array.isArray(parsed.impacted_req_ids) && $("rfc-reqs")) {
-            $("rfc-reqs").value = parsed.impacted_req_ids.join(", ");
+          const rfcTierEl = $("rfc-tier");
+          if (parsed.delta_tier && rfcTierEl) rfcTierEl.value = parsed.delta_tier;
+          const rfcReqsEl = $("rfc-reqs");
+          if (Array.isArray(parsed.impacted_req_ids) && rfcReqsEl) {
+            rfcReqsEl.value = parsed.impacted_req_ids.join(", ");
             syncReqChips();
           }
-          if (parsed.problem_statement && $("rfc-prob")) $("rfc-prob").value = parsed.problem_statement;
-          if (parsed.requested_delta && $("rfc-delta")) $("rfc-delta").value = parsed.requested_delta;
+          const rfcProbEl = $("rfc-prob");
+          if (parsed.problem_statement && rfcProbEl) rfcProbEl.value = parsed.problem_statement;
+          const rfcDeltaEl = $("rfc-delta");
+          if (parsed.requested_delta && rfcDeltaEl) rfcDeltaEl.value = parsed.requested_delta;
           v2Payload = hasRfcV2Fields(parsed) ? parsed : null;
           if ($("rfc-v2-slot")) $("rfc-v2-slot").innerHTML = renderRfcV2CapabilityHtml(v2Payload);
           if ($("rfc-schema-hint")) {
@@ -5046,20 +5740,19 @@
       };
     }
 
-    $("btn-submit-rfc").onclick = async () => {
-      const btn = $("btn-submit-rfc");
-      btn.disabled = true;
-      try {
-        const reqs = $("rfc-reqs").value.split(/[，,\s]+/).map((x) => x.trim()).filter(Boolean);
+    const submitRfcBtn = $("btn-submit-rfc");
+    if (submitRfcBtn) {
+      submitRfcBtn.onclick = async () => {
+        const reqs = ($("rfc-reqs")?.value || "").split(/[，,\s]+/).map((x) => x.trim()).filter(Boolean);
         const body = {
           schema_version: v2Payload ? "change_request/v2" : "change_request/v1",
-          request_id: $("rfc-id").value.trim(),
+          request_id: ($("rfc-id")?.value || "").trim(),
           base_spec_version: s.spec_version,
           trigger_source: $("rfc-source")?.value || rfcSourceVal,
-          delta_tier: $("rfc-tier").value,
+          delta_tier: $("rfc-tier")?.value || "TIER_A_LOCAL_TUNING",
           impacted_req_ids: reqs,
-          problem_statement: $("rfc-prob").value.trim(),
-          requested_delta: $("rfc-delta").value.trim(),
+          problem_statement: ($("rfc-prob")?.value || "").trim(),
+          requested_delta: ($("rfc-delta")?.value || "").trim(),
         };
         if (v2Payload) {
           if (v2Payload.escalation_context) body.escalation_context = v2Payload.escalation_context;
@@ -5069,16 +5762,19 @@
           if (Array.isArray(v2Payload.l2_adjustment_history)) body.l2_adjustment_history = v2Payload.l2_adjustment_history;
           if (Array.isArray(v2Payload.recommended_l1_options)) body.recommended_l1_options = v2Payload.recommended_l1_options;
         }
-        const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/delta-rfc`, body);
-        closeModal();
-        await refreshProjectsList();
-        applySessionPayload(data, { autoFollowStage: true });
-        toast(`已生成新版本 ${data.session.spec_version}，请确认定稿`, "ok");
-      } catch (err) {
-        btn.disabled = false;
-        toast(err.message, "err");
-      }
-    };
+        submitRfcBtn.disabled = true;
+        try {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/delta-rfc`, body);
+          closeModal();
+          await refreshProjectsList();
+          applySessionPayload(data, { autoFollowStage: true });
+          toast(`已生成新版本 ${data.session.spec_version}，请确认定稿`, "ok");
+        } catch (err) {
+          if (submitRfcBtn.isConnected) submitRfcBtn.disabled = false;
+          toast(err.message, "err");
+        }
+      };
+    }
   }
 
   const SLOT_PRODUCT_COPY = {
@@ -5134,12 +5830,82 @@
     if ($("mp-back-bottom")) $("mp-back-bottom").onclick = goBack;
   }
 
+  // 与 se_llm/http_client.py 的 DEFAULT_*_API_BASE / default_api_*_for_provider 对齐（前端内置同表）。
+  const MODEL_PROVIDER_DEFAULT_BASES = {
+    magpie: "http://127.0.0.1:3425/v1",
+    openai: "https://api.openai.com/v1",
+    anthropic: "https://api.anthropic.com/v1",
+    google: "https://generativelanguage.googleapis.com/v1beta",
+    deepseek: "https://api.deepseek.com/v1",
+    ollama: "http://127.0.0.1:11434/v1",
+    lmstudio: "http://127.0.0.1:1234/v1",
+  };
+
+  function normalizeModelProvider(provider) {
+    const p = String(provider || "").trim().toLowerCase();
+    if (p === "gemini") return "google";
+    if (p === "claude") return "anthropic";
+    return p;
+  }
+
+  function defaultModelBase(provider, magpieBase = "") {
+    const p = normalizeModelProvider(provider);
+    if (p === "magpie") {
+      const explicit = String(magpieBase || "").trim().replace(/\/+$/, "");
+      return explicit || MODEL_PROVIDER_DEFAULT_BASES.magpie;
+    }
+    return MODEL_PROVIDER_DEFAULT_BASES[p] || "";
+  }
+
   function defaultModelEnv(provider) {
-    if (provider === "magpie") return "MAGPIE_API_KEY";
-    if (provider === "google" || provider === "gemini-cli" || provider === "agy-cli") return "GEMINI_API_KEY";
-    if (provider === "anthropic" || provider === "claude-cli") return "ANTHROPIC_API_KEY";
-    if (provider === "deepseek") return "DEEPSEEK_API_KEY";
+    const p = normalizeModelProvider(provider);
+    if (p === "magpie") return "MAGPIE_API_KEY";
+    if (p === "google" || p === "gemini-cli" || p === "agy-cli") return "GEMINI_API_KEY";
+    if (p === "anthropic" || p === "claude-cli") return "ANTHROPIC_API_KEY";
+    if (p === "deepseek") return "DEEPSEEK_API_KEY";
+    if (p === "ollama") return "OLLAMA_API_KEY";
     return "OPENAI_API_KEY";
+  }
+
+  function normalizeModelBaseForCompare(base) {
+    return String(base || "").trim().replace(/\/+$/, "").toLowerCase();
+  }
+
+  const KNOWN_MODEL_DEFAULT_BASES = new Set([
+    "",
+    ...Object.values(MODEL_PROVIDER_DEFAULT_BASES).map(normalizeModelBaseForCompare),
+  ]);
+
+  function resolveModelProviderSwitch({
+    prevProvider = "",
+    nextProvider = "",
+    apiBase = "",
+    apiKeyEnv = "",
+    isCli = null,
+    magpieBase = "",
+  } = {}) {
+    const prev = normalizeModelProvider(prevProvider);
+    const next = normalizeModelProvider(nextProvider);
+    const nextIsCli = isCli === null ? next.endsWith("-cli") : Boolean(isCli);
+    const rawBase = String(apiBase || "").trim();
+    const rawEnv = String(apiKeyEnv || "").trim();
+    const normalizedBase = normalizeModelBaseForCompare(rawBase);
+    const prevDefaultBase = normalizeModelBaseForCompare(defaultModelBase(prev, magpieBase));
+    const baseIsDefault =
+      !rawBase ||
+      KNOWN_MODEL_DEFAULT_BASES.has(normalizedBase) ||
+      (Boolean(prevDefaultBase) && normalizedBase === prevDefaultBase);
+    const nextBase = nextIsCli
+      ? ""
+      : baseIsDefault
+        ? defaultModelBase(next, magpieBase)
+        : rawBase;
+    const prevDefaultEnv = defaultModelEnv(prev);
+    const nextEnv =
+      !rawEnv || rawEnv.toUpperCase() === prevDefaultEnv
+        ? defaultModelEnv(next)
+        : rawEnv;
+    return { api_base: nextBase, api_key_env: nextEnv };
   }
 
   async function renderModelPoolPage(container, active) {
@@ -5158,7 +5924,7 @@
     if (!active()) return;
 
     const localEnv = data.local_env || { clis: [], env_keys: {}, magpie: null };
-    const magpieInfo = localEnv.magpie || { installed: false, running: false, api_base: "http://127.0.0.1:3425/v1", models: [] };
+    const magpieInfo = localEnv.magpie || { installed: false, running: false, api_base: defaultModelBase("magpie"), models: [] };
     const strategies = data.strategies || [];
     const tagLabels = data.tag_labels || {};
     let strategy = data.strategy || "free_diverse";
@@ -5181,7 +5947,9 @@
     let models = hydrateModels(data.models);
 
     const providersFor = (adapter) =>
-      adapter === "cli" ? ["agy-cli", "gemini-cli", "claude-cli", "codex-cli"] : ["magpie", "google", "openai", "anthropic", "deepseek", "custom"];
+      adapter === "cli"
+        ? ["agy-cli", "gemini-cli", "claude-cli", "codex-cli"]
+        : ["magpie", "google", "openai", "anthropic", "deepseek", "ollama", "lmstudio", "compatible", "custom"];
 
     const VENDOR_ZH = {
       stepfun: "阶跃",
@@ -5247,6 +6015,16 @@
               ? m.runtime
               : m.provider
             : pOpts[0];
+          const baseDefault = defaultModelBase(curProv, magpieInfo.api_base);
+          const basePlaceholder =
+            m.adapter === "cli"
+              ? "本地 CLI 无需 API Base"
+              : curProv === "magpie"
+                ? `接口地址（默认 ${baseDefault}）`
+                : baseDefault
+                  ? `接口地址（默认 ${baseDefault}，留空即用默认）`
+                  : "接口地址（自定义兼容接口地址）";
+          const envPlaceholder = `环境变量名（默认 ${defaultModelEnv(curProv)}）`;
           const tr = m._testRes;
           const testMsgHtml = tr
             ? `<div class="agent-test-msg ${tr.ok ? "ok" : "err"}">${tr.ok ? `✓ 连接正常（${tr.latency_sec}s）` : `✕ ${esc(tr.error_message || "连接失败")}`}</div>`
@@ -5294,8 +6072,8 @@
                         <input class="input" data-pool-field="label" data-pool-idx="${idx}" value="${esc(m.label || "")}" placeholder="显示名称" />
                       </div>
                       <div class="agent-extra">
-                        <input class="input" data-pool-field="api_base" data-pool-idx="${idx}" value="${esc(m.api_base || "")}" placeholder="接口地址（默认 http://127.0.0.1:3425/v1）" ${m.adapter === "cli" ? "disabled" : ""} />
-                        <input class="input" data-pool-field="api_key_env" data-pool-idx="${idx}" value="${esc(m.api_key_env || defaultModelEnv(curProv))}" placeholder="环境变量名（可选）" />
+                        <input class="input" data-pool-field="api_base" data-pool-idx="${idx}" value="${esc(m.api_base || "")}" placeholder="${esc(basePlaceholder)}" ${m.adapter === "cli" ? "disabled" : ""} />
+                        <input class="input" data-pool-field="api_key_env" data-pool-idx="${idx}" value="${esc(m.api_key_env || defaultModelEnv(curProv))}" placeholder="${esc(envPlaceholder)}" />
                         <input class="input" type="password" data-pool-field="_newKey" data-pool-idx="${idx}" value="${esc(m._newKey || "")}" placeholder="${curProv === "magpie" ? "本地网关无需填写密钥" : "输入 API Key"}" />
                       </div>
                       <div style="display:flex; justify-content:flex-end; margin-top:8px;">
@@ -5431,8 +6209,8 @@
           provider: useMagpie ? "magpie" : "openai",
           runtime: "codex-cli",
           model: "",
-          api_base: useMagpie ? magpieInfo.api_base || "http://127.0.0.1:3425/v1" : "",
-          api_key_env: useMagpie ? "MAGPIE_API_KEY" : "OPENAI_API_KEY",
+          api_base: useMagpie ? defaultModelBase("magpie", magpieInfo.api_base) : "",
+          api_key_env: useMagpie ? defaultModelEnv("magpie") : defaultModelEnv("openai"),
           has_api_key: useMagpie,
           vendor: "custom",
           modality: "chat",
@@ -5519,20 +6297,40 @@
         const field = el.dataset.poolField;
         const onChange = () => {
           if (field === "adapter") {
-            models[idx].adapter = el.value;
+            const m = models[idx];
+            const prevProvider = m.adapter === "cli" ? m.runtime || m.provider : m.provider;
             const nextP = providersFor(el.value)[0];
-            models[idx].provider = nextP;
-            if (el.value === "cli") models[idx].runtime = nextP;
-            models[idx].api_key_env = defaultModelEnv(nextP);
+            const patch = resolveModelProviderSwitch({
+              prevProvider,
+              nextProvider: nextP,
+              apiBase: m.api_base,
+              apiKeyEnv: m.api_key_env,
+              isCli: el.value === "cli",
+              magpieBase: magpieInfo.api_base,
+            });
+            m.adapter = el.value;
+            m.provider = nextP;
+            if (el.value === "cli") m.runtime = nextP;
+            m.api_base = patch.api_base;
+            m.api_key_env = patch.api_key_env;
+            if (el.value === "api" && nextP === "magpie") m.has_api_key = true;
             paint();
           } else if (field === "provider") {
-            models[idx].provider = el.value;
-            if (models[idx].adapter === "cli") models[idx].runtime = el.value;
-            models[idx].api_key_env = defaultModelEnv(el.value);
-            if (el.value === "magpie" && !models[idx].api_base) {
-              models[idx].api_base = magpieInfo.api_base || "http://127.0.0.1:3425/v1";
-              models[idx].has_api_key = true;
-            }
+            const m = models[idx];
+            const prevProvider = m.adapter === "cli" ? m.runtime || m.provider : m.provider;
+            const patch = resolveModelProviderSwitch({
+              prevProvider,
+              nextProvider: el.value,
+              apiBase: m.api_base,
+              apiKeyEnv: m.api_key_env,
+              isCli: m.adapter === "cli",
+              magpieBase: magpieInfo.api_base,
+            });
+            m.provider = el.value;
+            if (m.adapter === "cli") m.runtime = el.value;
+            m.api_base = patch.api_base;
+            m.api_key_env = patch.api_key_env;
+            if (m.adapter !== "cli" && el.value === "magpie") m.has_api_key = true;
             paint();
           } else {
             models[idx][field] = el.value;
@@ -5916,8 +6714,95 @@
     const res = await api("GET", "/api/projects");
     state.projects = res.projects || [];
   }
+  function nowHms() {
+    const d = new Date();
+    return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+  }
+
+  function isUserEditingOrModalOpen() {
+    const modalOpen = Boolean($("modal-box") && !$("modal-box").classList.contains("hidden"));
+    const drawerOpen = Boolean($("side-drawer") && !$("side-drawer").classList.contains("hidden"));
+    const active = document.activeElement;
+    const typing = Boolean(active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName));
+    return modalOpen || drawerOpen || typing;
+  }
+
+  function setL1LoadingBar(active) {
+    const el = $("l1-top-loading-bar");
+    if (el) el.classList.toggle("active", Boolean(active));
+  }
+
+  async function pollL1BackendOnce() {
+    if (document.hidden || !state.studioLayerActive || state.l1SyncInFlight) return;
+    if (state.pageMode !== "workspace" || !state.currentProjectId || state.viewStep === "step0") return;
+    state.l1SyncInFlight = true;
+    try {
+      const pid = state.currentProjectId;
+      const prev = state.session;
+      const prevSig = prev
+        ? `${prev.stage}|${prev.spec_version}|${prev.updated_at}|${prev.last_event_seq}|${prev.frozen_canonical_sha256 || ""}`
+        : "";
+      const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
+      if (state.currentProjectId !== pid) return;
+      const next = data?.session;
+      if (!next) return;
+      const nextSig = `${next.stage}|${next.spec_version}|${next.updated_at}|${next.last_event_seq}|${next.frozen_canonical_sha256 || ""}`;
+      state.syncState = "ok";
+      state.lastSyncLabel = nowHms();
+      if (nextSig !== prevSig) {
+        if (isUserEditingOrModalOpen()) {
+          state.session = next;
+          state.directorReview = data.director_review || null;
+          state.reader = data.reader || null;
+          renderTopbar();
+          emitL1State();
+        } else {
+          const prevStage = prev?.stage || "";
+          const stageChanged = prevStage !== next.stage;
+          applySessionPayload(data, {
+            autoFollowStage: stageChanged,
+            triggerDeal: false,
+            userSelected: false,
+            fromStudio: false,
+          });
+          if (stageChanged) {
+            const stInfo = projectStageLabel(next.stage);
+            toast(`已同步后端最新状态：${stInfo.text}`, "ok");
+          }
+        }
+      } else {
+        renderTopbar();
+      }
+    } catch (_) {
+      state.syncState = "offline";
+      renderTopbar();
+    } finally {
+      state.l1SyncInFlight = false;
+      setL1LoadingBar(false);
+    }
+  }
+
+  function startL1SyncPolling() {
+    if (state.l1SyncTimer) clearInterval(state.l1SyncTimer);
+    state.l1SyncTimer = setInterval(() => {
+      void pollL1BackendOnce();
+    }, 5000);
+    if (state.l1VisibilityHandler) {
+      document.removeEventListener("visibilitychange", state.l1VisibilityHandler);
+    }
+    state.l1VisibilityHandler = () => {
+      if (!document.hidden) void pollL1BackendOnce();
+    };
+    document.addEventListener("visibilitychange", state.l1VisibilityHandler);
+  }
+
   async function loadProject(pid, opts = {}) {
+    state.loadProjectSeq = (state.loadProjectSeq || 0) + 1;
+    const reqSeq = state.loadProjectSeq;
     const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
+    if (reqSeq !== state.loadProjectSeq) return;
+    state.syncState = "ok";
+    state.lastSyncLabel = nowHms();
     applySessionPayload(data, {
       autoFollowStage: true,
       triggerDeal: true,
@@ -5929,6 +6814,7 @@
 
   async function boot() {
     if (IN_STUDIO) document.body.classList.add("in-studio");
+    await loadErrorCatalog();
     $("btn-close-drawer").onclick = closeDrawer;
     $("drawer-backdrop").onclick = closeDrawer;
     $("btn-close-modal").onclick = closeModal;
@@ -6026,7 +6912,15 @@
     if ($("btn-chat-replay")) {
       $("btn-chat-replay").onclick = () => replayDiscussion();
     }
-    connectLiveStream();
+    const closeAllSse = () => {
+      disconnectLiveStream({ immediate: true });
+      if (state.sse) {
+        state.sse.close();
+        state.sse = null;
+      }
+    };
+    window.addEventListener("pagehide", closeAllSse);
+    window.addEventListener("beforeunload", closeAllSse);
     $("btn-settings").onclick = () => {
       state.pageMode = state.pageMode === "models" ? "workspace" : "models";
       renderAll();
@@ -6045,6 +6939,7 @@
     $("btn-new-project").onclick = () => {
       setProjectMenuOpen(false);
       playTone("pick");
+      state.missingInL1ProjectId = "";
       state.pageMode = "workspace";
       state.viewStep = "step0";
       saveL1ViewPrefs({ creating_new: true });
@@ -6079,10 +6974,11 @@
         renderAll();
         emitL1State();
       } else {
-        const urlPid = new URLSearchParams(location.search).get("project") || "";
+        const params = new URLSearchParams(location.search);
+        const urlPid = params.get("project") || params.get("project_id") || "";
         const storedPid = safeReadStorage(STUDIO_PROJECT_KEY);
         const prefs = readL1ViewPrefs();
-        if (!urlPid && prefs?.creating_new) {
+        if (!urlPid && prefs?.creating_new && !state.projects.some((p) => p.project_id === storedPid)) {
           state.viewStep = "step0";
           renderAll();
           emitL1State();
@@ -6092,14 +6988,11 @@
               (id) => id && state.projects.some((p) => p.project_id === id)
             ) || pickMostRecentProject(state.projects)?.project_id;
           if (targetPid) {
-            const keepStep =
-              prefs && prefs.project_id === targetPid && prefs.view_step && prefs.view_step !== "step0"
-                ? prefs.view_step
-                : null;
+            // 始终以后端真实 session.stage 为唯一权威，避免 localStorage 旧步骤遮盖最新进度
             await loadProject(targetPid, {
               userSelected: false,
               fromStudio: Boolean(urlPid),
-              preserveViewStep: keepStep,
+              preserveViewStep: null,
             });
           } else {
             state.viewStep = "step0";
@@ -6107,6 +7000,7 @@
             emitL1State();
           }
         }
+        startL1SyncPolling();
       }
     } catch (err) {
       toast(`加载失败：${err.message}`, "err");
@@ -6118,20 +7012,49 @@
         const msg = ev.data || {};
         if (msg.type === "studio:select-project" && msg.project_id) {
           try {
-            if (msg.project_id === state.currentProjectId && state.pageMode === "workspace" && state.viewStep !== "step0") {
+            if (
+              msg.project_id === state.currentProjectId &&
+              state.pageMode === "workspace" &&
+              state.viewStep !== "step0" &&
+              !state.missingInL1ProjectId
+            ) {
               return;
             }
             state.pageMode = "workspace";
             await refreshProjectsList();
             if (state.projects.some((p) => p.project_id === msg.project_id)) {
+              state.missingInL1ProjectId = "";
               await loadProject(msg.project_id, { userSelected: false, fromStudio: true });
             } else {
+              stopStep3ProgressPoll();
+              disconnectLiveStream({ immediate: true });
+              if (state.sse) {
+                state.sse.close();
+                state.sse = null;
+              }
+              state.currentProjectId = "";
+              state.session = null;
+              state.directorReview = null;
+              state.reader = null;
+              state.designBoards = [];
+              state.missingInL1ProjectId = msg.project_id;
               renderAll();
-              toast(`策划构思中暂无项目 ${msg.project_id}，可在此新建或切换其他项目`, "");
             }
           } catch (err) {
             toast(err.message, "err");
           }
+        } else if (msg.type === "studio:new-project") {
+          state.missingInL1ProjectId = "";
+          state.currentProjectId = "";
+          state.session = null;
+          state.directorReview = null;
+          state.reader = null;
+          state.designBoards = [];
+          state.pageMode = "workspace";
+          state.viewStep = "step0";
+          saveL1ViewPrefs({ creating_new: true });
+          renderAll();
+          emitL1State();
         } else if (msg.type === "studio:open-delta-rfc") {
           try {
             state.pageMode = "workspace";
@@ -6176,6 +7099,20 @@
                 enabled.map((p) => `<option value="${esc(p.plugin_id)}">${esc(p.manifest?.name || p.plugin_id)}</option>`).join("");
             })
             .catch(() => {});
+        } else if (msg.type === "studio:layer-active") {
+          const nextActive = Boolean(msg.active);
+          const becameActive = nextActive && !state.studioLayerActive;
+          state.studioLayerActive = nextActive;
+          if (!nextActive) {
+            if (!state.step3PollProjectId && !Object.keys(state.chatTyping || {}).length) {
+              disconnectLiveStream({ immediate: true });
+            }
+          } else if (becameActive) {
+            void pollL1BackendOnce();
+            if (state.step3PollProjectId || Object.keys(state.chatTyping || {}).length) {
+              connectLiveStream();
+            }
+          }
         } else if (msg.type === "studio:request-state") {
           emitL1State();
         }

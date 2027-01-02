@@ -158,7 +158,7 @@ class _GateBase(unittest.TestCase):
         candidate_files: list[str] | None = None,
     ):
         with patch(
-            "orchestrator.verifier.level2_qa.open_http_request",
+            "se_contracts.level2_qa.open_http_request",
             return_value=_FakeResponse(
                 {"choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}]}
             ),
@@ -489,6 +489,43 @@ class ContractExcerptBudgetTests(unittest.TestCase):
         self.assertGreater(budget["max_chars_per_file"], 12000)
         self.assertGreater(budget["max_total_chars"], 60000)
         self.assertGreaterEqual(budget["max_chars_per_file"], 10115)
+
+    def test_build_l2_review_messages_accepts_extra_image_attachments(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            entry = root / "game" / "src" / "main.js"
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_text(MAIN_JS, encoding="utf-8")
+            task = TaskRecord(
+                task_id="QA-FINAL",
+                title="终检",
+                kind=TaskKind.QA_FINAL,
+                dev_stage="DEV_STAGE_4",
+                role="ROLE_QA_INTEG",
+            )
+            l1 = Level1Report(passed=True, check_records=[], details={"changed_files": ["game/src/main.js"]})
+            ctx = {"requirement": {}, "acceptance_criteria": [{"ac_id": "QA-AC1", "text": "ok"}]}
+            plain = build_l2_review_messages(task, ctx, l1, root, ["game/src/main.js"], vision_enabled=True)
+            self.assertIsInstance(plain[1]["content"], str)
+            with_img = build_l2_review_messages(
+                task,
+                ctx,
+                l1,
+                root,
+                ["game/src/main.js"],
+                vision_enabled=True,
+                extra_image_attachments=[
+                    {
+                        "label": "01_ready",
+                        "state": "ready",
+                        "width": 16,
+                        "height": 16,
+                        "data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                    }
+                ],
+            )
+            self.assertIsInstance(with_img[1]["content"], list)
+            self.assertEqual(with_img[1]["content"][1]["type"], "image_url")
 
 
 if __name__ == "__main__":

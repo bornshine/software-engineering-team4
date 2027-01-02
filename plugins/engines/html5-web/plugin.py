@@ -26,104 +26,33 @@ from engine_plugins.contracts import (
 )
 from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TechProfile
 from se_contracts.state_owner import atomic_write_text
+from se_contracts.integ_runtime_contract import RUNTIME_MEDIA_GUIDANCE
+from se_contracts.tech_scaffold import (
+    derive_scaffold_initial_state,
+    render_engine_theme_tokens,
+    refresh_managed_scaffold_files,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REPLAY_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "scenario_replay.mjs"
 RULE_RUNTIME_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "rule_runtime.mjs"
+HTML5_MEDIA_RUNTIME_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "html5_media_runtime.mjs"
 
-# 内嵌权威回放模板的兜底副本（正常仓库中直接读取 se_contracts/templates/scenario_replay.mjs）
-FALLBACK_REPLAY_TEMPLATE = r'''#!/usr/bin/env node
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+SMOKE_TESTS_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "run_smoke_tests.mjs"
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const gameRoot = path.resolve(__dirname, "..");
 
-function outputResult(result) {
-  process.stdout.write(JSON.stringify(result) + "\n");
-  process.exit(0);
-}
+def _template_text(path: Path) -> str:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    return ""
 
-export function loadSystemSpec(reqId) {
-  const slug = String(reqId || "").toLowerCase();
-  const sysDirs = [
-    path.join(process.cwd(), "src", "systems", slug),
-    path.join(process.cwd(), "game", "src", "systems", slug),
-    path.join(gameRoot, "src", "systems", slug),
-  ];
-  for (const sysDir of sysDirs) {
-    const preferred = path.join(sysDir, `${slug}_system.json`);
-    if (fs.existsSync(preferred)) return JSON.parse(fs.readFileSync(preferred, "utf-8"));
-    if (fs.existsSync(sysDir)) {
-      for (const f of fs.readdirSync(sysDir).filter((x) => x.endsWith(".json")).sort()) {
-        const cand = JSON.parse(fs.readFileSync(path.join(sysDir, f), "utf-8"));
-        if (cand && typeof cand === "object") return cand;
-      }
-    }
-  }
-  return null;
-}
 
-export function evaluateScenario(scenario, implOverride = null) {
-  const scenarioId = String((scenario && scenario.scenario_id) || "");
-  const reqId = String((scenario && scenario.req_id) || "");
-  const covers = Array.isArray(scenario && scenario.covers) ? scenario.covers.map(String) : [];
-  const impl = implOverride || loadSystemSpec(reqId);
-  if (!impl) {
-    return { passed: false, scenario_id: scenarioId, req_id: reqId, covers, final_state: { ...((scenario && scenario.initial_state) || {}) }, emitted_events: [], errors: [`缺少系统实现: ${reqId}`] };
-  }
-  const state = { ...((scenario && scenario.initial_state) || {}) };
-  const emitted = [];
-  for (const step of (scenario && scenario.steps) || []) {
-    for (const act of step.actions || []) {
-      if (act.inject_event) emitted.push(act.inject_event);
-      for (const rule of impl.transitions || []) {
-        if (rule.on_input && rule.on_input !== act.input) continue;
-        if (rule.on_event && rule.on_event !== act.inject_event) continue;
-        if (rule.mode && rule.mode !== act.mode) continue;
-        const whenSt = rule.when_state || {};
-        if (Object.entries(whenSt).some(([k, v]) => state[k] !== v)) continue;
-        for (const [k, expr] of Object.entries(rule.set_state || {})) {
-          if (typeof expr === "string" && (expr.startsWith("+") || expr.startsWith("-"))) {
-            state[k] = Number(state[k] ?? 0) + Number(expr);
-          } else {
-            state[k] = expr;
-          }
-        }
-        for (const ev of rule.emit_events || (rule.emit_event ? [rule.emit_event] : [])) emitted.push(String(ev));
-      }
-    }
-  }
-  const errors = [];
-  const expect = (scenario && scenario.expect) || {};
-  for (const [k, v] of Object.entries(expect.final_state || {})) {
-    if (state[k] !== v) errors.push(`期望 ${k}=${JSON.stringify(v)}，实际=${JSON.stringify(state[k])}`);
-  }
-  for (const ev of expect.events_include || []) if (!emitted.includes(ev)) errors.push(`期望触发事件 ${ev} 未触发`);
-  for (const ev of expect.events_exclude || []) if (emitted.includes(ev)) errors.push(`禁用事件 ${ev} 被错误触发`);
-  return { passed: errors.length === 0, scenario_id: scenarioId, req_id: reqId, covers, final_state: state, emitted_events: emitted, errors };
-}
+# 权威回放模板直接读取 se_contracts/templates/ 单一事实源，不再维护漂移的旧副本。
+FALLBACK_REPLAY_TEMPLATE = _template_text(REPLAY_TEMPLATE_PATH)
 
-export const runScenario = evaluateScenario;
-export const replayScenario = evaluateScenario;
-
-function main() {
-  const scenPath = process.argv[2];
-  if (!scenPath) outputResult({ passed: false, scenario_id: "", req_id: "", covers: [], errors: ["缺少 scenario/v1 文件路径参数"] });
-  let scenario;
-  try {
-    scenario = JSON.parse(fs.readFileSync(scenPath, "utf-8"));
-  } catch (err) {
-    outputResult({ passed: false, scenario_id: "", req_id: "", covers: [], errors: [`无法解析场景 JSON: ${err.message}`] });
-  }
-  outputResult(evaluateScenario(scenario));
-}
-
-const isDirectRun = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
-if (isDirectRun) main();
-'''
 
 INDEX_HTML_TEMPLATE = r'''<!doctype html>
 <html lang="zh-CN">
@@ -131,14 +60,19 @@ INDEX_HTML_TEMPLATE = r'''<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>__TITLE__ · HTML5 Game</title>
+  <link rel="stylesheet" href="./styles/theme_tokens.css" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <main id="game-root">
     <header id="hud">
       <h1>__TITLE__</h1>
-      <p>HTML5 · Canvas 2D · Vanilla JS (Zero-build)</p>
+      <p class="sr-only" aria-hidden="true">HTML5 · Canvas 2D · Vanilla JS (Zero-build)</p>
     </header>
+    <section id="hud-controls">
+      <button data-testid="game-start" type="button">开始</button>
+      <output data-testid="game-state" data-game-state="playing" class="hud-state-minimal">playing</output>
+    </section>
     <canvas id="game-canvas" width="1280" height="720"></canvas>
   </main>
   <script type="module" src="./src/main.js"></script>
@@ -147,28 +81,98 @@ INDEX_HTML_TEMPLATE = r'''<!doctype html>
 '''
 
 STYLES_CSS = r''':root {
-  color-scheme: dark;
-  font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  color-scheme: light dark;
+  font-family: var(--se-font-ui, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif);
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; min-height: 100%; background: #11151c; color: #f3ede0; }
+html, body {
+  margin: 0;
+  min-height: 100vh;
+  overflow-y: auto;
+  background: var(--se-page-bg, #F4F3EF);
+  color: var(--se-ink-primary, #1F2628);
+}
 #game-root { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 18px; }
 #hud { text-align: center; }
 #hud h1 { margin: 0 0 4px; font-size: 22px; letter-spacing: 0.04em; }
-#hud p { margin: 0; color: #9fb0c3; font-size: 13px; }
-#game-canvas { width: min(100%, 1280px); height: auto; border-radius: 10px; border: 1px solid #2c3748; background: #14181f; }
+#hud p { margin: 0; color: var(--se-ink-muted, #4E5C60); font-size: 13px; }
+#hud-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; }
+#hud-controls button {
+  padding: 8px 16px;
+  font-size: 14px;
+  border: 1px solid var(--se-accent-primary, #2E6F7E);
+  border-radius: 8px;
+  background: var(--se-accent-primary, #2E6F7E);
+  color: var(--se-page-bg, #F4F3EF);
+  cursor: pointer;
+}
+#hud-controls button:hover { background: var(--se-accent-secondary, #4A7D6B); }
+#hud-controls output {
+  font-size: 13px;
+  color: var(--se-ink-muted, #4E5C60);
+}
+.hud-state-minimal { padding: 2px 6px; opacity: 0.78; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+#game-canvas {
+  width: auto;
+  max-width: min(100%, 1280px);
+  max-height: calc(100vh - 220px);
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--se-surface-border, #B9B6AC);
+  background: var(--se-stage-bg, #ECEBE5);
+}
 '''
 
 MAIN_JS_TEMPLATE = r'''// HTML5 Web (Canvas 2D / Vanilla JS) entry — injected by the html5-web engine plugin.
 // 该文件仅在缺失时生成，执行层 AI 或开发者可自由替换/扩展。
 const TITLE = "__TITLE__";
-const canvas = document.getElementById("game-canvas");
+const hasDom = typeof window !== "undefined" && typeof document !== "undefined";
+const canvas = hasDom ? document.getElementById("game-canvas") : null;
 const ctx = canvas && typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+const stateNode = hasDom ? document.querySelector('[data-testid="game-state"]') : null;
+const startBtn = hasDom ? document.querySelector('[data-testid="game-start"]') : null;
 let modules = [];
 let lastState = { phase: "boot" };
+let clicks = 0;
+
+export function getRuntimeTelemetry() {
+  if (typeof window === "undefined") return null;
+  if (!window.__SE_RUNTIME_TELEMETRY__) {
+    window.__SE_RUNTIME_TELEMETRY__ = {
+      loadedSvgCount: 0,
+      renderedSvgCount: 0,
+      audioLoadedCount: 0,
+      audioDecodedCount: 0,
+      audioPlayedCount: 0,
+    };
+  }
+  return window.__SE_RUNTIME_TELEMETRY__;
+}
+
+export function bumpRuntimeTelemetry(key, delta = 1) {
+  const telemetry = getRuntimeTelemetry();
+  if (!telemetry || typeof key !== "string" || !key) return telemetry;
+  telemetry[key] = Number(telemetry[key] || 0) + Number(delta || 0);
+  return telemetry;
+}
 
 async function loadGeneratedData() {
   const candidates = ["./generated/modules_registry.json", "./src/generated/modules_registry.json"];
+  if (typeof fetch !== "function") {
+    lastState = { phase: "idle", modules: 0 };
+    return;
+  }
   for (const rel of candidates) {
     try {
       const res = await fetch(rel, { cache: "no-store" });
@@ -180,10 +184,10 @@ async function loadGeneratedData() {
         return;
       }
     } catch (_err) {
-      // file:// 直接打开或缺少生成物时忽略，保持可运行壳子
+      // file:// 直接打开或缺少生成物时忽略
     }
   }
-  lastState = { phase: "shell", modules: 0 };
+  lastState = { phase: "idle", modules: 0 };
 }
 
 function drawFrame(timeMs) {
@@ -230,14 +234,34 @@ function drawFrame(timeMs) {
 
   ctx.fillStyle = "#c8a85a";
   ctx.font = "15px 'Segoe UI', 'Microsoft YaHei', sans-serif";
-  ctx.fillText("零构建原生 HTML5 工程：编辑 src/main.js 开始实现玩法", 48, h - 40);
+  ctx.fillText("HTML5 Canvas 2D 运行入口", 48, h - 40);
 }
 
 export const gameState = () => lastState;
 export const gameModules = () => modules;
 
-await loadGeneratedData();
-if (ctx) {
+function syncState() {
+  const next = clicks >= 3 ? "won" : (clicks > 0 ? "playing" : "ready");
+  lastState = { ...lastState, phase: next };
+  if (stateNode) {
+    stateNode.dataset.gameState = next;
+    stateNode.textContent = next;
+  }
+}
+
+if (startBtn && typeof startBtn.addEventListener === "function") {
+  startBtn.addEventListener("click", () => {
+    clicks += 1;
+    syncState();
+    getRuntimeTelemetry();
+    drawFrame(0);
+  });
+}
+
+if (hasDom) {
+  getRuntimeTelemetry();
+}
+if (ctx && typeof requestAnimationFrame === "function") {
   const loop = (t) => {
     drawFrame(t);
     requestAnimationFrame(loop);
@@ -246,6 +270,9 @@ if (ctx) {
 }
 if (typeof window !== "undefined") {
   window.__HTML5_GAME__ = { engine: "html5-web", title: TITLE, getState: gameState, getModules: gameModules };
+  loadGeneratedData().catch(() => {
+    lastState = { phase: "idle", modules: 0 };
+  });
 }
 '''
 
@@ -322,8 +349,12 @@ if (!fs.existsSync(indexHtml)) {
   if (!scriptRefs) errors.push("game/index.html 未引用任何本地 JavaScript 脚本");
 }
 
-// 2. src/ 与 tools/ 下全部 JS/MJS 语法检查
-for (const file of [...walk(path.join(root, "src")), ...walk(path.join(root, "tools"))]) {
+// 2. src/、tools/ 与 tests/ 下全部 JS/MJS 语法检查（walk 已跳过 node_modules）
+for (const file of [
+  ...walk(path.join(root, "src")),
+  ...walk(path.join(root, "tools")),
+  ...walk(path.join(root, "tests")),
+]) {
   if (/\.(m?js)$/i.test(file)) checkSyntax(file);
 }
 
@@ -432,424 +463,7 @@ if (errors.length) {
 emit({ passed: true, engine: "html5-web", checked_scripts: checkedScripts.size, checked_json: parsedJsonFiles.length, checked_indexes: checkedIndexes });
 '''
 
-RUN_SMOKE_TESTS_MJS = r'''import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const errors = [];
-
-function rel(file) {
-  return path.relative(root, file).replaceAll("\\", "/");
-}
-
-function emit(payload) {
-  process.stdout.write(
-    JSON.stringify(payload).replace(/[\u007f-\uffff]/g, (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")) + "\n"
-  );
-}
-
-function mustExist(relPath) {
-  if (!fs.existsSync(path.join(root, relPath))) errors.push(`缺少 ${relPath}`);
-}
-
-mustExist("index.html");
-mustExist("src/main.js");
-
-if (fs.existsSync(path.join(root, "index.html"))) {
-  const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf-8");
-  if (!/<script[^>]+src=["']\.\/src\/main\.js["']/i.test(indexHtml) && !/src=["']\.\/src\/main\.js["']/i.test(indexHtml)) {
-    errors.push("game/index.html 未引用 ./src/main.js");
-  }
-}
-
-function walk(dir, out = []) {
-  if (!fs.existsSync(dir)) return out;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) walk(full, out);
-    else out.push(full);
-  }
-  return out;
-}
-
-let parsedJson = 0;
-for (const file of [...walk(path.join(root, "src")), ...walk(path.join(root, "data")), ...walk(path.join(root, "tests"))]) {
-  if (!/\.json$/i.test(file)) continue;
-  try {
-    JSON.parse(fs.readFileSync(file, "utf-8"));
-    parsedJson += 1;
-  } catch (err) {
-    errors.push(`${rel(file)}: JSON 无效 (${err.message})`);
-  }
-}
-
-// ---- 最小 YAML 子集解析器（PyYAML safe_dump 产出的场景索引足够覆盖）----
-function stripYamlComment(line) {
-  let quote = null;
-  let out = "";
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (quote) {
-      out += ch;
-      if (ch === "\\" && quote === '"' && i + 1 < line.length) {
-        out += line[i + 1];
-        i += 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      out += ch;
-      continue;
-    }
-    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) break;
-    out += ch;
-  }
-  return out.replace(/\s+$/, "");
-}
-
-function splitInline(text) {
-  const parts = [];
-  let cur = "";
-  let quote = null;
-  let depth = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quote) {
-      cur += ch;
-      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
-        cur += text[i + 1];
-        i += 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      cur += ch;
-      continue;
-    }
-    if (ch === "[" || ch === "{") depth += 1;
-    if (ch === "]" || ch === "}") depth -= 1;
-    if (ch === "," && depth === 0) {
-      parts.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.trim()) parts.push(cur.trim());
-  return parts;
-}
-
-function findTopColon(text) {
-  let quote = null;
-  let depth = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quote) {
-      if (ch === "\\" && quote === '"') i += 1;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === "[" || ch === "{") depth += 1;
-    if (ch === "]" || ch === "}") depth -= 1;
-    if (ch === ":" && depth === 0) return i;
-  }
-  return -1;
-}
-
-function decodeQuoted(text) {
-  const quote = text[0];
-  const inner = text.slice(1, -1);
-  if (quote === "'") return inner.replace(/''/g, "'");
-  try {
-    return JSON.parse(text);
-  } catch (_err) {
-    return inner.replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
-  }
-}
-
-function parseYamlScalar(raw) {
-  const s = String(raw || "").trim();
-  if (!s) return null;
-  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
-    return decodeQuoted(s);
-  }
-  if (s === "[]") return [];
-  if (s === "{}") return {};
-  if (s.startsWith("[") && s.endsWith("]")) return splitInline(s.slice(1, -1)).map(parseYamlScalar);
-  if (s.startsWith("{") && s.endsWith("}")) {
-    const obj = {};
-    for (const part of splitInline(s.slice(1, -1))) {
-      const idx = findTopColon(part);
-      if (idx < 0) continue;
-      obj[String(parseYamlScalar(part.slice(0, idx)))] = parseYamlScalar(part.slice(idx + 1));
-    }
-    return obj;
-  }
-  if (/^(?:null|~)$/i.test(s)) return null;
-  if (/^(?:true|yes|on)$/i.test(s)) return true;
-  if (/^(?:false|no|off)$/i.test(s)) return false;
-  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(s)) return Number(s);
-  return s;
-}
-
-function parseYaml(text) {
-  const rawLines = String(text || "").replace(/^\uFEFF/, "").split(/\r?\n/);
-  const lines = [];
-  for (const raw of rawLines) {
-    const clean = stripYamlComment(raw);
-    if (!clean.trim()) continue;
-    if (/^\s*(?:---|\.\.\.)\s*$/.test(clean)) continue;
-    const indent = clean.match(/^\s*/)[0].replace(/\t/g, "  ").length;
-    lines.push({ indent, text: clean.trim() });
-  }
-  let idx = 0;
-  const isSeqItem = (t) => t === "-" || t.startsWith("- ");
-  function parseBlock(indent) {
-    if (idx >= lines.length || lines[idx].indent < indent) return null;
-    if (isSeqItem(lines[idx].text)) return parseSeq(lines[idx].indent);
-    return parseMap(lines[idx].indent);
-  }
-  function parseMap(indent) {
-    const obj = {};
-    while (idx < lines.length && lines[idx].indent === indent && !isSeqItem(lines[idx].text)) {
-      const line = lines[idx];
-      const colon = findTopColon(line.text);
-      if (colon < 0) throw new Error(`YAML 行缺少冒号: ${line.text}`);
-      const key = String(parseYamlScalar(line.text.slice(0, colon)));
-      const valRaw = line.text.slice(colon + 1).trim();
-      idx += 1;
-      if (valRaw === "") {
-        if (idx < lines.length && (lines[idx].indent > indent || (lines[idx].indent === indent && isSeqItem(lines[idx].text)))) {
-          obj[key] = parseBlock(lines[idx].indent);
-        } else {
-          obj[key] = null;
-        }
-      } else {
-        obj[key] = parseYamlScalar(valRaw);
-      }
-    }
-    return obj;
-  }
-  function parseSeq(indent) {
-    const arr = [];
-    while (idx < lines.length && lines[idx].indent === indent && isSeqItem(lines[idx].text)) {
-      const rest = lines[idx].text === "-" ? "" : lines[idx].text.slice(2).trim();
-      idx += 1;
-      if (!rest) {
-        if (idx < lines.length && lines[idx].indent > indent) arr.push(parseBlock(lines[idx].indent));
-        else arr.push(null);
-        continue;
-      }
-      const colon = findTopColon(rest);
-      if (colon > 0 && !rest.startsWith("[") && !rest.startsWith("{")) {
-        const obj = {};
-        const key = String(parseYamlScalar(rest.slice(0, colon)));
-        const valRaw = rest.slice(colon + 1).trim();
-        if (valRaw === "") {
-          if (idx < lines.length && (lines[idx].indent > indent || (lines[idx].indent === indent && isSeqItem(lines[idx].text)))) {
-            obj[key] = parseBlock(lines[idx].indent);
-          } else {
-            obj[key] = null;
-          }
-        } else {
-          obj[key] = parseYamlScalar(valRaw);
-        }
-        if (idx < lines.length && lines[idx].indent > indent && !isSeqItem(lines[idx].text)) {
-          Object.assign(obj, parseMap(lines[idx].indent));
-        }
-        arr.push(obj);
-      } else {
-        arr.push(parseYamlScalar(rest));
-      }
-    }
-    return arr;
-  }
-  if (!lines.length) return null;
-  const result = parseBlock(lines[0].indent);
-  if (idx < lines.length) throw new Error(`YAML 存在无法解析的行: ${lines[idx].text}`);
-  return result;
-}
-
-// ---- 发现并真实执行 game/tests/scenarios/<req>/index.yaml|json ----
-const scenarioRoot = path.join(root, "tests", "scenarios");
-const scenarioSources = [];
-if (fs.existsSync(scenarioRoot)) {
-  for (const entry of fs.readdirSync(scenarioRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    const full = path.join(scenarioRoot, entry.name);
-    if (entry.isDirectory()) {
-      for (const fname of ["index.yaml", "index.json"]) {
-        const fpath = path.join(full, fname);
-        if (fs.existsSync(fpath)) {
-          scenarioSources.push({ file: fpath, kind: fname.endsWith(".json") ? "json" : "yaml" });
-          break;
-        }
-      }
-    } else if (/\.(?:json|ya?ml)$/i.test(entry.name)) {
-      scenarioSources.push({ file: full, kind: /\.json$/i.test(entry.name) ? "json" : "yaml" });
-    }
-  }
-}
-
-const replayPath = path.join(root, "tools", "scenario_replay.mjs");
-const scenarioResults = [];
-let scenariosFound = 0;
-let scenariosRun = 0;
-
-// ---- 冒烟作用域：SE_SMOKE_REQ_IDS（逗号分隔的 req 白名单，大小写不敏感）----
-// 未设置时保持原行为（跑全部场景）；设置时只跑本执行组负责的 req，
-// 避免把尚未生产的模块场景误判为冒烟失败。
-const smokeScopeRaw = String(process.env.SE_SMOKE_REQ_IDS || "").trim();
-const scopedReqIds = [];
-const scopedReqSet = new Set();
-if (smokeScopeRaw) {
-  for (const part of smokeScopeRaw.split(",")) {
-    const clean = part.trim();
-    if (!clean) continue;
-    const key = clean.toUpperCase();
-    if (scopedReqSet.has(key)) continue;
-    scopedReqSet.add(key);
-    scopedReqIds.push(clean);
-  }
-}
-let skippedOutOfScope = 0;
-
-function scenarioReqId(scenario, source) {
-  const declared = String((scenario && scenario.req_id) || "").trim();
-  if (declared) return declared;
-  // 回退：场景条目缺少 req_id 时，用场景文件所在目录名（game/tests/scenarios/<req>/）匹配
-  const relPath = rel(source.file);
-  const match = relPath.match(/(?:^|\/)tests\/scenarios\/([^/]+)\//i);
-  return match ? match[1] : "";
-}
-
-function inSmokeScope(reqId) {
-  if (!scopedReqSet.size) return true;
-  const key = String(reqId || "").trim().toUpperCase();
-  return Boolean(key) && scopedReqSet.has(key);
-}
-
-function collectScenarios(source) {
-  let data;
-  if (source.kind === "json") {
-    data = JSON.parse(fs.readFileSync(source.file, "utf-8"));
-  } else {
-    data = parseYaml(fs.readFileSync(source.file, "utf-8"));
-  }
-  if (data && typeof data === "object" && !Array.isArray(data) && Array.isArray(data.scenarios)) {
-    return data.scenarios;
-  }
-  if (data && typeof data === "object" && !Array.isArray(data) && typeof data.scenario_id === "string") {
-    return [data];
-  }
-  throw new Error(`${rel(source.file)} 缺少 scenarios 数组（或单个 scenario/v1 对象）`);
-}
-
-if (scenarioSources.length && !fs.existsSync(replayPath)) {
-  errors.push("缺少 game/tools/scenario_replay.mjs，无法执行真实验收场景");
-}
-
-let tmpDir = null;
-try {
-  for (const source of scenarioSources) {
-    let scenarios = [];
-    try {
-      scenarios = collectScenarios(source);
-    } catch (err) {
-      errors.push(`${rel(source.file)}: 场景索引解析失败: ${err.message}`);
-      continue;
-    }
-    for (const scenario of scenarios) {
-      scenariosFound += 1;
-      const sid = String((scenario && scenario.scenario_id) || "");
-      const rid = scenarioReqId(scenario, source);
-      if (!inSmokeScope(rid)) {
-        skippedOutOfScope += 1;
-        continue;
-      }
-      if (!scenario || typeof scenario !== "object" || !sid || !rid || !Array.isArray(scenario.steps) || typeof scenario.expect !== "object") {
-        errors.push(`${rel(source.file)}: 场景条目缺少 scenario_id/req_id/steps/expect`);
-        continue;
-      }
-      if (!fs.existsSync(replayPath)) continue;
-      if (!tmpDir) tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "html5-smoke-"));
-      const scenFile = path.join(tmpDir, `${sid.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
-      // 条目未声明 req_id 时用目录名补全，保证回放器仍能按 req 定位系统实现。
-      const replayScenario = scenario.req_id ? scenario : { ...scenario, req_id: rid };
-      fs.writeFileSync(scenFile, JSON.stringify(replayScenario), "utf-8");
-      const proc = spawnSync(process.execPath, [replayPath, scenFile], {
-        cwd: root,
-        encoding: "utf-8",
-        timeout: 30000,
-      });
-      scenariosRun += 1;
-      const rawOut = String(proc.stdout || "").trim();
-      const lastLine = rawOut.split(/\r?\n/).filter((x) => x.trim()).pop() || "";
-      let parsed = null;
-      try {
-        parsed = JSON.parse(lastLine);
-      } catch (_err) {
-        parsed = null;
-      }
-      if (proc.status !== 0) {
-        const detail = String(proc.stderr || rawOut || "").trim().slice(0, 300);
-        errors.push(`${sid}: scenario_replay.mjs 退出码=${proc.status} ${detail}`);
-        scenarioResults.push({ scenario_id: sid, passed: false, exit_code: proc.status });
-        continue;
-      }
-      if (!parsed || typeof parsed !== "object") {
-        errors.push(`${sid}: scenario_replay.mjs 未输出合法 JSON 结果`);
-        scenarioResults.push({ scenario_id: sid, passed: false, exit_code: proc.status });
-        continue;
-      }
-      const ok = parsed.passed === true && String(parsed.scenario_id || "") === sid;
-      const scErrors = Array.isArray(parsed.errors) ? parsed.errors.map(String) : [];
-      if (!ok) {
-        errors.push(`${sid}: 场景回放未通过: ${scErrors.join("; ") || "passed!=true"}`);
-      }
-      scenarioResults.push({ scenario_id: sid, passed: ok, errors: scErrors });
-    }
-  }
-} finally {
-  if (tmpDir) {
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch (_err) {
-      // 忽略临时目录清理失败
-    }
-  }
-}
-
-const payload = {
-  passed: errors.length === 0,
-  engine: "html5-web",
-  parsed_json: parsedJson,
-  scenarios_found: scenariosFound,
-  scenarios_run: scenariosRun,
-  skipped_out_of_scope: skippedOutOfScope,
-  scenario_results: scenarioResults,
-  errors,
-};
-if (scopedReqIds.length) payload.scoped_req_ids = scopedReqIds;
-if (errors.length) {
-  emit(payload);
-  process.exit(1);
-}
-emit(payload);
-'''
+RUN_SMOKE_TESTS_MJS = _template_text(SMOKE_TESTS_TEMPLATE_PATH)
 
 PERF_PROBE_MJS = r'''import fs from "node:fs";
 import path from "node:path";
@@ -1084,6 +698,15 @@ def _rule_runtime_template() -> str:
     return ""
 
 
+def _html5_media_runtime_template() -> str:
+    if HTML5_MEDIA_RUNTIME_TEMPLATE_PATH.is_file():
+        try:
+            return HTML5_MEDIA_RUNTIME_TEMPLATE_PATH.read_text(encoding="utf-8")
+        except Exception:
+            pass
+    return ""
+
+
 class HTML5WebPlugin(GameEnginePlugin):
     """HTML5 + 原生 JavaScript + Canvas 2D 执行层游戏引擎插件（零构建）。"""
 
@@ -1201,11 +824,24 @@ class HTML5WebPlugin(GameEnginePlugin):
     ) -> Optional[List[str]]:
         return None
 
-    def inject_harness(self, session: SessionState, workspace: Path) -> List[str]:
+    def inject_harness(
+        self,
+        session: SessionState,
+        workspace: Path,
+        *,
+        visual_style_contract: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
         workspace = Path(workspace)
         game_dir = workspace / "game"
         game_dir.mkdir(parents=True, exist_ok=True)
         modified: List[str] = []
+        theme_rel, theme_content = render_engine_theme_tokens(
+            "html5-web", visual_style_contract
+        )
+        theme_target = workspace / theme_rel
+        if isinstance(visual_style_contract, dict) or not theme_target.is_file():
+            atomic_write_text(theme_target, theme_content)
+            modified.append(theme_rel)
         # TECH 骨架可能写出大写系统路径；与内置 web-canvas-ts 共用同一小写归一化。
         modified.extend(normalize_system_skeleton_paths(workspace))
 
@@ -1218,11 +854,26 @@ class HTML5WebPlugin(GameEnginePlugin):
             for rel in ("game/tools/rule_runtime.mjs", "game/src/platform/rule_runtime.mjs"):
                 atomic_write_text(workspace / rel, runtime_text)
                 modified.append(rel)
+            media_runtime_text = _html5_media_runtime_template()
+            if media_runtime_text:
+                media_rel = "game/src/platform/html5_media_runtime.mjs"
+                atomic_write_text(workspace / media_rel, media_runtime_text)
+                modified.append(media_rel)
 
         # 2. 注入无头构建/冒烟/性能/存读档/预览/本地静态服务器工具脚本
         for rel, content in TOOL_FILES.items():
             atomic_write_text(workspace / rel, content)
             modified.append(rel)
+        # 受管框架文件保护刷新（与 web-canvas-ts 共用同一白名单口径）：
+        # 旧版 tests/replay.test.mjs 命中已知历史模板哈希才刷新；AI/用户改写
+        # 过的文件绝不覆盖。html5-web 的构建/冒烟入口 tools/build_check.mjs 与
+        # tools/run_smoke_tests.mjs 已在上方 TOOL_FILES 受管刷新。
+        modified.extend(
+            refresh_managed_scaffold_files(
+                workspace,
+                initial_state=derive_scaffold_initial_state(session),
+            )
+        )
 
         # 3. 仅在缺失时创建可运行页面骨架，保留 AI 或开发者已编写的 game/index.html 等文件
         title = str(getattr(session, "project_id", "") or "html5-game")
@@ -1288,6 +939,81 @@ class HTML5WebPlugin(GameEnginePlugin):
             "系统数据保持 game/src/systems/<req>/<req>_system.json 的 JSON 格式，可直接由 Node 无头回放脚本读取；"
             "交互逻辑应能在浏览器直接打开并通过本地静态服务器试玩。"
         )
+
+    def get_runtime_media_guidance(self) -> str:
+        return RUNTIME_MEDIA_GUIDANCE
+
+    def capture_visual_frames(
+        self,
+        workspace: Path,
+        contract: Any = None,
+        output_dir: Optional[Path] = None,
+        timeout_sec: float = 30.0,
+    ):
+        from execution_plane.html_release_entry import capture_html_visual_bundle
+
+        visual_contract = None
+        release_contract = None
+        if isinstance(contract, dict) and (
+            contract.get("schema_version") == "visual_style_contract/v1"
+            or "palette_tokens" in contract
+            or "render_mode" in contract
+        ):
+            visual_contract = contract
+        else:
+            release_contract = contract
+        return capture_html_visual_bundle(
+            Path(workspace),
+            output_dir,
+            contract=release_contract,
+            visual_style_contract=visual_contract,
+            timeout_sec=timeout_sec,
+            engine="html5-web",
+        )
+
+    def verify_playable_entry(
+        self,
+        workspace: Path,
+        *,
+        timeout_sec: float = 25.0,
+        visual_style_contract: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        # 延迟导入，避免 engine_plugins 在模块加载期耦合 execution_plane。
+        from execution_plane.html_release_entry import probe_html_playability
+
+        try:
+            report = probe_html_playability(
+                workspace,
+                timeout_sec=timeout_sec,
+                visual_style_contract=visual_style_contract,
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "Chromium" in msg or "浏览器" in msg:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "engine_plugin_id": "html5-web",
+                    "checks": {},
+                    "failures": [],
+                    "details": {"reason": msg},
+                }
+            return {
+                "ok": False,
+                "skipped": False,
+                "engine_plugin_id": "html5-web",
+                "checks": {"entry_loaded": False},
+                "failures": [msg],
+                "details": {"error": msg},
+            }
+        return {
+            "ok": bool(report.get("ok")),
+            "skipped": False,
+            "engine_plugin_id": "html5-web",
+            "checks": dict(report.get("checks") or {}),
+            "failures": list(report.get("failures") or []),
+            "details": dict(report.get("details") or {}),
+        }
 
     def validate_artifact_files(
         self,

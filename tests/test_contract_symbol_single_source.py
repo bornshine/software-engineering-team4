@@ -5,8 +5,8 @@
 2. 真实 fixture 的所有任务提示都不出现未声明契约 ID（不再有 ST_CURSE_LOCKED 幻影状态）；
 3. submittedEvidence/currentDay/phase/final_state 等合法内部键不被当成契约 ID 拒绝；
 4. 真实未声明的 ST_/EVT_/IN_ 仍被识别为 unknown-contract-id（含紧贴中文的写法）；
-5. 领域提示（frame_priority_semantics / contract_action_event_mapping）只引用已声明 ID，
-   契约不含相关 ID 时整体不呈现；无白名单时示例退化为不可被契约正则匹配的占位符。
+5. 上下文提示零项目特判：不注入硬编码项目的领域提示/动作映射，只使用真实契约
+   ID 与 requirement/ADR 数据；无通用提示时安全返回空映射。
 """
 
 from __future__ import annotations
@@ -113,50 +113,32 @@ class TestContractSymbolSingleSource(unittest.TestCase):
             for ghost in GHOST_IDS:
                 self.assertNotIn(ghost, text, f"{task_id} 提示不应出现 {ghost}")
 
-    def test_real_fixture_presents_domain_hints_only_from_declared_ids(self) -> None:
+    def test_real_fixture_prompt_is_contract_driven_without_legacy_domain_hints(self) -> None:
         allowed = flatten_contract_ids(contract_id_whitelist(self.session.state_events))
         tech_ctx = self._pack("TECH-001")
         req = tech_ctx["requirement"]
-        self.assertIn("frame_priority_semantics", req)
-        self.assertIn("ST_WATER_CURSE_STAGE", req["frame_priority_semantics"])
-        self.assertIn("锁定", req["frame_priority_semantics"])
-        self.assertEqual(
-            find_unknown_contract_ids(req["frame_priority_semantics"], allowed), []
-        )
-        mapping = req.get("contract_action_event_mapping") or []
-        self.assertEqual(len(mapping), 5)
-        for entry in mapping:
-            self.assertIn(entry["contract_ref"], allowed)
-            self.assertEqual(
-                find_unknown_contract_ids(json.dumps(entry, ensure_ascii=False), allowed), []
-            )
+        self.assertNotIn("frame_priority_semantics", req)
+        self.assertNotIn("contract_action_event_mapping", req)
+        mentioned = set(find_contract_identifiers(json.dumps(tech_ctx, ensure_ascii=False)))
+        self.assertLessEqual(mentioned, set(allowed), sorted(mentioned - set(allowed)))
         # 其它工种不注入 TECH 领域提示
         for task_id in ("SYS-001", "NAR-001"):
             if task_id in self.session.tasks:
                 other_req = self._pack(task_id)["requirement"]
                 self.assertNotIn("contract_action_event_mapping", other_req)
 
-    def test_hints_are_filtered_by_declared_ids(self) -> None:
+    def test_hints_are_generic_zero_pollution(self) -> None:
+        from se_contracts import context as context_module
+
+        self.assertFalse(hasattr(context_module, "_FRAME_PRIORITY_SEMANTICS_HINT"))
+        self.assertFalse(hasattr(context_module, "_CONTRACT_ACTION_EVENT_MAPPING_HINTS"))
         custom = {"states": ["ST_A"], "events": ["EVT_B"], "inputs": ["IN_C"]}
         self.assertEqual(contract_hints_for(custom), {})
         self.assertEqual(contract_hints_for(set()), {})
         self.assertEqual(contract_hints_for(None), {})
-        # 只声明了部分 frame 提示引用的 ID → 整条提示不呈现，绝不改写或新造 ID
-        partial = contract_hints_for(
-            {"ST_WATER_CURSE_STAGE", "ST_COURT_SUSPICION", "EVT_DEBATE_EXPOSED"}
-        )
-        self.assertEqual(partial, {})
-        # 只声明末条 mapping 引用的 input（该条 guidance 不再引用其它契约 ID）
-        only_last = contract_hints_for({"IN_ADVANCE_PHASE_SWITCH_PHASE"})
-        self.assertEqual(list(only_last), ["contract_action_event_mapping"])
-        self.assertEqual(
-            [e["contract_ref"] for e in only_last["contract_action_event_mapping"]],
-            ["IN_ADVANCE_PHASE_SWITCH_PHASE"],
-        )
-        # 接受裸 ID 列表
         allow_all = flatten_contract_ids(contract_id_whitelist(self.session.state_events))
-        self.assertIn("frame_priority_semantics", contract_hints_for(allow_all))
-        self.assertEqual(len(contract_hints_for(allow_all)["contract_action_event_mapping"]), 5)
+        self.assertEqual(contract_hints_for(allow_all), {})
+        self.assertEqual(contract_hints_for(["IN_ADVANCE_PHASE_SWITCH_PHASE"]), {})
 
     # ---- 3. 合法内部键不被误拒 ------------------------------------------
     def test_internal_symbol_keys_are_not_contract_ids(self) -> None:

@@ -19,7 +19,7 @@ from engine_plugins.contracts import (
     normalize_system_skeleton_paths,
 )
 from engine_plugins.registry import EnginePluginRegistry
-from orchestrator.tech_bootstrap import get_task_writable_paths
+from se_contracts.contracts_builder import get_task_writable_paths
 from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.context import pack_task_context
 from se_contracts.handoff import load_handoff_bundle
@@ -247,17 +247,9 @@ class SharedContractPromptSymbolTest(unittest.TestCase):
             ctx["output_contract"]["allowed_contract_ids"]["states"],
             [s.id for s in contract.states],
         )
-        semantics = ctx["requirement"]["frame_priority_semantics"]
-        for phrase in (
-            "锁定不可再升",
-            "ST_WATER_CURSE_STAGE",
-            "ST_COURT_SUSPICION",
-            "仅在同一结算帧同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED",
-            "强制优先结算 EVT_BREAK_CURSE",
-            "丢弃该帧的 EVT_DEBATE_EXPOSED",
-            "不得永久抑制之后帧的疑心结算与暴露事件",
-        ):
-            self.assertIn(phrase, semantics)
+        # 零项目特判：上下文不注入硬编码项目的领域状态机提示。
+        self.assertNotIn("frame_priority_semantics", ctx["requirement"])
+        self.assertNotIn("contract_action_event_mapping", ctx["requirement"])
 
     def test_unauthorized_symbol_stripped_from_requirement_text(self) -> None:
         bundle = load_handoff_bundle(FIXTURE)

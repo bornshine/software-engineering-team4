@@ -10,7 +10,7 @@ from contextlib import closing
 from uuid import uuid4
 
 from se_contracts.hashing import delivery_index_matches, delivery_index_sha256, stable_json_sha256
-from se_contracts.integration import INTEGRATION_OWNER_EXECUTION, INTEGRATION_OWNER_ORCHESTRATOR, TOTAL_EVENT_SOURCE
+from se_contracts.integration import INTEGRATION_OWNER_EXECUTION, TOTAL_EVENT_SOURCE
 from se_contracts.protocol import IntegrationError
 from se_contracts.release_plan import is_xintegr_task
 from se_contracts.schemas import OrchestratorError, TaskKind, TaskStatus
@@ -20,7 +20,7 @@ from .config import DISCIPLINES
 from .integ_runtime import (
     enrich_context as _enrich_integ_context,
     is_integ_task,
-    write_scope_for as _integ_write_scope,
+    runtime_write_scope as _integ_write_scope,
 )
 from .revision import artifact_input, edit_overlay, fingerprint_items, source_input
 from .rework import downstream, impacted
@@ -55,12 +55,6 @@ class _ServiceDispatchMixin:
                     task = session.tasks.get(tid)
                     if task and tid not in owned and (task.history or task.state not in (TaskStatus.PENDING, TaskStatus.READY)):
                         raise OrchestratorError("ERR_EXEC_CONFIG", f"目标规格不能接管原编排器已处理的任务 {tid}。")
-        if (plan and draft["groups"] and self.integration_owner == INTEGRATION_OWNER_ORCHESTRATOR
-                and self.e8_adapter is not None and self.workspace_mgr is not None):
-            try:
-                self.e8_adapter.check_delta_workspace(self.workspace_mgr, session)
-            except IntegrationError as exc:
-                raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
         return draft
 
     def delta_reacceptance(self, session, draft):
@@ -78,18 +72,6 @@ class _ServiceDispatchMixin:
     @staticmethod
     def _module(group):
         return group["manifest"]["groups"][0]["gdd_ref"]
-
-    def _historical_packages(self, db, key, group):
-        module = self._module(group)
-        yield from group.get("revoked_deliveries", [])
-        for (state,) in db.execute("SELECT state FROM execution_plans WHERE project_id=? AND spec_version<>?", key):
-            for past in json.loads(state)["dispatched"].values():
-                if self._module(past) != module or not group["items"].keys() & past["items"].keys():
-                    continue
-                receipt = past["delivery"]
-                if receipt and receipt["status"] == "MILESTONE_ACTIVE":
-                    yield receipt
-                yield from past.get("revoked_deliveries", [])
 
     def _carry_delta(self, db, key, session, bundle, plan, group):
         if not session.parent_version or not bundle.diff_summary:
@@ -133,12 +115,181 @@ class _ServiceDispatchMixin:
             summary["dirty_ids"] = sorted(set(summary["dirty_ids"]) | (group["items"].keys() - reused))
 
     @staticmethod
-    def _ownership_blocker(session, entries):
-        conflicts = sorted({tid for entry in entries for tid in entry["task_ids"]
-                            if session.tasks[tid].state not in (TaskStatus.PENDING, TaskStatus.READY) or session.tasks[tid].history})
+    def _ownership_blocker(session, entries, *, ignore_task_ids=None):
+        ignored = set(ignore_task_ids or ())
+        conflicts = sorted({
+            tid for entry in entries for tid in entry["task_ids"]
+            if tid not in ignored
+            and (session.tasks[tid].state not in (TaskStatus.PENDING, TaskStatus.READY) or session.tasks[tid].history)
+        })
         if conflicts:
             return {"task_ids": conflicts, "message": f"源任务 {'、'.join(conflicts)} 已由原编排器处理，保留其工程产物和状态。"}
         return None
+
+    def _hydrate_carried_reused_items(
+        self,
+        db,
+        key,
+        session,
+        bundle,
+        plan,
+        group,
+        carried_reused_tasks,
+        *,
+        full_group_reused: bool = False,
+    ):
+        """Hydrate verified cross-version reused items into APPROVED state on L3.
+
+        Verifies every declared file's SHA-256 against either the parent version's
+        MERGED TotalMerger Git repo or parent execution_plans MILESTONE_ACTIVE
+        artifacts. Never marks an item APPROVED on hash mismatch or unmerged source:
+        raises ERR_EXEC_CONFLICT when ``full_group_reused=True`` (so L2 falls back
+        to dirty rerun), or leaves the item QUEUED in a half-reused group.
+        """
+        import base64 as _b64
+
+        if not isinstance(carried_reused_tasks, dict) or not carried_reused_tasks:
+            return [], {}
+        blob_store = getattr(self.remote, "blob_store", None)
+        merger = self._get_total_merger() if hasattr(self, "_get_total_merger") else None
+        hydrated_ids = []
+        hydrated_artifacts = {}
+
+        for tid, cred in sorted(carried_reused_tasks.items()):
+            item = (group.get("items") or {}).get(tid)
+            if not isinstance(item, dict) or not isinstance(cred, dict):
+                continue
+            from_spec = str(cred.get("from_spec_version") or session.parent_version or "").strip()
+            file_hashes = cred.get("file_hashes") if isinstance(cred.get("file_hashes"), dict) else {}
+            if not from_spec or from_spec == key[1] or not file_hashes:
+                if full_group_reused:
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", f"复用任务 {tid} 缺少有效父版本或文件哈希凭证。")
+                continue
+
+            verified_blobs = None
+            source_gid = str(cred.get("source_group_id") or group["group_id"])
+            last_error = ""
+
+            # Source 1: Parent TotalMerger MERGED repo (authoritative in execution mode).
+            if merger is not None and hasattr(merger, "read_parent_verified_blobs"):
+                try:
+                    blobs, _commit, _vmode = merger.read_parent_verified_blobs(
+                        key[0],
+                        from_spec,
+                        source_group_id=source_gid,
+                        candidate_commit=cred.get("candidate_commit"),
+                        file_hashes=file_hashes,
+                        allowed_scope=item["write_scope"],
+                    )
+                    verified_blobs = blobs
+                except IntegrationError as exc:
+                    last_error = str(exc)
+                    if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
+                        if full_group_reused:
+                            raise OrchestratorError("ERR_EXEC_CONFLICT", f"复用基线校验失败 ({tid}): {last_error}") from exc
+                        continue
+
+            # Source 2: Parent SQLite execution_plans (MILESTONE_ACTIVE delivery) fallback.
+            if verified_blobs is None:
+                previous = self._load(db, (key[0], from_spec))
+                if previous:
+                    past_group = (previous.get("dispatched") or {}).get(source_gid)
+                    if past_group is None:
+                        past_group = next(
+                            (
+                                pg for pg in (previous.get("dispatched") or {}).values()
+                                if tid in (pg.get("items") or {})
+                            ),
+                            None,
+                        )
+                    past_delivery = (past_group or {}).get("delivery") or {}
+                    past_item = ((past_group or {}).get("items") or {}).get(tid) or {}
+                    past_versions = past_item.get("versions") or []
+                    if (
+                        past_delivery.get("status") == "MILESTONE_ACTIVE"
+                        and past_item.get("state") == "APPROVED"
+                        and past_versions
+                    ):
+                        past_files = {
+                            str(f.get("path")): f
+                            for f in (past_versions[-1].get("files") or [])
+                            if isinstance(f, dict) and f.get("path")
+                        }
+                        candidate_blobs = {}
+                        ok_all = True
+                        for rel_path, expected_sha in sorted(file_hashes.items()):
+                            norm_path = str(rel_path).replace("\\", "/").lstrip("./")
+                            f_entry = past_files.get(norm_path)
+                            if f_entry is None or not is_path_allowed(norm_path, item["write_scope"]):
+                                ok_all = False
+                                last_error = f"父版本缺少复用文件或路径越界: {norm_path}"
+                                break
+                            raw = _svc().artifact_bytes(f_entry, blob_store=blob_store)
+                            if hashlib.sha256(raw).hexdigest() != str(expected_sha):
+                                ok_all = False
+                                last_error = f"父版本复用文件哈希不匹配: {norm_path}"
+                                break
+                            candidate_blobs[norm_path] = raw
+                        if ok_all and candidate_blobs:
+                            verified_blobs = candidate_blobs
+
+            if not verified_blobs:
+                if full_group_reused:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT",
+                        f"复用基线校验失败 ({tid}): {last_error or '父版本未合流或缺少匹配文件'}",
+                    )
+                continue
+
+            files_payload = []
+            files_map = {}
+            for norm_path, raw in sorted(verified_blobs.items()):
+                sha = hashlib.sha256(raw).hexdigest()
+                files_map[norm_path] = sha
+                try:
+                    text_val = raw.decode("utf-8")
+                    f_obj = {"path": norm_path, "sha256": sha, "bytes": len(raw), "text": text_val}
+                except UnicodeDecodeError:
+                    f_obj = {
+                        "path": norm_path,
+                        "sha256": sha,
+                        "bytes": len(raw),
+                        "base64": _b64.b64encode(raw).decode("ascii"),
+                    }
+                files_payload.append(f_obj)
+
+            art_sha = stable_json_sha256(files_map)
+            artifact = {
+                "artifact_id": tid,
+                "version": 1,
+                "producer": "carried_baseline",
+                "worker_mode": "carried",
+                "verification_mode": str(cred.get("verification_mode") or "real"),
+                "input_sha256": artifact_input(group, item),
+                "files": files_payload,
+                "sha256": art_sha,
+                "bindings": [],
+                "checks": [
+                    {
+                        "check_id": "CARRIED.BASELINE.HASH",
+                        "result": "PASS",
+                        "evidence": {
+                            "from_spec_version": from_spec,
+                            "candidate_commit": cred.get("candidate_commit"),
+                        },
+                    }
+                ],
+                "carried_from_version": from_spec,
+            }
+            item["versions"] = [artifact]
+            item["state"] = "APPROVED"
+            item["state_revision"] = max(1, int(item.get("state_revision") or 0) + 1)
+            item["carried_from_version"] = from_spec
+            item["claim"] = None
+            hydrated_ids.append(tid)
+            hydrated_artifacts[tid] = artifact
+
+        return hydrated_ids, hydrated_artifacts
 
     @staticmethod
     def _pin_upstream(group, active):
@@ -230,8 +381,8 @@ class _ServiceDispatchMixin:
         self._report_capacity(db, key, plan, self._capacity(db, session, plan), session=session)
         return plan
 
-    def _require_unowned_tasks(self, session, entries):
-        blocker = self._ownership_blocker(session, entries)
+    def _require_unowned_tasks(self, session, entries, *, ignore_task_ids=None):
+        blocker = self._ownership_blocker(session, entries, ignore_task_ids=ignore_task_ids)
         if blocker:
             raise OrchestratorError("ERR_EXEC_CONFLICT", blocker["message"], {"task_ids": blocker["task_ids"]})
 
@@ -258,7 +409,7 @@ class _ServiceDispatchMixin:
         active_states = {"EXECUTING", "SUBMITTED", "SCREENING", "PENDING_GOD", "WAITING_DISPOSITION"}
         if any(item.get("state") in active_states for item in items.values()):
             return False
-        if group.get("revoked_deliveries"):
+        if group.get("revoked_deliveries") or group.get("cancelled_inflight") or group.get("release_rework_receipt"):
             return True
         return any(item.get("state") in {"REJECTED_BY_GOD", "SCREEN_REJECTED"} for item in items.values())
 
@@ -681,20 +832,7 @@ class _ServiceDispatchMixin:
         source = TOTAL_EVENT_SOURCE if self.integration_owner == INTEGRATION_OWNER_EXECUTION else "orchestrator"
         self._emit(db, key, group, "task_package_tech_result", delivery, source, source)
 
-    def _verify_production_e8(self, session, bundle, plan, group):
-        receipt = group["delivery"]
-        if not self.e8_check_config:
-            if receipt.get("production_evidence_required"):
-                raise IntegrationError("E8_CHECK_CONFIG", "正式 E8 必须保留真实证据门配置。")
-            return
-        require(self.e8_adapter is not None, "独立执行层不负责 E8 证据校验。")
-        scope = self.e8_adapter.replay_scope(plan, session, group)
-        try:
-            self.e8_adapter.verify_e8_checks(self.workspace_mgr, session, group, receipt, self.e8_check_config(session, bundle), scope)
-        except (OSError, ValueError, OrchestratorError) as exc:
-            raise IntegrationError("E8_CHECK_CONFIG", str(exc)) from exc
-
-    def _group_action(self, db, key, plan, group, session, bundle, action, body, *, prepare_e8, checked_e8,
+    def _group_action(self, db, key, plan, group, session, bundle, action, body, *,
                       roster=None, checked_ai=None):
         require(not group.get("pending_review"), "请先确认待裁决的打回记录。")
         revision = body.get("expected_revision")
@@ -762,60 +900,7 @@ class _ServiceDispatchMixin:
                 self._emit(db, key, group, "task_package_delivered", deliver_payload,
                            actor="human_director", attachment=attachment)
             elif action == "receive":
-                require(self.e8_adapter is not None, "E8 技术接收由编排层执行。")
-                allowed = {"DELIVERED", "TECH_REJECTED"}
-                if self.e8_check_config and delivery and delivery["status"] == "TECH_ACCEPTED" and not delivery.get("promotion_pending"):
-                    try:
-                        self._verify_production_e8(session, bundle, plan, group)
-                    except IntegrationError:
-                        allowed.add("TECH_ACCEPTED")
-                require(delivery and delivery["status"] in allowed, "需要先由人类终验并交付，或既有证据已失效。")
-                require(self.e8_check_config or not delivery.get("production_evidence_required"),
-                        "正式 E8 必须保留真实证据门配置。")
-                for field in ("candidate_commit", "candidate_tree", "integration_base", "verification", "accepted_at", "failure",
-                              "tree_files", "managed_outputs", "check_version", "e8_evidence"):
-                    delivery.pop(field, None)
-                try:
-                    if not self.e8_check_config or prepare_e8:
-                        # Legacy E8 consumes a group instead of an artifact map.
-                        review_group = copy.deepcopy(group)
-                        for tid, artifact in self._total_artifacts(group, session, bundle).items():
-                            review_group["items"][tid]["versions"][-1] = artifact
-                    if not self.e8_check_config:
-                        receipt = self.e8_adapter.prepare_package(self.workspace_mgr, session, bundle, review_group,
-                                                                  self._historical_packages(db, key, group))
-                    elif prepare_e8:
-                        config = self.e8_check_config(session, bundle)
-                        candidate_receipt = self.e8_adapter.prepare_package(self.workspace_mgr, session, bundle, review_group,
-                                                                            self._historical_packages(db, key, group), formal=True)
-                        candidate_receipt.update(candidate_id=delivery["candidate_id"], package_sha256=delivery["package_sha256"])
-                        target = self.e8_adapter.e8_target(session, group, candidate_receipt, config,
-                                                           self.e8_adapter.replay_scope(plan, session, group), uuid4().hex)
-                        return {"prepared_e8": candidate_receipt, "target": target, "check_config": config}
-                    else:
-                        delivery["production_evidence_required"] = True
-                        if isinstance(checked_e8, IntegrationError):
-                            raise checked_e8
-                        if not checked_e8:
-                            raise IntegrationError("E8_EVIDENCE_STALE", "缺少本次正式验收的候选证据。")
-                        receipt = checked_e8
-                        if any(receipt[field] != delivery[field] for field in ("candidate_id", "package_sha256")):
-                            raise IntegrationError("E8_EVIDENCE_STALE", "本次证据的任务包已变化。")
-                        config = self.e8_check_config(session, bundle)
-                        self.e8_adapter.verify_e8_checks(self.workspace_mgr, session, group, receipt, config,
-                                                         self.e8_adapter.replay_scope(plan, session, group))
-                        self.e8_adapter.verify_prepared_package(self.workspace_mgr, session, receipt)
-                except IntegrationError as exc:
-                    if self.e8_check_config:
-                        delivery["production_evidence_required"] = True
-                    self._tech_rejected(db, key, group, exc)
-                except (OSError, ValueError, OrchestratorError) as exc:
-                    if self.e8_check_config:
-                        delivery["production_evidence_required"] = True
-                    self._tech_rejected(db, key, group, IntegrationError("INTEG_IO", str(exc)))
-                else:
-                    delivery.update(status="TECH_ACCEPTED", accepted_at=_svc().utc_now_iso(), **receipt)
-                    self._emit(db, key, group, "task_package_tech_result", delivery, "orchestrator", "orchestrator")
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "E8 技术接收由编排层执行。")
             elif action == "activate":
                 require(delivery and delivery["status"] == "TECH_ACCEPTED", "技术接收完成后才可确认里程碑。")
                 require(delivery["candidate_commit"] == body.get("integration_commit")
@@ -825,17 +910,11 @@ class _ServiceDispatchMixin:
                 audit_id = str(body.get("audit_id") or "").strip()
                 require(bool(approver) and bool(audit_id),
                         "activate 需要显式人工批准 actor/approved_by 与 audit_id，禁止自动写 human_director。")
-                try:
-                    self._verify_production_e8(session, bundle, plan, group)
-                except IntegrationError as exc:
-                    self._tech_rejected(db, key, group, exc)
-                else:
-                    delivery["promotion_pending"] = {
-                        "approved_by": approver,
-                        "approved_at": _svc().utc_now_iso(),
-                        "audit_id": audit_id,
-                    }
+                delivery["promotion_pending"] = {
+                    "approved_by": approver,
+                    "approved_at": _svc().utc_now_iso(),
+                    "audit_id": audit_id,
+                }
             else:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", "未知执行操作。")
         group["state_revision"] += 1
-

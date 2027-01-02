@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import contextvars
+import copy
 import json
 import logging
+import re
+import sqlite3
+import time
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integration import (
@@ -50,50 +56,758 @@ from .total_adapter import is_delegated
 
 logger = logging.getLogger("execution_plane.total_merger")
 
+_QA_FINAL_PROGRESS_CB: contextvars.ContextVar[Optional[Callable[[Dict[str, Any]], None]]] = (
+    contextvars.ContextVar("qa_final_progress_cb", default=None)
+)
+
+
+def set_qa_final_progress_callback(
+    cb: Optional[Callable[[Dict[str, Any]], None]],
+) -> contextvars.Token:
+    """Bind a per-execution-context progress callback for ``run_qa_final``."""
+    return _QA_FINAL_PROGRESS_CB.set(cb)
+
+
+def reset_qa_final_progress_callback(token: contextvars.Token) -> None:
+    """Restore the previous ``run_qa_final`` progress callback."""
+    _QA_FINAL_PROGRESS_CB.reset(token)
+
+
+# ---------------------------------------------------------------------------
+# INV-7：QA-FINAL 报告 append-only 证据历史
+# ---------------------------------------------------------------------------
+# 旧列 total_integration.qa_final_report 继续写最新一份（保持既有 UI/API 不变），
+# 同时每轮完整报告追加到独立的 total_qa_final_history 表；旧库首次访问自动建表，
+# 并回填旧列当前遗留的最新报告（如 proj-de635b 的历史末轮）。
+QA_FINAL_HISTORY_TABLE = "total_qa_final_history"
+_QA_FINAL_HISTORY_LIMIT_DEFAULT = 50
+_QA_FINAL_HISTORY_LIMIT_MAX = 200
+_QA_FINAL_HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS total_qa_final_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    spec_version TEXT NOT NULL,
+    round_no INTEGER NOT NULL,
+    rework_generation INTEGER NOT NULL DEFAULT 0,
+    head_commit TEXT,
+    head_tree TEXT,
+    report_sha256 TEXT NOT NULL,
+    verdict TEXT,
+    passed INTEGER NOT NULL DEFAULT 0,
+    report TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_total_qa_final_history_project
+    ON total_qa_final_history (project_id, spec_version, round_no);
+"""
+
+
+def _history_db_path(store_or_db: Any) -> Optional[Path]:
+    db_path = getattr(store_or_db, "db_path", None)
+    if db_path is None and isinstance(store_or_db, (str, Path)):
+        db_path = store_or_db
+    return Path(db_path) if db_path else None
+
+
+def _ensure_qa_final_history_table(conn: sqlite3.Connection) -> None:
+    conn.executescript(_QA_FINAL_HISTORY_SCHEMA)
+
+
+def _decode_history_report(raw: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _insert_qa_final_history_row(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    spec_version: str,
+    round_no: int,
+    report_data: Dict[str, Any],
+    created_at: str,
+) -> None:
+    report_json = json.dumps(report_data, ensure_ascii=False, sort_keys=True)
+    report_sha = stable_json_sha256(report_data)
+    verdict = str(report_data.get("verdict") or "")
+    if not verdict:
+        verdict = "PASS" if report_data.get("passed") else (
+            "NO_VERDICT" if report_data.get("blocking_reasons") and
+            any("no_verdict" in str(x) for x in report_data.get("blocking_reasons") or [])
+            else "REJECT"
+        )
+    conn.execute(
+        f"INSERT INTO {QA_FINAL_HISTORY_TABLE}"
+        " (project_id, spec_version, round_no, rework_generation, head_commit,"
+        " head_tree, report_sha256, verdict, passed, report, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            project_id,
+            spec_version,
+            int(round_no),
+            int(report_data.get("rework_generation") or 0),
+            report_data.get("head_commit"),
+            report_data.get("head_tree"),
+            report_sha,
+            verdict,
+            1 if report_data.get("passed") else 0,
+            report_json,
+            created_at or _tm().utc_now_iso(),
+        ),
+    )
+
+
+def _backfill_latest_qa_final_history(
+    conn: sqlite3.Connection, project_id: str, spec_version: str
+) -> int:
+    """旧库迁移：历史表为空且 total_integration 已有最新报告时补录一条。"""
+    existing = conn.execute(
+        f"SELECT COUNT(*) FROM {QA_FINAL_HISTORY_TABLE} WHERE project_id=? AND spec_version=?",
+        (project_id, spec_version),
+    ).fetchone()[0]
+    if existing:
+        return 0
+    try:
+        row = conn.execute(
+            "SELECT qa_final_report, updated_at FROM total_integration"
+            " WHERE project_id=? AND spec_version=?",
+            (project_id, spec_version),
+        ).fetchone()
+    except sqlite3.Error:
+        return 0
+    if row is None:
+        return 0
+    old_report = _decode_history_report(row[0])
+    if not old_report:
+        return 0
+    _insert_qa_final_history_row(
+        conn,
+        project_id=project_id,
+        spec_version=spec_version,
+        round_no=1,
+        report_data=old_report,
+        created_at=str(old_report.get("verified_at") or row[1] or _tm().utc_now_iso()),
+    )
+    return 1
+
+
+def record_qa_final_history(
+    store_or_db: Any,
+    project_id: str,
+    spec_version: str,
+    report_data: Dict[str, Any],
+    *,
+    created_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """追加一轮 QA-FINAL 完整报告到不可变历史表（并确保旧库自动建表/回填）。"""
+    _validate_id(project_id, "project_id")
+    _validate_id(spec_version, "spec_version")
+    db_path = _history_db_path(store_or_db)
+    if db_path is None:
+        raise ValueError("total merger store 缺少 db_path，无法记录 QA-FINAL 历史。")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        _ensure_qa_final_history_table(conn)
+        _backfill_latest_qa_final_history(conn, project_id, spec_version)
+        current_max = conn.execute(
+            f"SELECT COALESCE(MAX(round_no), 0) FROM {QA_FINAL_HISTORY_TABLE}"
+            " WHERE project_id=? AND spec_version=?",
+            (project_id, spec_version),
+        ).fetchone()[0]
+        round_no = int(current_max or 0) + 1
+        stamp = created_at or _tm().utc_now_iso()
+        _insert_qa_final_history_row(
+            conn,
+            project_id=project_id,
+            spec_version=spec_version,
+            round_no=round_no,
+            report_data=report_data,
+            created_at=stamp,
+        )
+        conn.commit()
+        return {
+            "round": round_no,
+            "report_sha256": stable_json_sha256(report_data),
+            "verdict": str(report_data.get("verdict") or ""),
+            "created_at": stamp,
+        }
+    finally:
+        conn.close()
+
+
+def read_qa_final_history(
+    store_or_db: Any,
+    project_id: str,
+    spec_version: str,
+    *,
+    limit: int = _QA_FINAL_HISTORY_LIMIT_DEFAULT,
+    include_report: bool = True,
+) -> List[Dict[str, Any]]:
+    """受控读取 QA-FINAL 证据历史（按轮次升序，最近 limit 条；缺表自动建/回填）。"""
+    _validate_id(project_id, "project_id")
+    _validate_id(spec_version, "spec_version")
+    try:
+        limit_int = int(limit)
+    except (TypeError, ValueError):
+        limit_int = _QA_FINAL_HISTORY_LIMIT_DEFAULT
+    limit_int = max(0, min(limit_int, _QA_FINAL_HISTORY_LIMIT_MAX))
+    if limit_int == 0:
+        return []
+    db_path = _history_db_path(store_or_db)
+    if db_path is None or not db_path.is_file():
+        return []
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        try:
+            _ensure_qa_final_history_table(conn)
+            _backfill_latest_qa_final_history(conn, project_id, spec_version)
+            conn.commit()
+        except sqlite3.Error:
+            # 只读库兜底：表不存在时返回空历史，不阻断读取。
+            conn.rollback()
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (QA_FINAL_HISTORY_TABLE,),
+            ).fetchone()
+            if not has_table:
+                return []
+        rows = conn.execute(
+            f"SELECT round_no, report_sha256, verdict, passed, rework_generation,"
+            f" head_commit, head_tree, report, created_at FROM {QA_FINAL_HISTORY_TABLE}"
+            " WHERE project_id=? AND spec_version=?"
+            " ORDER BY round_no DESC, id DESC LIMIT ?",
+            (project_id, spec_version, limit_int),
+        ).fetchall()
+    finally:
+        conn.close()
+    out: List[Dict[str, Any]] = []
+    for row in reversed(rows):
+        entry: Dict[str, Any] = {
+            "round": int(row["round_no"]),
+            "round_no": int(row["round_no"]),
+            "report_sha256": str(row["report_sha256"] or ""),
+            "verdict": str(row["verdict"] or ""),
+            "passed": bool(row["passed"]),
+            "rework_generation": int(row["rework_generation"] or 0),
+            "head_commit": row["head_commit"],
+            "head_tree": row["head_tree"],
+            "created_at": str(row["created_at"] or ""),
+        }
+        if include_report:
+            entry["report"] = _decode_history_report(row["report"])
+        out.append(entry)
+    return out
+
 
 class _TotalMergerQaFinalMixin:
     """Audit backfill, optional withdrawal, release hard gate, QA-FINAL, and total acceptance."""
+
+    def _record_qa_final_history(
+        self, project_id: str, spec_version: str, report_data: Dict[str, Any]
+    ) -> None:
+        store = getattr(self, "store", None)
+        if store is None or getattr(store, "db_path", None) is None:
+            return
+        record_qa_final_history(store, project_id, spec_version, report_data)
+
+    def qa_final_history(
+        self,
+        project_id: str,
+        spec_version: str,
+        *,
+        limit: int = _QA_FINAL_HISTORY_LIMIT_DEFAULT,
+        include_report: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """受控读取项目 QA-FINAL 多轮完整报告历史（append-only，旧轮次不被覆盖）。"""
+        return read_qa_final_history(
+            getattr(self, "store", None),
+            project_id,
+            spec_version,
+            limit=limit,
+            include_report=include_report,
+        )
+
+    def _emit_qa_final_progress(
+        self,
+        event: Dict[str, Any],
+        *,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        cb = progress_cb or _QA_FINAL_PROGRESS_CB.get() or getattr(self, "_qa_final_progress_cb", None)
+        if not callable(cb):
+            return
+        try:
+            cb(dict(event))
+        except Exception as exc:
+            logger.debug("qa_final progress callback ignored error: %s", exc)
 
     def _release_withdrawals(self, project_id, spec_version):
         return [event["payload"] for event in self.store.list_events(
             project_id, spec_version, event_type="total_optional_withdrawal", limit=None)]
 
-    def _backfill_release_receipts(self, project_id, spec_version, contract, session, bundle, config):
+    @staticmethod
+    def _allows_legacy_unbound_backfill(contract: Any) -> bool:
+        """Whether ``contract`` allows audited reverification backfill for legacy unbound real packages."""
+        if contract is None:
+            return False
+        for attr in ("allow_auto_backfill", "allow_legacy_backfill", "allow_legacy_unbound_backfill"):
+            if getattr(contract, attr, None) is False:
+                return False
+        for attr in ("forbid_auto_backfill", "disable_auto_backfill", "forbid_legacy_backfill"):
+            if getattr(contract, attr, None) is True:
+                return False
+        return True
+
+    @staticmethod
+    def _is_solo_only_package(row: Dict[str, Any]) -> bool:
+        original = row.get("receipt") or {}
+        entry = ((row.get("payload") or {}).get("group_entry") or {})
+        return bool(
+            original.get("solo_only") is True
+            or original.get("verification_scope") == "solo_only"
+            or original.get("synthetic_context") is True
+            or entry.get("solo_only") is True
+        )
+
+    def _collect_legacy_unbound_backfill(
+        self,
+        contract: Any,
+        on_main: List[str],
+        packages: List[Dict[str, Any]],
+    ) -> Dict[str, str]:
+        """Scan active real MERGED packages whose release_receipt has release_binding=None.
+
+        Only packages that were genuinely merged in real mode with a valid candidate
+        receipt and NEVER bound to any ReleaseContract (``release_binding is None``)
+        qualify for audited reverification backfill. Packages already bound to a
+        different/older contract (``release_binding is not None``), mock packages,
+        solo_only packages, or packages with missing/tampered receipts are strictly
+        excluded so the release gate rejects them.
+        """
+        if not self._allows_legacy_unbound_backfill(contract):
+            return {}
+        approved_groups = set(contract.required_groups + contract.optional_groups)
+        latest = self._latest_by_group(packages)
+        by_commit = {
+            row.get("candidate_commit"): row
+            for row in packages
+            if row.get("candidate_commit")
+        }
+        auto_backfill: Dict[str, str] = {}
+        for commit in on_main[1:]:
+            row = by_commit.get(commit)
+            if row is None or row.get("status") != TotalPackageStatus.MERGED.value:
+                continue
+            gid = row.get("group_id")
+            if gid not in approved_groups:
+                continue
+            active = latest.get(gid)
+            if not active or active.get("package_sha256") != row.get("package_sha256"):
+                continue
+            if not row.get("candidate_tree") or not row.get("integration_base"):
+                continue
+            original = row.get("receipt")
+            if not isinstance(original, dict) or original.get("verification_mode") != "real":
+                continue
+            if self._is_solo_only_package(row):
+                continue
+            independent = original.get("release_receipt")
+            if not isinstance(independent, dict) or not independent:
+                continue
+            # Strictly require release_binding is None (never auto-overwrite a
+            # package already bound to another/mismatched contract).
+            if independent.get("release_binding") is not None:
+                continue
+            expected_sha = stable_json_sha256(
+                {k: v for k, v in independent.items() if k != "receipt_sha256"}
+            )
+            if independent.get("receipt_sha256") != expected_sha:
+                continue
+            auto_backfill[commit] = f"AUTO-LEGACY-UNBOUND:{gid}:{commit[:12]}"
+        return auto_backfill
+
+    def _has_legacy_unbound_candidates(self, contract: Any, packages: List[Dict[str, Any]]) -> bool:
+        if not self._allows_legacy_unbound_backfill(contract):
+            return False
+        approved_groups = set(contract.required_groups + contract.optional_groups)
+        for row in self._latest_by_group(packages).values():
+            if row.get("status") != TotalPackageStatus.MERGED.value:
+                continue
+            if row.get("group_id") not in approved_groups or not row.get("candidate_commit"):
+                continue
+            original = row.get("receipt")
+            if not isinstance(original, dict) or original.get("verification_mode") != "real":
+                continue
+            if self._is_solo_only_package(row):
+                continue
+            independent = original.get("release_receipt")
+            if isinstance(independent, dict) and independent and independent.get("release_binding") is None:
+                return True
+        return False
+
+    def _auto_legacy_binding_rows(
+        self, contract: Any, packages: List[Dict[str, Any]]
+    ) -> List[Tuple[Dict[str, Any], str]]:
+        """MERGED real packages whose release_binding only drifted by a frozen
+        auto-derived ``html_cases`` profile (never human/operator contracts)."""
+        if str(getattr(contract, "contract_source", "") or "").strip() != (
+            "auto_derived_from_approved_plan"
+        ):
+            return []
+        profile_getter = getattr(contract, "auto_legacy_binding_profile", None)
+        if not callable(profile_getter):
+            return []
+        approved_groups = set(contract.required_groups + contract.optional_groups)
+        out: List[Tuple[Dict[str, Any], str]] = []
+        for row in self._latest_by_group(packages).values():
+            if row.get("status") != TotalPackageStatus.MERGED.value:
+                continue
+            gid = str(row.get("group_id") or "")
+            if gid not in approved_groups or not row.get("candidate_commit"):
+                continue
+            original = row.get("receipt")
+            if not isinstance(original, dict) or original.get("verification_mode") != "real":
+                continue
+            if self._is_solo_only_package(row):
+                continue
+            independent = original.get("release_receipt")
+            if not isinstance(independent, dict) or not independent:
+                continue
+            profile = profile_getter(independent.get("release_binding"))
+            if profile:
+                out.append((row, str(profile)))
+        return out
+
+    def _has_auto_legacy_binding_candidates(
+        self, contract: Any, packages: List[Dict[str, Any]]
+    ) -> bool:
+        return bool(self._auto_legacy_binding_rows(contract, packages))
+
+    def _auto_legacy_rebind_profile(
+        self,
+        project_id: str,
+        spec_version: str,
+        row: Dict[str, Any],
+        contract: Any,
+        plan: Optional[Dict[str, Any]],
+        acceptance: Dict[str, Any],
+    ) -> Optional[str]:
+        """Validate every preserved substantive/evidence/authorization invariant
+        before allowing a deterministic (LLM-free) binding rebind.
+
+        Returns the legacy profile name when eligible; ``None`` means leave the
+        receipt untouched (``release_gate`` will still reject it with its own
+        exact reason).
+        """
+        gid = str(row.get("group_id") or "")
+        original = row.get("receipt") or {}
+        independent = original.get("release_receipt") or {}
+        if not isinstance(independent, dict) or not independent:
+            return None
+        profile = contract.auto_legacy_binding_profile(independent.get("release_binding"))
+        if not profile:
+            return None
+        # 1) Original receipt internal digest must be intact.
+        checked = {k: v for k, v in independent.items() if k != "receipt_sha256"}
+        if independent.get("receipt_sha256") != stable_json_sha256(checked):
+            return None
+        # 2) Acceptance basis must still match the current approved basis.
+        acceptance_sha = acceptance.get("acceptance_basis_sha256") if acceptance else None
+        if not acceptance_sha or (
+            independent.get("acceptance_basis_sha256") != acceptance_sha
+        ):
+            return None
+        # 3) L1/L2 pass evidence and task_evidence_sha256 must be preserved.
+        published = ((plan or {}).get("published_plan") or {}) if isinstance(plan, dict) else {}
+        group_spec = (published.get("groups") or {}).get(gid) or {}
+        task_ids = [str(t) for t in (group_spec.get("task_ids") or [])]
+        if not task_ids:
+            return None
+        l1 = original.get("l1_reports") or {}
+        l2 = original.get("l2_reports") or {}
+        task_sha = stable_json_sha256({"l1": l1, "l2": l2})
+        if independent.get("task_evidence_sha256") != task_sha:
+            return None
+        for tid in task_ids:
+            if (l1.get(tid) or {}).get("passed") is not True:
+                return None
+            if (l2.get(tid) or {}).get("decision") != "PASS":
+                return None
+        # 4) Authorization chain must remain valid (native dispatch manifest or
+        #    audit-backfill original authorization), exactly as release_gate.
+        payload = row.get("payload") or {}
+        group_entry = payload.get("group_entry") or {}
+        origin = independent.get("origin")
+        if origin == "audit_backfill":
+            authorization = original.get("backfill_original_authorization") or {}
+            if not authorization or independent.get("authorization") != authorization:
+                return None
+        else:
+            authorization = group_entry.get("release_authorization") or {}
+            if not authorization or independent.get("authorization") != authorization:
+                return None
+            manifest = ((((plan or {}).get("dispatched") or {}).get(gid) or {}).get("manifest") or {})
+            if (
+                not manifest.get("authorization_id")
+                or authorization.get("authorization_id") != manifest.get("authorization_id")
+                or authorization.get("manifest_sha256") != stable_json_sha256(manifest)
+            ):
+                return None
+        # 5) Delegated (v6) merge audit receipt must validate unchanged.
+        v6 = group_entry.get("v6") or {}
+        if is_delegated(v6):
+            audit_receipt = original.get("merge_audit_receipt") or {}
+            try:
+                audit = _tm().validate_merge_audit_receipt(
+                    audit_receipt,
+                    original.get("verification_evidence"),
+                    group_id=gid,
+                    authorization_id=v6.get("authorization_id"),
+                    revision_seq=v6.get("revision_seq"),
+                    task_ids=v6.get("task_ids"),
+                    candidate_id=row.get("candidate_id"),
+                    manifest_sha256=v6.get("artifact_manifest_sha256"),
+                    target_branch=(v6.get("delegation") or {}).get("target_branch"),
+                )
+            except Exception:
+                return None
+            drift_compat = (
+                origin == "audit_backfill"
+                and _tm()._delegated_evidence_ref_drift_only(
+                    audit.get("errors"), audit_receipt, original.get("verification_evidence")
+                )
+            )
+            if (
+                (not audit.get("valid") and not drift_compat)
+                or audit_receipt.get("git_commit_sha") != row.get("candidate_commit")
+                or audit_receipt.get("git_tree_sha") != row.get("candidate_tree")
+            ):
+                return None
+        return str(profile)
+
+    def _rebind_auto_legacy_receipts(
+        self,
+        project_id: str,
+        spec_version: str,
+        contract: Any,
+        plan: Optional[Dict[str, Any]],
+        packages: List[Dict[str, Any]],
+        *,
+        skip_commits: Optional[set] = None,
+    ) -> List[Dict[str, Any]]:
+        """Deterministically rebind historical auto-contract receipts whose only
+        drift is the frozen auto-derived ``html_cases`` version.
+
+        No LLM/producer reverification is invoked; the original receipt's
+        L1/L2/task_evidence/authorization/merge-audit evidence is preserved and
+        re-validated, and an auditable event + embedded compat record is stored.
+        """
+        acceptance = self._acceptance_evidence(project_id, spec_version) or {}
+        rebound: List[Dict[str, Any]] = []
+        for row, _profile in self._auto_legacy_binding_rows(contract, packages):
+            commit = row.get("candidate_commit")
+            if skip_commits and commit in skip_commits:
+                continue
+            profile = self._auto_legacy_rebind_profile(
+                project_id, spec_version, row, contract, plan, acceptance
+            )
+            if not profile:
+                continue
+            gid = str(row.get("group_id") or "")
+            original = row.get("receipt") or {}
+            independent = original.get("release_receipt") or {}
+            old_binding = copy.deepcopy(independent.get("release_binding") or {})
+            old_receipt_sha = independent.get("receipt_sha256")
+            new_binding = contract.identity
+            compat = {
+                "schema_version": "auto-contract-binding-compat/v1",
+                "reason": "auto_derived_html_cases_version_drift",
+                "legacy_html_cases_profile": profile,
+                "from_contract_sha256": old_binding.get("contract_sha256"),
+                "to_contract_sha256": new_binding.get("contract_sha256"),
+                "from_approval_id": old_binding.get("approval_id"),
+                "to_approval_id": new_binding.get("approval_id"),
+                "contract_source": getattr(contract, "contract_source", ""),
+                "original_receipt_sha256": old_receipt_sha,
+                "validation": (
+                    "deterministic_preserved_l1_l2_task_evidence_authorization"
+                ),
+            }
+            proof = copy.deepcopy(independent)
+            proof["release_binding"] = new_binding
+            proof["auto_contract_compat"] = compat
+            proof.pop("receipt_sha256", None)
+            proof["receipt_sha256"] = stable_json_sha256(proof)
+            updated_receipt = {
+                **original,
+                "release_receipt": proof,
+                "auto_contract_compat": compat,
+                "auto_contract_compat_previous_receipt_sha256": old_receipt_sha,
+            }
+            updated_row = self.store.update_package(
+                project_id, spec_version, gid, row["package_sha256"],
+                receipt=updated_receipt,
+            )
+            old_sha = str(old_binding.get("contract_sha256") or "")
+            new_sha = str(new_binding.get("contract_sha256") or "")
+            self._emit(
+                project_id, spec_version, "total_auto_contract_receipt_rebound",
+                {
+                    "group_id": gid,
+                    "package_sha256": row["package_sha256"],
+                    "candidate_commit": commit,
+                    **compat,
+                    "previous_receipt_sha256": old_receipt_sha,
+                    "new_receipt_sha256": proof["receipt_sha256"],
+                    "audit_id": f"auto-compat-{gid}-{old_sha[:12]}-{new_sha[:12]}",
+                },
+            )
+            rebound.append(updated_row)
+        if rebound:
+            by_commit = {r.get("candidate_commit"): r for r in rebound}
+            packages = [by_commit.get(item.get("candidate_commit"), item) for item in packages]
+        return packages
+
+    def _backfill_release_receipts(
+        self, project_id, spec_version, contract, session, bundle, config, *, progress_cb=None
+    ):
         plan = self.release_plan_provider(project_id, spec_version)
         revisions = {item["from_plan_sha256"]: item["change_id"]
                      for item in (plan or {}).get("acceptance_revisions", [])}
-        if not contract.audit_backfill and not revisions:
+        packages = self.store.list_packages(project_id, spec_version)
+        auto_legacy_candidates = self._auto_legacy_binding_rows(contract, packages)
+        if (not contract.audit_backfill and not revisions
+                and not self._has_legacy_unbound_candidates(contract, packages)
+                and not auto_legacy_candidates):
             return
+        if auto_legacy_candidates:
+            # Explicit operator/CCR backfill targets keep their full LLM
+            # reverification path; deterministic compat only handles receipts
+            # with no explicit backfill/CCR audit id.
+            skip_commits = set()
+            for row, _profile in auto_legacy_candidates:
+                commit = row.get("candidate_commit")
+                if commit in contract.audit_backfill:
+                    skip_commits.add(commit)
+                    continue
+                entry = ((row.get("payload") or {}).get("group_entry") or {})
+                grant_graph = (entry.get("release_authorization") or {}).get("graph_sha256")
+                if grant_graph in contract.superseded_plan_sha256s and revisions.get(grant_graph):
+                    skip_commits.add(commit)
+            packages = self._rebind_auto_legacy_receipts(
+                project_id, spec_version, contract, plan, packages,
+                skip_commits=skip_commits,
+            )
+            # No remaining explicit/legacy-unbound work after deterministic
+            # rebinding -> stop before any LLM/producer reverification.
+            if (not contract.audit_backfill and not revisions
+                    and not self._has_legacy_unbound_candidates(contract, packages)):
+                return
         git = self._git(project_id, spec_version)
         head = _tm().clean_head(git)
         acceptance = self._acceptance_evidence(project_id, spec_version) or {}
-        packages = self.store.list_packages(project_id, spec_version)
         on_main = _tm().run_git(git, ["rev-list", "--first-parent", "--reverse", head]).splitlines()
         by_commit = {row.get("candidate_commit"): row for row in packages}
         if set(contract.audit_backfill) - set(on_main[1:]):
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审批的回填提交不在当前合流履历。",
                                    {"reason": "backfill_candidate_unverifiable"})
+        legacy_unbound_backfill = self._collect_legacy_unbound_backfill(contract, on_main, packages)
+        pending_targets: List[Tuple[str, str]] = []
+        for _commit in on_main[1:]:
+            _row = by_commit.get(_commit)
+            _entry = ((_row or {}).get("payload") or {}).get("group_entry") or {}
+            _grant_graph = (_entry.get("release_authorization") or {}).get("graph_sha256")
+            _change_id = revisions.get(_grant_graph) if _grant_graph in contract.superseded_plan_sha256s else None
+            _audit_id = (
+                contract.audit_backfill.get(_commit)
+                or (f"CCR-{_change_id}" if _change_id else None)
+                or legacy_unbound_backfill.get(_commit)
+            )
+            if not _audit_id:
+                continue
+            _orig = (_row.get("receipt") or {}) if isinstance(_row, dict) else {}
+            _ind = _orig.get("release_receipt") or {}
+            if (isinstance(_row, dict) and _row.get("status") in {"MERGED", "SUPERSEDED"}
+                    and contract.binding_matches_current(_ind.get("release_binding"))
+                    and _ind.get("acceptance_basis_sha256") == acceptance.get("acceptance_basis_sha256")
+                    and _ind.get("task_evidence_sha256")):
+                continue
+            pending_targets.append((_commit, str((_row or {}).get("group_id") or "")))
+        total_backfill = len(pending_targets)
+        backfill_index = 0
+        if total_backfill > 0:
+            self._emit_qa_final_progress(
+                {
+                    "stage": "backfill",
+                    "status": "running",
+                    "current": 0,
+                    "total": total_backfill,
+                    "group_id": "",
+                    "label": f"正在复验回填历史合流包 (0/{total_backfill})",
+                },
+                progress_cb=progress_cb,
+            )
         for commit in on_main[1:]:
             row = by_commit.get(commit)
             entry = ((row or {}).get("payload") or {}).get("group_entry") or {}
             grant_graph = (entry.get("release_authorization") or {}).get("graph_sha256")
             change_id = revisions.get(grant_graph) if grant_graph in contract.superseded_plan_sha256s else None
-            audit_id = contract.audit_backfill.get(commit) or (f"CCR-{change_id}" if change_id else None)
+            explicit_audit_id = contract.audit_backfill.get(commit)
+            ccr_audit_id = f"CCR-{change_id}" if change_id else None
+            legacy_audit_id = legacy_unbound_backfill.get(commit)
+            audit_id = explicit_audit_id or ccr_audit_id or legacy_audit_id
             if not audit_id:
                 continue
+            is_legacy_unbound = bool(not explicit_audit_id and not ccr_audit_id and legacy_audit_id)
             if row is None or row["status"] not in {"MERGED", "SUPERSEDED"}:
                 raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审计回填找不到原合流候选。",
                                        {"reason": "backfill_candidate_unverifiable", "candidate_commit": commit})
             original = row.get("receipt") or {}
             independent = original.get("release_receipt") or {}
-            if (contract.binding_matches(independent.get("release_binding"))
+            if (contract.binding_matches_current(independent.get("release_binding"))
                     and independent.get("acceptance_basis_sha256") == acceptance.get("acceptance_basis_sha256")
                     and independent.get("task_evidence_sha256")):
                 continue
+            if is_legacy_unbound and (
+                independent.get("release_binding") is not None
+                or original.get("verification_mode") != "real"
+                or self._is_solo_only_package(row)
+            ):
+                raise IntegrationError(
+                    ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                    "历史未绑定包不符合自动受审计复验条件。",
+                    {"reason": "legacy_unbound_backfill_ineligible", "candidate_commit": commit,
+                     "group_id": row["group_id"]},
+                )
             gid = row["group_id"]
+            if total_backfill > 0:
+                backfill_index += 1
+                self._emit_qa_final_progress(
+                    {
+                        "stage": "backfill",
+                        "status": "running",
+                        "current": backfill_index,
+                        "total": total_backfill,
+                        "group_id": gid,
+                        "label": f"正在复验回填历史合流包 ({backfill_index}/{total_backfill}: {gid})",
+                    },
+                    progress_cb=progress_cb,
+                )
             group_entry, artifacts, original_session, original_bundle, synthetic, _ = self._package_context(
                 project_id, spec_version, row)
-            current_manifest = ((plan.get("dispatched") or {}).get(gid) or {}).get("manifest") or {}
+            current_manifest = (((plan or {}).get("dispatched") or {}).get(gid) or {}).get("manifest") or {}
             authorization = group_entry.get("release_authorization")
             if not authorization:
                 v6 = group_entry.get("v6") or {}
@@ -129,7 +843,7 @@ class _TotalMergerQaFinalMixin:
             original_chain = False
             if authorization and authorization.get("authorization_id") and not matches_current:
                 v6 = group_entry.get("v6") or {}
-                published_group = (((plan.get("published_plan") or {}).get("groups") or {})
+                published_group = ((((plan or {}).get("published_plan") or {}).get("groups") or {})
                                    .get(gid) or {})
                 graph_ok = authorization.get("graph_sha256") in {
                     contract.plan_sha256, *contract.superseded_plan_sha256s}
@@ -260,15 +974,38 @@ class _TotalMergerQaFinalMixin:
             proof.pop("receipt_sha256")
             proof.update(origin="audit_backfill", audit_id=audit_id,
                          reverified_against=head, original_receipt_sha256=stable_json_sha256(original))
+            if is_legacy_unbound:
+                proof["backfill_reason"] = "legacy_unbound_merged_package"
             proof["receipt_sha256"] = stable_json_sha256(proof)
+            updated_receipt = {
+                **original,
+                "release_receipt": proof,
+                "backfill_previous_receipt": original,
+                "l1_reports": outcome.l1_reports,
+                "l2_reports": outcome.l2_reports,
+                "backfill_original_authorization": authorization,
+                "backfill_verification": outcome.verification,
+            }
+            if is_legacy_unbound:
+                updated_receipt["backfill_reason"] = "legacy_unbound_merged_package"
             row = self.store.update_package(
                 project_id, spec_version, gid, row["package_sha256"],
-                receipt={**original, "release_receipt": proof,
-                         "backfill_previous_receipt": original,
-                         "l1_reports": outcome.l1_reports, "l2_reports": outcome.l2_reports,
-                         "backfill_original_authorization": authorization,
-                         "backfill_verification": outcome.verification},
+                receipt=updated_receipt,
             )
+            if is_legacy_unbound:
+                self._emit(
+                    project_id, spec_version, "total_legacy_receipt_backfilled",
+                    {
+                        "group_id": gid,
+                        "package_sha256": row["package_sha256"],
+                        "candidate_commit": commit,
+                        "audit_id": audit_id,
+                        "backfill_reason": "legacy_unbound_merged_package",
+                        "release_binding": proof.get("release_binding"),
+                        "receipt_sha256": proof.get("receipt_sha256"),
+                        "reverified_against": head,
+                    },
+                )
             packages = [row if item.get("candidate_commit") == commit else item for item in packages]
 
     def _withdraw_failed_optionals(self, project_id, spec_version, contract):
@@ -464,6 +1201,7 @@ class _TotalMergerQaFinalMixin:
         triggered_by: str = TOTAL_EVENT_SOURCE,
         session=None,
         bundle=None,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> QaFinalReport:
         _validate_id(project_id, "project_id")
         _validate_id(spec_version, "spec_version")
@@ -525,7 +1263,7 @@ class _TotalMergerQaFinalMixin:
             # Refuse live->mock QA fallback before any state change, so a
             # blocked config leaves the integration untouched (not stuck in
             # QA_FINAL_RUNNING).
-            config = self._qa_config()
+            config = self._qa_config(project_id)
             if not _tm().is_mock_qa_config(config):
                 contract = self._release_contract(project_id, spec_version, required=False)
                 if contract:
@@ -538,16 +1276,33 @@ class _TotalMergerQaFinalMixin:
                         pass
                     else:
                         self._backfill_release_receipts(
-                            project_id, spec_version, contract, current_session, current_bundle, config)
+                            project_id, spec_version, contract, current_session, current_bundle, config,
+                            progress_cb=progress_cb)
                         self._withdraw_failed_optionals(project_id, spec_version, contract)
+            prev_state = str(row.get("state") or TotalIntegrationState.COLLECTING.value)
             self.store.update_integration(
                 project_id, spec_version,
                 state=TotalIntegrationState.QA_FINAL_RUNNING.value,
             )
-            return self._run_qa_final_locked(
-                project_id, spec_version, triggered_by=triggered_by,
-                session=sess_in, bundle=bund_in,
-            )
+            try:
+                return self._run_qa_final_locked(
+                    project_id, spec_version, triggered_by=triggered_by,
+                    session=sess_in, bundle=bund_in, progress_cb=progress_cb,
+                )
+            except Exception:
+                try:
+                    cur_row = self.store.get_integration(project_id, spec_version)
+                    if cur_row and cur_row.get("state") == TotalIntegrationState.QA_FINAL_RUNNING.value:
+                        self.store.update_integration(
+                            project_id, spec_version,
+                            state=prev_state,
+                        )
+                except Exception as rb_exc:
+                    logger.warning(
+                        "Failed to roll back QA_FINAL_RUNNING [project=%s spec=%s]: %s",
+                        project_id, spec_version, rb_exc,
+                    )
+                raise
 
     def _qa_context(
         self, project_id: str, spec_version: str,
@@ -568,9 +1323,614 @@ class _TotalMergerQaFinalMixin:
         bund, synthetic_bundle = _tm().ensure_bundle(project_id, spec_version, bundle, sess)
         return sess, bund, synthetic_session or synthetic_bundle
 
+    def _collect_visual_report(
+        self,
+        checkout: Path,
+        bundle: Optional[HandoffBundle],
+        engine: Optional[str],
+        output_dir: Path,
+        release_contract: Any = None,
+    ) -> Dict[str, Any]:
+        """Run real-mode visual keyframe capture + 8 deterministic L1 checks."""
+        from se_contracts import limits as _limits
+        from se_contracts.visual_checks import (
+            evaluate_visual_l1_checks,
+            visual_gate_v1_enabled,
+        )
+        from se_contracts.visual_contract import compile_visual_style_contract
+        from .html_release_entry import capture_html_visual_bundle
+
+        engine_id = str(engine or "").strip().lower()
+        art_gc = (
+            getattr(getattr(bundle, "art_requirements", None), "global_constraints", {})
+            if bundle is not None
+            else {}
+        )
+        if not isinstance(art_gc, dict):
+            art_gc = {}
+        explicit_contract = bool(
+            art_gc.get("palette_tokens") or art_gc.get("render_mode")
+        )
+        base_report: Dict[str, Any] = {
+            "schema_version": "visual_l1_report/v1",
+            "enabled": bool(visual_gate_v1_enabled()),
+            "explicit_contract": explicit_contract,
+            "engine": engine_id or None,
+            "captured": False,
+            "skip_reason": "",
+            "passed": None,
+            "failed_checks": [],
+            "warnings": [],
+        }
+        if not base_report["enabled"]:
+            base_report["skip_reason"] = "SE_VISUAL_GATE_V1_disabled"
+            return base_report
+        if engine_id not in ("html5-web", "web-canvas-ts"):
+            base_report["skip_reason"] = "engine_not_supported"
+            return base_report
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        gdd_summary: Dict[str, Any] = {}
+        try:
+            gdd_summary["scope_tier"] = getattr(getattr(bundle, "manifest", None), "scope_tier", "")
+            sys_gc = getattr(getattr(bundle, "system_requirements", None), "global_constraints", {}) or {}
+            nfr = sys_gc.get("non_functional_targets", {}) if isinstance(sys_gc, dict) else {}
+            if isinstance(nfr, dict):
+                for key in ("min_supported_resolution", "base_aspect_ratio"):
+                    if key in nfr:
+                        gdd_summary[key] = nfr[key]
+        except Exception:
+            gdd_summary = {}
+        contract = compile_visual_style_contract(
+            art_gc, gdd_summary=gdd_summary, engine=engine_id
+        )
+        art_index: Any = None
+        generated_dir = Path(checkout) / "game" / "src" / "generated"
+        art_json = generated_dir / "art_index.json"
+        art_yaml = generated_dir / "art_index.yaml"
+        try:
+            if art_json.is_file():
+                art_index = json.loads(art_json.read_text(encoding="utf-8", errors="replace"))
+            elif art_yaml.is_file():
+                import yaml  # local import keeps optional dependency surface small
+
+                art_index = yaml.safe_load(art_yaml.read_text(encoding="utf-8", errors="replace"))
+        except Exception as exc:
+            base_report["warnings"].append(f"art_index_read_failed:{type(exc).__name__}:{exc}")
+        capture = capture_html_visual_bundle(
+            Path(checkout) / "game",
+            output_dir,
+            contract=release_contract,
+            visual_style_contract=contract,
+            timeout_sec=float(_limits.VISUAL_CAPTURE_TIMEOUT_SEC_DEFAULT),
+            engine=engine_id,
+        )
+        capture_data = capture.model_dump(mode="json")
+        bundle_path = output_dir / "visual_capture_bundle.json"
+        try:
+            bundle_path.write_text(
+                json.dumps(capture_data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        base_report.update({
+            "captured": bool(capture.captured),
+            "skip_reason": capture.skip_reason or "",
+            "warnings": [*base_report["warnings"], *list(capture.warnings or [])],
+            "capture_bundle_path": str(bundle_path),
+            "elapsed_ms": capture.elapsed_ms,
+            "viewport": dict(capture.viewport or {}),
+            "frame_states": [f.state for f in capture.frames],
+            "frames": [
+                {
+                    "state": f.state,
+                    "path": f.path,
+                    "width": f.width,
+                    "height": f.height,
+                    "sha256": f.sha256,
+                    "canvas_stats": f.canvas_stats,
+                    "drawn_assets_count": len(f.drawn_assets),
+                }
+                for f in capture.frames[: int(_limits.VISUAL_QA_REPORT_MAX_FRAMES)]
+            ],
+            "visual_style_contract": {
+                "schema_version": contract.get("schema_version"),
+                "render_mode": contract.get("render_mode"),
+                "palette_tokens": contract.get("palette_tokens"),
+                "layout_spec": contract.get("layout_spec"),
+                "compiled_from_defaults": contract.get("compiled_from_defaults"),
+                "contrast_baseline": contract.get("contrast_baseline"),
+            },
+        })
+        if not capture.captured:
+            return base_report
+        l1 = evaluate_visual_l1_checks(
+            capture,
+            visual_style_contract=contract,
+            art_index=art_index,
+        )
+        base_report.update({
+            "passed": bool(l1.passed),
+            "failed_checks": list(l1.failed_checks),
+            "checks": l1.model_dump(mode="json"),
+        })
+        return base_report
+
+    def _collect_previous_visual_vlm_rounds(
+        self, project_id: str, spec_version: str
+    ) -> List[Dict[str, Any]]:
+        """Extract prior REVIEWED VLM visual reviews from QA-FINAL history."""
+        from se_contracts import limits as _limits
+
+        try:
+            history = read_qa_final_history(
+                self.store,
+                project_id,
+                spec_version,
+                limit=int(_limits.VISUAL_VLM_HISTORY_SCAN_LIMIT),
+            )
+        except Exception:
+            return []
+        rounds: List[Dict[str, Any]] = []
+        for entry in history:
+            rep = entry.get("report") if isinstance(entry, dict) else None
+            if not isinstance(rep, dict):
+                continue
+            vrep = rep.get("visual_report")
+            if not isinstance(vrep, dict):
+                continue
+            vlm = vrep.get("visual_vlm_review")
+            if (
+                isinstance(vlm, dict)
+                and str(vlm.get("visual_vlm_status") or "").strip().upper() == "REVIEWED"
+            ):
+                rounds.append(vlm)
+        return rounds
+
+    def _vision_fallback_candidates(
+        self, qa_config: Optional[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Best-effort vision-capable fallback candidates from the local model pool."""
+        cfg = qa_config if isinstance(qa_config, dict) else {}
+        primary_model = str(cfg.get("model") or "").strip()
+        fallback_model = str(cfg.get("fallback_model") or "").strip()
+        exclude = [m for m in (primary_model, fallback_model) if m]
+        try:
+            import model_library as _ml
+
+            store = _ml.ModelPoolStore()
+            picked = store.pick_vision_capable_fallback(
+                exclude_models=exclude,
+                exclude_families=exclude,
+                probe_unverified=False,
+            )
+            return [picked] if isinstance(picked, dict) else []
+        except Exception:
+            return []
+
+    def _augment_visual_report_with_vlm(
+        self,
+        visual_report_data: Optional[Dict[str, Any]],
+        *,
+        project_id: str,
+        spec_version: str,
+        qa_config: Optional[Dict[str, Any]],
+        is_mock: bool,
+        legacy_plan: bool,
+        upstream_mock_groups: List[str],
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Run Phase 2 multimodal VLM visual review & 5-guardrail gate when L1 visual passes."""
+        if not isinstance(visual_report_data, dict):
+            return visual_report_data
+        if is_mock or upstream_mock_groups:
+            return visual_report_data
+        if not visual_report_data.get("enabled") or not visual_report_data.get("captured"):
+            return visual_report_data
+        if legacy_plan or not visual_report_data.get("explicit_contract"):
+            return visual_report_data
+
+        from se_contracts.visual_review import (
+            VISUAL_REVIEW_SCHEMA_VERSION,
+            evaluate_visual_review_gate,
+        )
+
+        # 省钱硬规则：L1 8 项 0-Token 视觉硬门已失败时，跳过 VLM 调用，直接以 L1 客观缺陷阻断。
+        if visual_report_data.get("passed") is False:
+            visual_report_data["visual_vlm_status"] = "SKIPPED_L1_FAILED"
+            visual_report_data["visual_vlm_review"] = {
+                "schema_version": VISUAL_REVIEW_SCHEMA_VERSION,
+                "visual_vlm_status": "SKIPPED_L1_FAILED",
+                "verdict": "NO_VERDICT",
+                "summary": "L1 确定性视觉硬门未通过，已跳过多模态 VLM 评审以节省费用。",
+            }
+            return visual_report_data
+
+        capture_bundle_obj: Any = None
+        bundle_path_str = str(visual_report_data.get("capture_bundle_path") or "").strip()
+        if bundle_path_str:
+            bp = Path(bundle_path_str)
+            try:
+                if bp.is_file():
+                    capture_bundle_obj = json.loads(bp.read_text(encoding="utf-8"))
+            except Exception:
+                capture_bundle_obj = None
+        if not isinstance(capture_bundle_obj, dict):
+            capture_bundle_obj = {
+                "captured": bool(visual_report_data.get("captured")),
+                "frames": list(visual_report_data.get("frames") or []),
+                "viewport": dict(visual_report_data.get("viewport") or {}),
+            }
+
+        self._emit_qa_final_progress(
+            {
+                "stage": "visual_vlm_review",
+                "status": "running",
+                "label": "正在运行多模态 VLM 视觉看图评审",
+            },
+            progress_cb=progress_cb,
+        )
+
+        previous_rounds = self._collect_previous_visual_vlm_rounds(project_id, spec_version)
+        visual_round = len(previous_rounds)
+        fallback_candidates = self._vision_fallback_candidates(qa_config)
+        vlm_result = _tm().run_visual_vlm_review(
+            capture_bundle_obj,
+            visual_style_contract=visual_report_data.get("visual_style_contract"),
+            l1_report=visual_report_data.get("checks"),
+            qa_config=qa_config or {},
+            fallback_candidates=fallback_candidates,
+            is_mock_mode=False,
+            game_context={
+                "project_id": project_id,
+                "spec_version": spec_version,
+                "engine": visual_report_data.get("engine"),
+            },
+        )
+        gate_decision = evaluate_visual_review_gate(
+            vlm_result,
+            visual_round=visual_round,
+            previous_rounds=previous_rounds,
+            l1_passed=True,
+        )
+        vlm_dict = (
+            vlm_result.model_dump(mode="json")
+            if hasattr(vlm_result, "model_dump")
+            else dict(vlm_result or {})
+        )
+        gate_dict = gate_decision.model_dump(mode="json")
+        visual_report_data["visual_vlm_status"] = str(vlm_dict.get("visual_vlm_status") or "")
+        visual_report_data["visual_vlm_review"] = vlm_dict
+        visual_report_data["visual_gate_decision"] = gate_dict
+        visual_report_data["visual_disposition_required"] = bool(gate_decision.disposition_required)
+        visual_report_data["visual_rework_guidance"] = list(gate_decision.rework_guidance)
+        if gate_decision.disposition_required:
+            visual_report_data["disposition_hint"] = "WAITING_DISPOSITION"
+        return visual_report_data
+
+    def _maybe_run_qa_final_visual_polish(
+        self,
+        checkout: Path,
+        visual_report_data: Optional[Dict[str, Any]],
+        *,
+        project_id: str,
+        spec_version: str,
+        engine: Optional[str],
+        head_commit: Optional[str],
+        head_tree: Optional[str],
+        qa_config: Optional[Dict[str, Any]],
+        release_contract: Any,
+        output_dir: Path,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Optional controlled VISUAL-POLISH hook (Phase 3A).
+
+        Only runs when a ``visual_polish_runner`` was injected into ``TotalMerger`` and
+        ``SE_VISUAL_POLISH_V1`` is enabled. Default ``visual_polish_runner=None`` keeps
+        every existing QA-FINAL path byte-for-byte compatible.
+        """
+        runner = getattr(self, "visual_polish_runner", None)
+        if runner is None or not isinstance(visual_report_data, dict):
+            return visual_report_data
+        from se_contracts import limits as _limits
+        from .visual_polish import visual_polish_v1_enabled
+
+        if not visual_polish_v1_enabled():
+            visual_report_data["visual_polish_status"] = "disabled_by_env"
+            return visual_report_data
+        if not visual_report_data.get("captured"):
+            visual_report_data["visual_polish_status"] = "skipped_visual_not_captured"
+            return visual_report_data
+        gate = (
+            visual_report_data.get("visual_gate_decision")
+            if isinstance(visual_report_data.get("visual_gate_decision"), dict)
+            else {}
+        )
+        needs_polish = bool(
+            visual_report_data.get("passed") is False
+            or visual_report_data.get("visual_disposition_required")
+            or (
+                isinstance(gate, dict)
+                and (
+                    gate.get("blocking")
+                    or gate.get("disposition_required")
+                    or str(gate.get("action") or "") in ("rework", "optional_polish")
+                    or int(gate.get("p0_count") or 0) > 0
+                )
+            )
+        )
+        if not needs_polish:
+            visual_report_data["visual_polish_status"] = "not_needed"
+            return visual_report_data
+
+        try:
+            output_path = Path(output_dir)
+            output_path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            output_path = Path(output_dir)
+        context: Dict[str, Any] = {
+            "project_id": project_id,
+            "spec_version": spec_version,
+            "engine": engine,
+            "checkout": str(checkout),
+            "logic_green_baseline": {
+                "head_commit": head_commit,
+                "head_tree": head_tree,
+                "worktree": str(checkout),
+            },
+            "visual_style_contract": copy.deepcopy(
+                visual_report_data.get("visual_style_contract") or {}
+            ),
+            "initial_visual_report": copy.deepcopy(visual_report_data),
+            "qa_config": copy.deepcopy(qa_config or {}),
+            "release_contract": release_contract,
+            "output_dir": str(output_path),
+        }
+        self._emit_qa_final_progress(
+            {
+                "stage": "visual_polish",
+                "status": "running",
+                "label": "正在执行受限表现层视觉打磨（零逻辑回归原子回滚锁）",
+            },
+            progress_cb=progress_cb,
+        )
+
+        import inspect
+
+        def _call_runner(fn, checkout_path: Path, ctx: Dict[str, Any]):
+            mapping = {
+                "checkout": checkout_path,
+                "worktree": checkout_path,
+                "workspace": checkout_path,
+                "context": ctx,
+                "payload": ctx,
+                "ctx": ctx,
+            }
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                return fn(checkout_path, ctx)
+            params = list(sig.parameters.values())
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+                return fn(checkout=checkout_path, context=ctx)
+            positional = [
+                p for p in params
+                if p.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            kwargs = {
+                p.name: mapping[p.name]
+                for p in params
+                if p.name in mapping
+                and p.kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
+            if len(positional) >= 2:
+                return fn(checkout_path, ctx)
+            if len(positional) == 1 and positional[0].name in mapping:
+                return fn(mapping[positional[0].name])
+            if kwargs:
+                return fn(**kwargs)
+            if len(positional) == 1:
+                return fn(checkout_path)
+            return fn()
+
+        try:
+            raw_result = _call_runner(runner, Path(checkout), context)
+        except Exception as exc:
+            err_text = _limits.clip_head_tail(
+                f"{type(exc).__name__}: {exc}", int(_limits.VISUAL_POLISH_REASON_CHARS)
+            )
+            visual_report_data["visual_polish_status"] = "error"
+            visual_report_data["visual_polish_error"] = err_text
+            return visual_report_data
+        result_dict = raw_result if isinstance(raw_result, dict) else {}
+        status = str(result_dict.get("status") or "").strip()
+        accepted = bool(result_dict.get("accepted")) or status.lower() in ("passed", "accepted")
+        history = result_dict.get("polish_history")
+        if not isinstance(history, list):
+            history = result_dict.get("history") if isinstance(result_dict.get("history"), list) else []
+        frames = result_dict.get("before_after_frames")
+        if not isinstance(frames, dict):
+            frames = {}
+        visual_report_data["visual_polish"] = result_dict
+        visual_report_data["polish_history"] = history
+        visual_report_data["before_after_frames"] = frames
+        visual_report_data["visual_polish_status"] = status or ("accepted" if accepted else "unknown")
+        visual_report_data["visual_polish_accepted"] = accepted
+        visual_report_data["visual_polish_rounds_attempted"] = int(
+            result_dict.get("rounds_attempted") or len(history)
+        )
+        visual_report_data["visual_polish_rollback_reason"] = str(
+            result_dict.get("rollback_reason") or ""
+        )
+        visual_report_data["visual_polish_disposition_required"] = bool(
+            result_dict.get("disposition_required")
+        )
+        final_report = result_dict.get("final_visual_report")
+        if accepted and isinstance(final_report, dict):
+            for key in (
+                "passed",
+                "failed_checks",
+                "checks",
+                "frames",
+                "capture_bundle_path",
+                "viewport",
+                "visual_style_contract",
+            ):
+                if key in final_report:
+                    visual_report_data[key] = copy.deepcopy(final_report[key])
+            visual_report_data["visual_rework_guidance"] = list(
+                final_report.get("visual_rework_guidance") or []
+            )
+            visual_report_data["visual_disposition_required"] = bool(
+                final_report.get("visual_disposition_required")
+                or result_dict.get("disposition_required")
+            )
+            if isinstance(final_report.get("visual_gate_decision"), dict):
+                visual_report_data["visual_gate_decision"] = copy.deepcopy(
+                    final_report["visual_gate_decision"]
+                )
+            else:
+                # Drop stale pre-polish blocking gate; L1 verdict/final report is authoritative.
+                visual_report_data.pop("visual_gate_decision", None)
+            visual_report_data["visual_vlm_status"] = str(
+                final_report.get("visual_vlm_status") or "NOT_REVIEWED_AFTER_POLISH"
+            )
+            if isinstance(final_report.get("visual_vlm_review"), dict):
+                visual_report_data["visual_vlm_review"] = copy.deepcopy(
+                    final_report["visual_vlm_review"]
+                )
+            else:
+                visual_report_data["visual_vlm_review"] = {
+                    "schema_version": "visual_review/v1",
+                    "visual_vlm_status": visual_report_data["visual_vlm_status"],
+                    "verdict": "PASS",
+                    "summary": "表现层打磨后重新采集视觉 L1 已通过（未重新调用 VLM）。",
+                }
+        elif result_dict.get("disposition_required"):
+            visual_report_data["visual_disposition_required"] = True
+            visual_report_data["disposition_hint"] = "WAITING_DISPOSITION"
+        return visual_report_data
+
+    def _visual_evidence_dir(self, project_id: str) -> Path:
+        safe_project = re.sub(r"[^A-Za-z0-9._-]", "_", str(project_id or "")) or "project"
+        return Path(self.state_root) / safe_project / "evidence" / "visual"
+
+    def _persist_visual_evidence_frames(
+        self,
+        project_id: str,
+        visual_report_data: Optional[Dict[str, Any]],
+        *,
+        tag: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Persist bounded keyframe PNGs to ``<state_root>/<project>/evidence/visual/``.
+
+        Writes only whitelisted relative ``evidence_filename`` values onto frame entries so
+        the UI/API never needs or receives raw local absolute paths.
+        """
+        if not isinstance(visual_report_data, dict):
+            return visual_report_data
+        from se_contracts import limits as _limits
+
+        max_files = int(_limits.VISUAL_EVIDENCE_MAX_FILES_PER_REPORT)
+        max_primary = int(_limits.VISUAL_VLM_MAX_FRAMES)
+        max_bytes = int(_limits.VISUAL_EVIDENCE_MAX_BYTES)
+        max_name_chars = int(_limits.VISUAL_EVIDENCE_MAX_FILENAME_CHARS)
+        allowed_suffixes = {".png", ".jpg", ".jpeg", ".webp"}
+
+        safe_tag = re.sub(r"[^A-Za-z0-9_-]", "_", str(tag or "run")).strip("_")[:32] or "run"
+        evidence_dir = self._visual_evidence_dir(project_id)
+        try:
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            if evidence_dir.is_symlink():
+                return visual_report_data
+            evidence_root = evidence_dir.resolve()
+        except OSError:
+            return visual_report_data
+
+        copied_by_src: Dict[str, str] = {}
+        persisted_names: List[str] = []
+
+        def _copy_frame(entry: Dict[str, Any], role_prefix: str, idx: int) -> None:
+            if not isinstance(entry, dict):
+                return
+            raw_path = str(entry.get("path") or "").strip()
+            if not raw_path:
+                return
+            src = Path(raw_path)
+            try:
+                if src.is_symlink() or not src.is_file():
+                    return
+                src_resolved = src.resolve()
+                src_key = str(src_resolved)
+            except OSError:
+                return
+            if src_key in copied_by_src:
+                entry["evidence_filename"] = copied_by_src[src_key]
+                return
+            if len(persisted_names) >= max_files:
+                return
+            suffix = src_resolved.suffix.lower()
+            if suffix not in allowed_suffixes:
+                return
+            try:
+                size = src_resolved.stat().st_size
+                if size <= 0 or size > max_bytes:
+                    return
+                raw_bytes = src_resolved.read_bytes()
+            except OSError:
+                return
+            if not raw_bytes or len(raw_bytes) > max_bytes:
+                return
+            state_slug = re.sub(
+                r"[^A-Za-z0-9_-]",
+                "_",
+                str(entry.get("state") or entry.get("frame") or f"frame{idx}"),
+            ).strip("_")[:32] or f"frame{idx}"
+            base_name = f"qa_final_{safe_tag}_{role_prefix}_{idx:02d}_{state_slug}{suffix}"
+            if len(base_name) > max_name_chars:
+                trim_len = max(8, max_name_chars - len(suffix))
+                base_name = f"{base_name[:trim_len]}{suffix}"
+            dest = evidence_dir / base_name
+            try:
+                dest_resolved = dest.resolve()
+                if not dest_resolved.is_relative_to(evidence_root):
+                    return
+                tmp_dest = evidence_dir / f".tmp_{base_name}"
+                tmp_dest.write_bytes(raw_bytes)
+                tmp_dest.replace(dest)
+            except OSError:
+                return
+            copied_by_src[src_key] = base_name
+            persisted_names.append(base_name)
+            entry["evidence_filename"] = base_name
+
+        raw_frames = visual_report_data.get("frames")
+        if isinstance(raw_frames, list):
+            for idx, frame in enumerate(raw_frames[:max_primary]):
+                _copy_frame(frame, "frame", idx)
+
+        ba = visual_report_data.get("before_after_frames")
+        if isinstance(ba, dict):
+            for side in ("before", "after"):
+                side_frames = ba.get(side)
+                if isinstance(side_frames, list):
+                    for idx, frame in enumerate(side_frames[:max_primary]):
+                        _copy_frame(frame, side, idx)
+
+        if persisted_names:
+            visual_report_data["evidence_files"] = list(persisted_names)
+        return visual_report_data
+
     def _run_qa_final_locked(
         self, project_id: str, spec_version: str, *,
         triggered_by: str, session: Optional[SessionState], bundle: Optional[HandoffBundle],
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> QaFinalReport:
         git = self._git(project_id, spec_version)
         # Stamp the report with the generation QA started under; a rework
@@ -580,8 +1940,31 @@ class _TotalMergerQaFinalMixin:
         head_commit = _tm().clean_head(git)  # dirty total repo: machine-class, retryable
         head_tree_value = _tm().head_tree(git, head_commit)
         sess, bund, synthetic = self._qa_context(project_id, spec_version, session, bundle)
-        qa_config = self._qa_config()
+        qa_config = self._qa_config(project_id)
         is_mock = _tm().is_mock_qa_config(qa_config)
+        visual_report_data: Optional[Dict[str, Any]] = None
+        if is_mock:
+            from se_contracts.visual_checks import visual_gate_v1_enabled
+
+            art_gc_mock = (
+                getattr(getattr(bund, "art_requirements", None), "global_constraints", {})
+                if bund is not None
+                else {}
+            )
+            visual_report_data = {
+                "schema_version": "visual_l1_report/v1",
+                "enabled": bool(visual_gate_v1_enabled()),
+                "explicit_contract": bool(
+                    isinstance(art_gc_mock, dict)
+                    and (art_gc_mock.get("palette_tokens") or art_gc_mock.get("render_mode"))
+                ),
+                "engine": getattr(getattr(sess, "tech_profile", None), "engine_plugin_id", None),
+                "captured": False,
+                "skip_reason": "mock_mode",
+                "passed": None,
+                "failed_checks": [],
+                "warnings": [],
+            }
         context_error = None
         if not is_mock:
             try:
@@ -628,7 +2011,34 @@ class _TotalMergerQaFinalMixin:
                     ERR_WORKTREE_CREATE, "无法创建 QA-FINAL 隔离检出。", {"head_commit": head_commit}
                 )
             try:
+                self._emit_qa_final_progress(
+                    {
+                        "stage": "build_smoke",
+                        "status": "running",
+                        "label": "正在运行总工程构建与冒烟检查",
+                    },
+                    progress_cb=progress_cb,
+                )
+                bs_ok, bs_rec, bs_log = self._manager.run_build_and_smoke(
+                    sess, target_dir=checkout, stage="QA_FINAL_REPORT",
+                    target_id="QA-FINAL",
+                    attempt=max(1, int(rework_generation or 0) + 1),
+                    is_mock_mode=is_mock,
+                    candidate_commit=head_commit, candidate_tree=head_tree_value,
+                    integration_base=head_commit,
+                    # QA-FINAL 是总工程全量验证：恒传 None，绝不按单组作用域跳过测试。
+                    smoke_req_ids=None,
+                )
+                self._emit_qa_final_progress(
+                    {
+                        "stage": "release_gate",
+                        "status": "running",
+                        "label": "正在核验发布门禁与历史合流证据",
+                    },
+                    progress_cb=progress_cb,
+                )
                 if not is_mock:
+                    release_contract_for_visual = None
                     try:
                         if context_error is not None:
                             raise context_error
@@ -637,6 +2047,15 @@ class _TotalMergerQaFinalMixin:
                             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "正式终检缺少引擎选择。",
                                                    {"reason": "release_engine_missing"})
                         contract, gate = self._release_gate(project_id, spec_version, git, head_commit, engine=engine)
+                        release_contract_for_visual = contract
+                        self._emit_qa_final_progress(
+                            {
+                                "stage": "real_entry",
+                                "status": "running",
+                                "label": "正在运行真实引擎入口试玩验收",
+                            },
+                            progress_cb=progress_cb,
+                        )
                         entry, steps = _tm().run_release_entry(checkout, contract)
                         from .release_evidence import entry_verification_strength
 
@@ -652,15 +2071,117 @@ class _TotalMergerQaFinalMixin:
                     if release_gate_error:
                         print(f"[qa-final] release_gate_error={str(release_gate_error)[:4000]}",
                               flush=True)
+                    else:
+                        try:
+                            visual_report_data = self._collect_visual_report(
+                                checkout,
+                                bund,
+                                getattr(sess.tech_profile, "engine_plugin_id", None),
+                                verify_root / "visual_capture",
+                                release_contract=release_contract_for_visual,
+                            )
+                        except Exception as exc:
+                            visual_report_data = {
+                                "schema_version": "visual_l1_report/v1",
+                                "enabled": True,
+                                "explicit_contract": False,
+                                "captured": False,
+                                "skip_reason": f"collect_error:{type(exc).__name__}:{exc}",
+                                "passed": None,
+                                "failed_checks": [],
+                                "warnings": [str(exc)],
+                            }
+                        try:
+                            pre_acc = self._acceptance_evidence(project_id, spec_version)
+                            pre_legacy = bool(pre_acc and pre_acc.get("legacy_plan"))
+                            visual_report_data = self._augment_visual_report_with_vlm(
+                                visual_report_data,
+                                project_id=project_id,
+                                spec_version=spec_version,
+                                qa_config=qa_config,
+                                is_mock=is_mock,
+                                legacy_plan=pre_legacy,
+                                upstream_mock_groups=upstream_mock_groups,
+                                progress_cb=progress_cb,
+                            )
+                        except Exception as exc:
+                            if isinstance(visual_report_data, dict):
+                                visual_report_data["visual_vlm_status"] = "NO_VERDICT_TRANSPORT"
+                                visual_report_data["visual_vlm_review"] = {
+                                    "schema_version": "visual_review/v1",
+                                    "visual_vlm_status": "NO_VERDICT_TRANSPORT",
+                                    "verdict": "NO_VERDICT",
+                                    "summary": f"多模态视觉评审执行异常：{type(exc).__name__}: {exc}",
+                                    "human_spot_check_recommended": True,
+                                }
+                        try:
+                            visual_report_data = self._maybe_run_qa_final_visual_polish(
+                                checkout,
+                                visual_report_data,
+                                project_id=project_id,
+                                spec_version=spec_version,
+                                engine=getattr(sess.tech_profile, "engine_plugin_id", None),
+                                head_commit=head_commit,
+                                head_tree=head_tree_value,
+                                qa_config=qa_config,
+                                release_contract=release_contract_for_visual,
+                                output_dir=verify_root / "visual_polish",
+                                progress_cb=progress_cb,
+                            )
+                        except Exception as exc:
+                            if isinstance(visual_report_data, dict):
+                                visual_report_data["visual_polish_status"] = "error"
+                                visual_report_data["visual_polish_error"] = (
+                                    f"{type(exc).__name__}: {exc}"
+                                )
+                        try:
+                            head_tag = str(head_commit or "").strip()[:12] or "head"
+                            tag_seed = (
+                                f"r{int(rework_generation or 0)}_"
+                                f"{head_tag}_"
+                                f"{int(time.time() * 1000) % 1000000}"
+                            )
+                            visual_report_data = self._persist_visual_evidence_frames(
+                                project_id,
+                                visual_report_data,
+                                tag=tag_seed,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "persist visual evidence frames failed [project=%s]: %s",
+                                project_id,
+                                exc,
+                            )
                 manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
-                l1_rep = _tm().run_level1_checks(
-                    sess, bund, qa_task, manifest, checkout, [], is_mock_mode=is_mock
+                self._emit_qa_final_progress(
+                    {
+                        "stage": "scenario_replay",
+                        "status": "running",
+                        "label": "正在运行全工程场景回放与 L1 终检",
+                    },
+                    progress_cb=progress_cb,
                 )
-                bs_ok, bs_rec, bs_log = self._manager.run_build_and_smoke(
-                    sess, target_dir=checkout, stage="QA_FINAL_REPORT",
-                    target_id="QA-FINAL", attempt=1, is_mock_mode=is_mock,
-                    candidate_commit=head_commit, candidate_tree=head_tree_value,
-                    integration_base=head_commit,
+
+                def _on_l1_progress(current: int, total: int, req_id: str) -> None:
+                    self._emit_qa_final_progress(
+                        {
+                            "stage": "scenario_replay",
+                            "status": "running",
+                            "current": current,
+                            "total": total,
+                            "group_id": "",
+                            "req_id": req_id,
+                            "label": (
+                                f"正在运行全工程场景回放与 L1 终检 "
+                                f"({current}/{total}: {req_id})"
+                            ),
+                        },
+                        progress_cb=progress_cb,
+                    )
+
+                l1_rep = _tm().run_level1_checks(
+                    sess, bund, qa_task, manifest, checkout, [], is_mock_mode=is_mock,
+                    progress_cb=_on_l1_progress,
                 )
                 reviewed_files = sorted(
                     p.relative_to(checkout).as_posix()
@@ -671,6 +2192,14 @@ class _TotalMergerQaFinalMixin:
                     and ".git" not in p.parts
                 )
                 if self.deliverable_auditor is not None:
+                    self._emit_qa_final_progress(
+                        {
+                            "stage": "deliverable_audit",
+                            "status": "running",
+                            "label": "正在执行交付物合规审计",
+                        },
+                        progress_cb=progress_cb,
+                    )
                     try:
                         deliverable_audit = dict(self.deliverable_auditor(sess, checkout) or {})
                     except Exception as exc:
@@ -699,6 +2228,14 @@ class _TotalMergerQaFinalMixin:
                                f"{release_gate_error.get('detail', '')}"),
                     )
                 else:
+                    self._emit_qa_final_progress(
+                        {
+                            "stage": "l2_qa",
+                            "status": "running",
+                            "label": "正在运行独立总 QA 模型终审（预计 1~3 分钟）",
+                        },
+                        progress_cb=progress_cb,
+                    )
                     try:
                         l2_rep = _tm().run_level2_qa(
                             qa_task, qa_ctx, l1_rep, bund, checkout,
@@ -738,6 +2275,15 @@ class _TotalMergerQaFinalMixin:
             finally:
                 git.remove_worktree(checkout)
 
+        self._emit_qa_final_progress(
+            {
+                "stage": "finalizing",
+                "status": "running",
+                "label": "正在汇总终检报告与发布门结论",
+            },
+            progress_cb=progress_cb,
+        )
+
         l2_mock = str(l2_rep.reviewer_model or "").lower().startswith("mock") or "mock" in str(
             l2_rep.reviewer_model or ""
         ).lower()
@@ -761,6 +2307,85 @@ class _TotalMergerQaFinalMixin:
                 blocking.append(reason)
 
         acceptance_evidence = self._acceptance_evidence(project_id, spec_version)
+        visual_report = visual_report_data
+        if visual_report is not None:
+            from se_contracts.visual_checks import should_block_qa_final_visual
+
+            legacy_plan = bool(
+                acceptance_evidence and acceptance_evidence.get("legacy_plan")
+            )
+            visual_report["legacy_plan"] = legacy_plan
+            block_visual = should_block_qa_final_visual(
+                visual_report,
+                verification_mode=verification_mode,
+                legacy_plan=legacy_plan,
+            )
+            visual_report["blocking_applied"] = bool(block_visual)
+            failed_visual = [
+                str(x) for x in (visual_report.get("failed_checks") or [])
+            ]
+            if block_visual:
+                blocking.append(
+                    "visual_l1_checks_failed:" + ",".join(failed_visual)
+                )
+            elif verification_mode == "real" and failed_visual:
+                notes.append(
+                    "visual_l1_recorded_only:" + ",".join(failed_visual)
+                )
+            vlm_gate = visual_report.get("visual_gate_decision")
+            vlm_status = str(visual_report.get("visual_vlm_status") or "").strip().upper()
+            if (
+                verification_mode == "real"
+                and not legacy_plan
+                and visual_report.get("explicit_contract")
+                and isinstance(vlm_gate, dict)
+            ):
+                if vlm_gate.get("blocking"):
+                    vlm_reason = str(vlm_gate.get("reason") or "visual_vlm_p0_blocker")
+                    if vlm_reason not in blocking:
+                        blocking.append(vlm_reason)
+                    visual_report["blocking_applied"] = True
+                    if vlm_gate.get("disposition_required"):
+                        notes.append(
+                            f"visual_disposition_required: {vlm_reason}（已转人工裁决 WAITING_DISPOSITION）"
+                        )
+                elif vlm_status in ("NO_VERDICT_UNAVAILABLE", "NO_VERDICT_TRANSPORT"):
+                    vlm_summary = str(
+                        (visual_report.get("visual_vlm_review") or {}).get("summary") or ""
+                    ).strip()
+                    notes.append(
+                        f"visual_vlm_no_verdict_human_spot_check: {vlm_summary or vlm_status}"
+                    )
+                elif vlm_gate.get("action") == "optional_polish":
+                    notes.append("visual_vlm_p1_optional_polish")
+            polish_status = str(
+                visual_report.get("visual_polish_status") or ""
+            ).strip().lower()
+            if visual_report.get("visual_polish_accepted") or polish_status in ("passed", "accepted"):
+                notes.append(
+                    "visual_polish_accepted: rounds="
+                    f"{visual_report.get('visual_polish_rounds_attempted')}"
+                )
+            elif polish_status and polish_status != "not_needed":
+                polish_rollback = str(
+                    visual_report.get("visual_polish_rollback_reason") or ""
+                ).strip()
+                notes.append(f"visual_polish_{polish_status}: {polish_rollback}".strip())
+            if visual_report.get("visual_polish_disposition_required"):
+                notes.append(
+                    "visual_polish_disposition_required: WAITING_DISPOSITION"
+                )
+                if (
+                    verification_mode == "real"
+                    and not legacy_plan
+                    and not any(
+                        str(b).startswith(
+                            ("visual_l1_checks_failed:", "visual_vlm_", "visual_polish_")
+                        )
+                        for b in blocking
+                    )
+                ):
+                    blocking.append("visual_polish_disposition_required")
         if acceptance_evidence and not acceptance_evidence["legacy_plan"] \
                 and not acceptance_evidence["acceptance_basis_valid"]:
             blocking.append("acceptance_basis_mismatch")
@@ -890,6 +2515,7 @@ class _TotalMergerQaFinalMixin:
             l2_reviewed_files_count=len(reviewed_files),
             deliverable_audit=deliverable_audit,
             engine_selection=engine_selection,
+            visual_report=visual_report,
             triggered_by=triggered_by,
             synthetic_context=synthetic,
             scoped_out_sys_tasks=scoped_out_sys,
@@ -909,11 +2535,14 @@ class _TotalMergerQaFinalMixin:
                if acceptance_evidence and acceptance_evidence.get("check_version") else {}),
             **({"l2_error": l2_error} if l2_error else {}),
         )
+        report_data = report.model_dump(mode="json")
+        # INV-7：先追加不可变历史（旧列仍写最新一份保持既有 UI/API），再更新状态。
+        self._record_qa_final_history(project_id, spec_version, report_data)
         if passed:
             next_state = TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value
             self.store.update_integration(
                 project_id, spec_version,
-                qa_final_report=report.model_dump(mode="json"),
+                qa_final_report=report_data,
                 state=next_state,
                 head_commit=head_commit, head_tree=head_tree_value,
             )
@@ -926,7 +2555,7 @@ class _TotalMergerQaFinalMixin:
             next_state = TotalIntegrationState.COLLECTING.value
             self.store.update_integration(
                 project_id, spec_version,
-                qa_final_report=report.model_dump(mode="json"),
+                qa_final_report=report_data,
                 state=next_state,
                 head_commit=head_commit, head_tree=head_tree_value,
             )
@@ -937,7 +2566,7 @@ class _TotalMergerQaFinalMixin:
             next_state = TotalIntegrationState.COLLECTING.value
             self.store.update_integration(
                 project_id, spec_version,
-                qa_final_report=report.model_dump(mode="json"),
+                qa_final_report=report_data,
                 completion=None,
                 state=next_state,
                 head_commit=head_commit, head_tree=head_tree_value,
@@ -1013,9 +2642,11 @@ class _TotalMergerQaFinalMixin:
                         repo_dir, head_commit, self.blob_store
                     )
                 except Exception as exc:
-                    logger.warning(
-                        "pack_tree_archive failed (%s/%s): %s", project_id, spec_version, exc
-                    )
+                    raise IntegrationError(
+                        ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                        f"最终交付归档打包失败：{exc}",
+                        {"reason": "tree_archive_pack_failed"},
+                    ) from exc
         return FinalDelivery(
             project_id=project_id,
             spec_version=spec_version,
@@ -1224,4 +2855,3 @@ class _TotalMergerQaFinalMixin:
                      stable_json_sha256(qa_snapshot) if qa_snapshot else None)},
             )
             return self._snapshot(project_id, spec_version)
-

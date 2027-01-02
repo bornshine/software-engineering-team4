@@ -8,6 +8,11 @@ from execution_plane.ai import Roster
 from orchestrator import architecture_planner as planner
 from orchestrator.verifier.qa_client import QaModelRegistry
 from se_contracts import level2_qa as qa
+from se_llm.http_client import (
+    get_endpoint_param_caps,
+    reset_endpoint_param_caps,
+    update_endpoint_param_caps,
+)
 from tests import test_l2_l3_model_resilience as resilience
 from tests import test_v6_architecture as architecture
 from tools import run_fullchain_godot as runner
@@ -20,6 +25,8 @@ def response(content, finish="stop", reasoning=""):
 
 class FormatTests(unittest.TestCase):
     def setUp(self):
+        reset_endpoint_param_caps()
+        self.addCleanup(reset_endpoint_param_caps)
         self.case = resilience.TestL2QAModelResilience()
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
@@ -193,3 +200,30 @@ class FormatTests(unittest.TestCase):
         self.assertTrue(any("E_TRUNCATED" in e for e in result.meta["errors"]))
         second_payload = json.loads(request.call_args_list[1].args[0].data)
         self.assertEqual(second_payload["max_tokens"], 32768)
+
+    def test_endpoint_param_caps_alias_symmetry(self):
+        base = "https://alias-test.invalid/v1"
+        update_endpoint_param_caps("compatible", base, "m-short", no_rf=True, no_temp=True, no_reasoning=True)
+        caps_short = get_endpoint_param_caps("compatible", base, "m-short")
+        self.assertTrue(caps_short["no_rf"])
+        self.assertTrue(caps_short["no_response_format"])
+        self.assertTrue(caps_short["no_temp"])
+        self.assertTrue(caps_short["no_temperature"])
+        self.assertTrue(caps_short["no_reasoning"])
+        self.assertTrue(caps_short["no_reasoning_effort"])
+
+        update_endpoint_param_caps(
+            "compatible",
+            base,
+            "m-long",
+            no_response_format=True,
+            no_temperature=True,
+            no_reasoning_effort=True,
+        )
+        caps_long = get_endpoint_param_caps("compatible", base, "m-long")
+        self.assertTrue(caps_long["no_rf"])
+        self.assertTrue(caps_long["no_response_format"])
+        self.assertTrue(caps_long["no_temp"])
+        self.assertTrue(caps_long["no_temperature"])
+        self.assertTrue(caps_long["no_reasoning"])
+        self.assertTrue(caps_long["no_reasoning_effort"])

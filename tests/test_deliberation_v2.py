@@ -19,7 +19,7 @@ from deliberation.schemas import (
 )
 from deliberation.server import DeliberationHTTPServer
 from orchestrator.contract_validator import validate_handoff_bundle
-from orchestrator.handoff_loader import load_handoff_bundle
+from se_contracts.handoff import load_handoff_bundle
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

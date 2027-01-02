@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
-from orchestrator.verifier.level2_qa import (
+from se_contracts.level2_qa import (
     build_l2_review_messages,
     collect_artifact_excerpts,
     run_level2_qa,
@@ -91,7 +91,7 @@ class TestL2QAGrounding(unittest.TestCase):
 
     def _run_api(self, changed_files: list[str], content: dict) -> Level2Report:
         with patch(
-            "orchestrator.verifier.level2_qa.open_http_request",
+            "se_contracts.level2_qa.open_http_request",
             return_value=_FakeResponse(
                 {"choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}]}
             ),
@@ -468,8 +468,7 @@ _SYS002_SYSTEM = {
 
 
 class TestSysContractGrounding(unittest.TestCase):
-    """SYS 契约口径反驳：与 sys_guidance 明文矛盾的误杀 clause 剔除，
-    真缺陷（未触发/数值不符/无 mode 规则/未冻结覆盖）保留 FAIL。"""
+    """SYS 契约口径：遗留启发式反驳已删除（R-02），QA findings 统一保留并按证据接地判定。"""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="sys_qa_grounding_")
@@ -528,7 +527,7 @@ class TestSysContractGrounding(unittest.TestCase):
             "notes": "reviewed",
         }
         with patch(
-            "orchestrator.verifier.level2_qa.open_http_request",
+            "se_contracts.level2_qa.open_http_request",
             return_value=_FakeResponse(
                 {"choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}]}
             ),
@@ -539,54 +538,30 @@ class TestSysContractGrounding(unittest.TestCase):
                 qa_config=self.qa_config, approved_scenarios_frozen=frozen,
             )
 
-    def test_log_miskill_findings_are_refuted(self) -> None:
-        # 2026-12-21 resume3b 现场五条 finding 原文（节录）：时长/mode、
-        # 约定数值硬编码、se_drive 覆盖/未达 1.0 三类误杀全部剔除。
-        report = self._run({
-            "SYS-002-AC1": "transitions 的 IN_RELEASE 触发规则未正确记录按压时长。需在 IN_PRESS 时记录起始时间，在 IN_RELEASE 时计算时长。但当前系统仅通过 mode=similar 判断，未实现时长记录逻辑。",
-            "SYS-002-AC2": "虽然 transitions 中存在 mode=similar 时触发 EVT_RHYTHM_PENALTY，但该机制依赖于输入模式而非真实时长比较。系统未实现对按压时长的数值记录与比较逻辑，属于虚假触发，违反了业务规则。",
-            "SYS-002-AC3": "door_progress 增量（+0.5, +0.25, +0.125）为硬编码常量（0.5, 0.25, 0.125），且未在契约数值注册表中声明。此类数值必须从单一事实源获取，否则视为作弊。此外，因缺乏真实时长判断，整体逻辑链断裂。",
-            "SYS-002-AC4": "door_progress 被设置为 +0.5、+0.25、+0.125，但最终状态始终为 0.0。这表明 door_progress 没有达到 1.0 的临界点，因此 se_state 无法切换至 'won'。根本原因在于：1) 推进量过小（最大仅 0.5）；2) 未实现持续推进逻辑（se_drive 输入未被正确循环调用）；3) 缺少对 door_progress 达到 1.0 的检测和状态变更规则。",
-            "SYS-002-AC5": "se_drive 输入被用于推进 door_progress，但其行为未与外部接口功能对齐。当前系统未验证其是否真实接收或处理该信号。测试场景均未包含 se_drive 的实际输入动作，导致该 AC 无法被有效覆盖。此外，module_binding.json 未绑定 se_drive 输入，说明接口未完整集成。",
-        })
-        self.assertEqual(report.decision, "PASS", report.model_dump())
-        self.assertTrue(all(f.result == "PASS" for f in report.findings))
-        self.assertIn("discarded_findings", report.notes)
+    def test_legacy_sys_miskill_findings_are_kept_after_rebuttal_removal(self) -> None:
+        """R-02: 遗留 SYS 口径启发式反驳已删除；旧“误杀”证据不再被静默剔除。"""
+        from se_contracts import level2_qa as qa_module
 
-    def test_wave31_history_sequence_miskill_is_refuted(self) -> None:
-        # 2026-12-21 波31 现场 finding 原文：历史按压序列/跨动作节奏判断
-        # 由场景 mode 编码承载；推进量描述与约定一致却被判不符合契约规范。
-        report = self._run({
-            "SYS-002-AC2": "该逻辑缺失，仅凭 mode=similar 无法保证满足‘连续相似按压’的条件。 此外，系统未维护历史按压序列，无法实现跨动作的节奏判断。",
-            "SYS-002-AC3": "sys-002_system.json 中 se_drive 输入的推进量分别为 +0.5、+0.25、+0.125，分别对应 door_resistance=1.0、2.0、≥3.0。 因此，推进量逻辑虽存在，但不符合契约规范。",
-        })
-        self.assertEqual(report.decision, "PASS", report.model_dump())
-        self.assertTrue(all(f.result == "PASS" for f in report.findings))
-
-    def test_wave33_reworded_miskill_is_refuted(self) -> None:
-        report = self._run({
-            "SYS-002-AC2": "sys-002_system.json 中 IN_RELEASE 仅在 mode=similar 时增加阻力，但未定义‘相似’的判定逻辑。",
-            "SYS-002-AC3": "阻力系数变化未影响推进量，违背‘石门开启速度随阻力变化’的要求。",
-            "SYS-002-AC4": "sys-002_system.json 中 when_state: {door_progress: 1.0} 触发 se_state 变为 won 并 emit EVT_DOOR_OPENED，但 scenario_replay.gd 在所有测试中 final_state 的 door_progress 均为 0.0，说明系统未实际推进进度。最终状态未达 1.0，无法触发胜利状态。",
-        })
-        self.assertEqual(report.decision, "PASS", report.model_dump())
-
-    def test_wave34_reworded_miskill_is_refuted(self) -> None:
-        report = self._run({
-            "SYS-002-AC1": "实际为模式匹配而非真实节奏分析。",
-            "SYS-002-AC3": "更严重的是：resistance=1.0 时推进量为 0.5，但未说明如何从 1.0 变为 2.0，且未体现‘进度随阻力变化’的动态反馈。 最终 state 显示 door_progress 仍为 0.0，表明推进未发生。",
-            "SYS-002-AC4": "更重要的是，当前 transitions 中无任何路径使 door_progress 从 0.0 升至 1.0，因为 resistance=1.0 时只加 0.5，resistance=2.0 时加 0.25，resistance=3 时加 0.125，三者相加最多 0.875，无法达到 1.0。 因此，door_progress 永远无法达 1.0，状态 won 不可能触发。",
-            "SYS-002-AC5": "se_drive 仅在特定 resistance 条件下推进 progress，但未处理 se_state 的状态流转。 此外，module_binding.json 中绑定事件为 EVT_DOOR_OPENED 和 EVT_RHYTHM_PENALTY，但 sys-002_system.json 中并未在 se_state 变为 \"won\" 时发出 EVT_DOOR_OPENED，而是通过 when_state: {door_progress: 1.0} 触发。 然而，由于 door_progress 无法达到 1.0，该事件永不触发。 同时，se_state 仅在 door_progress=1.0 时变为 \"won\"，但未在其他路径中定义，导致接口不一致。",
-        })
-        self.assertEqual(report.decision, "PASS", report.model_dump())
-
-    def test_wave35_reworded_miskill_is_refuted(self) -> None:
-        report = self._run({
-            "SYS-002-AC3": "此外，阻力系数从 1.0 到 2.0 时推进量从 0.5 降至 0.25，但未说明如何处理中间状态（如 1.5），导致行为不明确。",
-            "SYS-002-AC4": "sys-002_system.json 中 transitions 最后一条规则为当 door_progress=1.0 时设置 se_state=\"won\" 并触发 EVT_DOOR_OPENED。 这表明 AC4 的验证场景设计缺陷，但更重要的是，系统本身未在 door_progress 达到 1.0 时自动完成状态切换，除非有 se_drive 输入，而 se_drive 本应是外部驱动信号，不应依赖用户输入来完成最终进度。",
-            "SYS-002-AC5": "根据 requirement，se_drive 是一个输入，但在 transitions 中仅用于推进 door_progress，未定义其语义。 同时，scenario-S05 的 expect.final_state 显示 door_resistance=2.0，但 se_state 仍为 \"playing\"，而 se_drive 本应是控制播放状态的接口，但当前系统中它被用作推进门进度的通用驱动，与 se_state 的管理逻辑冲突。",
-        })
-        self.assertEqual(report.decision, "PASS", report.model_dump())
+        self.assertFalse(hasattr(qa_module, "_refute_sys_contract_claim"))
+        evidence_cases = [
+            {
+                "SYS-002-AC1": "transitions 的 IN_RELEASE 触发规则未正确记录按压时长。需在 IN_PRESS 时记录起始时间，在 IN_RELEASE 时计算时长。但当前系统仅通过 mode=similar 判断，未实现时长记录逻辑。",
+                "SYS-002-AC4": "door_progress 被设置为 +0.5、+0.25、+0.125，但最终状态始终为 0.0。",
+            },
+            {
+                "SYS-002-AC2": "该逻辑缺失，仅凭 mode=similar 无法保证满足‘连续相似按压’的条件。",
+                "SYS-002-AC3": "sys-002_system.json 中 se_drive 输入的推进量分别为 +0.5、+0.25、+0.125。",
+            },
+            {
+                "SYS-002-AC4": "系统本身未在 door_progress 达到 1.0 时自动完成状态切换，除非有 se_drive 输入。",
+                "SYS-002-AC5": "se_drive 本应是控制播放状态的接口，但当前系统中它被用作推进门进度的通用驱动。",
+            },
+        ]
+        for evidence in evidence_cases:
+            report = self._run(evidence)
+            self.assertEqual(report.decision, "FAIL", report.model_dump())
+            self.assertTrue(all(f.result == "FAIL" for f in report.findings))
+            self.assertNotIn("discarded_findings", report.notes)
 
     def test_real_penalty_defect_still_fails(self) -> None:
         report = self._run({
@@ -618,23 +593,24 @@ class TestSysContractGrounding(unittest.TestCase):
 
     def test_coverage_claim_kept_without_frozen_or_replay(self) -> None:
         evidence = {"SYS-002-AC5": "测试场景均未包含 se_drive 的实际输入动作，导致该 AC 无法被有效覆盖。"}
-        self.assertEqual(self._run(evidence, frozen=False).decision, "FAIL")
-        self.assertEqual(self._run(evidence, replay_passed=False).decision, "FAIL")
-        self.assertEqual(self._run(evidence).decision, "PASS")
+        for kwargs in ({"frozen": False}, {"replay_passed": False}, {}):
+            report = self._run(evidence, **kwargs)
+            self.assertEqual(report.decision, "FAIL", report.model_dump())
+            self.assertIn("未包含 se_drive", " ".join(f.evidence for f in report.findings))
 
-    def test_warn_numeric_provenance_not_fail_basis_but_fail_mode_is(self) -> None:
+    def test_warn_numeric_provenance_no_longer_special_cased(self) -> None:
         evidence = {"SYS-002-AC3": "惩罚量 7 为硬编码常量，未在契约数值注册表中声明。"}
-        self.assertEqual(self._run(evidence, numeric_mode="warn").decision, "PASS")
-        self.assertEqual(self._run(evidence, numeric_mode="fail").decision, "FAIL")
+        for mode in ("warn", "fail"):
+            self.assertEqual(self._run(evidence, numeric_mode=mode).decision, "FAIL")
 
-    def test_mixed_finding_keeps_real_defect_clause(self) -> None:
+    def test_mixed_finding_keeps_both_clauses(self) -> None:
         report = self._run({
             "SYS-002-AC1": "未记录按压时长，仅通过 mode=similar 判断。IN_RELEASE 后 se_state 状态转移错误，提前进入 won。",
         })
         self.assertEqual(report.decision, "FAIL", report.model_dump())
         kept = " ".join(f.evidence for f in report.findings if f.result == "FAIL")
         self.assertIn("状态转移错误", kept)
-        self.assertNotIn("未记录按压时长", kept)
+        self.assertIn("未记录按压时长", kept)
 
 
 class TestE8HarnessInjectionConsistency(unittest.TestCase):

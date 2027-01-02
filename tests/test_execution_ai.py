@@ -201,7 +201,7 @@ class ExecutionAITest(unittest.TestCase):
                     payload = json.loads(opener.open.call_args.args[0].data)
                     self.assertEqual(payload.get("enable_thinking"), expected)
                     self.assertEqual(payload["response_format"], {"type": "json_object"})
-                    self.assertNotIn("max_tokens", payload)
+                    self.assertGreater(payload.get("max_tokens", 0), 0)
                     self.assertEqual(client.count, 1)
 
     def test_live_calls_distinguish_timeout_truncation_and_invalid_json(self):
@@ -508,9 +508,20 @@ class ExecutionAITest(unittest.TestCase):
                          api_key_env="SE_EXEC_TEST_API_KEY")
             self.assertEqual(client.call(spec, "Return JSON.", {}), {"ping": "ok"})
             payload = json.loads(opener.open.call_args.args[0].data)
+            # Non-reasoning model does not get reasoning_effort, while openai_compat now enables
+            # streaming and a safe max_tokens default across all providers (not magpie-only).
             self.assertNotIn("reasoning_effort", payload)
-            self.assertNotIn("max_tokens", payload)
-            self.assertNotIn("stream", payload)
+            self.assertEqual(payload.get("max_tokens"), 16384)
+            self.assertTrue(payload.get("stream"))
+            # Explicit stream=False is still honored.
+            opener.open.return_value = BytesIO(json.dumps(response).encode())
+            spec_nostream = Model(
+                provider="compatible", model="test-model", api_base="https://gateway.example/v1",
+                api_key_env="SE_EXEC_TEST_API_KEY", stream=False,
+            )
+            self.assertEqual(client.call(spec_nostream, "Return JSON.", {}), {"ping": "ok"})
+            payload_ns = json.loads(opener.open.call_args.args[0].data)
+            self.assertNotIn("stream", payload_ns)
 
     def test_malformed_narrative_yaml_is_preserved_and_skips_paid_review(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -750,7 +761,10 @@ class ExecutionAITest(unittest.TestCase):
     def test_http_roles_hot_swap_and_read_only_shared_execution(self):
         with tempfile.TemporaryDirectory() as directory, model_key():
             root = Path(directory)
-            l3_cfg = {"state_root": str(root / "l3_state"), "execution_demo": True}
+            l3_cfg = {
+                "state_root": str(root / "l3_state"),
+                "execution_templates": [str(ROOT / "examples" / "execution" / "xiyou.yaml")],
+            }
             l3_rt = StandaloneExecutionRuntime(l3_cfg, base_dir=ROOT, force_mock=False)
             l3_sess = l3_rt.load_handoff(FIXTURE)
             # Mark TECH-001 baseline satisfied for the v1 pilot template (SYS/NAR groups)

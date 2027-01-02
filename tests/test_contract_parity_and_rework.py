@@ -17,7 +17,7 @@ from execution_plane.service import (
     ExecutionService,
     _inject_e8_failure_feedback,
 )
-from orchestrator.deliverable_audit import ENGINE_SELECTION_ALLOWED, audit_deliverable
+from se_contracts.deliverable_audit import ENGINE_SELECTION_ALLOWED, audit_deliverable
 from orchestrator.engine import OrchestratorEngine
 from se_contracts.context import build_output_contract
 from se_contracts.deliverable_specs import ENGINE_DELIVERABLE_SPECS, validate_tech_substantive_outputs

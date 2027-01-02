@@ -27,15 +27,31 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from se_contracts.context import (
+    CONTRACT_ID_PATTERN,
+    contract_id_whitelist,
+    flatten_contract_ids,
+)
+from se_contracts.contracts_builder import (
+    build_state_events_contract,
+    extract_explicit_input_id,
+    is_requirement_input_id,
+)
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
+from se_contracts.model_pool import find_model_pool_path, normalize_model_bare_name
 from se_contracts.schemas import (
     HandoffBundle,
     OrchestratorError,
     TaskKind,
     TaskRecord,
     TaskStatus,
+)
+from se_llm.http_client import (
+    default_api_base_for_provider,
+    default_api_key_env_for_provider,
+    normalize_http_provider,
 )
 from orchestrator.pilot_profile import build_default_pilot_profile, validate_pilot_profile
 
@@ -46,7 +62,17 @@ XINTEG_PREFIX = "XINTEG-"
 DEFAULT_STAGE = "DEV_STAGE_2"
 DEFAULT_ROLE = "ROLE_DEV"
 
-_TOKEN_RE = re.compile(r"[A-Z][A-Z0-9_]{3,}")
+_MIXED_CASE_CONTRACT_SYMBOL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:ST|EVT|IN)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])"
+)
+# Reuse se_contracts.context.CONTRACT_ID_PATTERN directly once it supports mixed-case
+# identifiers (Wave 4 W4-1); keep the identical ASCII-bounded pattern as a safe bridge.
+_TOKEN_RE = (
+    CONTRACT_ID_PATTERN
+    if "[A-Za-z0-9_]" in CONTRACT_ID_PATTERN.pattern.split("_", 1)[-1]
+    else _MIXED_CASE_CONTRACT_SYMBOL_RE
+)
+_CONTRACT_PREFIX_RE = re.compile(r"^(?:ST|EVT|IN)_")
 _MODULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,23}$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -71,11 +97,13 @@ DEFAULT_ARCHITECT_CONFIG: Dict[str, Any] = {
     "mode": "off",  # off | deterministic | api | mock
     "enabled": False,
     "provider": "magpie",
+    "runtime": "",
     "model": "auto/glm-5.4",
     "fallback_model": "",
     "api_base": "http://127.0.0.1:3425/v1",
     "api_key_env": "MAGPIE_API_KEY",
     "timeout_sec": 120.0,
+    "stream": True,
     "max_tokens": 6144,
     "temperature": 0.2,
     "max_attempts": 1,
@@ -83,7 +111,7 @@ DEFAULT_ARCHITECT_CONFIG: Dict[str, Any] = {
     # 空值保持旧行为（glm→low，其他→客户端默认）；qwen4-max 等可显式设 none
     # 避免把 max_tokens 全部花在 reasoning 上返回空正文（2026-12-24 真跑）。
     "reasoning_effort": "",
-    "fallback": "deterministic",
+    "fallback": "error",
     "record_plan": True,
     # R-02 扩面闸门：auto = 新架构计划一律携带 pilot_profile（最小垂直切片），扩面组必须等切片
     # 验收通过才可派发；off = 只保留 profile 计划数据、不阻断派发（旧项目/无 pilot 计划的
@@ -109,7 +137,7 @@ def _clean_text(value: Any, limit: int) -> str:
     if len(text) <= limit:
         return text.strip()
     cut = limit
-    # Avoid chopping ASCII identifiers (e.g. ST_DOOR_PROGRESS -> ST_DOOR_PR) in half.
+    # Avoid chopping ASCII identifiers (e.g. ST_LONG_STATE -> ST_LONG_STA) in half.
     if cut > 0 and re.match(r"[A-Za-z0-9_]", text[cut - 1]) and re.match(r"[A-Za-z0-9_]", text[cut]):
         while cut > 0 and re.match(r"[A-Za-z0-9_]", text[cut - 1]):
             cut -= 1
@@ -120,6 +148,79 @@ def _tokenize(text: Any) -> List[str]:
     if not text:
         return []
     return _TOKEN_RE.findall(str(text))
+
+
+def _looks_like_contract_symbol(symbol: str) -> bool:
+    return bool(symbol and _CONTRACT_PREFIX_RE.match(symbol))
+
+
+def _extract_declared_symbols(text: Any, allowed: Set[str]) -> List[str]:
+    """Extract full, case-sensitive declared contract identifiers from prose without truncation."""
+    if not text or not allowed:
+        return []
+    raw = str(text)
+    matches: List[Tuple[int, str]] = []
+    seen: Set[str] = set()
+    for m in _TOKEN_RE.finditer(raw):
+        tok = m.group(0)
+        if tok in allowed and tok not in seen:
+            seen.add(tok)
+            matches.append((m.start(), tok))
+    # Also handle any valid declared ID that might not match the standard ST_/EVT_/IN_ shape
+    # (e.g. explicit requirement input IDs), matching longest-first on ASCII word boundaries.
+    for ident in sorted((a for a in allowed if a not in seen), key=len, reverse=True):
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(ident)}(?![A-Za-z0-9_])")
+        m = pat.search(raw)
+        if m is not None:
+            seen.add(ident)
+            matches.append((m.start(), ident))
+    matches.sort(key=lambda pair: pair[0])
+    return [tok for _, tok in matches]
+
+
+def _validate_plan_symbol_list(
+    raw_symbols: Sequence[Any],
+    allowed: Set[str],
+    *,
+    owner_label: str,
+    err_code: str,
+    warn_code: str,
+    errors: List[str],
+    warnings: List[str],
+    limit: int,
+) -> List[str]:
+    """Strictly validate link/XINTEG symbol membership against authoritative contract IDs.
+
+    - Exact member of ``allowed`` -> kept (preserving exact casing).
+    - Contract-shaped token (``ST_`` / ``EVT_`` / ``IN_``) NOT in ``allowed`` (including
+      truncated or ambiguous prefixes like ``ST_M`` / ``EVT_W``) -> HARD error naming
+      ``owner_label`` (``link_id`` / ``node_id``) and prefix candidates so LLM repair runs.
+    - Non-contract prose/enum tokens (e.g. ``PLAYING``, ``ENDED``) -> warning & dropped.
+    """
+    syms: List[str] = []
+    for raw_s in raw_symbols:
+        ss = str(raw_s).strip()
+        if not ss:
+            continue
+        if ss in allowed:
+            if ss not in syms:
+                syms.append(ss)
+            continue
+        if _looks_like_contract_symbol(ss):
+            candidates = [k for k in sorted(allowed) if k.startswith(ss) and len(k) > len(ss)]
+            if candidates:
+                cand_text = ", ".join(candidates[:6])
+                errors.append(
+                    f"{err_code}: {owner_label} 包含疑似截断或歧义的契约符号 {ss!r}"
+                    f"（权威候选: {cand_text}），必须使用完整声明 ID"
+                )
+            else:
+                errors.append(
+                    f"{err_code}: {owner_label} 引用了交接契约中未声明的符号 {ss!r}"
+                )
+        else:
+            warnings.append(f"{warn_code}: {owner_label} 的非契约符号 {ss!r} 不在交接包契约中，已剔除")
+    return syms[:limit]
 
 
 def _id_list(value: Any) -> List[str]:
@@ -176,17 +277,62 @@ def _task_module_map(tasks: Sequence[Dict[str, Any]]) -> Dict[str, str]:
     return {str(t["task_id"]): str(t["module_id"]) for t in tasks}
 
 
+def _deliverable_tree_path(deliverable: Any) -> str:
+    if deliverable is None:
+        return ""
+    raw = str(getattr(deliverable, "tree_path", "") or "").strip()
+    return raw.replace("\\", "/").strip("/") if raw else ""
+
+
+def _target_dev_hours(bundle: HandoffBundle) -> Optional[float]:
+    candidates: List[Any] = []
+    sys_reqs = getattr(bundle, "system_requirements", None)
+    if sys_reqs is not None:
+        candidates.append(getattr(sys_reqs, "target_dev_hours", None))
+        gc = getattr(sys_reqs, "global_constraints", None)
+        if isinstance(gc, dict):
+            candidates.append(gc.get("target_dev_hours"))
+    gdd_idx = getattr(bundle, "gdd_index", None)
+    if gdd_idx is not None:
+        candidates.append(getattr(gdd_idx, "target_dev_hours", None))
+        ps = getattr(gdd_idx, "pacing_summary", None)
+        if isinstance(ps, dict):
+            candidates.append(ps.get("target_dev_hours"))
+    manifest = getattr(bundle, "manifest", None)
+    if manifest is not None:
+        candidates.append(getattr(manifest, "target_dev_hours", None))
+    for val in candidates:
+        if type(val) in (int, float) and val > 0:
+            return float(val)
+        if isinstance(val, str):
+            try:
+                num = float(val.strip())
+                if num > 0:
+                    return num
+            except ValueError:
+                continue
+    return None
+
+
+def _find_model_pool_path() -> Optional[Path]:
+    return find_model_pool_path(Path.cwd(), Path(__file__).resolve().parents[1])
+
+
 def _split_oversized_modules(
     modules: List[Dict[str, Any]],
     tasks: Sequence[Dict[str, Any]],
     max_tasks: int = 6,
+    *,
+    tree_paths: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Split modules over the cohesion limit without dropping or inventing tasks.
 
-    LLMs commonly return valid coverage in one broad module (for example seven
-    SYS/NAR/ART/AUD tasks under one GDD slice).  Keep same-kind work together,
-    pack chunks up to the limit, and retarget the tasks to the resulting module
-    IDs before links/checkpoints are derived from them.
+    When tasks carry `tree_path`, split by cohesive scene/subtree leaves first so
+    same-scene vertical slices (SYS/NAR/ART/AUD) stay together; only chunk if a
+    single leaf exceeds `max_tasks`. When no task in an oversized module has a
+    `tree_path`, split deterministically by sorted task id in `max_tasks` chunks
+    (never by discipline, so cross-discipline tasks are not regrouped into
+    horizontal slices).
     """
     if max_tasks < 1:
         raise ValueError("max_tasks must be positive")
@@ -194,6 +340,14 @@ def _split_oversized_modules(
     used_ids = {str(m["module_id"]) for m in modules}
     result: List[Dict[str, Any]] = []
     warnings: List[str] = []
+
+    def _tp_of(tid: str) -> str:
+        raw = ""
+        if tree_paths and tid in tree_paths:
+            raw = str(tree_paths.get(tid) or "")
+        if not raw:
+            raw = str(task_by_id.get(tid, {}).get("tree_path") or "")
+        return raw.strip().replace("\\", "/").strip("/")
 
     def new_id(seed: str) -> str:
         prefix = re.sub(r"[^A-Za-z0-9_-]", "-", seed)[:24] or "M"
@@ -211,16 +365,28 @@ def _split_oversized_modules(
         if len(task_ids) <= max_tasks:
             result.append(module)
             continue
-        by_kind: Dict[str, List[str]] = {}
-        for tid in task_ids:
-            kind = str(task_by_id.get(tid, {}).get("kind") or "OTHER")
-            by_kind.setdefault(kind, []).append(tid)
+        has_tree = any(_tp_of(tid) for tid in task_ids)
         chunks: List[List[str]] = []
-        for kind_ids in by_kind.values():
+        if has_tree:
+            by_leaf: Dict[str, List[str]] = {}
+            for tid in sorted(task_ids):
+                tp = _tp_of(tid)
+                leaf = tp.upper() if tp else "~UNSCOPED"
+                by_leaf.setdefault(leaf, []).append(tid)
+            for leaf_key in sorted(by_leaf):
+                leaf_ids = sorted(by_leaf[leaf_key])
+                chunks.extend(
+                    leaf_ids[start:start + max_tasks]
+                    for start in range(0, len(leaf_ids), max_tasks)
+                )
+            split_mode_label = "树路径垂直切片"
+        else:
+            ordered = sorted(task_ids)
             chunks.extend(
-                kind_ids[start:start + max_tasks]
-                for start in range(0, len(kind_ids), max_tasks)
+                ordered[start:start + max_tasks]
+                for start in range(0, len(ordered), max_tasks)
             )
+            split_mode_label = "任务 ID 顺序分块"
         packed: List[List[str]] = []
         for chunk in chunks:
             if packed and len(packed[-1]) + len(chunk) <= max_tasks:
@@ -245,18 +411,48 @@ def _split_oversized_modules(
             result.append(owner)
         warnings.append(
             f"W_MODULE_SPLIT: 模块 {module['module_id']} 含 {len(task_ids)} 个任务（>{max_tasks}），"
-            f"已按工种拆分为 {'、'.join(split_ids)}"
+            f"已按{split_mode_label}拆分为 {'、'.join(split_ids)}"
         )
     return result, warnings
 
 
 def _allowed_symbols(bundle: HandoffBundle) -> Set[str]:
-    """All contract-like identifiers that legitimately exist in the handoff."""
+    """All authoritative contract identifiers declared in the handoff (exact case, no truncation)."""
+    allowed: Set[str] = set()
     try:
-        raw = json.dumps(bundle.model_dump(mode="json"), ensure_ascii=False)
+        se_contract, _ = build_state_events_contract(bundle)
+        allowed.update(flatten_contract_ids(contract_id_whitelist(se_contract)))
     except Exception:
-        raw = str(bundle)
-    return set(_TOKEN_RE.findall(raw))
+        pass
+    for disc in ("system", "narrative", "art", "audio"):
+        reqs = getattr(bundle, f"{disc}_requirements", None)
+        if reqs is None:
+            continue
+        for d in getattr(reqs, "stage_deliverables", []) or []:
+            for field_name in (
+                "exposed_state_ids",
+                "emitted_event_ids",
+                "linked_state_ids",
+                "trigger_event_ids",
+            ):
+                for ident in _id_list(getattr(d, field_name, None)):
+                    if ident:
+                        allowed.add(ident)
+            for raw_inp in getattr(d, "inputs", None) or []:
+                text = str(raw_inp or "").strip()
+                if not text:
+                    continue
+                if is_requirement_input_id(text):
+                    allowed.add(text)
+                    continue
+                explicit_id = extract_explicit_input_id(text)
+                if explicit_id:
+                    allowed.add(explicit_id)
+                    continue
+                m = re.match(r"^\s*(IN_[A-Z0-9][A-Za-z0-9_]*)(?=\s*(?:[：:—–\-（(]|\s|$))", text)
+                if m:
+                    allowed.add(re.sub(r"^(?:IN_)+", "IN_", m.group(1)))
+    return {s for s in allowed if s}
 
 
 def _deliverable_symbols(deliverable: Any) -> Tuple[List[str], List[str]]:
@@ -330,6 +526,7 @@ def build_arch_context(bundle: HandoffBundle, baseline_graph: Dict[str, TaskReco
             "kind": t.kind.value,
             "title": _clean_text(t.title, 80),
             "gdd_ref": t.gdd_ref,
+            "tree_path": _deliverable_tree_path(d) or None,
             "priority": t.priority,
             "reuse_group": t.reuse_group,
             "size_hint": _clean_text(getattr(d, "size_hint", ""), 8) or None,
@@ -359,7 +556,8 @@ def build_arch_context(bundle: HandoffBundle, baseline_graph: Dict[str, TaskReco
                 entry["referenced_ids"] = referenced[:12]
         tasks.append(entry)
     lead_pillars = list(getattr(getattr(bundle, "manifest", None), "lead_pillars", []) or [])
-    return {
+    target_hours = _target_dev_hours(bundle)
+    ctx_out: Dict[str, Any] = {
         "project_id": getattr(getattr(bundle, "manifest", None), "project_id", None),
         "spec_version": getattr(getattr(bundle, "manifest", None), "spec_version", None),
         "lead_pillars": lead_pillars,
@@ -372,6 +570,9 @@ def build_arch_context(bundle: HandoffBundle, baseline_graph: Dict[str, TaskReco
             "interaction_rule_count": len(_interaction_rules(bundle)),
         },
     }
+    if target_hours is not None:
+        ctx_out["target_dev_hours"] = target_hours
+    return ctx_out
 
 
 def min_modules_for(context: Dict[str, Any]) -> int:
@@ -399,7 +600,10 @@ _ARCH_SYSTEM_PROMPT = """你是一名严谨的游戏制作软件架构师兼编�
 7. 不得把 TECH-001、INTEG-*、QA-FINAL 写进 modules/tasks；它们由编排层自动生成。
 8. 所有输出用中文（ID/符号保持原样）。strategy_summary 用 2~3 句说明拆分策略、跨模块联调组织方式与关键路径取舍；risks 列出 2~4 条风险及缓解措施。
 9. symbols 只能使用上下文中真实出现的契约符号，不得臆造。
-10. pilot_profile（最小可玩垂直切片，先最小闭环、验收通过后再扩面）：选一条跨模块交互路径（通常一个 XINTEG 及其触发任务），声明切片模块与覆盖这些模块全部任务的依赖闭包 task_ids（必须包含全部前置依赖）；deliverables/budget/exit_criteria 必须与切片规模匹配，exit_criteria 的 require_* 不得关闭，policy.enforcement 固定为 gate、release 固定为 after_pilot_passed。未声明 pilot_profile 时校验器会按 XINTEG 自动推导一个确定性切片，不影响校验通过。"""
+10. pilot_profile（最小可玩垂直切片，先最小闭环、验收通过后再扩面）：选一条跨模块交互路径（通常一个 XINTEG 及其触发任务），声明切片模块与覆盖这些模块全部任务的依赖闭包 task_ids（必须包含全部前置依赖）；deliverables/budget/exit_criteria 必须与切片规模匹配，exit_criteria 的 require_* 不得关闭，policy.enforcement 固定为 gate、release 固定为 after_pilot_passed。未声明 pilot_profile 时校验器会按 XINTEG 自动推导一个确定性切片，不影响校验通过。
+11. 可玩垂直切片内聚（按 tree_path / gdd_ref）：优先把同一场景/功能子树下的 SYS + NAR + ART + AUD 组织进同一个可玩垂直切片模块，禁止按工种横向撕裂成纯 ART / 纯 AUD 孤立组。
+12. 树距离视觉一致性耦合：同一角色/场景子树下紧密耦合的美术资产，应通过 depends_on 依赖共享风格或角色锚点任务；不同关卡/敌人等远距子树保持解耦以利并行执行。
+13. 工期预算动态定容：当上下文提供 target_dev_hours 时，据此动态调整切片数量与粒度（工期越紧，切片越少、核心可玩闭环越优先）。"""
 
 
 def _arch_output_schema_text(context: Dict[str, Any]) -> str:
@@ -493,7 +697,10 @@ def build_arch_prompts(
     base_rules = f"""
 输出要求（架构规划 JSON，不要任何解释文字）：
 - modules 数量至少 {min_modules} 个（= GDD 数 {len(gdd_ids)} + 额外拆分）；每个 GDD 至少 2 个子模块（如果该 GDD 的生产任务 >= 3）；单个模块 2~5 个任务为宜，不得超过 6 个。
-- 建议拆法：先按“玩法/系统机制”“叙事绑定”“美术/UI 表现”“音频”等职责内聚拆分子模块，再按子模块聚合任务；模块标题要对联调和可视化有意义（如“M03 叙事绑定·雾夜电报与身份牌”），不要只写 GDD 原名。
+- 必须按「垂直可玩切片（Vertical Playable Slice）」拆分子模块，**严禁按纯工种横切成“纯程序组 / 纯叙事组 / 纯美术组 / 纯音频组”孤岛**：
+  - 每个切片模块应尽量打包同一玩法节点/场景下的紧密关联任务（例如把同一核心循环或同一场景的 SYS 系统 + 对应 ART 美术/UI + 对应 AUD 音效 + 对应 NAR 文案放进同一个切片模块，让每做完一个切片就是一段音画合一、人能直接试玩审核的完整体验）；
+  - 优先把“最小可玩核心闭环”打成第 1 个切片（放入 pilot_profile），其余支线/进阶体验/结算润色按紧耦合度拆成后续独立切片，不同关卡/次要小怪之间弱耦合可并行推进；
+  - 仅当某个跨全场的共享视觉板或全局 BGM 确实无法归入单一玩法切片时，才允许单独归为全局表现模块；模块标题要体现玩法/场景切片含义（如“M01 核心循环切片·杠杆拍击与主界面反馈”）。
 - 所有 {context.get('counts', {}).get('task_count', 0)} 个任务必须覆盖且仅覆盖一次；每个任务给 2~3 条精炼 substeps（每条 <= 40 字）+ 1~2 条 acceptance_focus（每条 <= 45 字）+ 简短 rationale（<= 40 字）。
 - 输出紧凑 JSON（避免多余缩进空行与冗长散文），确保完整输出不触发 max_tokens 截断。
 - interaction_rules 共 {context.get('counts', {}).get('interaction_rule_count', 0)} 条：每条都要在 arbitration 中出现（participants 用原 pair）；若 pair 分属不同模块，必须被某个 xintegr 的 trigger_task_ids 覆盖这两个任务。
@@ -789,7 +996,7 @@ def _derive_relations(
                 "source": "system_interaction_matrix",
             }
         )
-        symbols = [s for s in dict.fromkeys(_tokenize(rule["resolution_rule"])) if s in allowed][:MAX_SYMBOLS]
+        symbols = _extract_declared_symbols(rule["resolution_rule"], allowed)[:MAX_SYMBOLS]
         add_link(
             {
                 "from_task": a,
@@ -821,9 +1028,8 @@ def _derive_relations(
         need["triggers"].update({a, b})
         rule = next((r for r in rules if tuple(sorted(r["pair"][:2])) == (a, b)), None)
         text = rule["resolution_rule"] if rule else ""
-        for s in _tokenize(text):
-            if s in allowed:
-                need["symbols"].add(s)
+        for s in _extract_declared_symbols(text, allowed):
+            need["symbols"].add(s)
         if text:
             need["checks"].append(f"联调验证 {a} 与 {b} 的并发/裁决规则：{_clean_text(text, 320)}")
             need["rationale"].append(f"{a}×{b} 存在跨模块并发裁决约束")
@@ -1144,7 +1350,12 @@ def validate_and_normalize(
             return {}, errors + ["E_MODULES_EMPTY: 所有模块均为空"], warnings
 
     # Keep only tasks whose module still exists (none dropped when module has tasks).
-    modules, split_warnings = _split_oversized_modules(modules, tasks)
+    task_tree_paths = {
+        tid: _deliverable_tree_path(deliverables.get(tid))
+        for tid in prod_ids
+        if _deliverable_tree_path(deliverables.get(tid))
+    }
+    modules, split_warnings = _split_oversized_modules(modules, tasks, tree_paths=task_tree_paths)
     warnings.extend(split_warnings)
     if len(modules) > MAX_RECOMMENDED_MODULES:
         warnings.append(
@@ -1199,14 +1410,6 @@ def validate_and_normalize(
         if sig in seen_link_sig:
             continue
         seen_link_sig.add(sig)
-        raw_symbols = raw.get("symbols") if isinstance(raw.get("symbols"), list) else []
-        syms: List[str] = []
-        for s in raw_symbols:
-            ss = str(s).strip()
-            if ss in allowed and ss not in syms:
-                syms.append(ss)
-            elif ss and ss not in allowed:
-                warnings.append(f"W_LINK_SYMBOL: {a}->{b} 的符号 {ss} 不在交接包契约中，已剔除")
         lid = str(raw.get("link_id") or "").strip()
         if not lid or lid in seen_lids:
             seq = len(links) + 1
@@ -1215,6 +1418,17 @@ def validate_and_normalize(
                 seq += 1
                 lid = f"L-{seq:03d}"
         seen_lids.add(lid)
+        raw_symbols = raw.get("symbols") if isinstance(raw.get("symbols"), list) else []
+        syms = _validate_plan_symbol_list(
+            raw_symbols,
+            allowed,
+            owner_label=f"cross_links {lid} ({a}->{b})",
+            err_code="E_LINK_SYMBOL_INVALID",
+            warn_code="W_LINK_SYMBOL",
+            errors=errors,
+            warnings=warnings,
+            limit=MAX_SYMBOLS,
+        )
         links.append(
             {
                 "link_id": lid,
@@ -1223,7 +1437,7 @@ def validate_and_normalize(
                 "from_module": task_modules.get(a, ""),
                 "to_module": task_modules.get(b, ""),
                 "kind": kind,
-                "symbols": syms[:MAX_SYMBOLS],
+                "symbols": syms,
                 "rationale": _clean_text(raw.get("rationale"), 240),
                 "hard": False,
             }
@@ -1293,11 +1507,16 @@ def validate_and_normalize(
         if raw_mods and raw_mods != mods_derived:
             warnings.append(f"W_XINTEG_MODULE: {nid} 的 module_ids 与触发任务所属模块不一致，已按触发任务重算")
         raw_syms = raw.get("symbols") if isinstance(raw.get("symbols"), list) else []
-        syms: List[str] = []
-        for s in raw_syms:
-            ss = str(s).strip()
-            if ss in allowed and ss not in syms:
-                syms.append(ss)
+        syms = _validate_plan_symbol_list(
+            raw_syms,
+            allowed,
+            owner_label=f"xintegr {nid}",
+            err_code="E_XINTEG_SYMBOL_INVALID",
+            warn_code="W_XINTEG_SYMBOL",
+            errors=errors,
+            warnings=warnings,
+            limit=MAX_SYMBOLS + 2,
+        )
         checks_raw = raw.get("checks") if isinstance(raw.get("checks"), list) else []
         checks = [c for c in (_clean_text(x, 360) for x in checks_raw) if c][:MAX_CHECKS]
         gdd_refs = sorted({mod_by_id[m]["gdd_ref"] for m in mods_derived if m in mod_by_id})
@@ -1308,7 +1527,7 @@ def validate_and_normalize(
                 "module_ids": mods_derived,
                 "trigger_task_ids": triggers,
                 "gdd_refs": gdd_refs,
-                "symbols": syms[:MAX_SYMBOLS + 2],
+                "symbols": syms,
                 "checks": checks,
                 "rationale": _clean_text(raw.get("rationale"), 200),
             }
@@ -1486,7 +1705,13 @@ class ArchitecturePlanResult:
 
 
 def normalize_arch_config(config: Any) -> Dict[str, Any]:
-    """Accept a dict / None and merge with defaults (unknown keys ignored)."""
+    """Accept a dict / None and merge with provider-aware defaults (unknown keys ignored).
+
+    Magpie keeps its local gateway defaults (``auto/glm-5.4`` / 3425 / ``MAGPIE_API_KEY``).
+    For any other HTTP provider missing model/base/key_env we never leak those Magpie
+    defaults: the model stays empty (caller raises a clear config error) and base/env
+    resolve from the selected provider.
+    """
     cfg = dict(DEFAULT_ARCHITECT_CONFIG)
     src = config if isinstance(config, dict) else getattr(config, "raw", None) or {}
     block = None
@@ -1495,6 +1720,7 @@ def normalize_arch_config(config: Any) -> Dict[str, Any]:
     if not isinstance(block, dict):
         # 已归一化的扁平配置（engine 传 planner_cfg=dict(cfg)）直接当 block
         block = src if isinstance(src, dict) and "mode" in src else {}
+    block = dict(block) if isinstance(block, dict) else {}
     for key in DEFAULT_ARCHITECT_CONFIG:
         if key in block and block[key] is not None:
             cfg[key] = block[key]
@@ -1503,20 +1729,48 @@ def normalize_arch_config(config: Any) -> Dict[str, Any]:
         cfg["api_key"] = block["api_key"].strip()
     cfg["mode"] = str(cfg.get("mode") or ("api" if cfg.get("enabled") else "off")).lower()
     cfg["enabled"] = bool(cfg.get("enabled")) and cfg["mode"] in ("api", "llm", "cli", "mock")
+    adapter = "cli" if cfg["mode"] == "cli" else ("mock" if cfg["mode"] == "mock" else "api")
+    raw_provider = str(cfg.get("provider") or "magpie").strip().lower()
+    provider = raw_provider if adapter in ("cli", "mock") else normalize_http_provider(raw_provider)
+    cfg["provider"] = provider
+    block_model = str(block.get("model") or "").strip() if "model" in block else ""
+    if block_model:
+        cfg["model"] = block_model
+    else:
+        cfg["model"] = DEFAULT_ARCHITECT_CONFIG["model"] if provider == "magpie" else ""
+    if "api_base" not in block or block.get("api_base") is None:
+        cfg["api_base"] = "" if adapter in ("cli", "mock") else default_api_base_for_provider(provider)
+    else:
+        cfg["api_base"] = str(block.get("api_base") or "").strip()
+    if "api_key_env" not in block or not str(block.get("api_key_env") or "").strip():
+        cfg["api_key_env"] = default_api_key_env_for_provider(provider)
+    else:
+        cfg["api_key_env"] = str(block.get("api_key_env") or "").strip()
     return cfg
 
 
 def _build_client(cfg: Dict[str, Any]):
     from se_llm import HttpLlmClient
 
-    api_key_env = str(cfg.get("api_key_env") or "MAGPIE_API_KEY")
+    raw_provider = str(cfg.get("provider") or "magpie").strip().lower()
+    provider = normalize_http_provider(raw_provider) if raw_provider else "magpie"
+    model = str(cfg.get("model") or "").strip()
+    if not model:
+        if provider == "magpie":
+            model = DEFAULT_ARCHITECT_CONFIG["model"]
+        else:
+            raise OrchestratorError(
+                "ERR_CONFIG_INVALID",
+                f"DAG 架构师配置错误：provider={provider} 未指定 model，拒绝兜底自动套用默认模型。",
+                {"provider": provider, "model": "", "reason": "missing_model"},
+            )
+    api_key_env = str(cfg.get("api_key_env") or "").strip() or default_api_key_env_for_provider(provider)
     direct_key = str(cfg.get("api_key") or "").strip()
-    model = str(cfg.get("model") or DEFAULT_ARCHITECT_CONFIG["model"])
     effort = normalize_reasoning_effort(cfg.get("reasoning_effort"))
-    if not effort and model.lower().startswith("glm"):
+    if not effort and normalize_model_bare_name(model).startswith("glm"):
         effort = "low"
     return HttpLlmClient(
-        provider=str(cfg.get("provider") or "magpie"),
+        provider=provider,
         model=model,
         api_base=str(cfg.get("api_base") or "").strip() or None,
         api_key_env=api_key_env,
@@ -1589,10 +1843,19 @@ def plan_architecture(
     is_mock: bool = False,
     force_deterministic: bool = False,
 ) -> ArchitecturePlanResult:
-    """Plan the architecture. Never raises for LLM/network/parse problems: falls back."""
+    """Plan the architecture.
+
+    In offline modes (``off`` / ``deterministic`` / ``mock``) returns the
+    deterministic plan. In live ``api`` mode, silent fallback to the
+    deterministic baseline is disabled by default (``fallback="error"``):
+    raises ``OrchestratorError("ERR_ARCH_PLAN_FAILED", ...)`` unless the
+    caller explicitly sets ``config={"fallback": "deterministic"}``.
+    """
     started = time.monotonic()
     cfg = normalize_arch_config(config)
     mode = str(cfg["mode"])
+    fallback_policy = str(cfg.get("fallback") or "error").strip().lower()
+    client_was_injected = client is not None
     context = build_arch_context(bundle, baseline_graph)
     meta: Dict[str, Any] = {
         "schema_version": "arch-meta/v1",
@@ -1625,6 +1888,25 @@ def plan_architecture(
         meta["latency_ms"] = int((time.monotonic() - started) * 1000)
         return ArchitecturePlanResult(plan=normalized, meta=meta)
 
+    def fail_or_det(reason: str, *, err_list: Optional[List[str]] = None) -> ArchitecturePlanResult:
+        clean_reason = _clean_text(reason, 500)
+        if fallback_policy == "deterministic":
+            return det(clean_reason, source="deterministic_fallback")
+        meta["fallback_disabled"] = True
+        meta["fallback_reason"] = clean_reason
+        meta["latency_ms"] = int((time.monotonic() - started) * 1000)
+        raise OrchestratorError(
+            "ERR_ARCH_PLAN_FAILED",
+            f"DAG 架构师建图失败（已禁用静默机械回退）：{clean_reason}",
+            {
+                "fallback_disabled": True,
+                "errors": list(err_list if err_list is not None else meta.get("errors", [])),
+                "model": meta.get("model"),
+                "provider": meta.get("provider"),
+                "attempts": meta.get("attempts", 0),
+            },
+        )
+
     llm_wanted = (
         bool(cfg.get("enabled"))
         and (mode in ("api", "llm", "cli", "mock"))
@@ -1638,6 +1920,17 @@ def plan_architecture(
     if is_mock or mode == "mock":
         meta["fallback_reason"] = "mock_mode"
         return det("mock_mode", source="deterministic")
+
+    if mode in ("api", "llm") and not str(cfg.get("model") or "").strip():
+        provider = normalize_http_provider(cfg.get("provider") or "magpie")
+        raise OrchestratorError(
+            "ERR_CONFIG_INVALID",
+            (
+                f"DAG 架构师配置错误：provider={provider} 未指定 model，"
+                "拒绝兜底自动套用 gpt-4o-mini / auto/glm-5.4 等默认模型。"
+            ),
+            {"provider": provider, "model": "", "reason": "missing_model"},
+        )
 
     meta["model"] = str(cfg.get("model") or "")
     meta["provider"] = str(cfg.get("provider") or "")
@@ -1656,29 +1949,48 @@ def plan_architecture(
 
                 client = CliArchitectClient(cfg)
             else:
+                from se_llm.http_client import is_loopback_url, resolve_provider_api_key
+
                 provider_lc = str(cfg.get("provider") or "").strip().lower()
+                api_base_str = str(cfg.get("api_base") or "").strip()
                 direct_key = str(cfg.get("api_key") or "").strip()
-                key_env = str(cfg.get("api_key_env") or "MAGPIE_API_KEY")
-                if (
-                    not direct_key
-                    and not os.environ.get(key_env)
-                    and provider_lc not in ("magpie", "ollama", "lmstudio")
-                ):
+                key_env = (
+                    str(cfg.get("api_key_env") or "").strip()
+                    or default_api_key_env_for_provider(provider_lc or "magpie")
+                )
+                is_local_no_key = provider_lc in ("magpie", "ollama", "lmstudio") or (
+                    provider_lc == "compatible"
+                    and bool(api_base_str)
+                    and is_loopback_url(api_base_str)
+                )
+                resolved_key = resolve_provider_api_key(
+                    provider_lc or "magpie",
+                    api_key=direct_key,
+                    api_key_env=key_env,
+                    api_base=(api_base_str if provider_lc in ("magpie", "ollama", "lmstudio", "compatible") else ""),
+                )
+                if not resolved_key and not is_local_no_key:
                     raise OrchestratorError("ERR_ARCH_LLM", f"缺少 API Key 环境变量 {cfg.get('api_key_env')}")
                 client = _build_client(cfg)
     except Exception as exc:
         meta["errors"] = [f"E_CLIENT: {exc}"]
-        meta["latency_ms"] = int((time.monotonic() - started) * 1000)
-        return det(f"llm_unavailable: {exc}", source="deterministic_fallback")
+        return fail_or_det(f"llm_unavailable: {exc}", err_list=meta["errors"])
 
     from se_llm.http_client import ModelJsonError, is_truncated_finish_reason
     from se_contracts.level2_qa import _redact_l2_qa_text
 
     previous_plan: Optional[Dict[str, Any]] = None
     last_errors: List[str] = []
-    current_max_tokens = max(512, int(cfg.get("max_tokens", 6144)))
+    raw_max_tokens = cfg.get("max_tokens")
+    try:
+        parsed_max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else 6144
+    except (TypeError, ValueError):
+        parsed_max_tokens = 6144
+    # None / 0 / negative means "unset" -> use the safe default, never 512.
+    current_max_tokens = 6144 if parsed_max_tokens <= 0 else max(512, parsed_max_tokens)
     fallback_model = str(cfg.get("fallback_model") or "").strip()
     fallback_switched = False
+    pool_retries_used = 0
     for round_idx in range(max_repair + 1):
         sys_prompt, user_prompt = build_arch_prompts(context, previous_plan=previous_plan, errors=last_errors)
         raw: Any = None
@@ -1694,6 +2006,7 @@ def plan_architecture(
                     temperature=float(cfg.get("temperature", 0.2)),
                     max_tokens=current_max_tokens,
                     max_attempts=1,
+                    stream=bool(cfg.get("stream", True)),
                 )
                 calls += 1
                 total_prompt += int(pt or 0)
@@ -1746,6 +2059,7 @@ def plan_architecture(
                             temperature=float(cfg.get("temperature", 0.2)),
                             max_tokens=current_max_tokens,
                             max_attempts=1,
+                            stream=bool(cfg.get("stream", True)),
                         )
                         client = fallback_client
                         meta["model"] = fallback_model
@@ -1778,6 +2092,95 @@ def plan_architecture(
                     except Exception as fb_exc:
                         round_exc = f"{round_exc}; fallback({fallback_model}): {type(fb_exc).__name__}: {fb_exc}"
                         raw = None
+                if (
+                    round_exc is not None
+                    and not client_was_injected
+                    and fallback_policy != "deterministic"
+                    and mode == "api"
+                    and pool_retries_used < 2
+                ):
+                    pool_path = _find_model_pool_path()
+                    if pool_path is not None:
+                        try:
+                            from model_library import ModelPoolStore
+
+                            pool_store = ModelPoolStore(pool_path, auto_discover=False)
+                        except Exception as pool_exc:
+                            warnings_acc.append(f"W_ARCH_POOL_LOAD_FAIL: {type(pool_exc).__name__}: {pool_exc}")
+                            pool_store = None
+                        while pool_store is not None and pool_retries_used < 2 and round_exc is not None:
+                            pool_retries_used += 1
+                            try:
+                                fo = pool_store.failover_failed_model(
+                                    failed_model=str(meta.get("model") or ""),
+                                    role_key="orch::ROLE_DAG_ARCHITECT",
+                                    error_message=round_exc,
+                                    verify_probe=True,
+                                )
+                            except Exception as fo_exc:
+                                warnings_acc.append(f"W_ARCH_POOL_FAILOVER_ERR: {type(fo_exc).__name__}: {fo_exc}")
+                                break
+                            if not fo.get("switched") or not fo.get("new_model"):
+                                break
+                            new_model_id = str(fo.get("new_model_id") or "")
+                            new_entry = next(
+                                (m for m in getattr(pool_store, "models", []) if str(m.get("id") or "") == new_model_id),
+                                {},
+                            )
+                            retry_cfg = {
+                                **cfg,
+                                "model": str(fo["new_model"]),
+                                "provider": str(fo.get("new_provider") or new_entry.get("provider") or cfg.get("provider") or ""),
+                            }
+                            if new_entry.get("api_base"):
+                                retry_cfg["api_base"] = str(new_entry["api_base"])
+                            if new_entry.get("api_key_env"):
+                                retry_cfg["api_key_env"] = str(new_entry["api_key_env"])
+                            if new_entry.get("api_key"):
+                                retry_cfg["api_key"] = str(new_entry["api_key"])
+                            try:
+                                retry_client = _build_client(retry_cfg)
+                                meta["attempts"] = int(meta.get("attempts", 0)) + 1
+                                meta["model"] = str(retry_cfg["model"])
+                                meta["provider"] = str(retry_cfg["provider"])
+                                raw, pt, ct, cost = retry_client.call_json(
+                                    sys_prompt,
+                                    user_prompt,
+                                    timeout_sec=float(cfg.get("timeout_sec", 120.0)),
+                                    temperature=float(cfg.get("temperature", 0.2)),
+                                    max_tokens=current_max_tokens,
+                                    max_attempts=1,
+                                    stream=bool(cfg.get("stream", True)),
+                                )
+                                client = retry_client
+                                warnings_acc.append(
+                                    f"W_ARCH_POOL_FAILOVER: 已通过模型池第 {pool_retries_used} 次切至 {retry_cfg['model']}"
+                                )
+                                calls += 1
+                                total_prompt += int(pt or 0)
+                                total_completion += int(ct or 0)
+                                total_cost += float(cost or 0.0)
+                                round_exc = None
+                                break
+                            except (ModelJsonError, json.JSONDecodeError) as fo_json_exc:
+                                content = _redact_l2_qa_text(
+                                    fo_json_exc.doc if isinstance(fo_json_exc, json.JSONDecodeError) else fo_json_exc.content
+                                )
+                                finish_reason = getattr(fo_json_exc, "finish_reason", None)
+                                meta.update(content_head=content[:180], finish_reason=finish_reason)
+                                client = retry_client
+                                parse_failed = True
+                                previous_plan = {"invalid_json_excerpt": content[:4000]}
+                                last_errors = ["E_JSON: 模型池切换后 JSON 无法解析，请结合原始上下文重写完整架构 JSON。"]
+                                errors.extend(last_errors)
+                                calls += 1
+                                round_exc = None
+                                break
+                            except Exception as fo_call_exc:
+                                round_exc = f"{round_exc}; pool_failover({retry_cfg['model']}): {type(fo_call_exc).__name__}: {fo_call_exc}"
+                                raw = None
+                        if round_exc is None:
+                            break
         if parse_failed:
             continue
         if round_exc is not None or raw is None:
@@ -1843,8 +2246,7 @@ def plan_architecture(
         reason = prefix + "; ".join(last_errors[:6])
     else:
         reason = "llm_failed"
-    meta["latency_ms"] = int((time.monotonic() - started) * 1000)
-    return det(_clean_text(reason, 500), source="deterministic_fallback")
+    return fail_or_det(reason, err_list=errors)
 
 
 # ---------------------------------------------------------------------------

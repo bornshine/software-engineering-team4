@@ -1022,6 +1022,8 @@ class _EngineReceptionMixin:
                 candidate_commit=head_commit,
                 candidate_tree=head_tree,
                 integration_base=head_commit,
+                # QA-FINAL 全量验证恒传 None（不套用单组 SE_SMOKE_REQ_IDS 作用域）。
+                smoke_req_ids=None,
             )
             reviewed_files = sorted(
                 p.relative_to(checkout_dir).as_posix()

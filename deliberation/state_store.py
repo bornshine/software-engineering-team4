@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
+import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -16,16 +19,59 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+_MAX_LIVE_BUFFER_CHANNELS = 64
+_REPLACE_RETRY_ATTEMPTS = 8
+_REPLACE_RETRY_BASE_SEC = 0.01
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """os.replace with exponential backoff for transient Windows PermissionError / WinError 5, 32."""
+    for attempt in range(_REPLACE_RETRY_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            is_retryable = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not is_retryable or attempt == _REPLACE_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_RETRY_BASE_SEC * (2 ** min(attempt, 5)))
+
+
+def force_rmtree(path: Path) -> None:
+    """递归删除目录，Windows 下先清只读位再重试（兼容 Python 3.11/3.12+）。"""
+    if not path.exists():
+        return
+
+    def _on_exc(func: Any, target: str, exc: BaseException) -> None:
+        try:
+            os.chmod(target, 0o700)
+            func(target)
+        except Exception:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_exc)
+    else:
+        shutil.rmtree(path, onerror=lambda func, target, exc_info: _on_exc(func, target, exc_info[1]))
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     """临时文件 → fsync → os.replace 原子写入，统一 UTF-8 无 BOM + LF 换行。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(normalized)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(normalized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -98,6 +144,43 @@ class DeliberationStateStore:
             if p.is_dir() and (p / "session.json").exists():
                 out.append(p.name)
         return out
+
+    def delete_project(self, project_id: str) -> Dict[str, Any]:
+        """安全删除单个项目的状态目录、外部记忆目录与相关内存订阅/缓冲。
+
+        - 目标路径必须严格位于 state_root / memory_root 内；
+        - 项目不存在时幂等返回 deleted=False（不报错）；
+        - 删除失败写入 warnings，避免局部文件占用阻断整次清理。
+        """
+        clean = self._safe_id(project_id, "project_id")
+        state_root = self.state_root.resolve()
+        memory_root = self.memory_root.resolve()
+        targets = [
+            (state_root, (state_root / clean).resolve()),
+            (memory_root, (memory_root / clean).resolve()),
+        ]
+        existed = False
+        warnings: List[str] = []
+        for root, target in targets:
+            if target == root or not target.is_relative_to(root):
+                warnings.append(f"跳过越界路径: {target.as_posix()}")
+                continue
+            if not target.exists():
+                continue
+            existed = True
+            try:
+                force_rmtree(target)
+            except Exception as exc:
+                warnings.append(f"清理目录失败 {target.as_posix()}: {exc}")
+            if target.exists():
+                warnings.append(f"目录仍残留，可能被占用: {target.as_posix()}")
+        with self._lock:
+            self._subscribers.pop(clean, None)
+        with self._live_lock:
+            for channel in (clean, f"project:{clean}"):
+                self._live_buffers.pop(channel, None)
+                self._live_subscribers.pop(channel, None)
+        return {"deleted": existed, "warnings": warnings}
 
     def load_session(self, project_id: str) -> Optional[DeliberationSession]:
         spath = self.session_path(project_id)
@@ -180,9 +263,13 @@ class DeliberationStateStore:
 
     def unsubscribe(self, project_id: str, q: queue.Queue[Dict[str, Any]]) -> None:
         with self._lock:
-            subs = self._subscribers.get(project_id, [])
+            subs = self._subscribers.get(project_id)
+            if not subs:
+                return
             if q in subs:
                 subs.remove(q)
+            if not subs:
+                self._subscribers.pop(project_id, None)
 
     # ---- 实时 AI 讨论室广播与聊天记录持久化（支持按 stream_id 或 project_id 订阅） ----
     def discussion_path(self, project_id: str) -> Path:
@@ -196,9 +283,13 @@ class DeliberationStateStore:
 
     def unsubscribe_live(self, channel: str, q: queue.Queue[Dict[str, Any]]) -> None:
         with self._live_lock:
-            subs = self._live_subscribers.get(channel, [])
+            subs = self._live_subscribers.get(channel)
+            if not subs:
+                return
             if q in subs:
                 subs.remove(q)
+            if not subs:
+                self._live_subscribers.pop(channel, None)
 
     def broadcast_live(
         self,
@@ -226,10 +317,20 @@ class DeliberationStateStore:
                 if not ch:
                     continue
                 if payload["kind"] in ("message", "phase"):
-                    buf = self._live_buffers.setdefault(ch, [])
+                    if ch in self._live_buffers:
+                        buf = self._live_buffers.pop(ch)
+                    else:
+                        if len(self._live_buffers) >= _MAX_LIVE_BUFFER_CHANNELS:
+                            evict_key = next(
+                                (k for k in self._live_buffers if not self._live_subscribers.get(k)),
+                                next(iter(self._live_buffers)),
+                            )
+                            self._live_buffers.pop(evict_key, None)
+                        buf = []
                     buf.append(payload)
                     if len(buf) > 120:
                         del buf[: len(buf) - 120]
+                    self._live_buffers[ch] = buf
                 for q in list(self._live_subscribers.get(ch, [])):
                     if id(q) in delivered_queues:
                         continue

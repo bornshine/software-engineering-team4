@@ -109,7 +109,7 @@ from .integ_runtime import (
     scope_override_for as _integ_scope_override,
     static_violations as _integ_static_violations,
     system_declarations_for as _integ_system_declarations,
-    write_scope_for as _integ_write_scope,
+    runtime_write_scope as _integ_write_scope,
 )
 from .mock_producer import MockWorker, mock_output_paths
 from .repair import (
@@ -218,7 +218,7 @@ from ._service_remote import _ServiceRemoteMixin
 from ._service_total import _ServiceTotalMixin
 from ._service_dispatch import _ServiceDispatchMixin
 from ._service_review import _ServiceReviewMixin
-from ._service_produce import _ServiceProduceMixin
+from ._service_produce import _INTERNAL_RUNTIME_ERROR_TYPES, _ServiceProduceMixin
 
 
 class ExecutionService(
@@ -230,22 +230,16 @@ class ExecutionService(
     _ServiceProduceMixin,
 ):
     def __init__(self, state_root: Path, workspace_mgr=None, *, templates=None, freeze_hours=72, capacity=None, remote=None,
-                 e8_check_config=None, force_mock=False, e8_adapter=None, guard=None,
+                 force_mock=False, guard=None,
                  review_excerpt_limit=None, review_total_budget=None,
                  total_merger=None, integration_owner=INTEGRATION_OWNER_EXECUTION,
                  total_merge_require_human_approval=False,
                  delegation_target_branch=None, schedule_available_hours=None,
-                 repair_policy=None):
+                 repair_policy=None, autorun_max_item_retries=3):
         state_root.mkdir(parents=True, exist_ok=True)
         self.state_root = Path(state_root)
         self.database = state_root / "execution.sqlite3"
         self.workspace_mgr = workspace_mgr
-        # Deprecated: the same-process E8 adapter was never
-        # injected in production; receive/activate now run the total merger
-        # when integration_owner="execution".  The parameter is retained so
-        # external construction points do not break, and the legacy path is
-        # still used verbatim when integration_owner="orchestrator".
-        self.e8_adapter = e8_adapter
         if integration_owner not in INTEGRATION_OWNERS:
             raise ValueError(f"integration_owner must be one of {sorted(INTEGRATION_OWNERS)}")
         self.integration_owner = integration_owner
@@ -271,7 +265,8 @@ class ExecutionService(
         self._pending_rework_invalidations: list = []
         self._pending_rework_lock = threading.Lock()
         self._total_event_local = threading.local()
-        self.guard = guard or (workspace_mgr.store.guard if workspace_mgr is not None else BudgetGuard())
+        store = getattr(workspace_mgr, "store", None)
+        self.guard = guard or (store.guard if store is not None else BudgetGuard())
         self.ai_runner = ExecutionAiRunner(self.guard)
         # 并发 autorun worker 共享同一 service/session：连接初始化（PRAGMA/DDL）与预算读写需串行化。
         self._connect_lock = threading.RLock()
@@ -279,7 +274,6 @@ class ExecutionService(
         self.remote = remote
         # Remote dual-process mode is NO LONGER forced to mock: L3 can run its live AI Roster independently!
         self.force_mock = bool(force_mock)
-        self.e8_check_config = e8_check_config
         self.templates = templates or {}
         self.template_projects = {project for project, _ in self.templates}
         self.freeze_seconds = freeze_hours * 3600
@@ -292,6 +286,7 @@ class ExecutionService(
         # R-03 受限修复回合：策略（运行时配置 execution_repair）缺省开启，显式 enabled=false 可关；
         # 非法配置在构造期 fail fast，避免带着拼错的策略静默禁用修复。
         self.repair_policy = normalize_repair_policy(repair_policy)
+        self.autorun_max_item_retries = max(0, int(autorun_max_item_retries))
         # E12 调度压力：可用工时配置。优先级 显式参数 > 环境变量
         # SE_SCHEDULE_AVAILABLE_HOURS > 未配置（None）。未配置时状态报告
         # 只发旧字段（capacity/paused/active_freezes），不带压力字段，
@@ -625,25 +620,25 @@ class ExecutionService(
                      json.dumps(change_meta, ensure_ascii=False)),
                 )
             effective_mode = "mock" if self.force_mock else _roster_mode(roster)
+            saved_keys = [role for role, agent in roster.models().items() if agent.api_key]
+            if roster.visual_craft is not None and roster.visual_craft.api_key:
+                saved_keys.append("visual_craft")
             return {"revision": revision, "roster": roster.public_settings(),
-                    "saved_keys": [role for role, agent in roster.models().items() if agent.api_key],
+                    "saved_keys": saved_keys,
                     "force_mock": self.force_mock, "effective_mode": effective_mode,
                     "roster_locked": bool(active_tasks), "active_tasks": active_tasks}
 
-    def command(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
-                prepare_ai=False, checked_ai=None):
+    def command(self, session, bundle, action, body, *, prepare_ai=False, checked_ai=None):
         # Flush queued rework invalidations before (so accept_total sees the
         # bumped generation) and after (rework decided by this command).
         self._flush_total_rework_invalidations()
         try:
             return self._command_impl(
-                session, bundle, action, body, prepare_e8=prepare_e8,
-                checked_e8=checked_e8, prepare_ai=prepare_ai, checked_ai=checked_ai)
+                session, bundle, action, body, prepare_ai=prepare_ai, checked_ai=checked_ai)
         finally:
             self._flush_total_rework_invalidations()
 
-    def _command_impl(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
-                      prepare_ai=False, checked_ai=None):
+    def _command_impl(self, session, bundle, action, body, *, prepare_ai=False, checked_ai=None):
         key = (session.project_id, session.spec_version)
         role = self.remote_role(session)
         if role:
@@ -702,6 +697,10 @@ class ExecutionService(
                 db.execute("INSERT INTO execution_commands(project_id,spec_version,command_id,fingerprint) VALUES (?,?,?,?)", (*key, command_id, signature))
                 return {**self._snapshot(db, key, session, bundle), "replayed": False}
             if action == "dispatch":
+                if plan and not plan.get("revoked") and plan.get("paused_by_cancel_inflight"):
+                    plan["paused_by_orchestrator"] = False
+                    plan.pop("pause_reason", None)
+                    plan.pop("paused_by_cancel_inflight", None)
                 self._require_not_paused_or_revoked(plan, "派发/接单")
                 entry_hint = draft["groups"].get(body.get("group_id")) if body.get("group_id") else None
                 dispatched_now = (plan or {}).get("dispatched", {})
@@ -816,8 +815,13 @@ class ExecutionService(
                 require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
                 if role:
                     if not self._upstream_matches(group, active):
-                        self._try_auto_renew_expired_authorization(
-                            session, plan, group, active, db=db, key=key)
+                        # Auto-renewal is only for undelivered work waiting on a
+                        # predecessor receipt. Once a package was delivered/merged,
+                        # upstream drift must remain a hard drift (rework/reissue),
+                        # never a silent re-pin of the old package to a new upstream.
+                        if not group.get("delivery"):
+                            self._try_auto_renew_expired_authorization(
+                                session, plan, group, active, db=db, key=key)
                     require(self._upstream_matches(group, active),
                             "上游生效回执已改变，远程授权已过期。")
                 else:
@@ -858,7 +862,6 @@ class ExecutionService(
                     self._rework_action(db, key, plan, group, session, action, body)
                 else:
                     prepared = self._group_action(db, key, plan, group, session, bundle, action, body,
-                                                  prepare_e8=prepare_e8, checked_e8=checked_e8,
                                                   roster=roster if live and action == "candidate" else None,
                                                   checked_ai=checked_ai)
                     if prepared is not None:
@@ -921,6 +924,22 @@ class ExecutionService(
                 checked = self.ai_runner.run_prepared(self._produce, session, bundle, action, prepared, calls)
             except Exception as exc:
                 self._record_ai_failure(session, bundle, action, body, calls, exc)
+                if (
+                    not isinstance(exc, OrchestratorError)
+                    and isinstance(exc, _INTERNAL_RUNTIME_ERROR_TYPES)
+                ):
+                    safe_detail = self.guard.redact_text(str(exc))[:300]
+                    raise OrchestratorError(
+                        "ERR_INTERNAL_RUNTIME",
+                        f"执行层内部运行时异常（{type(exc).__name__}）：{safe_detail}。"
+                        "已挂起当前子项待人工处理；该错误属于代码缺陷，未打回生产者。",
+                        {
+                            "reason": "internal_runtime_error",
+                            "error_type": type(exc).__name__,
+                            "retryable": False,
+                            "error_class": "internal",
+                        },
+                    ) from exc
                 raise
             return self.command(session, bundle, action, body, checked_ai=checked)
         finally:
@@ -1007,3 +1026,156 @@ class ExecutionService(
             ok, _ = self.guard.can_dispatch(effective.budget)
             return ok
 
+    # ------------------------------------------------------------------
+    # 项目删除（L3 执行面）：SQLite 精准清理 + 内存缓存清理
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _quote_sql_ident(name: str) -> str:
+        return '"' + str(name).replace('"', '""') + '"'
+
+    @staticmethod
+    def _valid_delete_project_id(project_id: str) -> bool:
+        return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", project_id or "")) and ".." not in (project_id or "")
+
+    def _project_db_paths(self) -> list[Path]:
+        paths: list[Path] = []
+        try:
+            paths.append(Path(self.database))
+        except Exception:
+            pass
+        merger = getattr(self, "_total_merger", None)
+        store = getattr(merger, "store", None) if merger is not None else None
+        db_path = getattr(store, "db_path", None) if store is not None else None
+        if db_path is not None:
+            paths.append(Path(db_path))
+        unique: list[Path] = []
+        seen: set[str] = set()
+        for path in paths:
+            key = str(path.resolve())
+            if key not in seen:
+                seen.add(key)
+                unique.append(path)
+        return unique
+
+    @staticmethod
+    def _collect_plan_tags(plan: Any) -> set[str]:
+        tags: set[str] = set()
+        if not isinstance(plan, dict):
+            return tags
+        for tid in (plan.get("tasks") or {}):
+            tags.add(str(tid))
+        for gid, group in (plan.get("dispatched") or {}).items():
+            tags.add(str(gid))
+            if isinstance(group, dict):
+                for tid in (group.get("items") or {}):
+                    tags.add(str(tid))
+        for gid, group in (plan.get("groups") or {}).items():
+            tags.add(str(gid))
+            if isinstance(group, dict):
+                for tid in (group.get("task_ids") or []):
+                    tags.add(str(tid))
+        return tags
+
+    def _delete_project_sqlite_rows(self, project_id: str) -> Tuple[dict, set[str]]:
+        """只读核查所有含 project_id 列的表，在事务内按 project_id 精准删除。"""
+        counts: dict = {}
+        tags: set[str] = set()
+        for db_path in self._project_db_paths():
+            resolved = db_path.resolve()
+            if not resolved.is_file():
+                continue
+            conn = sqlite3.connect(str(resolved), timeout=30.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("BEGIN IMMEDIATE")
+                tables = [
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    ).fetchall()
+                ]
+                for table in tables:
+                    cols = [
+                        str(row[1])
+                        for row in conn.execute(
+                            f"PRAGMA table_info({self._quote_sql_ident(table)})"
+                        ).fetchall()
+                    ]
+                    if "project_id" not in cols:
+                        continue
+                    if table == "execution_plans":
+                        try:
+                            for (raw_state,) in conn.execute(
+                                "SELECT state FROM execution_plans WHERE project_id=?",
+                                (project_id,),
+                            ).fetchall():
+                                tags.update(self._collect_plan_tags(json.loads(raw_state)))
+                        except Exception:
+                            pass
+                    cur = conn.execute(
+                        f"DELETE FROM {self._quote_sql_ident(table)} WHERE project_id=?",
+                        (project_id,),
+                    )
+                    deleted_n = max(0, int(cur.rowcount or 0))
+                    if deleted_n:
+                        counts[f"{resolved.name}:{table}"] = deleted_n
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        return counts, tags
+
+    def delete_project(self, project_id: str, *, project_tags: Optional[set[str]] = None) -> dict:
+        """删除 L3 项目持久化与内存缓存（幂等；SQLite 只删除含 project_id 列的行）。"""
+        pid = str(project_id or "")
+        if not self._valid_delete_project_id(pid):
+            raise OrchestratorError(
+                "ERR_SCHEMA_INVALID",
+                f"非法 project_id: {project_id!r}",
+                {"project_id": pid},
+            )
+        row_counts, db_tags = self._delete_project_sqlite_rows(pid)
+        total_rows = sum(int(v or 0) for v in row_counts.values())
+        tags = {str(t) for t in (project_tags or set()) if str(t or "").strip()} | db_tags
+        for attr in ("_plan_usage_cache", "_save_gens", "_schedule_pressure_sent"):
+            cache = getattr(self, attr, None)
+            if isinstance(cache, dict):
+                for key in list(cache.keys()):
+                    if key == pid or (isinstance(key, tuple) and key and key[0] == pid):
+                        cache.pop(key, None)
+        pending = getattr(self, "_pending_rework_invalidations", None)
+        if isinstance(pending, list):
+            self._pending_rework_invalidations = [
+                item
+                for item in pending
+                if not (
+                    isinstance(item, tuple)
+                    and item
+                    and isinstance(item[0], tuple)
+                    and item[0]
+                    and item[0][0] == pid
+                )
+            ]
+        ai_runner = getattr(self, "ai_runner", None)
+        if ai_runner is not None and hasattr(ai_runner, "forget_project"):
+            ai_runner.forget_project(pid)
+        merger = getattr(self, "_total_merger", None)
+        if merger is not None and hasattr(merger, "forget_project"):
+            merger.forget_project(pid)
+        if tags:
+            try:
+                from .ai import _SHARED_CIRCUIT_BREAKER
+
+                if hasattr(_SHARED_CIRCUIT_BREAKER, "discard_task_keys"):
+                    _SHARED_CIRCUIT_BREAKER.discard_task_keys(tags)
+            except Exception:
+                pass
+        return {
+            "deleted_rows": row_counts,
+            "total_rows_deleted": total_rows,
+            "existed_in_db": total_rows > 0,
+            "databases": [str(p.resolve()) for p in self._project_db_paths()],
+            "warnings": [],
+        }

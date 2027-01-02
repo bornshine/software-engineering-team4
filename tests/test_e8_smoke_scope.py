@@ -10,7 +10,7 @@ E8 返回 TECH_REJECTED / E8_BUILD_SMOKE_FAILED。
 2. ``run_build_and_smoke`` 只给 smoke 子进程注入 ``SE_SMOKE_REQ_IDS``，build 不注入，
    未传 ``smoke_req_ids`` 的调用方行为不变；
 3. E8 对 TG-GDD-M01 组计算出 ``["SYS-001"]`` 并传给 ``run_build_and_smoke``，
-   bootstrap 组不设作用域；
+   bootstrap 组使用显式隔离令牌（``["TECH-001"]``，绝不退化为全量冒烟）；
 4. E8 把受管 ``game/tools/run_smoke_tests.mjs`` 刷新为当前插件模板并纳入
    expected_files / managed_outputs。
 """
@@ -32,10 +32,11 @@ import yaml
 from engine_plugins.registry import EnginePluginRegistry
 from orchestrator import e8_receiver
 from orchestrator.e8_receiver import _group_smoke_req_ids, receive_e8_package
+from se_contracts.integration_workspace import SMOKE_SCOPE_ISOLATION_TOKEN
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from orchestrator.state_store import StateStore
-from orchestrator.workspace_manager import WorkspaceManager
+from se_contracts.integration_workspace import WorkspaceManager
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.schemas import (
     CheckEvidenceRecord,
@@ -235,7 +236,9 @@ class TestRunBuildAndSmokeScopeEnv(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.store = StateStore(self.root / "state")
-        self.manager = WorkspaceManager(self.root / "workspace", self.store)
+        self.manager = WorkspaceManager(
+            self.root / "workspace", self.root / "state", self.store.write_evidence_log
+        )
         self.session = SessionState(
             project_id="smoke-scope-env",
             spec_version="v1.0.0",
@@ -353,12 +356,22 @@ class TestE8GroupSmokeScope(unittest.TestCase):
             _group_smoke_req_ids(self.session, {"task_ids": ["ART-001", "AUD-001", "NAR-001", "SYS-001"]}),
             ["SYS-001"],
         )
-        self.assertEqual(_group_smoke_req_ids(self.session, {"task_ids": ["TECH-001"]}), [])
-        self.assertEqual(_group_smoke_req_ids(self.session, {"task_ids": ["ART-001", "NAR-002"]}), [])
-        self.assertEqual(_group_smoke_req_ids(self.session, {}), [])
+        self.assertEqual(
+            _group_smoke_req_ids(self.session, {"task_ids": ["TECH-001"]}), ["TECH-001"]
+        )
+        self.assertEqual(
+            _group_smoke_req_ids(self.session, {"task_ids": ["ART-001", "NAR-002"]}),
+            ["ART-001", "NAR-002"],
+        )
+        self.assertEqual(
+            _group_smoke_req_ids(self.session, {}), [SMOKE_SCOPE_ISOLATION_TOKEN]
+        )
 
     def _seed_main_workspace(self) -> None:
         ws = self.engine.workspace_mgr.main_workspace(PROJECT)
+        sys001_input = next(
+            i.id for i in self.session.state_events.inputs if i.req_id == "SYS-001"
+        )
         harness = ws / "game" / "tools" / "scenario_replay.mjs"
         harness.parent.mkdir(parents=True, exist_ok=True)
         harness.write_text("// stale replay harness\n", encoding="utf-8", newline="\n")
@@ -400,7 +413,7 @@ class TestE8GroupSmokeScope(unittest.TestCase):
                             "req_id": "SYS-001",
                             "covers": ["SYS-001-AC1"],
                             "initial_state": {"ST_WATER_CURSE_STAGE": 0},
-                            "steps": [{"frame": 1, "actions": [{"input": "IN_CONCEAL_DISGUISE"}]}],
+                            "steps": [{"frame": 1, "actions": [{"input": sys001_input}]}],
                             "expect": {
                                 "final_state": {"ST_WATER_CURSE_STAGE": 1},
                                 "events_include": ["EVT_DRINK_RIVER_WATER"],
@@ -419,14 +432,17 @@ class TestE8GroupSmokeScope(unittest.TestCase):
         self.assertTrue(git._run_git(["commit", "-m", "Seed stale harness and scenario"])[0])
 
     def _production_delivery(self) -> tuple[dict, dict, dict]:
+        sys001_input = next(
+            i.id for i in self.session.state_events.inputs if i.req_id == "SYS-001"
+        )
         impl = {
             "req_id": "SYS-001",
-            "inputs": ["IN_CONCEAL_DISGUISE"],
+            "inputs": [sys001_input],
             "states": ["ST_WATER_CURSE_STAGE"],
             "events": ["EVT_DRINK_RIVER_WATER"],
             "transitions": [
                 {
-                    "on_input": "IN_CONCEAL_DISGUISE",
+                    "on_input": sys001_input,
                     "when_state": {"ST_WATER_CURSE_STAGE": {"eq": 0}},
                     "set_state": {"ST_WATER_CURSE_STAGE": 1},
                     "emit_events": ["EVT_DRINK_RIVER_WATER"],
@@ -500,7 +516,7 @@ class TestE8GroupSmokeScope(unittest.TestCase):
         main_smoke = self.engine.workspace_mgr.main_workspace(PROJECT) / SMOKE_REL
         self.assertIn("stale smoke harness", main_smoke.read_text(encoding="utf-8"))
 
-    def test_bootstrap_group_has_no_smoke_scope(self) -> None:
+    def test_bootstrap_group_uses_explicit_isolation_scope(self) -> None:
         files_raw = {
             "game/package.json": json.dumps(
                 {
@@ -568,7 +584,7 @@ class TestE8GroupSmokeScope(unittest.TestCase):
             )
 
         self.assertEqual(receipt["verdict"], "TECH_ACCEPTED", receipt)
-        self.assertIsNone(captured.get("smoke_req_ids"))
+        self.assertEqual(captured.get("smoke_req_ids"), ["TECH-001"])
         _plugin, tools = _plugin_tools()
         self.assertEqual(captured["smoke_harness"], tools[SMOKE_REL])
 

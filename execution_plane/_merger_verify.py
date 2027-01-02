@@ -324,7 +324,7 @@ class _TotalMergerVerifyMixin:
         remove_paths = [p for p in remove_paths if p not in other_owned]
 
         merged_at = _tm().utc_now_iso()
-        qa_config = self._qa_config()
+        qa_config = self._qa_config(project_id)
         published = self._current_plan(project_id, spec_version).get("published_plan")
         frozen = (self._frozen_scenarios(project_id, spec_version, sess, bund, synthetic)
                   if _tm().approved_scenario_files(published) is not None
@@ -401,7 +401,10 @@ class _TotalMergerVerifyMixin:
             self._emit(
                 project_id, spec_version, EVENT_TOTAL_MERGE_REJECTED,
                 {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
-                 "status": "SUSPENDED_REQ_DEFECT", "code": "REQUIREMENT_DEFECT"},
+                 "status": "SUSPENDED_REQ_DEFECT", "code": "REQUIREMENT_DEFECT",
+                 **({"cross_scope_upstream_findings":
+                     list(outcome.cross_scope_upstream_findings)}
+                    if outcome.cross_scope_upstream_findings else {})},
             )
             return receipt
 
@@ -420,7 +423,10 @@ class _TotalMergerVerifyMixin:
                 project_id, spec_version, EVENT_TOTAL_MERGE_REJECTED,
                 {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
                  "status": "REJECTED",
-                 "code": outcome.failure.code if outcome.failure else None},
+                 "code": outcome.failure.code if outcome.failure else None,
+                 **({"cross_scope_upstream_findings":
+                     list(outcome.cross_scope_upstream_findings)}
+                    if outcome.cross_scope_upstream_findings else {})},
             )
             return receipt
 
@@ -448,7 +454,10 @@ class _TotalMergerVerifyMixin:
             {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
              "candidate_commit": outcome.candidate_commit,
              "verification_mode": outcome.verification_mode,
-             "promotion_pending": pending},
+             "promotion_pending": pending,
+             **({"cross_scope_upstream_findings":
+                 list(outcome.cross_scope_upstream_findings)}
+                if outcome.cross_scope_upstream_findings else {})},
         )
         if pending:
             return receipt
@@ -659,6 +668,11 @@ class _TotalMergerVerifyMixin:
                 receipt={**receipt.model_dump(mode="json"), **extra},
             )
         receipt = MergeReceipt.model_validate({**receipt.model_dump(mode="json"), **extra})
+        cross_scope_audit = (
+            extra.get("cross_scope_upstream_findings")
+            or (receipt.model_extra or {}).get("cross_scope_upstream_findings")
+            or []
+        )
         self._emit(
             project_id, spec_version, EVENT_TOTAL_PACKAGE_MERGED,
             {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
@@ -666,7 +680,9 @@ class _TotalMergerVerifyMixin:
              "approved_by": approved_by, "dirty_groups": bookkeeping["dirty_groups"],
              "delegation_receipt": bool(extra.get("merge_audit_receipt")),
              "superseded_seam_receipts": committed["superseded_seam_receipts"],
-             "pending_seam_checkpoints": committed["pending_checkpoints"]},
+             "pending_seam_checkpoints": committed["pending_checkpoints"],
+             **({"cross_scope_upstream_findings": list(cross_scope_audit)}
+                if cross_scope_audit else {})},
         )
         if seam_ctx is not None and committed["pending_checkpoints"]:
             try:
@@ -731,7 +747,7 @@ class _TotalMergerVerifyMixin:
         group_entry, artifacts, sess, bund, synthetic, _plan = self._package_context(
             project_id, spec_version, row
         )
-        qa_config = self._qa_config()
+        qa_config = self._qa_config(project_id)
         published = self._current_plan(project_id, spec_version).get("published_plan")
         frozen = (self._frozen_scenarios(project_id, spec_version, sess, bund, synthetic)
                   if _tm().approved_scenario_files(published) is not None
@@ -881,13 +897,36 @@ class _TotalMergerVerifyMixin:
         basis = acceptance.get("acceptance_basis")
         if not isinstance(basis, dict):
             return None
-        checkpoints = published.get("seam_checkpoints")
-        if not isinstance(checkpoints, list):
-            checkpoints = basis.get("seam_checkpoints")
+        has_pub_cp = "seam_checkpoints" in published
+        has_basis_cp = "seam_checkpoints" in basis
+        if not has_pub_cp and not has_basis_cp:
+            return None
+        checkpoints = published.get("seam_checkpoints") if has_pub_cp else basis.get("seam_checkpoints")
+        if has_pub_cp and not isinstance(checkpoints, list):
+            if has_basis_cp and isinstance(basis.get("seam_checkpoints"), list):
+                logger.warning(
+                    "seam_checkpoints in published_plan malformed (type=%s), falling back to acceptance_basis [%s/%s]",
+                    type(checkpoints).__name__, project_id, spec_version,
+                )
+                checkpoints = basis.get("seam_checkpoints")
+            else:
+                logger.warning(
+                    "seam_checkpoints malformed (type=%s) in published_plan/acceptance_basis [%s/%s]",
+                    type(checkpoints).__name__, project_id, spec_version,
+                )
+                return None
         if not isinstance(checkpoints, list) or not checkpoints:
+            logger.warning(
+                "seam_checkpoints present but empty or invalid (type=%s) [%s/%s]",
+                type(checkpoints).__name__, project_id, spec_version,
+            )
             return None
         basis_sha = str(acceptance.get("acceptance_basis_sha256") or "")
         if not basis_sha:
+            logger.warning(
+                "seam_checkpoints present but acceptance_basis_sha256 missing [%s/%s]",
+                project_id, spec_version,
+            )
             return None
         contract_summary = basis.get("seam_contract") or basis.get("acceptance_contract") or {}
         seam_clauses = list(contract_summary.get("seam_clauses") or [])
@@ -1156,4 +1195,3 @@ class _TotalMergerVerifyMixin:
                 finally:
                     git.remove_worktree(checkout)
             return results
-

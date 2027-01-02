@@ -619,7 +619,9 @@ def normalize_independent_review(plan, request, review, task_kind, *, task_id, g
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
         fail("ERR_CRITERIA_REVIEW_INVALID", "复核需要有效结论理由。")
     evidence = review.get("evidence")
-    if not _valid_review_evidence(evidence):
+    if decision == "REJECT" and (evidence is None or evidence == []):
+        evidence = []
+    elif not _valid_review_evidence(evidence):
         fail("ERR_CRITERIA_REVIEW_EVIDENCE", "复核缺少完整证据路径与摘要。")
     if not isinstance(at, str) or not at.strip():
         fail("ERR_CRITERIA_REVIEW_INVALID", "复核缺少裁决时间。")

@@ -316,6 +316,230 @@
         "expect": {"final_state": {"value": 3, "phase_state": "closed"}, "events_include": ["EVT_OVERFLOW"], "events_exclude": []}
       },
       "expected": {"passed": true, "final_state": {"value": 3, "phase_state": "closed"}, "emitted_events": ["EVT_OVERFLOW"]}
+    },
+    {
+      "id": "negative_input_events_exclude_passes",
+      "boundary": "negative_events_exclude",
+      "before_alignment": {"engine": "godot", "passed": false, "reason": "input-driven events_exclude negative scenario rejected as tautology"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK"],
+        "states": ["ST_PHASE"],
+        "events": ["EVT_SCORE"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "transitions": [
+          {"on_input": "IN_CLICK", "when_state": {"ST_PHASE": "playing"}, "set_state": {"ST_PHASE": "won"}, "emit_events": ["EVT_SCORE"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S13",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_CLICK"}]}],
+        "expect": {"final_state": {"ST_PHASE": "locked"}, "events_include": [], "events_exclude": ["EVT_SCORE"]}
+      },
+      "expected": {"passed": true, "final_state": {"ST_PHASE": "locked"}, "emitted_events": []}
+    },
+    {
+      "id": "negative_input_events_exclude_fails_when_banned_emitted",
+      "boundary": "negative_events_exclude",
+      "before_alignment": {"engine": "all", "passed": false, "reason": "banned event emitted; negative expectation fails before and after alignment"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK"],
+        "states": ["ST_PHASE"],
+        "events": ["EVT_SCORE"],
+        "initial_state": {"ST_PHASE": "playing"},
+        "transitions": [
+          {"on_input": "IN_CLICK", "when_state": {"ST_PHASE": "playing"}, "set_state": {"ST_PHASE": "won"}, "emit_events": ["EVT_SCORE"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S14",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_PHASE": "playing"},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_CLICK"}]}],
+        "expect": {"final_state": {"ST_PHASE": "won"}, "events_include": [], "events_exclude": ["EVT_SCORE"]}
+      },
+      "expected": {"passed": false, "final_state": {"ST_PHASE": "won"}, "emitted_events": ["EVT_SCORE"]}
+    },
+    {
+      "id": "negative_bare_events_exclude_without_input_rejected",
+      "boundary": "negative_events_exclude",
+      "before_alignment": {"engine": "python", "passed": true, "reason": "whitespace input string counted as an executable input action"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK"],
+        "states": ["ST_PHASE"],
+        "events": ["EVT_SCORE"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "transitions": [
+          {"on_input": "IN_CLICK", "when_state": {"ST_PHASE": "playing"}, "set_state": {"ST_PHASE": "won"}, "emit_events": ["EVT_SCORE"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S15",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "steps": [{"frame": 1, "actions": [{"input": "   "}]}],
+        "expect": {"final_state": {"ST_PHASE": "locked"}, "events_include": [], "events_exclude": ["EVT_SCORE"]}
+      },
+      "expected": {"passed": false, "final_state": {"ST_PHASE": "locked"}, "emitted_events": []}
+    },
+    {
+      "id": "empty_transitions_with_input_events_exclude_rejected",
+      "boundary": "tautology_empty_transitions",
+      "before_alignment": {"engine": "python/html_mjs", "passed": true, "reason": "empty transitions with only input-driven events_exclude passed"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK"],
+        "states": ["ST_PHASE"],
+        "events": ["EVT_SCORE"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "transitions": []
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S16",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_PHASE": "locked"},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_CLICK"}]}],
+        "expect": {"final_state": {}, "events_include": [], "events_exclude": ["EVT_SCORE"]}
+      },
+      "expected": {"passed": false, "final_state": {"ST_PHASE": "locked"}, "emitted_events": []}
+    },
+    {
+      "id": "final_state_comparator_and_range_expression",
+      "boundary": "final_state_semantics",
+      "before_alignment": {"engine": "godot", "passed": false, "reason": "final_state comparator/range expressions not evaluated"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_HIT"],
+        "states": ["value", "ratio"],
+        "events": ["EVT_HIT"],
+        "initial_state": {"value": 2, "ratio": 0.1},
+        "transitions": [
+          {"on_input": "IN_HIT", "set_state": {"value": "+1", "ratio": "+0.1"}, "emit_events": ["EVT_HIT"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S17",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 2, "ratio": 0.1},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_HIT"}]}],
+        "expect": {"final_state": {"value": ">=3", "ratio": "0.1~0.3"}, "events_include": ["EVT_HIT"], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"value": 3, "ratio": 0.2}, "emitted_events": ["EVT_HIT"]}
+    },
+    {
+      "id": "mode_unmoded_action_skips_named_out_of_window_branch",
+      "boundary": "mode_default",
+      "before_alignment": {"engine": "all", "passed": false, "reason": "unmoded normal click also fired mode=out_of_window reset rule and emitted EVT_COMBO_RESET"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK_CUBE"],
+        "states": ["ST_COMBO_COUNT", "ST_SCORE_TOTAL"],
+        "events": ["EVT_CUBE_CLICKED", "EVT_COMBO_UP", "EVT_COMBO_RESET"],
+        "initial_state": {"ST_COMBO_COUNT": 0, "ST_SCORE_TOTAL": 0},
+        "transitions": [
+          {"on_input": "IN_CLICK_CUBE", "set_state": {"ST_COMBO_COUNT": "+1", "ST_SCORE_TOTAL": "+10"}, "emit_events": ["EVT_CUBE_CLICKED", "EVT_COMBO_UP"]},
+          {"on_input": "IN_CLICK_CUBE", "mode": "out_of_window", "set_state": {"ST_COMBO_COUNT": 0}, "emit_events": ["EVT_COMBO_RESET"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S18",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_COMBO_COUNT": 0, "ST_SCORE_TOTAL": 0},
+        "steps": [
+          {"frame": 1, "actions": [{"input": "IN_CLICK_CUBE"}]},
+          {"frame": 2, "actions": [{"input": "IN_CLICK_CUBE"}]},
+          {"frame": 3, "actions": [{"input": "IN_CLICK_CUBE"}]}
+        ],
+        "expect": {
+          "final_state": {"ST_COMBO_COUNT": 3, "ST_SCORE_TOTAL": ">0"},
+          "events_include": ["EVT_CUBE_CLICKED", "EVT_COMBO_UP"],
+          "events_exclude": ["EVT_COMBO_RESET"]
+        }
+      },
+      "expected": {
+        "passed": true,
+        "final_state": {"ST_COMBO_COUNT": 3, "ST_SCORE_TOTAL": 30},
+        "emitted_events": [
+          "EVT_CUBE_CLICKED", "EVT_COMBO_UP",
+          "EVT_CUBE_CLICKED", "EVT_COMBO_UP",
+          "EVT_CUBE_CLICKED", "EVT_COMBO_UP"
+        ]
+      }
+    },
+    {
+      "id": "mode_multi_named_branches_unmoded_action_does_not_fire",
+      "boundary": "mode_default",
+      "before_alignment": {"engine": "all", "passed": false, "reason": "unmoded action fired both mutually exclusive named modes in_window and out_of_window"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_CLICK_CUBE"],
+        "states": ["ST_COMBO_COUNT"],
+        "events": ["EVT_COMBO_UP", "EVT_COMBO_RESET"],
+        "initial_state": {"ST_COMBO_COUNT": 2},
+        "transitions": [
+          {"on_input": "IN_CLICK_CUBE", "mode": "in_window", "set_state": {"ST_COMBO_COUNT": "+1"}, "emit_events": ["EVT_COMBO_UP"]},
+          {"on_input": "IN_CLICK_CUBE", "mode": "out_of_window", "set_state": {"ST_COMBO_COUNT": 0}, "emit_events": ["EVT_COMBO_RESET"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S19",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_COMBO_COUNT": 2},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_CLICK_CUBE"}]}],
+        "expect": {
+          "final_state": {"ST_COMBO_COUNT": 2},
+          "events_include": [],
+          "events_exclude": ["EVT_COMBO_UP", "EVT_COMBO_RESET"]
+        }
+      },
+      "expected": {"passed": true, "final_state": {"ST_COMBO_COUNT": 2}, "emitted_events": []}
+    },
+    {
+      "id": "mode_single_normal_inhibited_negative_passes",
+      "boundary": "mode_default",
+      "before_alignment": {"engine": "all", "passed": true, "reason": "single-mode normal rule matches unmoded actions and stays suppressed under mode=inhibited"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_ACT"],
+        "states": ["ST_COUNT"],
+        "events": ["EVT_ACT"],
+        "initial_state": {"ST_COUNT": 0},
+        "transitions": [
+          {"on_input": "IN_ACT", "mode": "normal", "emit_events": ["EVT_ACT"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S20",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"ST_COUNT": 0},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_ACT", "mode": "inhibited"}]}],
+        "expect": {
+          "final_state": {},
+          "events_include": [],
+          "events_exclude": ["EVT_ACT"]
+        }
+      },
+      "expected": {"passed": true, "final_state": {"ST_COUNT": 0}, "emitted_events": []}
     }
   ]
 }

@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-26（完成**产品通用性清理**（全链原生 Google Gemini / Anthropic HTTP 协议支持与 `ModelPoolStore` 通用默认发现，保留 `BANNED_MODELS` 强拦截）、**Batch 3 L3 巨石拆分**（`service.py` 7,947→1,009 行 + 8 模块、`total_merger.py` 4,079→639 行 + 4 模块）与 **Batch 4 L2 巨石拆分**（`engine.py` 7,679→941 行 + 7 模块、`descoping.py` 2,516→155 行 + 3 模块），顺手修复 `_dispatch_ready_groups_locked` 未限定 `executable_xinteg_enabled` 触发 `test_r02_vertical_slice` 的回归；全量 L0 门禁 **141/141 PASS / 1,383 ran / 14 skipped / 0 failures / 0 errors / 277.37s**）。此前已于 2026-12-25 达成 **`new-SE` 首次开启 `acceptance-basis/v3` + `XINTEG-STATIC-01` 跨模块接缝硬门 + `--model-claims` 的 Godot 4.7.2 全链路真 API `RELEASED`**（成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-29（**组内实测联调全量修复批次（基于 `new-SE@a11428b`）：① 三层 LLM 流式传输与能力协商统一收口至共享底座 `se_llm/http_client.py`（空闲超时/总墙钟护栏/能力探测与参数自适应/跨层并发信号量/本地代理绕过/退避退火），并修复 `run_all.py` 默认多项目 `http` 模式绑定与派发日志可视化；② 验收场景与联调语义防冲突：`se_contracts/templates/scenario_replay.mjs` 补齐 `events_exclude` 负向判定与已有工作区受管脚本自动刷新，`scenario_runner.py` 增加 G2 场景 vs AC 语义冲突自审；③ A+B 实测阻断缺陷清零（`verify_playability` 默认开启与 7 项 Edge 硬门、Godot 中文字体回退、L3 跨家族/熔断/返工/升级/QA-FINAL 与 build/seam/playwindow 修复）；④ 补齐人类必需 UI 操作面板（`WAITING_DISPOSITION` 人工裁决、G2 场景预览与批准、CCR 驳回/独立复核及 `policy_disabled` 中文文案、L2 门禁与 L3/Studio 实时执行态）；⑤ 修复《月港引航》与《点击红方块》联调遗留真 Bug（跨组 `autorun_wave` 并发锁冲突误判 `REJECT`、`inject_event` 审校边界与 HTML5 fallback 回放误报、`REPAIR.PATCH.v1` 自相矛盾提示词与首轮格式纠正重试）；⑥ 已通过全部回归验证（4 批共 697 项 Python 单测/E2E 含真 Edge 浏览器测试全部 PASS，5 套前端 JS 测试与 `node --check` 全绿）**；此前同日完成 **长会话交接沉淀与批次（基于 `new-SE@725af4d`）：① 三层项目真相源（`L1∪L2∪L3`）+ Studio 顶栏唯一切换/徽章绑定当前项目/未到达层清场空态；② DAG `force=true` 真重规划 + G2/派发后锁定 + 封死旧存档 `fallback: deterministic` 回灌 + 架构师提示词强制垂直可玩切片；③ L2 `control(step)` 自动 `receive_e8_package` 结算解锁下一波 + 网页「开始制作」直连 L3 `/execution/autorun_wave` + 持续自动制作 + 取消 L2 重复 `human_spot_check`；④ `INTEG-RUNTIME` 返工带被拒版本原文并走增量补丁合并 + `rule_runtime` 接口契约与只读原文入上下文 + 36,000 字推理护栏与长度截断快速切模；⑤ 测试强制临时 `SE_MODEL_POOL_PATH` 隔离；本次规范沉淀实跑 33 项 Python + 4 套前端 JS 全绿；`proj-df2bf6` 实测 6/6 组 17/17 任务合流但 `l3_state=COLLECTING`，尚未 QA-FINAL/RELEASED**；此前 2026-12-28 完成 **P0 组内实测反馈紧急修复：① 平台受管运行时文件（`game/tools/rule_runtime.mjs` / `rule_runtime.gd`、`game/src/platform/*`）归属白名单补齐（`execution_plane/total_verify.py` + `release_evidence.py`），根治 `TECH-001` 总合流 `unattributed_candidate_change` 误拒；② L3 人工触发强制返工（`force_rework_pending=True` + `reset_retries=True`）贯通后端 `execution_plane/server.py` 与 Studio/L3 两个自动返工按钮，修复点击返工 0 新事件卡 0/16；③ L3 视觉加载态与实时执行态（顶栏流动条 / 首屏骨架卡 / 脉冲+秒表横幅 / 按钮局部 spinner + 后端 `busy`/`active_autoruns`）；④ L3 加载提速（`EXECUTION_ENTRY` 极速直连首屏 + `refreshAux` 非阻塞后台刷新）及未入 L3（404 `ERR_PROJECT_NOT_FOUND` 或 0 组待派发）改为 Quiet Card Table 柔和引导卡消除误报红框；⑤ 含同库 Step 2 空骨架自修与统一中文错误字典 `se_contracts/error_catalog.py`；全量 L0 门禁 164/164 PASS / 1,526 ran / 0 failures / 0 errors + 4 套前端 JS 测试全绿**。此前已完成 L3 三档切片检验与去形式主义大改 + `EnginePlugin` 双引擎解耦 + 平台级 0-Token 22.05kHz 复古多音色音频合成器 + `rule_runtime.mjs` 真 `dtMs/on_tick` 推进与 `html5_media_runtime.mjs` + 无头 Edge 7 项真可玩硬门 + `project60` G2 根治 + HTTP/1.1 SSE 死锁解除与 `/live-status` 550 倍提速 + L1 全套升级；已于 2026-12-25 达成 Godot 4.7.2 全链路真 API `RELEASED`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -58,7 +58,7 @@ L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`�
 1. **DAG 架构师（`ROLE_DAG_ARCHITECT` / 槽位 `orch::ROLE_DAG_ARCHITECT`）**
    - **模块**：`orchestrator/architecture_planner.py`、`architecture_compiler.py`、`architect_registry.py`、`architecture_backfill.py`、`pilot_profile.py`
    - **配置与接口**：`orchestrator_runtime.yaml` → `dag_architect`（持久化 `_architect_settings.json`）；`GET/POST /api/settings/architect-model` 与 `/test`；支持 HTTP API 与本地 CLI（`CliArchitectClient`）。
-   - **职责与护栏**：将第一层冻结 `HandoffBundle` 拆解为模块化架构方案（`modules` × 微步骤 × `cross_links` / `arbitration` × `XINTEG` 联调检查点 × `risks` 风险与缓解措施 × 可选 R-02 `pilot_profile`）。不合规输出自动修复（默认 2 轮），仍失败则确定性回退并在 `architecture_plan.json.meta` 记 `fallback_reason`；旧项目回填视图严格标 `backfill: true, executable: false`（只读诊断）；R-02 垂直切片扩面闸门由 `pilot_gate: auto` 强制执行，LLM 不可自行关闭。
+   - **职责与护栏**：将第一层冻结 `HandoffBundle` 拆解为模块化架构方案（`modules` × 微步骤 × `cross_links` / `arbitration` × `XINTEG` 联调检查点 × `risks` 风险与缓解措施 × 可选 R-02 `pilot_profile`）。不合规输出自动修复（默认 2 轮）；**默认 `fallback: error` 禁止静默降级为确定性建图**——失败先经模型池探活切模重试，仍失败显式抛 `ERR_ARCH_PLAN_FAILED` 停机，仅显式 opt-in 的 `deterministic` 模式用于测试/离线；旧版 `_architect_settings.json` 的 `fallback: deterministic` 不得覆写运行配置（`architecture_plan.json.meta.fallback_reason` 只作诊断）。`POST /api/projects/<id>/architecture/plan {"force": true}` 在尚未批准 G2 场景且未派发 E1 时可真实重调架构师并刷新任务图；已锁定后返回 `can_replan: false` 与原因。提示词强制按**垂直可玩切片**打包（同一玩法闭环的 `SYS+ART+AUD+NAR` 同组），禁止按纯工种横切成孤岛；旧项目回填视图严格标 `backfill: true, executable: false`（只读诊断）；R-02 垂直切片扩面闸门由 `pilot_gate: auto` 强制执行，LLM 不可自行关闭。
 2. **独立 QA 与验收场景审阅员（`ROLE_QA_INTEG` / 槽位 `orch::ROLE_QA_INTEG`）**
    - **模块**：`orchestrator/verifier/qa_client.py`、`level2_qa.py`（下沉至 `se_contracts/level2_qa.py`）、`scenario_runner.py`（下沉至 `se_contracts/scenario_runner.py`）
    - **配置与接口**：`orchestrator_runtime.yaml` → `qa_verifier`（持久化 `_qa_settings.json`）；`GET/POST /api/settings/qa-model` 与 `/test`；支持多模态 `vision: true` 与 `fallback_model` 降级（硬上限 `timeout_sec <= 180s`、`max_attempts <= 4`）。
@@ -124,7 +124,28 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 - **人工关口默认开**：`approve_pending` 默认停待人工审批；自动审批须显式开启，
 审计记 `auto_approver`，不得冒充人工。
 
-## 3. 当前状态（2026-12-25）
+## 3. 当前状态（2026-12-29）
+
+- **长会话交接沉淀与 2026-12-29 最新未提交批次（基线 `new-SE@725af4d`；以下均经源码/接口/测试复核，不以长会话自述为准）**：
+  - **长会话退役**：Orca/Antigravity Gemini 会话 `1af3fbd5-9341-483f-af07-0986187514be`（标题 `Continue Orca session work`，工作区 `D:/software-engineering`，2,600+ 步 / 53MB，续接 2,708 步的 `59244b3a-df16-4082-bf24-f946526087ac`）已过长并出现凭记忆写错接口/方法名、事实漂移；**不再续用**，后续新开会话以本文件与 `docs/12_28_live_playtest_backlog.md` 为准（纪律见 §4.8.4）。
+  - **三层项目对齐**：`studio/server.py` 的 `/api/studio/status` 合并 `L1∪L2∪L3` 项目清单与计数，输出 `in_l1/in_l2/in_l3` 与统一 `unified_progress_pct/label`（进入 L3 按已合流组/总组数优先，否则按任务或 L2 CPM）；Studio 顶栏成为唯一项目切换入口，嵌入模式隐藏子层重复 `<select>` 及 L2 重复启停按钮；`01/02/03` 徽章严格绑定当前 `activeProjectId`；切到未进入 L2 或 L1 无档案项目时清空旧画布/KPI/详情并显示空态引导；L2 已派发项目显示「前往 03 执行产出」而非失效的重新建图；新增 `tests/test_studio_project_alignment.py`（3 项）。
+  - **DAG 真重规划与 L2→L3 闭环**：`orchestrator/_engine_architecture.py`（`force=true` 重规划/锁定/`can_replan`）、`architect_registry.py`（旧存档不得回灌 `deterministic`）、`architecture_planner.py`（垂直切片提示词）、`orchestrator_runtime.yaml`（`human_spot_check: []`，取消 L2 对 L3 已人工审核项的二次抽检）、`orchestrator/engine.py`（`control("step")` 先同步 E8 并自动 `receive_e8_package` 审计激活已合流委托里程碑、释放预算解锁下一波）、`frontend/app.js`（L2「开始制作」真实触发 L3 `POST /execution/autorun_wave`（下划线）并支持连续自动制作、`settled.errors` 红色弹窗可见）、`studio_frontend/app.js`（持续制作按钮 + 同步解锁下一波）。新增 `tests/test_dag_replan_and_pool_isolation.py`（7 项）。
+  - **INTEG-RUNTIME 返工与模型调用护栏**：`execution_plane/integ_runtime.py` 在提示词明文写入 `rule_runtime.mjs` 真实 API 契约（`canonInput(str)` 只收字符串、返回字段 `emitted`、时间推进用 `tick()/stepFrame()`）并将只读运行时源码纳入参考；`execution_plane/_service_produce.py` 返工时把上一版被拒文件原文叠加进 `integ_reference` 并启用增量修补模式（AI 只回需改文件，其余未改动写域文件自动继承，支持 `delete_paths`）；`execution_plane/ai.py` 新增 `DEFAULT_REASONING_GUARD_CHARS=36000`（`content=0` 超阈值提前中止，`SE_EXEC_AI_REASONING_GUARD_CHARS=0` 可关）、`finish_reason=length` 立即失败以便切模、推理失控/纯推理超时最多重试 1 次；`se_contracts/context.py` 将无 `req_id` 的 L2 合成任务告警降为 debug。新增 `tests/test_integ_rework_and_reasoning_guard.py`（7 项）。
+  - **测试模型池隔离**：`tools/test_gate.py` 与 `tests/test_l1_l2_provider_resilience.py` 为测试子进程强制临时 `SE_MODEL_POOL_PATH`，单测不得写脏本机 `%LOCALAPPDATA%\se-game-studio\model_pool.json`；实查本机模型池 204 条、`reached_client_call` 污染 0 条。
+  - **验证与实时状态（本次规范沉淀实测）**：`test_dag_replan_and_pool_isolation` + `test_integ_rework_and_reasoning_guard` + `test_studio_project_alignment` + `test_l1_l2_provider_resilience` 共 **33/33 OK（26.9s）**；4 套前端 JS 测试全绿（含 `test_arch_viz_frontend` 641 checks）。`:8080` Studio / `:8081` L3 在运行；`proj-df2bf6` 实测 **6/6 组、17/17 任务合流**、`unified_progress_label="已完成 6/6 组 (100%)"`，但 `l3_state=COLLECTING`、`integration.qa_final=null`，**尚未 QA-FINAL/RELEASED**；`proj-fd4776` 仅 L1 已冻结未进 L2。未复跑全量 L0（上一基线 175/175，2026-12-28）。
+  - **台账与在研**：`docs/12_28_live_playtest_backlog.md` 是本轮实测问题总台账（完成项已勾选、随修复更新）。仍未完成：最小人类交付单元收口为「完整可玩切片」+ 首个切片自带增量运行时入口 + 音画同帧探针（`|Δt|≤50ms`）+ 切片定向修改 UI、生图模型接入（暂缓）、`TECH-001`/`INTEG-RUNTIME` 编译契约补齐（`NO_COMPILED_CONTRACT_RAW_L1_FALLBACK` 尚存）。
+  - **L1→L2 `ERR_DAG_CYCLE` 误报修复（2026-12-29，本地验证通过）**：根因是历史 L1 骨架把多个系统共用同一 `gdd_id`，`gdd_index.modules` 出现重复 `GDD-M01`，L2 `build_task_graph` 生成重复 `INTEG-GDD-M01` 任务节点被 Kahn 校验误报为环路。已修：`deliberation/step2_skeleton.py` 骨架归一为 `sys_id`/`gdd_id` 补齐去重，`step3_tree_fill.py` 对历史重复 `gdd_id` 合并模块条目，`step4_auditor.py` 新增 `DUPLICATE_GDD_ID` BLOCKING；`orchestrator/dag_builder.py`、`execution_plane/server.py`、`execution_plane/integ_runtime.py`、`se_contracts/integ_runtime_contract.py` 对历史冻结 handoff 按 `gdd_id` 去重；`se_contracts/dag.py` 与 `orchestrator/dag_builder.py` 的 Kahn 校验明确区分重复任务 ID 与真环路。隔离实测：`handoff/proj-fd4776/v1.0.0`（含两份 `GDD-M01`）L2 建图 28 任务/74 边、唯一 `INTEG-GDD-M01`，L3 本地会话同形；Studio `POST /api/studio/handoff-to-orchestrator`（mock 隔离）自动启动路径返回 200、`l3_loaded=true`、`auto_started=true`；相关既有回归 66+91 项全绿，live `:8080/:8081` 已重启加载修复（未新增/保留测试文件）。
+
+- **模型池配置改为机器本地持久化（2026-12-29）**：模型池 JSON 默认存放在各用户本机目录（Windows `%LOCALAPPDATA%\se-game-studio\model_pool.json`；Linux/macOS `~/.config/se-game-studio/model_pool.json`），支持 `SE_MODEL_POOL_PATH` 环境变量或 `model_pool.settings_path/path` 配置覆盖；首次启动自动迁移旧 `.deliberation/_model_pool.json`。已有本地配置时，启动与打开模型中心不再自动重扫/重探（仅显式「刷新扫描」「测通当前列表」触发）；`/api/studio/model-pool` 默认读取本地存档。L2 架构师/场景作者与 L3 auto-failover 统一走共享查找函数（本地路径优先、旧路径兜底）。新增 `tests/test_local_model_pool_persistence.py`（8 项），相关后端 213 项 + 4 套前端 JS 测试全绿。
+
+- **全链路鲁棒性大修 + 深审 P0/P1 清零（2026-12-28，基于 `new-SE@6240641`）**：
+  - **模型调用层彻底去 Magpie 硬编码**：L1/L2/L3 共享调用层的 reasoning_effort/流式/max_tokens/思考看门狗/熔断/Peer 升级不再只认 `provider == "magpie"`；跨厂商返工不再硬切不存在的 `qwen4-max`；OpenAI 兼容流式发送 `stream_options.include_usage` 并在 400 时自动剔除缓存，缺失 usage 时按文本估算 token 且不再伪造 `$0.01/次`；上游 HTTP 错误体保留首尾真实原因并进入异常/事件 details；Ollama 本地扫描免 Key/45s 冷启动探活、OpenAI `o1/o3/gpt-5` 自动改用 `max_completion_tokens`、Anthropic/Google 原生 base 识别对齐。
+  - **Provider 切换与模型配置**：Studio / L1 / L2 / L3 前后端在 provider 切换时自动重置旧 Magpie 默认 `api_base/api_key_env`（用户自定义值保留）；非 Magpie 空 model 明确报配置错误，不再静默套 `gpt-4o-mini`/`auto/glm-5.4`；API Key 不再跨厂商回退 `OPENAI_API_KEY`。
+  - **L2 QA 与契约闸门**：流式请求 400 可自动降级 `stream`/`stream_options` 并缓存端点能力，SSE error chunk 与 HTTP 200 `{\"error\":...}` 按可重试传输错误处理；`e8_receiver` 的 INTEG-RUNTIME 上下文通过共享 `se_contracts/integ_runtime_contract.py` 补联调 AC/需求/声明（`orchestrator` 零 `execution_plane` 导入），INTEG 包缺装配/声明不再被 L2 QA 静默放行；错误摘要改为保留尾部真实原因。
+  - **L3 / 0-Token 脚手架 / Studio**：`html5-web` 与 `web-canvas-ts` 的 TECH-001 首次生成走 0-Token 确定性脚手架（与权威 `scenario_replay.mjs` 字段对齐，`game/src/modules/` 通配写域兼容任意项目），存在 previous_feedback/历史版本返工时回退带反馈的 LLM 路径；`rule_runtime.mjs` 字符串 `-`/`+` 赋值与数值增量区分、`html5_media_runtime.mjs` 音频/状态通用化、无头 Edge 试玩硬门 HUD/输入通用化、`asset_synth` 防重名覆写；Studio live 模式默认异步派发、SSE 代理正确传递 EOF/`close_connection`、`/live-status` 轻量快照补全 compact integration（含 `qa_final.passed/release_eligible/verification_mode`）与 `item_states`、多任务原子返工与 QA_FINAL 异常回滚；autorun 链正常停靠（含 `dependency_blocked`）不再误标 failed；已交付组的授权不再被静默自动续签（上游漂移必须走返工/重签）。
+  - **前端**：修复 L3 11 角色 AI 阵容测通 400（剔除空可选字段）、L2 轻量 `/live-status` 恢复 files/artifact 与 integration 终态、`autorun_chain` 以 `outcome` 统计避免把拒收组算完成、Studio 202 任务轮询失败弹窗、独立访问防 404、provider 切换默认 base/env 重置与 Studio 模型中心按激活项目校正 `live_applied`。
+  - **硬编码清理**：Step2 `tech HARD_CONSTRAINT` ADR 去西游文本/伪 refs 改为项目真实推导、`engine` 西游 canon 仅限 mock/fixture、`tools/export_godot_web.py` 删除个人 Linux Godot 路径改跨平台自动探测、委托交付分支不再把 `bornshinenew` 当唯一合法分支（`main/master` 仍禁）、`run_fullchain_godot.py` 模型名集中可被 env/CLI/claims 覆盖；`.team/` 与 `deliverables/` 加入 `.gitignore`。
+  - **验证**：全量 `python tools/test_gate.py full --jobs 8` **175/175 模块 PASS（1685 ran / 14 skipped / 0 failures / 0 errors，339.01s）**；5 套前端 JS 测试全绿（`ui_truth_frontend`、`test_arch_viz_frontend` 641 checks、`test_workflow_dag_frontend`、`test_agent_chat_frontend`、`viz_topology_frontend`）。
 
 - **L2 全链路真实 API Godot 4.7.2 达成 `RELEASED`（2026-12-25，基于 `origin/new-SE@1ff7725`，隔离 runtime `%TEMP%\se_fullchain_d2b40ee\run`，本机 Godot 4.7.2 无头控制台引擎，报告 `docs/reports/12_25_L2_fullchain_godot_released_report.md`，成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`）**：
   - **首次在 `acceptance-basis/v3` + `XINTEG-STATIC-01` 接缝硬门 + 统一 `--model-claims` 动态跨厂商模型池下全链 `RELEASED`**：
@@ -395,6 +416,9 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **克制巨石膨胀与摘要互锁**：`execution_plane/service.py`、`orchestrator/engine.py`、`se_contracts/scenario_runner.py` 已严重巨石化，严禁继续往单文件成百上千行堆砌，新逻辑先拆独立模块；**新增 `*_sha256` / `*_digest` / `*_generation` 硬阻断门必须先论证必要性**——仅「最终发布树、批准场景、必做组集合」作为不可变发布硬门，批次标签、临时运行参数、重启配置等过程态严禁与不可变摘要互锁。
 - **单测环境自包含**：新增/修改测试严禁隐式依赖本机 gitignored 配置（如 `.studio_engine_plugins.json`、`.orchestrator/_qa_settings.json`），涉及引擎插件或模型设置的测试必须显式传入或使用临时隔离目录。
 - **目录归档纪律（禁止根目录散落文件）**：所有 API 测试报告、阶段审计与修复记录统一写入 `docs/reports/`；经真实 API 全链 `RELEASED` 的可运行成品统一归档至 `release/<html5|godot>/`（禁放 Mock 产物）；面向人类的新人/展示项目全景说明维护在 `herme/`。严禁再往仓库根目录丢散落 `.md`/`.txt` 报告或重复目录。
+- **UI 与视觉统一规范（强制）**：后续所有 AI 与成员修改或新增任何前端页面（`studio_frontend/`、`deliberation_frontend/`、`frontend/` 及新页面），**必须遵循** [`docs/ui_design_system.md`](docs/ui_design_system.md)（唯一视觉标准，以 L1「沉静卡牌桌」Token、五态语义动效、常驻错误提示与 4 项核心信息原则为准；严禁硬编码角色数量、把过期 `RUNNING` 标成绿灯、裸抛原始 JSON 或新建平行主题文件）。
+- **垂直可玩切片与检验去重（2026-12-29 定版）**：L2 建图必须按玩法闭环垂直切片（同切片包含程序+叙事+美术+音频），最小人类可验收交付单元是「完整可玩切片」而非工种孤岛；按 `target_dev_hours` 动态控制任务量（60 秒小游戏 ≤4–6 组），禁止再按工种硬拆。组级只保留 0-Token 确定性快检（文件规范/规则回放/编译冒烟/跨模块接缝静态门），最终总装后统一做一次 QA-FINAL 真实入口 + 人工审核；L2 不再对 L3 已人工审核项重复抽检（`human_spot_check: []`）。
+- **禁止静默兜底与模型/返工防呆（2026-12-29）**：L2 架构师默认 `fallback: error`（失败先探活切模、仍失败显式报错），禁止静默 `deterministic_fallback` 或旧存档回灌；`INTEG-RUNTIME` 等大包返工必须携带上一版被拒原文并走增量补丁合并（只改出错文件、其余自动继承）；推理字符护栏默认 36,000 字（`SE_EXEC_AI_REASONING_GUARD_CHARS` 可调/关闭），`finish_reason=length` 立即失败切模，推理失控/纯推理超时最多重试 1 次，禁止同一坏模型死磕 3×240s；测试必须隔离 `SE_MODEL_POOL_PATH`，不得写本机模型池。
 
 ### 4.2 三级验证漏斗（不必每次减法都跑全链，也严禁攒几万行不测 API）
 
@@ -574,6 +598,9 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **注释、常量、测试同源复核**：改配置上限/超时/路由时，必须顺带核对相邻注释与 `git diff`；对 `run_fullchain_godot.py` 改动必须附跑 `python tools/run_fullchain_godot.py dry-config`。
 - **给 Agent 下任务必附三要素**：① 允许改动的目录/文件边界；② “禁改门禁/禁新造平行机制/禁静默兜底”；③ 明确要跑的定向 L0 + 差异自查命令（不满足不得宣称完成）。
 
+- **跨层调用先查定义再写**：任何路由/方法名必须先用 `rg` 读真实定义并跑至少一条真实调用路径或定向测试，禁止凭记忆；跨层 HTTP 路由以下划线为准（`POST /execution/autorun_wave` 不是 `autorun-wave`），委托回执结算方法是 `receive_e8_package`（不是 `receive_execution_delivery`）；结算/派发结果中的错误必须经 UI `settled.errors` 弹窗可见，禁止 `try/except` 吞掉。
+- **长会话强制交接**：见 §4.8.4；不得以无限堆积对话上下文代替把实证结论落盘本文件与台账。
+
 #### 4.8.3 历史技术债偿还状态（2026-12-24 已核销 vs 分期）
 
 **已在本轮核销（附定向回归单测 `tests/test_tech_debt_hardening.py`）**：
@@ -594,6 +621,11 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 
 - **L1 HTTP 适配统一**：将 `deliberation/adapters/api_adapter.py` 自建 Google/Anthropic 请求构造改为复用 `se_llm/http_client.py`；
 - **遗留退役清理**：待旧 `xiyou` 项目彻底下线后整文件移除 `se_contracts/_legacy_sys_rebuttal.py` 及 `scenario_runner.py`/`integ_runtime.py`/`context.py` 遗留题材词。
+
+#### 4.8.4 长会话幻觉与交接规范（2026-12-29 新增，强制）
+
+- **实例**：Orca/Antigravity Gemini 会话 `1af3fbd5-9341-483f-af07-0986187514be`（标题 `Continue Orca session work`，工作区 `D:/software-engineering`，2,600+ 步 / 53MB）续接自 2,708 步的 `59244b3a-df16-4082-bf24-f946526087ac`；累计 5,300+ 步后出现自相矛盾、接口/方法名凭记忆写错（`/autorun-wave`、`receive_execution_delivery`）、事实漂移与重复报错已完成项。
+- **规则**：① 单个 AI 会话达到一个里程碑或上下文接近模型窗口/明显变慢时，必须先交接再新开，不得无限续接；② 交接必须把已实证现状、未决/在研项、基线 commit、验证证据与下一步写入本文件 §3 及 `docs/12_28_live_playtest_backlog.md`（或对应台账）；③ 长会话里的任何结论（代码/测试/接口/状态）写入规范或提交前，必须用源码、测试或接口实查复核，**不以对话记忆作为事实源**；④ 新会话开工先读本文件与台账，不把旧会话措辞当需求；⑤ 出现「凭记忆写错接口/状态」立即登记本清单并补回归测试。
 
 ## 5. 模型与计费
 
@@ -792,3 +824,34 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
   此时 system 生产者与 `total_qa` 同模型，只满足 `total_qa != merge` 与 producer/reviewer 跨家族，独立性弱于上一轮；
   Studio 启动还在 HTTP 监听前同步调用架构规划 LLM（首次 start 90s 超时，约 2.5min 才就绪）。
 - 人类需决策：是否增加任务级模型熔断/同档替代与 JSON 解析护栏、把启动架构规划异步化、以及补 producer 与 total_qa 的独立性校验/roster 调整。
+
+## 9. 根因不变量（INV-1~INV-11）与防漂移护栏使用说明（Item44/45 Wave 0）
+
+> 维护要求：修改跨层契约、磨砂/预算上限、返工反馈/收敛、QA-FINAL 证据或引擎脚手架后，
+> 必须同步运行本套护栏并更新基线白名单；禁止新增平行实现与裸截断魔数。
+
+- **INV-1 Shift-left parity**：终检会跑的确定性门（build/smoke/replay/real-entry 静态）须在生产/修复期以同一脚本同版本执行。
+- **INV-2 作用域唯一事实源**：`smoke_req_ids` 推导/传递/引擎读取只允许一份共享实现，单组不跑未合入模块测试。
+- **INV-3 跨层同一契约共用实现**：`run_l2_group_reviews`、`filter_compile_warnings_for_task`、路径归一化不得 L2/L3 各养一份。
+- **INV-4 信息流单一权威截断**：按信息流登记 `se_contracts/limits.py`，统一 `clip_head_tail(text, limit, marker)`，禁止新增裸 `[:N]`/`limit=N`。
+- **INV-5 跨轮返工约束账本**：返工反馈必须携带「已通过约束」与「本轮新失败」两段，禁止单轮覆写失忆。
+- **INV-6 全路径收敛硬闸**：`total_reject`/screening/retryround 统一写 `failure_fingerprints`，检测同指纹与 A↔B 震荡。
+- **INV-7 证据不可变历史**：QA-FINAL 报告与 build/smoke 日志 append-only 或唯一命名，禁止覆盖历史。
+- **INV-8 人工出口完整证据**：`WAITING_DISPOSITION` 可见完整失败明细/日志，可写 guidance、可回退、可发 CCR，不重复空转。
+- **INV-9 写域合并单调性**：上游/骨架返工不得回退更晚合入的下游文件（候选落盘校验基线 sha）。
+- **INV-10 授权/重授权单调可自愈**：上游回执变化时下游安全自动续签，上限与返工代次对齐。
+- **INV-11 脚手架/测试/提示词/交付规范同源**：replay 测试、`entry_contract` 初始状态、`integ_runtime` 提示词/AC 与 `deliverable_specs` 同一来源。
+
+**护栏使用方法**
+
+1. `se_contracts/limits.py`：新增上限先按信息流命名登记到 `LIMITS`（并加模块常量），调用点用 `get_limit(name)`/`clip_to_flow(text, name, marker)`；
+   `se_llm/http_limits.py` 只管 HTTP/SSE 字节预算，二者不可混用。
+2. `python -m unittest tests.test_invariants_registry_and_lint tests.test_invariants_parity tests.test_invariants_rework_evidence tests.test_invariants_impact_matrix`
+   （或 `tests.test_invariants_*` 全套）：静态白名单/重复实现/前端缓存/可发现性 + 跨层 parity + 返工证据不变量。
+3. 新增裸截断会让 AST 白名单测试红灯：先登记限额并用 `clip_head_tail`，不要把新点直接塞进白名单；
+   已知违反点被修掉后，从 `BASELINE_AST_TRUNCATION_WHITELIST` / `BASELINE_DUPLICATE_DEFS` 删除对应条目。
+4. `expectedFailure` 用例（轨道 A/B/C 本波修复项）在对应修复落地后由合流 worker 摘除装饰器；
+   未落地前保留标记，禁止用放宽断言代替摘除。
+5. `python tools/check_impact_matrix.py`（默认只告警 exit 0；提交前建议 `--strict`）已接入 `tools/test_gate.py` 的 full/fast/affected 软告警步骤；
+   改 `execution_plane/` 非测试文件须同 diff 带 `tests/` 变更或在提交说明写 `IMPACT_EXEMPT: <原因>`；
+   改 `se_contracts/level2_qa.py`、`se_contracts/templates/*`、`plugins/engines/*/plugin.py`、`engine_plugins/builtin/*/plugin.py` 须同 diff 命中对应引擎/parity 测试。

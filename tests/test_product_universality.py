@@ -58,6 +58,7 @@ from se_llm.http_client import (
     build_messages_http_request,
     extract_llm_content,
     normalize_llm_response_to_choices,
+    reset_endpoint_param_caps,
     resolve_provider_api_key,
 )
 from tests import test_l2_l3_model_resilience as resilience
@@ -202,6 +203,8 @@ class TestSharedHttpClientMultiVendor(unittest.TestCase):
 
 class TestLevel2QaNativeProviders(unittest.TestCase):
     def setUp(self) -> None:
+        reset_endpoint_param_caps()
+        self.addCleanup(reset_endpoint_param_caps)
         self.case = resilience.TestL2QAModelResilience()
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
@@ -213,6 +216,9 @@ class TestLevel2QaNativeProviders(unittest.TestCase):
             },
             ensure_ascii=False,
         )
+
+    def tearDown(self) -> None:
+        reset_endpoint_param_caps()
 
     def test_resolve_l2_qa_route_native_defaults(self) -> None:
         g_route = qa.resolve_l2_qa_route({"provider": "gemini", "model": "gemini-2.5-pro"}, is_mock_mode=False)

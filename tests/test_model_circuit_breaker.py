@@ -150,15 +150,17 @@ class CircuitBreakerTests(unittest.TestCase):
         self.assertEqual(seen, ["qwen4-max"])
 
     def test_alternate_never_banned_and_peer_mapping(self):
-        # fallback_model 是禁令模型时跳过；roster 缺位时落预置同档映射。
+        # fallback_model 是禁令模型时跳过；magpie 多厂商网关落预置同档映射，非 magpie 不跨厂商硬塞。
         for banned in CIRCUIT_BANNED_MODELS:
-            spec = _spec(fallback_model=banned)
+            spec = _spec(fallback_model=banned, provider="magpie")
             alternate = self.calls._circuit_alternate(spec)
             self.assertIsNotNone(alternate)
             self.assertNotIn(normalize_model_identity(alternate.model), CIRCUIT_BANNED_MODELS)
             self.assertEqual(alternate.model, "qwen4-max")  # qwen3.8-max 的同档映射
-        # 无 fallback：glm-5.4 按预置映射切 qwen3.8-max。
-        alternate = self.calls._circuit_alternate(_spec("glm-5.4"))
+            non_magpie = _spec(fallback_model=banned, provider="compatible")
+            self.assertIsNone(self.calls._circuit_alternate(non_magpie))
+        # 无 fallback：magpie 下 glm-5.4 按预置映射切 qwen3.8-max。
+        alternate = self.calls._circuit_alternate(_spec("glm-5.4", provider="magpie"))
         self.assertEqual(alternate.model, "qwen3.8-max")
 
     def test_roster_reviewer_alternate_and_auto_prefix(self):
@@ -169,13 +171,14 @@ class CircuitBreakerTests(unittest.TestCase):
         self.calls.roster = roster
         alternate = self.calls._circuit_alternate(_spec("glm-5.4"))
         self.assertEqual(alternate.model, "qwen4-max")
-        # reviewer 跨 provider 不可信（替代沿用 spec 的网关与密钥）：跳过，落同档映射。
+        # reviewer 跨 provider 不可信（替代沿用 spec 的网关与密钥）：跳过；magpie 落同档映射，非 magpie 返回 None。
         self.calls.roster = NS(
-            producers=[NS(provider="compatible", model="glm-5.4", discipline="system")],
+            producers=[NS(provider="magpie", model="glm-5.4", discipline="system")],
             reviewer_for=lambda _d: NS(provider="openai", model="gpt-x"),
         )
-        alternate = self.calls._circuit_alternate(_spec("glm-5.4"))
+        alternate = self.calls._circuit_alternate(_spec("glm-5.4", provider="magpie"))
         self.assertEqual(alternate.model, "qwen3.8-max")
+        self.assertIsNone(self.calls._circuit_alternate(_spec("glm-5.4", provider="compatible")))
         # magpie auto/ 路由前缀保持。
         alternate = self.calls._circuit_alternate(
             _spec("auto/qwen3.8-max", fallback_model="qwen4-max", provider="magpie"))

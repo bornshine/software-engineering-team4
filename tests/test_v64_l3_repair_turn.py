@@ -250,7 +250,7 @@ class TestRepairPolicy(_RepairBase):
                 "enabled": True,  # R-03 默认开启（2026-12-21 修复轮 D）
                 "max_rounds": 1,
                 "max_files": 8,
-                "max_patch_chars": 60_000,
+                "max_patch_chars": 140_000,
                 "max_calls": 4,
             },
         )
@@ -701,7 +701,7 @@ class TestProduceRepairRound(_RepairBase):
         self.assertIsNone(audit["escalation"])
         self.assertEqual(
             audit["policy"],
-            {"max_rounds": 1, "max_files": 8, "max_patch_chars": 60_000, "max_calls": 4},
+            {"max_rounds": 1, "max_files": 8, "max_patch_chars": 140_000, "max_calls": 4},
         )
         self.assertEqual(
             audit["calls"],

@@ -12,11 +12,20 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from .hashing import compute_file_sha256
-from .schemas import HandoffBundle, Manifest, ManifestFileEntry, OrchestratorError
+from .schemas import (
+    HandoffBundle,
+    InterceptorsPassed,
+    Manifest,
+    ManifestFileEntry,
+    OrchestratorError,
+)
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_CONTRACT_VERSIONS = {
     "layer1-handoff/v1.0",
@@ -24,6 +33,16 @@ ALLOWED_CONTRACT_VERSIONS = {
     "layer1-handoff/v1.2",
 }
 ALLOWED_SCOPE_TIERS = {"micro_2d", "indie_stylized_2d", "indie_light_25d"}
+
+# Step 4B 主观体验体检项：非确定性机械拦截器；仅当人类导演已 APPROVED 签批且
+# 全部确定性机械拦截器均为 True 时，允许作为人工 waived 项加载。
+SUBJECTIVE_4B_EXPERIENCE_KEYS = frozenset(
+    {
+        "pacing_and_cognitive_load_audit",
+        "understanding_echo_aligned",
+        "feasibility_cold_reader_audit",
+    }
+)
 
 # 契约要求的必需受管文件（相对交接包根目录的 POSIX 路径 -> 期望 role 提示）
 REQUIRED_HANDOFF_FILES: Dict[str, str] = {
@@ -235,7 +254,7 @@ def verified_symbol_waivers(bundle: HandoffBundle):
             for item in table.stage_deliverables:
                 for symbol in getattr(item, refs, []) or []:
                     if symbol not in known:
-                        if not re.fullmatch(prefix + r"[A-Z0-9_]+", symbol):
+                        if not re.fullmatch(prefix + r"[A-Z0-9][A-Za-z0-9_]*", symbol):
                             return set()
                         expected.add(("UNDECLARED_" + kind + "_REF", symbol))
     try:
@@ -247,7 +266,42 @@ def verified_symbol_waivers(bundle: HandoffBundle):
     return set()
 
 
-def _check_signature_and_interceptors(manifest: Manifest, *, waived=False) -> None:
+def evaluate_interceptors_passed(
+    ic: InterceptorsPassed, *, waived: bool = False
+) -> Tuple[List[str], List[str]]:
+    """拆分拦截器结果：返回 (未通过的确定性机械拦截器键, 人类签批豁免的 4B 主观项键)。
+
+    所有键名不在 ``SUBJECTIVE_4B_EXPERIENCE_KEYS`` 内的非 None 拦截器都视为
+    确定性机械门禁，必须严格为 True（符号豁免仅作用于
+    ``cross_table_state_event_closed``）。4B 主观体验项为 False 时归入
+    ``waived_subjective``，由调用方在已确认 APPROVED 签批后放行并记录日志。
+    """
+    failed_mechanical: List[str] = []
+    waived_subjective: List[str] = []
+    for key, value in ic.model_dump().items():
+        if value is None:
+            continue
+        if key in SUBJECTIVE_4B_EXPERIENCE_KEYS:
+            if value is False:
+                waived_subjective.append(key)
+            continue
+        if key == "cross_table_state_event_closed" and waived and value is False:
+            continue
+        if value is not True:
+            failed_mechanical.append(key)
+    return failed_mechanical, waived_subjective
+
+
+def subjective_4b_waiver_message(keys: List[str], approved_by: str) -> str:
+    return (
+        "INFO_ITEM40_4B_HUMAN_WAIVER: 人类导演终审签批（approved_by="
+        f"{approved_by}）豁免 Step 4B 主观体验体检项: {', '.join(sorted(keys))}；"
+        "全部确定性机械拦截器均通过。"
+    )
+
+
+def _check_signature_and_interceptors(manifest: Manifest, *, waived=False) -> List[str]:
+    warnings: List[str] = []
     if manifest.contract_version not in ALLOWED_CONTRACT_VERSIONS:
         raise OrchestratorError(
             "ERR_CONTRACT_VERSION_UNSUPPORTED",
@@ -262,27 +316,21 @@ def _check_signature_and_interceptors(manifest: Manifest, *, waived=False) -> No
             {"approval_signature": sig.model_dump()},
         )
     ic = manifest.interceptors_passed
-    required_checks = [
-        ic.linked_gdd_ref_integrity,
-        ic.system_no_how_blacklist_clean,
-        ic.cross_table_state_event_closed or waived,
-        ic.feasibility_cold_reader_audit,
-    ]
-    optional_checks = [
-        v
-        for v in (
-            ic.gdd_bidirectional_na_closed,
-            ic.no_placeholder_words_clean,
-            ic.pacing_and_cognitive_load_audit,
-            ic.understanding_echo_aligned,
-        )
-        if v is not None
-    ]
-    if not all(required_checks) or not all(optional_checks):
+    failed_mechanical, waived_subjective = evaluate_interceptors_passed(
+        ic, waived=bool(waived)
+    )
+    if failed_mechanical:
         raise OrchestratorError(
             "ERR_UPSTREAM_INTERCEPTOR_FAILED",
             "上游 Stage 3 确定性拦截器或终审未全通过。",
-            {"interceptors_passed": ic.model_dump()},
+            {
+                "interceptors_passed": ic.model_dump(),
+                "failed_mechanical_interceptors": failed_mechanical,
+            },
+        )
+    if waived_subjective:
+        warnings.append(
+            subjective_4b_waiver_message(waived_subjective, sig.approved_by)
         )
     if manifest.scope_tier not in ALLOWED_SCOPE_TIERS:
         raise OrchestratorError(
@@ -290,6 +338,7 @@ def _check_signature_and_interceptors(manifest: Manifest, *, waived=False) -> No
             f"禁止的体量档位 {manifest.scope_tier}，仅允许 {sorted(ALLOWED_SCOPE_TIERS)}。",
             {"scope_tier": manifest.scope_tier},
         )
+    return warnings
 
 
 def validate_handoff_for_execution(
@@ -315,8 +364,12 @@ def validate_handoff_for_execution(
 
     bundle = load_handoff_bundle(handoff_dir, auxiliary_mode=auxiliary_mode)
     manifest = bundle.manifest
-    _check_signature_and_interceptors(manifest, waived=bool(verified_symbol_waivers(bundle)))
+    waiver_warnings = _check_signature_and_interceptors(
+        manifest, waived=bool(verified_symbol_waivers(bundle))
+    )
     validate_manifest_integrity(Path(bundle.source_dir), manifest, auxiliary_mode=auxiliary_mode)
+    for msg in waiver_warnings:
+        logger.warning(msg)
     if auxiliary_mode == "strict":
         for aux in bundle.auxiliary_files:
             if not aux.listed_in_manifest:

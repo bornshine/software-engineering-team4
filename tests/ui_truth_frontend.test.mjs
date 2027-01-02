@@ -212,6 +212,48 @@ function loadExecution() {
   return { exec: sandbox.__executionUiTruth__ };
 }
 
+function loadFrontendAppApi() {
+  const sandbox = {
+    window: {
+      location: { pathname: "/orchestrator/", origin: "http://127.0.0.1:8090", search: "", hash: "" },
+      addEventListener() {},
+      parent: null,
+      localStorage: { getItem: () => "", setItem() {}, removeItem() {} },
+    },
+    module: { exports: {} },
+    exports: {},
+    console,
+    URLSearchParams: NodeURLSearchParams,
+    URL,
+    setTimeout: () => 0,
+    clearTimeout: () => 0,
+    setInterval: () => 0,
+    clearInterval: () => 0,
+    fetch: () => Promise.reject(new Error("offline in unit test")),
+  };
+  sandbox.window.parent = sandbox.window;
+  sandbox.exports = sandbox.module.exports;
+  sandbox.globalThis = sandbox;
+  const context = vm.createContext(sandbox);
+  const code = fs.readFileSync(path.join(REPO_ROOT, "frontend", "app.js"), "utf8");
+  vm.runInContext(code, context, { filename: "frontend/app.js" });
+  return sandbox.module.exports;
+}
+
+function loadL1ModelHelpers() {
+  const code = fs.readFileSync(path.join(REPO_ROOT, "deliberation_frontend", "app.js"), "utf8");
+  const start = code.indexOf("  const MODEL_PROVIDER_DEFAULT_BASES");
+  const end = code.indexOf("  async function renderModelPoolPage", start);
+  assert.ok(start > 0 && end > start, "deliberation app.js 应保留模型 provider 默认配置辅助块");
+  const snippet =
+    code.slice(start, end) +
+    "\n;globalThis.__l1ModelHelpers = { defaultModelBase, defaultModelEnv, resolveModelProviderSwitch };";
+  const sandbox = { console };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(snippet, vm.createContext(sandbox), { filename: "deliberation_frontend/model-helpers.js" });
+  return sandbox.__l1ModelHelpers;
+}
+
 /* ------------------------------------------------------------------ *
  * 1. Studio：RELEASED 文案与验收真实性
  * ------------------------------------------------------------------ */
@@ -602,6 +644,429 @@ const MOCK_QA_REPORT = {
   });
   assert.ok(evidenceHtml.includes("✓ 通过"));
   assert.ok(evidenceHtml.includes("✕ 未通过"));
+}
+
+/* ------------------------------------------------------------------ *
+ * 9. Studio：模型中心 provider 切换重置 + live_applied 项目上下文
+ * ------------------------------------------------------------------ */
+{
+  const { ui } = loadStudioApp();
+  const studioSrc = fs.readFileSync(path.join(REPO_ROOT, "studio_frontend", "app.js"), "utf8");
+
+  const magpieToOpenai = ui.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(magpieToOpenai.api_base, "https://api.openai.com/v1");
+  assert.equal(magpieToOpenai.api_key_env, "OPENAI_API_KEY");
+
+  const magpieToAnthropic = ui.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "anthropic",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(magpieToAnthropic.api_base, "https://api.anthropic.com/v1");
+  assert.equal(magpieToAnthropic.api_key_env, "ANTHROPIC_API_KEY");
+
+  const customPreserved = ui.resolveProviderSwitch({
+    prevProvider: "openai",
+    nextProvider: "deepseek",
+    apiBase: "https://proxy.example.com/v1",
+    apiKeyEnv: "MY_CUSTOM_KEY",
+  });
+  assert.equal(customPreserved.api_base, "https://proxy.example.com/v1");
+  assert.equal(customPreserved.api_key_env, "MY_CUSTOM_KEY");
+
+  const emptyToGoogle = ui.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "google",
+    apiBase: "",
+    apiKeyEnv: "",
+  });
+  assert.equal(emptyToGoogle.api_base, "https://generativelanguage.googleapis.com/v1beta");
+  assert.equal(emptyToGoogle.api_key_env, "GEMINI_API_KEY");
+
+  const toCompatible = ui.resolveProviderSwitch({
+    prevProvider: "openai",
+    nextProvider: "compatible",
+    apiBase: "https://api.openai.com/v1",
+    apiKeyEnv: "OPENAI_API_KEY",
+  });
+  assert.equal(toCompatible.api_base, "");
+
+  const toCli = ui.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "agy-cli",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+    isCli: true,
+  });
+  assert.equal(toCli.api_base, "");
+  assert.equal(toCli.api_key_env, "GEMINI_API_KEY");
+
+  assert.equal(
+    ui.buildModelPoolUrl({ refresh: true, projectId: "proj-a/b c" }),
+    "/api/studio/model-pool?refresh=1&project_id=proj-a%2Fb%20c"
+  );
+  assert.equal(ui.buildModelPoolUrl({ projectId: "proj-1" }), "/api/studio/model-pool?project_id=proj-1");
+  assert.ok(studioSrc.includes("project_id=${encodeURIComponent(pid)}"), "模型池 URL 必须对 project_id 做 encodeURIComponent");
+  assert.ok(studioSrc.includes('apiGet(buildModelPoolUrl({ refresh: false, projectId: activePid }))'));
+  assert.ok(!studioSrc.includes('apiGet(buildModelPoolUrl({ refresh: true, projectId: activePid }))'), "打开模型中心不得自动重扫模型池");
+  assert.ok(studioSrc.includes("hydratePoolStateWithLive"));
+  assert.ok(studioSrc.includes("project_id: resolveLiveProjectId() || undefined"));
+  assert.ok(studioSrc.includes("msg.l3_loaded === false && msg.l3_configured !== false"));
+  assert.ok(!studioSrc.includes('apiGet("/api/studio/model-pool?refresh=1")'), "不得再遗漏激活项目 project_id");
+}
+
+/* ------------------------------------------------------------------ *
+ * 10. L2 编排台：模型配置弹窗 provider 切换重置 + 动态 env/base 提示
+ * ------------------------------------------------------------------ */
+{
+  const l2 = loadFrontendAppApi();
+  const l2Src = fs.readFileSync(path.join(REPO_ROOT, "frontend", "app.js"), "utf8");
+
+  assert.equal(l2.defaultBaseForProvider("magpie"), "http://127.0.0.1:3425/v1");
+  assert.equal(l2.defaultEnvForProvider("magpie"), "MAGPIE_API_KEY");
+  assert.equal(l2.defaultEnvForProvider("claude"), "ANTHROPIC_API_KEY");
+  assert.equal(l2.defaultEnvForProvider("gemini"), "GEMINI_API_KEY");
+  assert.equal(l2.defaultEnvForProvider("deepseek"), "DEEPSEEK_API_KEY");
+  assert.equal(l2.defaultEnvForProvider("ollama"), "OLLAMA_API_KEY");
+
+  const qaSwitch = l2.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(qaSwitch.api_base, "https://api.openai.com/v1");
+  assert.equal(qaSwitch.api_key_env, "OPENAI_API_KEY");
+
+  const arSwitch = l2.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "anthropic",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(arSwitch.api_base, "https://api.anthropic.com/v1");
+  assert.equal(arSwitch.api_key_env, "ANTHROPIC_API_KEY");
+
+  const preserved = l2.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "https://gateway.example/v1",
+    apiKeyEnv: "CUSTOM_KEY",
+  });
+  assert.equal(preserved.api_base, "https://gateway.example/v1");
+  assert.equal(preserved.api_key_env, "CUSTOM_KEY");
+
+  const clearedCompat = l2.resolveProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "compatible",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(clearedCompat.api_base, "");
+  assert.equal(clearedCompat.api_key_env, "OPENAI_API_KEY");
+
+  assert.ok(l2.l2ProviderBasePlaceholder("openai").includes("https://api.openai.com/v1"));
+  assert.ok(l2.l2ProviderBasePlaceholder("compatible").includes("自定义"));
+  assert.ok(l2Src.includes("bindProviderDraft"));
+  assert.ok(l2Src.includes("defaultEnvForProvider(qaProvider)"));
+  assert.ok(l2Src.includes("defaultEnvForProvider(arProvider)"));
+  assert.ok(!l2Src.includes('qa.api_key_env || "MAGPIE_API_KEY"'), "QA 默认 env 不得写死 MAGPIE_API_KEY");
+  assert.ok(!l2Src.includes('ar.api_key_env || "MAGPIE_API_KEY"'), "架构师默认 env 不得写死 MAGPIE_API_KEY");
+}
+
+/* ------------------------------------------------------------------ *
+ * 11. L1 策划台：provider 切换重置 + 动态默认影响面 + provider 提示
+ * ------------------------------------------------------------------ */
+{
+  const l1 = loadL1ModelHelpers();
+  const l1Src = fs.readFileSync(path.join(REPO_ROOT, "deliberation_frontend", "app.js"), "utf8");
+
+  assert.equal(l1.defaultModelBase("magpie"), "http://127.0.0.1:3425/v1");
+  assert.equal(l1.defaultModelBase("magpie", "http://127.0.0.1:9999/v1"), "http://127.0.0.1:9999/v1");
+  assert.equal(l1.defaultModelBase("google"), "https://generativelanguage.googleapis.com/v1beta");
+  assert.equal(l1.defaultModelEnv("ollama"), "OLLAMA_API_KEY");
+  assert.equal(l1.defaultModelEnv("gemini-cli"), "GEMINI_API_KEY");
+
+  const switched = l1.resolveModelProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "http://127.0.0.1:3425/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+  });
+  assert.equal(switched.api_base, "https://api.openai.com/v1");
+  assert.equal(switched.api_key_env, "OPENAI_API_KEY");
+
+  const custom = l1.resolveModelProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "https://my-gateway.example/v1",
+    apiKeyEnv: "MY_KEY",
+  });
+  assert.equal(custom.api_base, "https://my-gateway.example/v1");
+  assert.equal(custom.api_key_env, "MY_KEY");
+
+  const resetFromCustomBase = l1.resolveModelProviderSwitch({
+    prevProvider: "magpie",
+    nextProvider: "openai",
+    apiBase: "http://127.0.0.1:9999/v1",
+    apiKeyEnv: "MAGPIE_API_KEY",
+    magpieBase: "http://127.0.0.1:9999/v1",
+  });
+  assert.equal(resetFromCustomBase.api_base, "https://api.openai.com/v1", "旧 Magpie 网关默认地址应切换为新 provider 默认值");
+
+  assert.ok(!l1Src.includes('allReqs.includes("SYS-002")'), "L1 默认影响面不得写死西游旧 ID");
+  assert.ok(l1Src.includes("reqsByDiscipline.system") && l1Src.includes("reqsByDiscipline.audio"));
+  assert.ok(!l1Src.includes('placeholder="接口地址（默认 http://127.0.0.1:3425/v1）"'), "API Base 占位不得写死 Magpie 默认值");
+  assert.ok(l1Src.includes("basePlaceholder") && l1Src.includes("envPlaceholder"));
+  assert.ok(l1Src.includes("resolveModelProviderSwitch"));
+  assert.ok(l1Src.includes("l3_configured: res.l3_configured"));
+  assert.ok(l1Src.includes("res.l3_loaded === false && res.l3_configured !== false"));
+  assert.ok(!l1Src.includes("试玩反馈高危警示偏晚"), "L1 RFC 默认文案不得残留西游题材硬编码");
+}
+
+/* ------------------------------------------------------------------ *
+ * 12. Item 26 回归：接缝全通过 + 未跑终检严禁误报「存在发布阻塞项」；
+ *     真实阻塞项展示中文摘要 + 可点击详情弹窗（中文原因/原码/建议/跳转 03）
+ * ------------------------------------------------------------------ */
+{
+  const { ui, document } = loadStudioApp();
+
+  // 12a. 8/8 组全合流、XINTEG-STATIC-01 PASS、qa_final=null、state=RUNNING -> 严禁出现红色「存在发布阻塞项」
+  const seamPassOnlyView = ui.buildProjectTruthView(
+    "proj-generic-2d",
+    "RUNNING",
+    { qa_final_report_ref: null, qa_final_report: null, evidence: { QA_FINAL_REPORT: [] } },
+    { project_id: "proj-generic-2d", project_name: "通用2D试玩项目", project_state: "RUNNING" },
+    { project_id: "proj-generic-2d", project_name: "通用2D试玩项目", l2_state: "RUNNING", l3_state: "QA_FINAL_RUNNING" },
+    {
+      integration: {
+        state: "QA_FINAL_RUNNING",
+        expected_total: 8,
+        expected_merged: 8,
+        counts: { merged: 8, rejected: 1, dirty: 0 },
+        qa_final: null,
+        completion_blockers: null,
+        release_blockers: null,
+        seam_receipts: [{ checkpoint_id: "XINTEG-STATIC-01", status: "PASS" }],
+      },
+    }
+  );
+  assert.equal(seamPassOnlyView.has_blocker, false, "接缝全 PASS 且无阻塞字段时 has_blocker 必须为 false");
+  assert.equal(seamPassOnlyView.has_data, false, "仅有前置接缝 PASS 且无终检报告时 has_data 必须为 false");
+  assert.equal(seamPassOnlyView.seam_only_passed, true);
+  assert.equal(ui.shouldShowVerificationBanner(seamPassOnlyView), false, "制作中待终检且无真实阻塞时应隐藏验收横幅");
+  const seamPassHtml = ui.renderProjectTruthBanner(seamPassOnlyView);
+  assert.equal(seamPassHtml, "", "不得渲染任何错误横幅");
+  assert.ok(!seamPassHtml.includes("存在发布阻塞项"), "接缝全通过时严禁误报「存在发布阻塞项」");
+  const hiddenBanner = ui.applyVerificationBanner(seamPassOnlyView);
+  assert.equal(hiddenBanner.classList.contains("hidden"), true);
+
+  // 12b. 真实阻塞项（blocking_reasons + completion_blockers + release_blockers + seam_failed）
+  const realBlockerView = ui.buildProjectTruthView(
+    "proj-blocked-2d",
+    "RUNNING",
+    { qa_final_report: null },
+    { project_id: "proj-blocked-2d", project_name: "阻断校验项目", project_state: "RUNNING" },
+    { project_id: "proj-blocked-2d", project_name: "阻断校验项目", l2_state: "RUNNING", l3_state: "COLLECTING" },
+    {
+      integration: {
+        state: "COLLECTING",
+        expected_total: 6,
+        expected_merged: 6,
+        counts: { merged: 6, dirty: 1 },
+        qa_final: {
+          passed: false,
+          verification_mode: "real",
+          release_eligible: false,
+          blocking_reasons: ["real_entry_failed"],
+          release_blockers: ["RELEASE_CONTRACT_REQUIRED"],
+          l2_error: { error_code: "ERR_QA_TIMEOUT", message: "独立 QA 评审超时" },
+        },
+        completion_blockers: { DIRTY_PACKAGES: ["TG-M03"] },
+        seam_receipts: [{ checkpoint_id: "XINTEG-STATIC-01", status: "FAILED" }],
+      },
+    }
+  );
+  assert.equal(realBlockerView.has_blocker, true);
+  assert.ok(realBlockerView.blocker_details.length >= 4, "应汇总所有真实阻塞项明细");
+  const blockerBannerHtml = ui.renderProjectTruthBanner(realBlockerView);
+  assert.ok(blockerBannerHtml.includes("查看阻塞详情"), `横幅必须包含可点击详情入口：${blockerBannerHtml}`);
+  assert.ok(blockerBannerHtml.includes('data-truth-act="open-blocker-modal"'), blockerBannerHtml);
+  assert.ok(blockerBannerHtml.includes("真实入口运行未通过"), blockerBannerHtml);
+
+  // 打开阻塞详情弹窗：核实中文原因、原始码、操作建议与跳转 03 按钮
+  const modal = ui.openBlockerDetailsModal(realBlockerView);
+  assert.ok(modal && !modal.classList.contains("hidden"), "阻塞详情弹窗打开后应可见");
+  assert.ok(modal.innerHTML.includes("真实入口运行未通过"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("real_entry_failed"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("RELEASE_CONTRACT_REQUIRED"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("DIRTY_PACKAGES"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("跨模块接缝核验失败"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("独立 QA 评审超时"), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("建议处理："), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes('data-blocker-act="goto-exec-total"'), modal.innerHTML);
+  assert.ok(modal.innerHTML.includes("前往 03 执行产出处理"), modal.innerHTML);
+  ui.closeBlockerDetailsModal();
+  assert.equal(modal.classList.contains("hidden"), true, "关闭后应隐藏阻塞详情弹窗");
+
+  // 12c. Item 27 回归：Studio 阻塞弹窗展示 qa_final.l2_findings 审出明细与涉事组 + E8_BUILD_OVERWROTE_CANDIDATE 中文翻译
+  assert.equal(ui.formatBlockingReasonZh("E8_BUILD_OVERWROTE_CANDIDATE"), "构建脚本覆写了候选产物文件");
+  const findingsView = ui.buildProjectTruthView(
+    "proj-qa-findings",
+    "RUNNING",
+    { qa_final_report: null },
+    { project_id: "proj-qa-findings", project_name: "终检明细项目", project_state: "RUNNING" },
+    { project_id: "proj-qa-findings", project_name: "终检明细项目", l2_state: "RUNNING", l3_state: "COLLECTING" },
+    {
+      integration: {
+        state: "COLLECTING",
+        qa_final: {
+          passed: false,
+          verification_mode: "real",
+          release_eligible: false,
+          reviewer_model: "glm-5.4",
+          l2_summary: "独立总 QA 发现 2 处核心问题",
+          blocking_reasons: ["l2_qa_not_passed", "E8_BUILD_OVERWROTE_CANDIDATE"],
+          suggested_reject_groups: ["TG-M01", "TG-INTEG-RUNTIME"],
+          l2_findings: [
+            {
+              ac_id: "SYS-001-AC1",
+              category: "gameplay",
+              severity: "CRITICAL",
+              path: "game/src/main.js",
+              detail: "主循环未绑定键盘泄压事件",
+              suggested_fix: "在 main.js 绑定 Space 键到 IN_RELEASE",
+              group_id: "TG-INTEG-RUNTIME",
+            },
+          ],
+        },
+      },
+    }
+  );
+  assert.equal(findingsView.l2_findings.length, 1);
+  assert.deepEqual(Array.from(findingsView.suggested_reject_groups), ["TG-M01", "TG-INTEG-RUNTIME"]);
+  const findingsModal = ui.openBlockerDetailsModal(findingsView);
+  assert.ok(findingsModal.innerHTML.includes("独立总 QA 审出问题明细（1 条）"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes("主循环未绑定键盘泄压事件"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes("在 main.js 绑定 Space 键到 IN_RELEASE"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes("TG-INTEG-RUNTIME"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes("构建脚本覆写了候选产物文件"), findingsModal.innerHTML);
+  assert.ok(findingsModal.innerHTML.includes('data-blocker-act="goto-exec-total"'), findingsModal.innerHTML);
+  ui.closeBlockerDetailsModal();
+
+  // 12d. Item 29 轨道 F 回归：qa_final.stale === true 且返工推进中（COLLECTING / REWORK）不误报红色「终检未通过」与首屏阻塞；
+  //      未过期（stale === false）时仍严格告警
+  for (const reworkL3State of ["REWORK", "COLLECTING"]) {
+    const staleReworkView = ui.buildProjectTruthView(
+      "proj-stale-rework",
+      "RUNNING",
+      { qa_final_report: null },
+      { project_id: "proj-stale-rework", project_name: "返工推进项目", project_state: "RUNNING" },
+      {
+        project_id: "proj-stale-rework",
+        project_name: "返工推进项目",
+        l2_state: "RUNNING",
+        l3_state: reworkL3State,
+        l3_total_groups: 8,
+        l3_merged_groups: 7,
+      },
+      {
+        busy: false,
+        integration: {
+          state: reworkL3State,
+          expected_total: 8,
+          expected_merged: 7,
+          counts: { merged: 7, dirty: 1 },
+          qa_final: {
+            passed: false,
+            stale: true,
+            rework_generation: 1,
+            current_rework_generation: 2,
+            verification_mode: "real",
+            release_eligible: false,
+            blocking_reasons: ["l2_qa_not_passed"],
+          },
+        },
+      }
+    );
+    assert.equal(staleReworkView.qa_stale, true);
+    assert.equal(staleReworkView.stale_qa_in_rework, true);
+    assert.equal(staleReworkView.has_blocker, false, `${reworkL3State} 返工中过期报告不应算活跃阻塞`);
+    const staleBanner = ui.renderProjectTruthBanner(staleReworkView);
+    assert.ok(staleBanner.includes("返工推进中"), staleBanner);
+    assert.ok(staleBanner.includes("旧终检报告已过期"), staleBanner);
+    assert.ok(!staleBanner.includes("⚠ 终检未通过"), `返工推进中不得误报红色终检未通过：${staleBanner}`);
+    assert.ok(!staleBanner.includes("存在发布阻塞项"), staleBanner);
+
+    // 同步核验 buildAttentionBundle 在返工推进中不会弹出过期终检告警
+    ui.setStudioStatusForTest({
+      links: [
+        {
+          project_id: "proj-stale-rework",
+          project_name: "返工推进项目",
+          l2_state: "RUNNING",
+          l3_state: reworkL3State,
+        },
+      ],
+    });
+    ui.setActiveProject("proj-stale-rework", { broadcast: false, persist: false });
+    ui.setLiveStatusForTest({
+      project_id: "proj-stale-rework",
+      busy: false,
+      total_groups: 8,
+      merged_groups: 7,
+      executing: [],
+      pending_reviews: [],
+      waiting_dispositions: [],
+      rejected_packages: [],
+      ai_errors: [],
+      integration: {
+        state: reworkL3State,
+        qa_final: {
+          passed: false,
+          stale: true,
+          blocking_reasons: ["l2_qa_not_passed"],
+        },
+      },
+    });
+    const staleBundle = ui.buildAttentionBundle();
+    assert.equal(
+      staleBundle.items.some((it) => it.kind === "qa_failed"),
+      false,
+      `${reworkL3State} 下已过期终检报告不得触发首屏 qa_failed 告警`
+    );
+  }
+
+  // 未过期（stale === false）的失败终检报告必须仍严格告警
+  const freshFailView = ui.buildProjectTruthView(
+    "proj-fresh-fail",
+    "RUNNING",
+    { qa_final_report: null },
+    { project_id: "proj-fresh-fail", project_name: "未过期失败项目", project_state: "RUNNING" },
+    { project_id: "proj-fresh-fail", project_name: "未过期失败项目", l2_state: "RUNNING", l3_state: "COLLECTING" },
+    {
+      integration: {
+        state: "COLLECTING",
+        qa_final: {
+          passed: false,
+          stale: false,
+          verification_mode: "real",
+          release_eligible: false,
+          blocking_reasons: ["l2_qa_not_passed"],
+        },
+      },
+    }
+  );
+  assert.equal(freshFailView.stale_qa_in_rework, false);
+  assert.equal(freshFailView.has_blocker, true);
+  const freshFailBanner = ui.renderProjectTruthBanner(freshFailView);
+  assert.ok(freshFailBanner.includes("⚠ 终检未通过"), `未过期失败终检必须严格告警：${freshFailBanner}`);
 }
 
 console.log("ui_truth_frontend_ok");

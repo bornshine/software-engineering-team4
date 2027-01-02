@@ -531,9 +531,15 @@ class ContextSlimmingTest(unittest.TestCase):
             "injected_faults",
         }
         ctx = pack_task_context(self.session, self.bundle, self.tech)
-        self.assertEqual(set(ctx) - expected_keys, set())
-        # 可选键（understanding_echo / system_interaction_matrix）按内容出现，不得新增未知键
-        self.assertLessEqual(set(ctx), expected_keys | {"understanding_echo", "system_interaction_matrix"})
+        allowed_optional = {
+            "understanding_echo",
+            "system_interaction_matrix",
+            "visual_style_contract",
+            "art_global_constraints_summary",
+        }
+        self.assertEqual(set(ctx) - expected_keys - allowed_optional, set())
+        # 可选键按内容出现，不得新增未知键
+        self.assertLessEqual(set(ctx), expected_keys | allowed_optional)
         self.assertEqual(set(ctx["state_event_contract"]), {"states", "events", "inputs"})
 
     def test_09_tech_profile_excerpt_keeps_runtime_fields(self) -> None:

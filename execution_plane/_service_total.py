@@ -11,6 +11,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Any, Optional
 from uuid import uuid4
 
 from se_contracts.integration import (
@@ -29,13 +30,21 @@ from se_contracts.integration import (
     IntegrationSnapshot,
 )
 from se_contracts.protocol import IntegrationError
+from se_contracts.rework_ledger import (
+    append_round as _append_rework_ledger_round,
+    summarize_failure as _summarize_rework_failure,
+)
 from se_contracts.schemas import OrchestratorError
 
 from .integ_runtime import (
     existing_system_declaration_texts as _integ_existing_declaration_texts,
     existing_system_declarations as _integ_existing_declarations,
 )
-from .rework import TOTAL_MERGE_SCOPE, active_freezes
+from .rework import (
+    TOTAL_MERGE_SCOPE,
+    active_freezes,
+    total_rejection_constraint_entry,
+)
 from ._service_helpers import (
     MUTABLE_PROJECT_STATES,
     TOTAL_RAISED_CONFLICT_CODES,
@@ -44,8 +53,274 @@ from ._service_helpers import (
     require,
 )
 from ._service_prompts import _svc
+from ._service_produce import emit_execution_stage_progress
 
 logger = logging.getLogger("execution_plane.service")
+
+
+def _emit_total_stage(
+    stage: str,
+    stage_label: str,
+    *,
+    project_id: Optional[str] = None,
+    group_id: Optional[str] = None,
+    **extra: Any,
+) -> None:
+    emit_execution_stage_progress(
+        stage=stage,
+        stage_label=stage_label,
+        project_id=project_id,
+        current_group_id=(str(group_id).strip() if isinstance(group_id, str) and group_id.strip() else group_id) or None,
+        **extra,
+    )
+
+
+QA_FINAL_REWORK_CHECKLIST_TITLE = (
+    "【终检 QA-FINAL 必须同时满足的整改清单（严禁在单组返修中漏改）】"
+)
+QA_FINAL_REWORK_CHECKLIST_LIMIT = 64000
+QA_FINAL_REWORK_CHECKLIST_FINDINGS_MAX = 12
+QA_FINAL_REWORK_CHECKLIST_REASON_LIMIT = 2000
+QA_FINAL_REWORK_CHECKLIST_DETAIL_LIMIT = 1000
+QA_FINAL_REWORK_CHECKLIST_FIX_LIMIT = 700
+QA_FINAL_REWORK_CHECKLIST_PATH_LIMIT = 240
+QA_FINAL_REWORK_CHECKLIST_CATEGORY_LIMIT = 80
+QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_REASON_LIMIT = 240
+QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_DETAIL_LIMIT = 1200
+QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_STEP_LIMIT = 120
+
+
+def _clip_checklist_text(value, limit):
+    text = str(value if value is not None else "").strip()
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)] + "…"
+
+
+def _compact_checklist_finding(finding):
+    return {
+        "ac_id": _clip_checklist_text(finding.get("ac_id"), 80),
+        "category": _clip_checklist_text(
+            finding.get("category")
+            or finding.get("failure_category")
+            or finding.get("defect_type"),
+            QA_FINAL_REWORK_CHECKLIST_CATEGORY_LIMIT,
+        ),
+        "path": _clip_checklist_text(
+            finding.get("path")
+            or finding.get("failing_symbol_or_path")
+            or finding.get("file"),
+            QA_FINAL_REWORK_CHECKLIST_PATH_LIMIT,
+        ),
+        "detail": _clip_checklist_text(
+            finding.get("detail")
+            or finding.get("evidence")
+            or finding.get("reason")
+            or finding.get("message"),
+            QA_FINAL_REWORK_CHECKLIST_DETAIL_LIMIT,
+        ),
+        "suggested_fix": _clip_checklist_text(
+            finding.get("suggested_fix")
+            or finding.get("fix_hint")
+            or finding.get("suggestion"),
+            QA_FINAL_REWORK_CHECKLIST_FIX_LIMIT,
+        ),
+    }
+
+
+def _compact_release_gate_error(value):
+    """Compact a QA-FINAL ``release_gate_error`` report field for checklist use."""
+    if isinstance(value, str):
+        text = _clip_checklist_text(value, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_DETAIL_LIMIT)
+        if not text:
+            return None
+        return {
+            "reason": _clip_checklist_text(
+                value, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_REASON_LIMIT
+            ),
+            "detail": text,
+        }
+    if not isinstance(value, dict):
+        return None
+    reason = value.get("reason") or value.get("code") or value.get("error") or ""
+    detail = value.get("detail") or value.get("message") or value.get("error") or ""
+    evidence = value.get("evidence") if isinstance(value.get("evidence"), dict) else {}
+    step = (
+        value.get("failed_step") or value.get("step") or value.get("stage")
+        or evidence.get("failed_step") or evidence.get("stage") or ""
+    )
+    if not (reason or detail or step):
+        return None
+    compact = {
+        "reason": _clip_checklist_text(
+            reason, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_REASON_LIMIT
+        ),
+        "detail": _clip_checklist_text(
+            detail, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_DETAIL_LIMIT
+        ),
+    }
+    if step:
+        compact["step"] = _clip_checklist_text(
+            step, QA_FINAL_REWORK_CHECKLIST_RELEASE_GATE_STEP_LIMIT
+        )
+    return compact
+
+
+def _render_qa_final_rework_checklist(checklist):
+    lines = [
+        f"QA-FINAL 终检打回代次：rework_generation={checklist.get('rework_generation')}",
+        f"打回原因：{checklist.get('reason') or '（未填写）'}",
+    ]
+    release_gate_error = checklist.get("release_gate_error")
+    if isinstance(release_gate_error, dict) and (
+        release_gate_error.get("reason")
+        or release_gate_error.get("detail")
+        or release_gate_error.get("step")
+    ):
+        gate_line = (
+            "终检前置门失败（release_gate/real_entry）：原因="
+            + str(release_gate_error.get("reason") or "未标注")
+        )
+        if release_gate_error.get("step"):
+            gate_line += "；步骤=" + str(release_gate_error.get("step"))
+        if release_gate_error.get("detail"):
+            gate_line += "；详情=" + str(release_gate_error.get("detail"))
+        lines.append(gate_line)
+    findings = checklist.get("l2_findings") or []
+    if findings:
+        lines.append("本组终检整改项（必须逐条同时满足，严禁在单组返修中漏改）：")
+        for index, finding in enumerate(findings, 1):
+            if not isinstance(finding, dict):
+                continue
+            parts = [f"{index}."]
+            if finding.get("ac_id"):
+                parts.append(f"[{finding['ac_id']}]")
+            if finding.get("category"):
+                parts.append(f"[{finding['category']}]")
+            if finding.get("path"):
+                parts.append(f"({finding['path']})")
+            if finding.get("detail"):
+                parts.append(str(finding["detail"]))
+            if finding.get("suggested_fix"):
+                parts.append(f"建议：{finding['suggested_fix']}")
+            lines.append(" ".join(parts))
+    return "\n".join(lines)
+
+
+def build_qa_final_rework_checklist(
+    group_id,
+    generation,
+    reason,
+    findings,
+    *,
+    limit=QA_FINAL_REWORK_CHECKLIST_LIMIT,
+    release_gate_error=None,
+):
+    """Build one bounded (<= ``limit`` chars JSON) QA-FINAL rework checklist.
+
+    Keeps the current group's ``l2_findings`` summary plus generation/reason so
+    the requirement survives later single-group rejection feedback overwrites
+    and L2 re-dispatch. All text is derived from the current QA report only
+    (no project-specific hardcoding).
+    """
+    checklist = {
+        "rework_generation": generation if type(generation) is int else None,
+        "reason": _clip_checklist_text(
+            reason, QA_FINAL_REWORK_CHECKLIST_REASON_LIMIT
+        ),
+        "group_id": str(group_id or ""),
+        "l2_findings": [
+            _compact_checklist_finding(finding)
+            for finding in (findings or [])
+            if isinstance(finding, dict)
+        ][:QA_FINAL_REWORK_CHECKLIST_FINDINGS_MAX],
+    }
+    compact_gate = _compact_release_gate_error(release_gate_error)
+    if compact_gate:
+        checklist["release_gate_error"] = compact_gate
+    checklist["text"] = _render_qa_final_rework_checklist(checklist)
+    while len(json.dumps(checklist, ensure_ascii=False)) > limit:
+        findings_list = checklist["l2_findings"]
+        if len(findings_list) > 1:
+            findings_list.pop()
+            checklist["text"] = _render_qa_final_rework_checklist(checklist)
+            continue
+        if findings_list:
+            target = findings_list[0]
+            shrunk = False
+            for key in ("detail", "suggested_fix", "path", "category", "ac_id"):
+                value = str(target.get(key) or "")
+                if len(value) > 24:
+                    target[key] = value[: max(16, len(value) // 2)] + "…"
+                    shrunk = True
+                    break
+            if shrunk:
+                checklist["text"] = _render_qa_final_rework_checklist(checklist)
+                continue
+            findings_list.clear()
+            checklist["text"] = _render_qa_final_rework_checklist(checklist)
+            continue
+        if len(str(checklist.get("reason") or "")) > 32:
+            checklist["reason"] = _clip_checklist_text(
+                checklist["reason"], len(checklist["reason"]) // 2
+            )
+            checklist["text"] = _render_qa_final_rework_checklist(checklist)
+            continue
+        gate = checklist.get("release_gate_error")
+        if isinstance(gate, dict):
+            shrunk_gate = False
+            for key in ("detail", "reason", "step"):
+                value = str(gate.get(key) or "")
+                if len(value) > 24:
+                    gate[key] = value[: max(16, len(value) // 2)] + "…"
+                    shrunk_gate = True
+                    break
+            if shrunk_gate:
+                checklist["text"] = _render_qa_final_rework_checklist(checklist)
+                continue
+        text = str(checklist.get("text") or "")
+        overflow = len(json.dumps(checklist, ensure_ascii=False)) - limit
+        cut = max(0, len(text) - overflow - 4)
+        if cut < len(text):
+            checklist["text"] = text[:cut] + "…"
+            if len(json.dumps(checklist, ensure_ascii=False)) <= limit:
+                break
+        checklist.pop("text", None)
+        break
+    if len(json.dumps(checklist, ensure_ascii=False)) > limit:
+        checklist.pop("text", None)
+    return checklist
+
+
+_TOTAL_REWORK_REF_LINE_RE = re.compile(r"(?::\d+){1,2}$")
+
+
+def _normalize_total_rework_ref(value):
+    """Normalize a rework evidence path before ``evidence_catalog`` lookup.
+
+    Generic repo-relative normalization shared with the other layers: strips
+    ``res://`` (re-adding ``game/`` for Godot paths), ``./``, ``::symbol`` and
+    ``:line[:col]`` suffixes and normalizes backslashes.
+    """
+    text = str(value or "").strip().strip("`'\"")
+    if not text:
+        return ""
+    had_res = text.lower().startswith("res://")
+    if had_res:
+        text = text[6:]
+    text = text.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    if "::" in text:
+        text = text.split("::", 1)[0]
+    text = _TOTAL_REWORK_REF_LINE_RE.sub("", text)
+    text = text.strip()
+    if had_res and text and not text.startswith("game/"):
+        text = "game/" + text
+    return text
 
 
 class _ServiceTotalMixin:
@@ -215,7 +490,7 @@ class _ServiceTotalMixin:
         if not project_id:
             key = getattr(self._total_event_local, "key", None)
             project_id = key[0] if key else None
-        roster = _svc().Roster.defaults()
+        roster = getattr(self, "default_roster", None) or _svc().Roster.defaults()
         if project_id:
             try:
                 with closing(self._connect()) as db:
@@ -784,6 +1059,69 @@ class _ServiceTotalMixin:
         targets = merged or list(dispatched)
         return {tid for gid in targets if gid in groups for tid in groups[gid]["task_ids"]}
 
+    @staticmethod
+    def _integration_error_details(exc: IntegrationError) -> dict:
+        """Preserve legacy keys while surfacing structured integration blockers for API/UI."""
+        evidence = dict(exc.evidence) if isinstance(exc.evidence, dict) else {}
+        raw_message = str(exc)
+        details = {
+            "code": exc.code,
+            "integration_code": exc.code,
+            "message": raw_message,
+            "evidence": evidence,
+        }
+        if isinstance(evidence.get("blockers"), dict):
+            details["blockers"] = dict(evidence["blockers"])
+        missing_expected = evidence.get("missing_expected_groups")
+        if missing_expected is None:
+            missing_expected = evidence.get("missing_expected")
+        if isinstance(missing_expected, (list, tuple)):
+            details["missing_expected_groups"] = list(missing_expected)
+        for key in (
+            "blocking_groups",
+            "blocking_checkpoints",
+            "reason",
+            "group_id",
+            "candidate_commit",
+            "release_blockers",
+            "state",
+            "merged_count",
+        ):
+            if key in evidence and evidence[key] is not None:
+                details[key] = evidence[key]
+        return details
+
+    @staticmethod
+    def _integration_error_message(exc: IntegrationError) -> str:
+        base = str(exc).strip() or str(exc.code or "总合流执行冲突")
+        evidence = exc.evidence if isinstance(exc.evidence, dict) else {}
+        extras = []
+        blockers_map = evidence.get("blockers")
+        if isinstance(blockers_map, dict) and blockers_map:
+            parts = []
+            for b_key, b_vals in blockers_map.items():
+                if isinstance(b_vals, (list, tuple)) and b_vals:
+                    parts.append(f"{b_key}({', '.join(str(v) for v in b_vals)})")
+                else:
+                    parts.append(str(b_key))
+            if parts:
+                summary = "; ".join(parts)
+                if summary not in base:
+                    extras.append(f"blockers={summary}")
+        missing_expected = evidence.get("missing_expected_groups")
+        if missing_expected is None:
+            missing_expected = evidence.get("missing_expected")
+        if isinstance(missing_expected, (list, tuple)) and missing_expected:
+            missing_str = ", ".join(str(g) for g in missing_expected)
+            if missing_str not in base:
+                extras.append(f"missing_expected_groups=[{missing_str}]")
+        reason = evidence.get("reason")
+        if reason and str(reason) not in base:
+            extras.append(f"reason={reason}")
+        if not extras:
+            return base
+        return f"{base} [{' | '.join(extras)}]"
+
     def _total_group_phase_b(self, merger, key, plan, group, session, bundle, action, body, captured) -> dict:
         try:
             if action == "deliver":
@@ -812,6 +1150,12 @@ class _ServiceTotalMixin:
             # Ensure registration (crash recovery / pending submission), then merge.
             self._submit_total_package(merger, key, plan, group, session, bundle)
             if action == "receive" or dirty_reverify:
+                _emit_total_stage(
+                    "total_merging",
+                    "正在合入总工程并运行构建冒烟/接缝/L2 验收",
+                    project_id=key[0],
+                    group_id=(group.get("group_id") if isinstance(group, dict) else None),
+                )
                 receipt = self._run_total_merge(merger, key, plan, group, session, bundle)
             else:
                 receipt = self._call_merger(
@@ -828,8 +1172,11 @@ class _ServiceTotalMixin:
                 return {"action": action, "status": "MACHINE_FAILURE", "machine_failure": True,
                         "failure": {"code": exc.code, "detail": str(exc), "evidence": exc.evidence}}
             if exc.code in TOTAL_RAISED_CONFLICT_CODES:
-                raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc),
-                                        {"code": exc.code, "evidence": exc.evidence}) from exc
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    self._integration_error_message(exc),
+                    self._integration_error_details(exc),
+                ) from exc
             return {"action": action, "status": "REJECTED", "verdict": "TECH_REJECTED",
                     "receipt": {"status": "REJECTED", "verdict": "TECH_REJECTED",
                                 "failure": {"code": exc.code, "detail": str(exc),
@@ -849,6 +1196,11 @@ class _ServiceTotalMixin:
                         "expected_groups": captured["expected_groups"],
                         "integration": self._dto_dict(snapshot)}
             if action == "run_qa_final":
+                _emit_total_stage(
+                    "total_merging",
+                    "正在合入总工程并运行构建冒烟/接缝/L2 验收",
+                    project_id=key[0],
+                )
                 report = self._call_merger(merger, "run_qa_final", key[0], key[1],
                                            triggered_by=captured["triggered_by"],
                                            session=session, bundle=bundle)
@@ -858,6 +1210,11 @@ class _ServiceTotalMixin:
                             "passed", "release_eligible", "verification_mode", "head_commit",
                             "head_tree", "blocking_reasons", "release_blockers", "verified_at")}}
             if action == "accept_total":
+                _emit_total_stage(
+                    "total_merging",
+                    "正在合入总工程并运行构建冒烟/接缝/L2 验收",
+                    project_id=key[0],
+                )
                 delivery = self._call_merger(merger, "accept_total", key[0], key[1],
                                              approved_by=captured["approved_by"],
                                              audit_id=captured["audit_id"])
@@ -887,8 +1244,11 @@ class _ServiceTotalMixin:
                                 "affected_groups": rework["affected_groups"],
                                 "task_ids": rework["task_ids"]} if rework else None)}
         except IntegrationError as exc:
-            raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc),
-                                    {"code": exc.code, "evidence": exc.evidence}) from exc
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT",
+                self._integration_error_message(exc),
+                self._integration_error_details(exc),
+            ) from exc
 
     def _apply_total_group_result(self, db, key, plan, session, action, body, captured, result, written):
         require(plan is not None, "执行计划已变化，请刷新后重试。")
@@ -1074,6 +1434,44 @@ class _ServiceTotalMixin:
             evidence = delivery.get("verification_evidence")
             if delivery.get("status") != "MILESTONE_ACTIVE":
                 return False  # wait for merge; red self-check -> REWORK, no delivery
+            merged_tree_files: dict = {}
+            merged_commit = str(delivery.get("candidate_commit") or "").strip()
+            if merged_commit:
+                try:
+                    merger = self._get_total_merger()
+                    if merger is not None and hasattr(merger, "_git"):
+                        from .total_verify import tree_files_of_commit
+
+                        merged_tree_files = tree_files_of_commit(
+                            merger._git(session.project_id, session.spec_version),
+                            merged_commit,
+                        )
+                except Exception:
+                    merged_tree_files = {}
+            if not merged_tree_files:
+                raw_delivery_tf = delivery.get("tree_files")
+                if isinstance(raw_delivery_tf, dict):
+                    merged_tree_files = {
+                        str(path): str(sha)
+                        for path, sha in raw_delivery_tf.items()
+                        if isinstance(path, str) and path
+                        and isinstance(sha, str) and sha
+                    }
+            raw_managed = delivery.get("managed_outputs")
+            if isinstance(raw_managed, dict):
+                managed_outputs_list = sorted(
+                    str(path) for path in raw_managed.keys() if str(path)
+                )
+            elif isinstance(raw_managed, (list, tuple, set)):
+                managed_outputs_list = sorted(
+                    {str(path) for path in raw_managed if str(path)}
+                )
+            else:
+                managed_outputs_list = []
+            if merged_tree_files:
+                delivery["tree_files"] = dict(merged_tree_files)
+            if managed_outputs_list:
+                delivery["managed_outputs"] = list(managed_outputs_list)
             audit = validate_merge_audit_receipt(
                 receipt, evidence, group_id=group["group_id"],
                 authorization_id=group["manifest"]["authorization_id"],
@@ -1109,6 +1507,8 @@ class _ServiceTotalMixin:
                         git_tree_sha=delivery.get("candidate_tree") or "",
                         merged_at=delivery.get("merged_at") or _svc().utc_now_iso(),
                         verification_evidence=evidence,
+                        tree_files=merged_tree_files,
+                        managed_outputs=managed_outputs_list,
                     )
                     audit = validate_merge_audit_receipt(
                         receipt, evidence, group_id=group["group_id"],
@@ -1142,6 +1542,15 @@ class _ServiceTotalMixin:
                 receipt_error = merge_policy.get("receipt_error")
                 payload["delegation"]["receipt_errors"] = [receipt_error] if receipt_error and not resend else audit["errors"]
             else:
+                # Align the receipt sent to L2 with the real post-merge commit
+                # tree hashes + managed-output list (never pre-merge artifact
+                # hashes such as game/package.json before harness injection).
+                receipt = {
+                    **receipt,
+                    "tree_files": dict(merged_tree_files),
+                    "managed_outputs": list(managed_outputs_list),
+                }
+                delivery["merge_audit_receipt"] = receipt
                 payload["merge_audit_receipt"] = receipt
                 payload["verification_evidence"] = evidence
                 payload["delegation"]["receipt_status"] = "generated"
@@ -1219,6 +1628,17 @@ class _ServiceTotalMixin:
         group["last_total_rejection"] = {"status": status, "failure": failure,
                                          "package_sha256": delivery["package_sha256"],
                                          "rejected_at": delivery["rejected_at"]}
+        try:
+            ledger_entry = total_rejection_constraint_entry(failure)
+            _append_rework_ledger_round(group, **ledger_entry)
+            candidate_items = (group.get("candidate") or {}).get("items") or {}
+            if len(candidate_items) == 1:
+                only_tid = next(iter(candidate_items))
+                only_item = (group.get("items") or {}).get(only_tid)
+                if isinstance(only_item, dict):
+                    _append_rework_ledger_round(only_item, **ledger_entry)
+        except Exception:
+            logger.exception("append total rejection constraint ledger failed")
         if EVENT_TOTAL_MERGE_REJECTED not in written:
             self._emit(db, key, group, EVENT_TOTAL_MERGE_REJECTED,
                        {**summary, "code": failure["code"]},
@@ -1246,11 +1666,14 @@ class _ServiceTotalMixin:
             if isinstance(value, dict):
                 for name, item in value.items():
                     if name in {"l1_reports", "l2_reports", "l1_report", "l2_report",
-                                "integ_l1", "check_records"}:
-                        continue  # nested reports mention every task; top-level evidence is authoritative
+                                "integ_l1", "check_records",
+                                "cross_scope_upstream_findings",
+                                "upstream_observations"}:
+                        continue  # nested reports / cross-scope upstream audit are not current-group rework targets
                     if name in {"path", "file", "check_id", "evidence_ref", "ref",
-                                "task_id", "item_id", "suspect_upstream_task_id"} \
-                            and isinstance(item, str) and item:
+                                "task_id", "item_id", "suspect_upstream_task_id",
+                                "failing_symbol_or_path"} \
+                        and isinstance(item, str) and item:
                         refs.append(item)
                     elif name in {"paths", "files", "check_ids", "evidence_refs", "failed_checks",
                                   "failed_task_ids", "failed_items"} \
@@ -1278,8 +1701,14 @@ class _ServiceTotalMixin:
                 collect(check)
         mapped = []
         for ref in dict.fromkeys(refs):
-            if ref in catalog:
-                mapped.append((ref, catalog[ref]))
+            norm_ref = _normalize_total_rework_ref(ref)
+            lookup_keys = [key for key in (norm_ref, ref) if key]
+            catalog_hit = next(
+                (key for key in dict.fromkeys(lookup_keys) if key in catalog),
+                None,
+            )
+            if catalog_hit is not None:
+                mapped.append((ref, catalog[catalog_hit]))
             elif ref in candidate_items:
                 mapped.append((ref, ("item", ref)))
             elif "/generated/" in ref or ref.endswith("module_binding.json") or ref == ".se-total.json":
@@ -1294,7 +1723,19 @@ class _ServiceTotalMixin:
         if len(item_scopes) == 1 and scopes - item_scopes <= {(TOTAL_MERGE_SCOPE, None)}:
             scopes = item_scopes
         code = str(failure.get("code") or "")
-        if len(scopes) == 1:
+        single_item_tid = None
+        if len(candidate_items) == 1:
+            single_item_tid = next(iter(candidate_items))
+        if not scopes and single_item_tid is not None:
+            # A single-task group (e.g. the dedicated INTEG-RUNTIME group) has
+            # only one reworkable target: when the failure evidence carries no
+            # whitelisted path/task attribution (build smoke, real entry, build
+            # overwrite, or L2 QA text-only failures), attribute it to that
+            # sole task instead of stalling at 0.4 / ASK_GOD.
+            scope, task_id = "item", single_item_tid
+            evidence = mapped[0][0] if mapped else (refs[0] if refs else (code or None))
+            confidence = 0.85
+        elif len(scopes) == 1:
             scope, task_id = next(iter(scopes))
             evidence = next(ref for ref, target in mapped if target == (scope, task_id))
             confidence = 0.95
@@ -1304,7 +1745,7 @@ class _ServiceTotalMixin:
             scope, task_id = None, None
             evidence = mapped[0][0] if mapped else (refs[0] if refs else code or None)
             confidence = 0.4
-        reason = (failure.get("detail") or code or "总合流验证未通过").strip()[:2000]
+        reason = (failure.get("detail") or code or "总合流验证未通过").strip()[:4096]
         return {
             "expected_revision": group["state_revision"],
             "reason": reason or "总合流验证未通过",
@@ -1317,6 +1758,138 @@ class _ServiceTotalMixin:
             "failure_code": code,
             "actor": "deterministic_mock",
         }
+
+    def _record_qa_final_rework_checklists(self, plan, captured, result):
+        """Persist the QA-FINAL rework checklist on every reopened item.
+
+        Called for ``reject_total`` in phase C after ``reject_release`` has
+        reopened the affected groups. The checklist lives in its own field
+        (``qa_final_rework_checklist``) so later single-group rejection
+        feedback overwrites and L2 re-authorizations cannot erase it.
+        """
+        dispatched = (plan or {}).get("dispatched")
+        if not isinstance(dispatched, dict) or not dispatched:
+            return
+        integration = result.get("integration") if isinstance(result, dict) else None
+        integration = integration if isinstance(integration, dict) else {}
+        qa = integration.get("qa_final") if isinstance(integration.get("qa_final"), dict) else {}
+        if not qa and isinstance(result, dict) and isinstance(result.get("qa_final"), dict):
+            qa = result["qa_final"]
+        raw_findings = qa.get("l2_findings") if isinstance(qa.get("l2_findings"), list) else []
+        release_gate_error = qa.get("release_gate_error")
+        if not release_gate_error:
+            qa_report = integration.get("qa_final_report")
+            if isinstance(qa_report, dict):
+                release_gate_error = qa_report.get("release_gate_error")
+        if not release_gate_error and isinstance(result, dict):
+            result_qa = result.get("qa_final")
+            if isinstance(result_qa, dict):
+                release_gate_error = result_qa.get("release_gate_error")
+            if not release_gate_error:
+                release_gate_error = result.get("release_gate_error")
+        rework = result.get("rework") if isinstance(result, dict) else None
+        rework = rework if isinstance(rework, dict) else {}
+        generation = integration.get("rework_generation")
+        if type(generation) is not int:
+            generation = rework.get("rework_generation")
+        if type(generation) is not int:
+            generation = (plan or {}).get("rework_generation")
+        reason = str(captured.get("reason") or "").strip()
+        if not reason:
+            reason = str(rework.get("note") or "").strip()
+        affected_groups = {
+            str(gid) for gid in (rework.get("affected_groups") or []) if str(gid)
+        }
+        affected_ids = {
+            str(tid) for tid in (rework.get("task_ids") or []) if str(tid)
+        } | {
+            str(tid) for tid in (captured.get("rejected_tasks") or []) if str(tid)
+        }
+        for gid, group in dispatched.items():
+            if not isinstance(group, dict):
+                continue
+            if affected_groups and str(gid) not in affected_groups:
+                continue
+            items = group.get("items") if isinstance(group.get("items"), dict) else {}
+            source_ids = {
+                str(item.get("source_task_id") or item.get("task_id") or tid)
+                for tid, item in items.items()
+                if isinstance(item, dict)
+            }
+            group_findings = []
+            for finding in raw_findings:
+                if not isinstance(finding, dict):
+                    continue
+                if str(finding.get("group_id") or "") == str(gid):
+                    group_findings.append(finding)
+                elif (
+                    not finding.get("group_id")
+                    and str(finding.get("suspect_upstream_task_id") or "") in source_ids
+                ):
+                    group_findings.append(finding)
+            targets = []
+            for tid, item in items.items():
+                if not isinstance(item, dict):
+                    continue
+                if item.get("state") in {"WAITING_DISPOSITION", "ABANDONED"}:
+                    continue
+                source_id = str(item.get("source_task_id") or item.get("task_id") or tid)
+                if (
+                    not affected_ids
+                    or str(tid) in affected_ids
+                    or source_id in affected_ids
+                ):
+                    targets.append(item)
+            if not targets:
+                continue
+            checklist = build_qa_final_rework_checklist(
+                gid,
+                generation,
+                reason,
+                group_findings,
+                release_gate_error=release_gate_error,
+            )
+            qa_summary = _summarize_rework_failure({
+                "code": "QA_FINAL_REJECT",
+                "detail": reason,
+                "evidence": {
+                    "l2_findings": group_findings,
+                    "release_gate_error": release_gate_error,
+                },
+            })
+            ledger_entry = {
+                "kind": "qa_final",
+                "failure_category": qa_summary.get("failure_category")
+                or "QA_FINAL_REJECT",
+                "failed_tests": qa_summary.get("failed_tests") or [],
+                "passed_tests": qa_summary.get("passed_tests") or [],
+                "assertion_summary": (
+                    qa_summary.get("assertion_summary") or reason or ""
+                ),
+            }
+            for item in targets:
+                item["qa_final_rework_checklist"] = copy.deepcopy(checklist)
+                _append_rework_ledger_round(
+                    item,
+                    round_no=generation if type(generation) is int else None,
+                    **ledger_entry,
+                )
+
+    @staticmethod
+    def _clear_qa_final_rework_checklists(plan):
+        """Drop persisted QA-FINAL checklists once a fresh QA-FINAL passes."""
+        dispatched = (plan or {}).get("dispatched")
+        if not isinstance(dispatched, dict):
+            return
+        for group in dispatched.values():
+            if not isinstance(group, dict):
+                continue
+            items = group.get("items")
+            if not isinstance(items, dict):
+                continue
+            for item in items.values():
+                if isinstance(item, dict):
+                    item.pop("qa_final_rework_checklist", None)
 
     def _apply_total_project_result(self, db, key, plan, action, captured, result, written):
         event_by_action = {
@@ -1341,6 +1914,15 @@ class _ServiceTotalMixin:
                 payload.update(audit_id=captured.get("audit_id"))
             self._emit(db, key, None, event_type, payload,
                        source=TOTAL_EVENT_SOURCE, actor=actor)
+        if action == "reject_total":
+            self._record_qa_final_rework_checklists(plan, captured, result)
+        elif action == "run_qa_final":
+            qa_result = result.get("qa_final") if isinstance(result, dict) else None
+            if (
+                (isinstance(qa_result, dict) and qa_result.get("passed") is True)
+                or (isinstance(result, dict) and result.get("status") == "PASSED")
+            ):
+                self._clear_qa_final_rework_checklists(plan)
         if (event_type and self.remote and self.remote.role == "execution"
                 and self._remote_owns_key(key)
                 and not getattr(self.remote, "http_bridge", False)):
@@ -1364,4 +1946,3 @@ class _ServiceTotalMixin:
                     "plan": {"graph_sha256": published["plan_sha256"]},
                     "integration": projection, "groups": groups,
                 })
-

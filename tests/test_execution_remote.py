@@ -86,7 +86,7 @@ class RemoteExecutionTest(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    # 两个 CLI 自动预载交接包，隔离开发机 Studio 的默认引擎。
+                    # 两个 CLI 显式 --handoff 载入只读测试夹具，隔离开发机 Studio 的默认引擎。
                     "-c",
                     "import runpy, sys; from pathlib import Path; "
                     "from engine_plugins import registry; "
@@ -96,6 +96,8 @@ class RemoteExecutionTest(unittest.TestCase):
                     str(self.root / "engine-settings.json"),
                     entry,
                     "--mock",
+                    "--handoff",
+                    str(ROOT / "fixtures" / "handoff" / PROJECT / SPEC),
                     "--config",
                     str(self.root / f"{role}.json"),
                     "--port",

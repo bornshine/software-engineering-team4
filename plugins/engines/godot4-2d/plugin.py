@@ -31,6 +31,7 @@ from engine_plugins.contracts import (
 )
 from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TechProfile
 from se_contracts.state_owner import atomic_write_text
+from se_contracts.tech_scaffold import render_engine_theme_tokens
 
 RULE_RUNTIME_TEMPLATE = r'''extends RefCounted
 ## Platform shared rule runtime (single source of truth) for Godot 4.
@@ -44,6 +45,7 @@ var frame_policy: Dictionary = {}
 var eval_mode: String = "sequential"
 var diagnostics: Array = []
 var saved_states: Dictionary = {}
+var _input_mode_profiles: Dictionary = {}
 var _rule_index: int = 0
 
 static func canon_input(value: String) -> String:
@@ -56,7 +58,9 @@ static func canon_input(value: String) -> String:
 
 static func equal(a: Variant, b: Variant) -> bool:
 	if typeof(a) in [TYPE_FLOAT, TYPE_INT] and typeof(b) in [TYPE_FLOAT, TYPE_INT]:
-		return abs(a - b) < 1e-9
+		var fa := float(a)
+		var fb := float(b)
+		return is_finite(fa) and is_finite(fb) and abs(fa - fb) < 1e-9
 	return typeof(a) == typeof(b) and a == b
 
 static func matches(value: Variant, condition: Variant) -> bool:
@@ -72,13 +76,24 @@ static func matches(value: Variant, condition: Variant) -> bool:
 				if equal(value, expected):
 					return false
 			"in":
-				if typeof(expected) != TYPE_ARRAY or not expected.has(value):
+				if typeof(expected) != TYPE_ARRAY:
+					return false
+				var in_matched := false
+				for item in expected:
+					if equal(value, item):
+						in_matched = true
+						break
+				if not in_matched:
 					return false
 			"lt", "lte", "gt", "gte":
-				if not str(value).is_valid_float() or not str(expected).is_valid_float():
+				if typeof(value) in [TYPE_BOOL, TYPE_NIL] or typeof(expected) in [TYPE_BOOL, TYPE_NIL]:
 					return false
-				var a := float(value)
-				var b := float(expected)
+				var vs := str(value).strip_edges()
+				var es := str(expected).strip_edges()
+				if not vs.is_valid_float() or not es.is_valid_float():
+					return false
+				var a := vs.to_float()
+				var b := es.to_float()
 				if not is_finite(a) or not is_finite(b):
 					return false
 				if (op == "lt" and a >= b) or (op == "lte" and a > b) or (op == "gt" and a <= b) or (op == "gte" and a < b):
@@ -95,11 +110,44 @@ static func _has_trigger(rule: Dictionary) -> bool:
 static func _is_post(rule: Dictionary) -> bool:
 	return str(rule.get("phase", "")).strip_edges().to_lower() == "post"
 
+static func _is_tick_only(rule: Dictionary) -> bool:
+	return bool(rule.get("on_tick", false)) and not _has_trigger(rule)
+
+static func _is_numeric_delta_expr(expr: String) -> bool:
+	var re := RegEx.new()
+	if re.compile("^[+-]\\d+(?:\\.\\d+)?$") != OK:
+		return false
+	return re.search(expr) != null
+
+static func _build_input_mode_profiles(rules: Array) -> Dictionary:
+	var profiles: Dictionary = {}
+	for rule in rules:
+		if typeof(rule) != TYPE_DICTIONARY:
+			continue
+		if _is_tick_only(rule):
+			continue
+		var raw_inp = rule.get("on_input", null)
+		var inp_text := str(raw_inp).strip_edges() if raw_inp != null else ""
+		if inp_text == "":
+			continue
+		var inp := canon_input(inp_text)
+		if not profiles.has(inp):
+			profiles[inp] = {"has_unmoded": false, "modes": {}}
+		var entry: Dictionary = profiles[inp]
+		var raw_mode = rule.get("mode", null)
+		var rmode := str(raw_mode).strip_edges() if raw_mode != null else ""
+		if rmode != "":
+			entry["modes"][rmode] = true
+		else:
+			entry["has_unmoded"] = true
+	return profiles
+
 func create_runtime(spec: Dictionary, params: Dictionary = {}) -> RefCounted:
 	var rt = get_script().new()
 	var raw_transitions = spec.get("transitions", [])
 	if typeof(raw_transitions) == TYPE_ARRAY:
 		rt.transitions = raw_transitions
+	rt._input_mode_profiles = _build_input_mode_profiles(rt.transitions)
 	var raw_initial = params.get("initial_state", spec.get("initial_state", {}))
 	if typeof(raw_initial) == TYPE_DICTIONARY:
 		rt.initial_state = raw_initial.duplicate(true)
@@ -125,23 +173,37 @@ func init(override_state: Dictionary = {}) -> Dictionary:
 	return state
 
 func _rule_matches(rule: Dictionary, match_state: Dictionary, action: Dictionary) -> bool:
-	var act_input := canon_input(str(action.get("input", "")))
-	var act_event := str(action.get("inject_event", "")) if action.has("inject_event") and action.get("inject_event") != null else ""
-	if rule.has("on_input") and rule.get("on_input") != null:
-		if canon_input(str(rule.get("on_input"))) != act_input:
-			return false
-	if rule.has("on_event") and rule.get("on_event") != null:
-		if str(rule.get("on_event")) != act_event:
-			return false
-	# mode 缺省语义对齐：仅当规则与动作都声明非空 mode 时才要求相等。
-	var rule_mode := str(rule.get("mode", "")) if rule.has("mode") and rule.get("mode") != null else ""
-	var act_mode := str(action.get("mode", "")) if action.has("mode") and action.get("mode") != null else ""
-	if rule_mode != "" and act_mode != "" and rule_mode != act_mode:
+	var raw_act_input = action.get("input", "")
+	var act_input := canon_input(str(raw_act_input)) if raw_act_input != null else ""
+	var raw_act_event = action.get("inject_event", "")
+	var act_event := str(raw_act_event).strip_edges() if raw_act_event != null else ""
+	var raw_rule_input = rule.get("on_input", null)
+	var rule_input := canon_input(str(raw_rule_input)) if raw_rule_input != null else ""
+	if rule_input != "" and rule_input != act_input:
 		return false
+	var raw_rule_event = rule.get("on_event", null)
+	var rule_event := str(raw_rule_event).strip_edges() if raw_rule_event != null else ""
+	if rule_event != "" and rule_event != act_event:
+		return false
+	# mode 语义三端对齐：
+	# 1) action.mode 非空时，带 rule.mode 的规则须严格相等；
+	# 2) action.mode 为空时，同 on_input 同时存在无 mode 与带 mode 规则，或存在 >=2 个不同 mode 时，
+	#    不触发带 rule.mode 的互斥分支；仅单一 mode 时保持向后兼容匹配。
+	var rule_mode := str(rule.get("mode", "")).strip_edges() if rule.has("mode") and rule.get("mode") != null else ""
+	var act_mode := str(action.get("mode", "")).strip_edges() if action.has("mode") and action.get("mode") != null else ""
+	if rule_mode != "":
+		if act_mode != "":
+			if rule_mode != act_mode:
+				return false
+		elif rule_input != "" and _input_mode_profiles.has(rule_input):
+			var profile: Dictionary = _input_mode_profiles[rule_input]
+			var modes_map: Dictionary = profile.get("modes", {})
+			if bool(profile.get("has_unmoded", false)) or modes_map.size() >= 2:
+				return false
 	var when_st = rule.get("when_state", {})
 	if typeof(when_st) == TYPE_DICTIONARY:
 		for k in when_st.keys():
-			if not match_state.has(k) or not matches(match_state[k], when_st[k]):
+			if not matches(match_state.get(k, null), when_st[k]):
 				return false
 	return true
 
@@ -150,10 +212,9 @@ func _apply_rule(state: Dictionary, rule: Dictionary, out_events: Array) -> void
 	if typeof(set_st) == TYPE_DICTIONARY:
 		for k in set_st.keys():
 			var expr = set_st[k]
-			if typeof(expr) == TYPE_STRING and (expr.begins_with("+") or expr.begins_with("-")):
+			if typeof(expr) == TYPE_STRING and _is_numeric_delta_expr(expr):
 				var cur := float(state.get(k, 0))
-				var magnitude := float(expr.substr(1))
-				var delta := magnitude if expr.begins_with("+") else -magnitude
+				var delta := float(expr)
 				var nxt := cur + delta
 				var cl = rule.get("clamp", {})
 				if typeof(cl) == TYPE_DICTIONARY and cl.has(k):
@@ -190,6 +251,8 @@ func step(state: Dictionary, action: Dictionary, dt_ms: float = 0.0) -> Dictiona
 			_rule_index += 1
 			if typeof(rule) != TYPE_DICTIONARY:
 				continue
+			if _is_tick_only(rule):
+				continue
 			if _is_post(rule) or not _has_trigger(rule):
 				continue
 			if not _rule_matches(rule, input_snapshot, action):
@@ -201,6 +264,8 @@ func step(state: Dictionary, action: Dictionary, dt_ms: float = 0.0) -> Dictiona
 			_rule_index += 1
 			if typeof(rule) != TYPE_DICTIONARY:
 				continue
+			if _is_tick_only(rule):
+				continue
 			if not _is_post(rule) and _has_trigger(rule):
 				continue
 			if not _rule_matches(rule, post_snapshot, action):
@@ -210,6 +275,8 @@ func step(state: Dictionary, action: Dictionary, dt_ms: float = 0.0) -> Dictiona
 		for rule in transitions:
 			_rule_index += 1
 			if typeof(rule) != TYPE_DICTIONARY:
+				continue
+			if _is_tick_only(rule):
 				continue
 			if not _rule_matches(rule, current, action):
 				continue
@@ -278,8 +345,12 @@ func _collect_injected_events(scenario: Dictionary) -> Dictionary:
 			if typeof(actions) != TYPE_ARRAY:
 				continue
 			for act in actions:
-				if typeof(act) == TYPE_DICTIONARY and act.has("inject_event") and str(act.get("inject_event", "")) != "":
-					injected[str(act["inject_event"])] = true
+				if typeof(act) != TYPE_DICTIONARY:
+					continue
+				if act.get("inject_event") != null:
+					var ev_text := str(act.get("inject_event")).strip_edges()
+					if ev_text != "":
+						injected[ev_text] = true
 	return injected
 
 func _has_input_action(scenario: Dictionary) -> bool:
@@ -292,7 +363,9 @@ func _has_input_action(scenario: Dictionary) -> bool:
 			if typeof(actions) != TYPE_ARRAY:
 				continue
 			for act in actions:
-				if typeof(act) == TYPE_DICTIONARY and act.has("input"):
+				if typeof(act) != TYPE_DICTIONARY:
+					continue
+				if act.get("input") != null and str(act.get("input")).strip_edges() != "":
 					return true
 	return false
 
@@ -306,6 +379,64 @@ func _has_any_action(scenario: Dictionary) -> bool:
 			if typeof(actions) == TYPE_ARRAY and not actions.is_empty():
 				return true
 	return false
+
+func _to_finite_number(v: Variant) -> Variant:
+	if typeof(v) == TYPE_BOOL or typeof(v) == TYPE_NIL:
+		return null
+	if typeof(v) == TYPE_INT or typeof(v) == TYPE_FLOAT:
+		var f := float(v)
+		return f if is_finite(f) else null
+	if typeof(v) == TYPE_STRING:
+		var text := str(v).strip_edges()
+		var num_re := RegEx.new()
+		if num_re.compile("^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?$") != OK:
+			return null
+		if num_re.search(text) == null:
+			return null
+		var parsed := text.to_float()
+		return parsed if is_finite(parsed) else null
+	return null
+
+func _expected_state_matches(actual: Variant, expected_v: Variant) -> bool:
+	if typeof(actual) in [TYPE_INT, TYPE_FLOAT] and typeof(expected_v) in [TYPE_INT, TYPE_FLOAT]:
+		return RuleRuntime.equal(actual, expected_v)
+	if typeof(expected_v) == TYPE_STRING:
+		var s := str(expected_v).strip_edges()
+		var cmp_re := RegEx.new()
+		if cmp_re.compile("^(>=|<=|!=|==|>|<)\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)$") == OK:
+			var m := cmp_re.search(s)
+			if m != null:
+				var num = _to_finite_number(actual)
+				var rhs := m.get_string(2).to_float()
+				if num == null or not is_finite(rhs):
+					return false
+				var n := float(num)
+				match m.get_string(1):
+					">":
+						return n > rhs
+					">=":
+						return n >= rhs - 1e-9
+					"<":
+						return n < rhs
+					"<=":
+						return n <= rhs + 1e-9
+					"==":
+						return abs(n - rhs) < 1e-9
+					"!=":
+						return abs(n - rhs) >= 1e-9
+				return false
+		var rng_re := RegEx.new()
+		if rng_re.compile("^([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)\\s*(?:~|\\.\\.)\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?)$") == OK:
+			var r := rng_re.search(s)
+			if r != null:
+				var rng_num = _to_finite_number(actual)
+				var lo := r.get_string(1).to_float()
+				var hi := r.get_string(2).to_float()
+				if rng_num == null or not is_finite(lo) or not is_finite(hi):
+					return false
+				var rn := float(rng_num)
+				return rn >= lo - 1e-9 and rn <= hi + 1e-9
+	return RuleRuntime.equal(actual, expected_v)
 
 func _scenario_tautology_reason(scenario: Dictionary) -> String:
 	if not _has_any_action(scenario):
@@ -321,7 +452,20 @@ func _scenario_tautology_reason(scenario: Dictionary) -> String:
 	var raw_events = expect.get("events_include", [])
 	if typeof(raw_events) == TYPE_ARRAY:
 		for ev in raw_events:
-			expected_events.append(str(ev))
+			if ev == null:
+				continue
+			var inc_text := str(ev).strip_edges()
+			if inc_text != "":
+				expected_events.append(inc_text)
+	var excluded_events: Array = []
+	var raw_excluded = expect.get("events_exclude", [])
+	if typeof(raw_excluded) == TYPE_ARRAY:
+		for ex in raw_excluded:
+			if ex == null:
+				continue
+			var ex_text := str(ex).strip_edges()
+			if ex_text != "":
+				excluded_events.append(ex_text)
 	if not expected_events.is_empty():
 		var all_injected := true
 		for ev in expected_events:
@@ -333,8 +477,9 @@ func _scenario_tautology_reason(scenario: Dictionary) -> String:
 	var final_state = expect.get("final_state", {})
 	if typeof(final_state) == TYPE_DICTIONARY:
 		for k in final_state.keys():
-			if initial.get(str(k)) != final_state[k]:
-				state_changes.append(str(k))
+			var sk := str(k)
+			if not initial.has(sk) or not RuleRuntime.equal(initial.get(sk), final_state[k]):
+				state_changes.append(sk)
 	var legacy_assertion := false
 	var legacy_states = expect.get("states", {})
 	if typeof(legacy_states) == TYPE_DICTIONARY and not legacy_states.is_empty():
@@ -342,8 +487,9 @@ func _scenario_tautology_reason(scenario: Dictionary) -> String:
 	var legacy_emitted = expect.get("emitted_events", [])
 	if typeof(legacy_emitted) == TYPE_ARRAY and not legacy_emitted.is_empty():
 		legacy_assertion = true
-	if expected_events.is_empty() and state_changes.is_empty() and not legacy_assertion:
-		return "场景未断言任何状态变化或事件（空跑/同义反复场景，禁止作为通过依据）"
+	var is_input_negative := (not excluded_events.is_empty()) and _has_input_action(scenario)
+	if expected_events.is_empty() and state_changes.is_empty() and not legacy_assertion and not is_input_negative:
+		return "场景未断言任何状态变化、非注入事件或带 input 驱动的 events_exclude 负向抑制（空跑/同义反复场景，禁止作为通过依据）"
 	if not state_changes.is_empty() and not injected.is_empty() and not _has_input_action(scenario):
 		return "期望状态变化完全由 inject_event 注入造成，缺少 input 动作驱动实现逻辑（恒真场景，禁止作为通过依据）"
 	return ""
@@ -418,6 +564,19 @@ func _init() -> void:
 	if typeof(raw_inputs) == TYPE_ARRAY:
 		for inp in raw_inputs:
 			declared_inputs[_canon_input(str(inp))] = true
+	var declared_states := {}
+	var raw_declared_states = impl.get("states", null)
+	if typeof(raw_declared_states) == TYPE_ARRAY:
+		for st_name in raw_declared_states:
+			declared_states[str(st_name)] = true
+	else:
+		for k in initial_state.keys():
+			declared_states[str(k)] = true
+	var declared_events := {}
+	var raw_declared_events = impl.get("events", null)
+	if typeof(raw_declared_events) == TYPE_ARRAY:
+		for ev_name in raw_declared_events:
+			declared_events[str(ev_name)] = true
 	var steps = scenario.get("steps", [])
 	if typeof(steps) == TYPE_ARRAY:
 		for step in steps:
@@ -429,13 +588,11 @@ func _init() -> void:
 			for act in actions:
 				if typeof(act) != TYPE_DICTIONARY:
 					continue
-				if act.has("input"):
-					var inp_id := _canon_input(str(act.get("input", "")))
+				if act.get("input") != null and str(act.get("input")).strip_edges() != "":
+					var inp_id := _canon_input(str(act.get("input")))
 					if not declared_inputs.is_empty() and not declared_inputs.has(inp_id):
 						errors.append("系统实现未声明输入 %s" % inp_id)
 
-	var runtime = RuleRuntime.new().create_runtime(impl)
-	var state: Dictionary = runtime.init(initial_state)
 	var emitted: Array = []
 	var transitions: Array = []
 	var raw_transitions = impl.get("transitions", [])
@@ -455,13 +612,22 @@ func _init() -> void:
 		var st_pre = expect_pre.get("states", {})
 		if typeof(st_pre) == TYPE_DICTIONARY and not st_pre.is_empty():
 			has_positive_expectation = true
+		var ee_pre = expect_pre.get("events_exclude", [])
+		if typeof(ee_pre) == TYPE_ARRAY:
+			for ex_ev in ee_pre:
+				if ex_ev != null and str(ex_ev).strip_edges() != "":
+					has_positive_expectation = true
+					break
+		var em_pre = expect_pre.get("emitted_events", [])
+		if typeof(em_pre) == TYPE_ARRAY and not em_pre.is_empty():
+			has_positive_expectation = true
 	if transitions.is_empty() and has_positive_expectation:
 		_emit({
 			"passed": false,
 			"scenario_id": scenario_id,
 			"req_id": req_id,
 			"covers": covers,
-			"final_state": state,
+			"final_state": initial_state,
 			"emitted_events": [],
 			"errors": ["系统实现 %s 缺少可执行 transitions，无法证明场景断言（禁止空实现回放假绿）" % req_id],
 		})
@@ -474,12 +640,14 @@ func _init() -> void:
 			"scenario_id": scenario_id,
 			"req_id": req_id,
 			"covers": covers,
-			"final_state": state,
+			"final_state": initial_state,
 			"emitted_events": [],
 			"injected_events": _collect_injected_events(scenario).keys(),
 			"errors": [tautology_reason],
 		})
 		return
+	var runtime = RuleRuntime.new().create_runtime(impl)
+	var state: Dictionary = runtime.init(initial_state)
 	# 逐帧驱动共享规则运行时：同一结算帧内 break_priority_event 压制 suppressed_on_break。
 	if typeof(steps) == TYPE_ARRAY:
 		for step in steps:
@@ -499,18 +667,46 @@ func _init() -> void:
 	var expected_final = expect.get("final_state", {})
 	if typeof(expected_final) == TYPE_DICTIONARY:
 		for k in expected_final.keys():
-			if not RuleRuntime.equal(state.get(k), expected_final[k]):
+			if not _expected_state_matches(state.get(k), expected_final[k]):
 				errors.append("期望 %s=%s，实际=%s" % [str(k), JSON.stringify(expected_final[k], "", true, true), JSON.stringify(state.get(k), "", true, true)])
 	var include_events = expect.get("events_include", [])
 	if typeof(include_events) == TYPE_ARRAY:
 		for ev in include_events:
-			if not emitted.has(str(ev)):
-				errors.append("期望触发事件 %s 未触发（实际=%s）" % [str(ev), JSON.stringify(emitted)])
+			if ev == null:
+				continue
+			var inc_ev := str(ev).strip_edges()
+			if inc_ev == "":
+				continue
+			if not emitted.has(inc_ev):
+				errors.append("期望触发事件 %s 未触发（实际=%s）" % [inc_ev, JSON.stringify(emitted)])
 	var exclude_events = expect.get("events_exclude", [])
 	if typeof(exclude_events) == TYPE_ARRAY:
 		for ev in exclude_events:
-			if emitted.has(str(ev)):
-				errors.append("禁用事件 %s 被错误触发" % str(ev))
+			if ev == null:
+				continue
+			var exc_ev := str(ev).strip_edges()
+			if exc_ev == "":
+				continue
+			if emitted.has(exc_ev):
+				errors.append("禁用事件 %s 被错误触发" % exc_ev)
+	var expect_states = expect.get("states", null)
+	if typeof(expect_states) == TYPE_DICTIONARY:
+		for k in expect_states.keys():
+			var sk := str(k)
+			if not declared_states.is_empty() and not declared_states.has(sk):
+				errors.append("Expected state %s not declared in system implementation." % sk)
+			elif not transitions.is_empty() and state.has(sk) and not _expected_state_matches(state.get(sk), expect_states[k]):
+				errors.append("State mismatch for %s: expected=%s, actual=%s" % [sk, JSON.stringify(expect_states[k], "", true, true), JSON.stringify(state.get(sk), "", true, true)])
+	var expect_emitted = expect.get("emitted_events", null)
+	if typeof(expect_emitted) == TYPE_ARRAY:
+		for ev in expect_emitted:
+			if ev == null:
+				continue
+			var exp_ev := str(ev).strip_edges()
+			if exp_ev == "":
+				continue
+			if not declared_events.is_empty() and not declared_events.has(exp_ev) and not emitted.has(exp_ev):
+				errors.append("Expected event %s not declared or emitted by system implementation." % exp_ev)
 
 	_emit({
 		"passed": errors.is_empty(),
@@ -519,11 +715,24 @@ func _init() -> void:
 		"covers": covers,
 		"final_state": state,
 		"emitted_events": emitted,
+		"injected_events": _collect_injected_events(scenario).keys(),
 		"errors": errors,
 	})'''
 
 UNIT_TEST_TEMPLATE = r'''extends SceneTree
-## Minimal deterministic smoke test for the Godot project skeleton.
+## Generic Godot 4 unit/integration test runner for the project.
+## 1) Validates the base project files and system declaration JSON.
+## 2) Recursively discovers and runs every test script under
+##    res://tests/systems/ and res://tests/integration/.
+##    - SceneTree scripts run in an isolated headless child process (exit code).
+##    - RefCounted/Node scripts are instantiated and executed via run() or all
+##      test_*() methods; bool/Dictionary/Array results and error properties are
+##      checked, and nodes are freed to avoid leaks.
+## Exits 0 only when structure checks and all discovered tests pass.
+
+const TEST_ROOTS := ["res://tests/systems", "res://tests/integration"]
+const SELF_PATH := "res://tools/run_unit_tests.gd"
+
 
 func _init() -> void:
 	var errors: Array = []
@@ -533,25 +742,357 @@ func _init() -> void:
 	var systems_dir := "res://src/systems"
 	var checked := 0
 	if DirAccess.dir_exists_absolute(systems_dir):
-		var da := DirAccess.open(systems_dir)
-		if da != null:
-			da.list_dir_begin()
-			var name := da.get_next()
-			while name != "":
-				if da.current_is_dir() and not name.begins_with("."):
-					var file_rel := "%s/%s/%s_system.json" % [systems_dir, name, name]
-					if FileAccess.file_exists(file_rel):
-						checked += 1
-						var parsed = JSON.parse_string(FileAccess.get_file_as_string(file_rel))
-						if typeof(parsed) != TYPE_DICTIONARY:
-							errors.append("系统实现 JSON 无效: %s" % file_rel)
-				name = da.get_next()
-	print(JSON.stringify({"passed": errors.is_empty(), "checked_systems": checked, "errors": errors}))
-	quit(0 if errors.is_empty() else 1)
+		for dir_name in _list_dirs(systems_dir):
+			var file_rel := "%s/%s/%s_system.json" % [systems_dir, dir_name, dir_name]
+			if FileAccess.file_exists(file_rel):
+				checked += 1
+				var parsed = JSON.parse_string(FileAccess.get_file_as_string(file_rel))
+				if typeof(parsed) != TYPE_DICTIONARY:
+					errors.append("系统实现 JSON 无效: %s" % file_rel)
+	var scoped_ids: Array[String] = _smoke_scope_ids()
+	var scoped_set: Dictionary = {}
+	for req_id in scoped_ids:
+		scoped_set[req_id.to_upper()] = true
+	var test_files: Array[String] = []
+	var discovered := 0
+	var skipped_out_of_scope := 0
+	for root in TEST_ROOTS:
+		var root_files: Array[String] = []
+		_collect_gd_files(root, root_files)
+		var category := "integration" if root == "res://tests/integration" else "systems"
+		for res_path in root_files:
+			discovered += 1
+			if _test_in_smoke_scope(category, res_path, scoped_ids, scoped_set):
+				test_files.append(res_path)
+			else:
+				skipped_out_of_scope += 1
+	test_files.sort()
+	var passed := 0
+	var failed := 0
+	var skipped := 0
+	var results: Array = []
+	for res_path in test_files:
+		var outcome: Dictionary = _run_test_file(res_path)
+		var status := str(outcome.get("status", "failed"))
+		if status == "passed":
+			passed += 1
+			results.append({"path": res_path, "status": "passed"})
+		elif status == "skipped":
+			skipped += 1
+			results.append({"path": res_path, "status": "skipped", "reason": str(outcome.get("reason", ""))})
+		else:
+			failed += 1
+			var reason := str(outcome.get("reason", "failed"))
+			errors.append("%s: %s" % [res_path, reason])
+			results.append({
+				"path": res_path,
+				"status": "failed",
+				"reason": reason,
+				"output": str(outcome.get("output", "")),
+			})
+	print("UNIT TESTS: discovered=%d executed=%d passed=%d failed=%d skipped=%d" % [
+		discovered, passed + failed, passed, failed, skipped
+	])
+	for result_item in results:
+		var line := "  [%s] %s" % [str(result_item.get("status", "")), str(result_item.get("path", ""))]
+		if str(result_item.get("reason", "")) != "":
+			line += " :: " + str(result_item.get("reason", ""))
+		print(line)
+	var payload: Dictionary = {
+		"passed": errors.is_empty() and failed == 0,
+		"checked_systems": checked,
+		"discovered": discovered,
+		"executed": passed + failed,
+		"passed_count": passed,
+		"failed_count": failed,
+		"skipped_count": skipped,
+		"skipped_out_of_scope": skipped_out_of_scope,
+		"errors": errors,
+		"results": results,
+	}
+	if not scoped_ids.is_empty():
+		payload["scoped_req_ids"] = scoped_ids
+	print(JSON.stringify(payload))
+	quit(0 if (errors.is_empty() and failed == 0) else 1)
+
+
+func _smoke_scope_ids() -> Array[String]:
+	# 与 HTML5 run_smoke_tests.mjs / web-canvas-ts run_tests.mjs 完全一致的
+	# SE_SMOKE_REQ_IDS 语义：逗号分隔、去重、大小写不敏感；未设置/为空时跑全量。
+	var raw := OS.get_environment("SE_SMOKE_REQ_IDS").strip_edges()
+	var ids: Array[String] = []
+	if raw == "":
+		return ids
+	var seen: Dictionary = {}
+	for part in raw.split(","):
+		var clean := str(part).strip_edges()
+		if clean == "":
+			continue
+		var key := clean.to_upper()
+		if seen.has(key):
+			continue
+		seen[key] = true
+		ids.append(clean)
+	return ids
+
+
+func _path_contains_req_id(rel_path: String, req_id: String) -> bool:
+	var token := str(req_id).strip_edges().to_lower()
+	if token == "":
+		return false
+	var lowered := str(rel_path).to_lower()
+	var start := 0
+	while true:
+		var idx := lowered.find(token, start)
+		if idx < 0:
+			return false
+		var before_ok := idx == 0 or "/._-".find(lowered.substr(idx - 1, 1)) >= 0
+		var end_idx := idx + token.length()
+		var after_ok := end_idx >= lowered.length() or "/._-".find(lowered.substr(end_idx, 1)) >= 0
+		if before_ok and after_ok:
+			return true
+		start = idx + 1
+	return false
+
+
+func _test_in_smoke_scope(category: String, res_path: String, scoped_ids: Array[String], scoped_set: Dictionary) -> bool:
+	if scoped_ids.is_empty():
+		return true
+	if category == "systems":
+		for req_id in scoped_ids:
+			if _path_contains_req_id(res_path, req_id):
+				return true
+		return false
+	# tests/integration/：与 HTML5/web-canvas-ts 一致，只有作用域显式包含
+	# INTEG-RUNTIME 或路径本身指向 integ-runtime 的集成测试才运行。
+	if scoped_set.has("INTEG-RUNTIME"):
+		return true
+	return res_path.to_lower().find("integ-runtime") >= 0
+
+
+func _list_dirs(dir_path: String) -> Array[String]:
+	var out: Array[String] = []
+	if not DirAccess.dir_exists_absolute(dir_path):
+		return out
+	var da := DirAccess.open(dir_path)
+	if da == null:
+		return out
+	da.list_dir_begin()
+	var name := da.get_next()
+	while name != "":
+		if da.current_is_dir() and not name.begins_with("."):
+			out.append(name)
+		name = da.get_next()
+	da.list_dir_end()
+	return out
+
+
+func _collect_gd_files(dir_path: String, out: Array[String]) -> void:
+	if not DirAccess.dir_exists_absolute(dir_path):
+		return
+	var da := DirAccess.open(dir_path)
+	if da == null:
+		return
+	da.list_dir_begin()
+	var name := da.get_next()
+	while name != "":
+		if not name.begins_with("."):
+			var full := dir_path.path_join(name)
+			if da.current_is_dir():
+				_collect_gd_files(full, out)
+			elif name.ends_with(".gd"):
+				if name.to_lower() != "run_unit_tests.gd" and full != SELF_PATH and not out.has(full):
+					out.append(full)
+		name = da.get_next()
+	da.list_dir_end()
+
+
+func _script_source(res_path: String) -> String:
+	var file := FileAccess.open(res_path, FileAccess.READ)
+	if file == null:
+		return ""
+	var text := file.get_as_text()
+	file.close()
+	return text
+
+
+func _has_scene_tree_base(src: String) -> bool:
+	var rx := RegEx.new()
+	if rx.compile("(?m)^\\s*extends\\s+SceneTree\\b") == OK:
+		if rx.search(src) != null:
+			return true
+	return false
+
+
+func _tail_text(text: String, limit: int) -> String:
+	var trimmed := text.strip_edges()
+	if trimmed.length() <= limit:
+		return trimmed
+	return "..." + trimmed.substr(trimmed.length() - limit + 3)
+
+
+func _run_scenetree_script(res_path: String) -> Dictionary:
+	var project_root := ProjectSettings.globalize_path("res://")
+	if project_root.ends_with("/"):
+		project_root = project_root.substr(0, project_root.length() - 1)
+	var args := PackedStringArray()
+	args.append("--headless")
+	args.append("--no-header")
+	args.append("--path")
+	args.append(project_root)
+	args.append("--script")
+	args.append(res_path)
+	var output: Array = []
+	var exit_code := OS.execute(OS.get_executable_path(), args, output, true)
+	var text := ""
+	for line in output:
+		text += str(line) + "\n"
+	if exit_code != 0:
+		return {
+			"status": "failed",
+			"reason": "exit_code=%d" % exit_code,
+			"output": _tail_text(text, 2000),
+		}
+	return {"status": "passed", "output": _tail_text(text, 400)}
+
+
+func _collect_test_methods(instance: Object) -> Array[String]:
+	var names: Array[String] = []
+	for info in instance.get_method_list():
+		var mname := str(info.get("name", ""))
+		if not mname.begins_with("test_"):
+			continue
+		var args_list = info.get("args", [])
+		if args_list is Array and not (args_list as Array).is_empty():
+			continue
+		if not names.has(mname):
+			names.append(mname)
+	names.sort()
+	return names
+
+
+func _interpret_result(outcome: Variant) -> Dictionary:
+	if outcome == null:
+		return {"passed": true}
+	var kind := typeof(outcome)
+	if kind == TYPE_BOOL:
+		var ok := bool(outcome)
+		return {"passed": ok, "reason": "" if ok else "返回 false"}
+	if kind == TYPE_INT:
+		var code := int(outcome)
+		return {"passed": code == 0, "reason": "" if code == 0 else "返回非零整数 %d" % code}
+	if kind == TYPE_STRING:
+		var text := str(outcome).strip_edges()
+		if text == "":
+			return {"passed": true}
+		var upper := text.to_upper()
+		if upper.begins_with("FAIL") or upper.find("FAIL:") >= 0 or upper.find("ERROR:") >= 0:
+			return {"passed": false, "reason": text}
+		return {"passed": true}
+	if kind == TYPE_ARRAY:
+		var items: Array = outcome
+		if items.is_empty():
+			return {"passed": true}
+		var parts: Array[String] = []
+		for entry in items:
+			parts.append(str(entry))
+		return {"passed": false, "reason": " | ".join(parts)}
+	if kind == TYPE_DICTIONARY:
+		var d: Dictionary = outcome
+		var failed := false
+		var reasons: Array[String] = []
+		for flag_key in ["passed", "ok", "success"]:
+			if d.has(flag_key) and typeof(d[flag_key]) == TYPE_BOOL and not bool(d[flag_key]):
+				failed = true
+		for list_key in ["errors", "failures"]:
+			if d.has(list_key) and d[list_key] is Array and not (d[list_key] as Array).is_empty():
+				failed = true
+				for item in (d[list_key] as Array):
+					reasons.append(str(item))
+		if d.has("failed") and (typeof(d["failed"]) == TYPE_INT or typeof(d["failed"]) == TYPE_FLOAT) and int(d["failed"]) > 0:
+			failed = true
+		if failed:
+			if reasons.is_empty():
+				reasons.append(str(d.get("reason", d.get("message", "返回 passed=false"))))
+			return {"passed": false, "reason": " | ".join(reasons)}
+		return {"passed": true}
+	return {"passed": true}
+
+
+func _instance_error_reason(instance: Variant) -> String:
+	if instance == null:
+		return ""
+	for prop in ["errors", "failures"]:
+		var value = instance.get(prop)
+		if value is Array and not (value as Array).is_empty():
+			var parts: Array[String] = []
+			for entry in (value as Array):
+				parts.append(str(entry))
+			return " | ".join(parts)
+	if instance.get("failed") is bool and bool(instance.get("failed")):
+		return "failed=true"
+	return ""
+
+
+func _free_instance(instance: Variant) -> void:
+	if instance == null:
+		return
+	if instance is Node:
+		var node: Node = instance
+		if node.get_parent() != null:
+			node.get_parent().remove_child(node)
+		node.free()
+
+
+func _run_obj_script(res_path: String) -> Dictionary:
+	var script_res = load(res_path)
+	if script_res == null or not (script_res is Script):
+		return {"status": "failed", "reason": "无法加载测试脚本"}
+	var instance: Variant = script_res.new()
+	if instance == null:
+		return {"status": "failed", "reason": "无法实例化测试脚本（需要无参构造）"}
+	var methods: Array[String] = []
+	if instance.has_method("run"):
+		methods.append("run")
+	else:
+		methods = _collect_test_methods(instance)
+	if methods.is_empty():
+		_free_instance(instance)
+		return {"status": "skipped", "reason": "未发现 run() 或 test_*() 入口"}
+	var failures: Array[String] = []
+	for method_name in methods:
+		var outcome = instance.call(method_name)
+		var verdict := _interpret_result(outcome)
+		if not verdict.get("passed", false):
+			failures.append("%s: %s" % [method_name, str(verdict.get("reason", "失败"))])
+			continue
+		var prop_error := _instance_error_reason(instance)
+		if prop_error != "":
+			failures.append("%s: %s" % [method_name, prop_error])
+	_free_instance(instance)
+	if failures.is_empty():
+		return {"status": "passed"}
+	return {"status": "failed", "reason": "; ".join(failures), "output": "; ".join(failures)}
+
+
+func _run_test_file(res_path: String) -> Dictionary:
+	var src := _script_source(res_path)
+	if src.strip_edges() == "":
+		return {"status": "failed", "reason": "测试脚本为空或无法读取"}
+	if _has_scene_tree_base(src):
+		return _run_scenetree_script(res_path)
+	var script_res = load(res_path)
+	if script_res is Script and str(script_res.get_instance_base_type()) == "SceneTree":
+		return _run_scenetree_script(res_path)
+	return _run_obj_script(res_path)
 '''
 
 PERF_PROBE_TEMPLATE = r'''extends SceneTree
-## Lightweight headless frame-budget probe used by QA-FINAL runtime_harness.
+## Headless frame-budget probe used by QA-FINAL runtime_harness.
+## 与 HTML5 perf_probe.mjs 反假绿契约对齐：只有项目提供真实业务模块
+## res://src/perf_probe.gd（导出 run_perf_probe(fps, seconds) -> Dictionary，
+## 返回 {passed: bool, worst_frame_ms: float}）时才实测并汇报真实结果；
+## 未提供时诚实输出 NOT_RUN/unsupported，绝不伪造帧耗时数值。
 
 func _init() -> void:
 	var args := OS.get_cmdline_user_args()
@@ -564,41 +1105,198 @@ func _init() -> void:
 			seconds = float(args[i + 1])
 	if fps <= 0.0:
 		fps = 60.0
-	var frames := int(min(fps * max(seconds, 1.0), 3600.0))
-	var budget_ms := 1000.0 / fps
-	var simulated_ms := 0.0
-	for f in range(frames):
-		var cost := 0.25 + float(f % 7) * 0.03
-		if cost > simulated_ms:
-			simulated_ms = cost
-	print(JSON.stringify({
-		"passed": true,
+	if seconds <= 0.0:
+		seconds = 1.0
+	var hook_path := "res://src/perf_probe.gd"
+	if not FileAccess.file_exists(hook_path):
+		print(JSON.stringify({
+			"passed": false,
+			"result": "NOT_RUN",
+			"run_mode": "NONE",
+			"unsupported": true,
+			"engine": "godot4-2d",
+			"fps_target": fps,
+			"seconds": seconds,
+			"reason": "未提供真实性能采样实现（需在 res://src/perf_probe.gd 导出 run_perf_probe）；不伪造 worst_frame_ms 等数值。",
+		}))
+		quit(0)
+		return
+	var script_res = load(hook_path)
+	if script_res == null or not (script_res is Script):
+		_fail("无法加载性能采样模块 res://src/perf_probe.gd", fps, seconds)
+		return
+	var instance: Variant = script_res.new()
+	if instance == null:
+		_fail("无法实例化性能采样模块（需要无参构造）", fps, seconds)
+		return
+	if not instance.has_method("run_perf_probe"):
+		_fail("性能采样模块必须导出 run_perf_probe(fps, seconds) 方法", fps, seconds)
+		return
+	var method_args := _method_args(instance, "run_perf_probe")
+	var result: Variant = null
+	if method_args.is_empty():
+		result = instance.call("run_perf_probe")
+	else:
+		result = instance.call("run_perf_probe", fps, seconds)
+	if typeof(result) != TYPE_DICTIONARY:
+		_fail("run_perf_probe 必须返回 { passed: bool, worst_frame_ms: number, ... }", fps, seconds)
+		return
+	var data: Dictionary = result
+	if typeof(data.get("passed", null)) != TYPE_BOOL:
+		_fail("run_perf_probe 返回缺少布尔 passed 字段", fps, seconds)
+		return
+	var worst = data.get("worst_frame_ms", null)
+	if typeof(worst) != TYPE_INT and typeof(worst) != TYPE_FLOAT:
+		_fail("run_perf_probe 返回缺少数值 worst_frame_ms 字段", fps, seconds)
+		return
+	var worst_value := float(worst)
+	if is_nan(worst_value) or is_inf(worst_value):
+		_fail("run_perf_probe 返回的 worst_frame_ms 不是有限数值", fps, seconds)
+		return
+	var passed := bool(data["passed"])
+	var payload := {
+		"passed": passed,
+		"result": "PASS" if passed else "FAIL",
+		"run_mode": "REAL",
+		"engine": "godot4-2d",
 		"fps_target": fps,
-		"frames": frames,
-		"worst_frame_ms": simulated_ms,
-		"frame_budget_ms": budget_ms,
+		"seconds": seconds,
+		"worst_frame_ms": worst_value,
+	}
+	for key in data.keys():
+		if not payload.has(key):
+			payload[key] = data[key]
+	print(JSON.stringify(payload))
+	quit(0 if passed else 1)
+
+
+func _method_args(instance: Variant, method_name: String) -> Array:
+	for info in instance.get_method_list():
+		if str(info.get("name", "")) == method_name:
+			var raw = info.get("args", [])
+			if raw is Array:
+				return raw
+			return []
+	return []
+
+
+func _fail(message: String, fps: float, seconds: float) -> void:
+	print(JSON.stringify({
+		"passed": false,
+		"result": "FAIL",
+		"run_mode": "REAL",
+		"engine": "godot4-2d",
+		"fps_target": fps,
+		"seconds": seconds,
+		"errors": [message],
 	}))
-	quit(0 if simulated_ms <= budget_ms * 2.5 else 1)
+	quit(1)
 '''
 
 SAVE_LOAD_TEMPLATE = r'''extends SceneTree
 ## JSON save/load roundtrip check for runtime_harness.save_load_roundtrip.
+## 与 HTML5 save_load_check.mjs 反假绿契约对齐：仅在项目提供真实业务模块
+## res://src/save_load.gd（导出 save_state(state) 与 load_state(data)）时
+## 才执行真实往返校验；未提供时诚实输出 NOT_RUN/unsupported，绝不伪造通过。
 
 func _init() -> void:
-	var path := "user://godot_save_load_check.json"
-	var payload := {"project": ProjectSettings.get_setting("application/config/name", "game"), "slot": 1, "state": {"stage": 2}}
-	var f := FileAccess.open(path, FileAccess.WRITE)
-	if f == null:
-		print(JSON.stringify({"passed": false, "error": "无法写入存档"}))
-		quit(1)
+	var hook_path := "res://src/save_load.gd"
+	if not FileAccess.file_exists(hook_path):
+		print(JSON.stringify({
+			"passed": false,
+			"result": "NOT_RUN",
+			"run_mode": "NONE",
+			"unsupported": true,
+			"engine": "godot4-2d",
+			"reason": "未提供真实存读档实现（需在 res://src/save_load.gd 导出 save_state/load_state）；不伪造存档往返校验。",
+		}))
+		quit(0)
 		return
-	f.store_string(JSON.stringify(payload))
-	f.close()
-	var loaded = JSON.parse_string(FileAccess.get_file_as_string(path))
-	var ok := typeof(loaded) == TYPE_DICTIONARY and str(loaded.get("project", "")) == str(payload["project"])
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-	print(JSON.stringify({"passed": ok, "save_path": path}))
-	quit(0 if ok else 1)
+	var script_res = load(hook_path)
+	if script_res == null or not (script_res is Script):
+		_fail("无法加载存读档模块 res://src/save_load.gd")
+		return
+	var instance: Variant = script_res.new()
+	if instance == null:
+		_fail("无法实例化存读档模块（需要无参构造）")
+		return
+	if not instance.has_method("save_state") or not instance.has_method("load_state"):
+		_fail("存读档模块必须导出 save_state() 与 load_state() 方法")
+		return
+	var original := {
+		"slot": 1,
+		"engine": "godot4-2d",
+		"state": {"progress": 3, "flags": {"talked": true, "clues": ["a", "b"]}},
+	}
+	var saved: Variant = instance.call("save_state", original)
+	if typeof(saved) == TYPE_NIL:
+		_fail("save_state() 未返回可序列化存档数据")
+		return
+	var transport: Variant = saved
+	if typeof(saved) == TYPE_STRING:
+		var parsed = JSON.parse_string(str(saved))
+		if parsed == null:
+			_fail("save_state() 返回的存档字符串不是合法 JSON")
+			return
+	else:
+		transport = saved.duplicate(true) if typeof(saved) == TYPE_DICTIONARY else saved
+	var loaded: Variant = instance.call("load_state", transport)
+	var equal := _deep_equal(loaded, original) or (
+		typeof(loaded) == TYPE_DICTIONARY
+		and (loaded as Dictionary).has("state")
+		and _deep_equal((loaded as Dictionary).get("state"), original["state"])
+	)
+	var payload := {
+		"passed": equal,
+		"result": "PASS" if equal else "FAIL",
+		"run_mode": "REAL",
+		"engine": "godot4-2d",
+	}
+	if not equal:
+		payload["errors"] = ["save_state/load_state 往返后的状态与原始状态不一致"]
+	print(JSON.stringify(payload))
+	quit(0 if equal else 1)
+
+
+func _deep_equal(a: Variant, b: Variant) -> bool:
+	var ta := typeof(a)
+	var tb := typeof(b)
+	if (ta == TYPE_INT or ta == TYPE_FLOAT) and (tb == TYPE_INT or tb == TYPE_FLOAT):
+		return absf(float(a) - float(b)) < 0.000001
+	if ta != tb:
+		return false
+	if ta == TYPE_DICTIONARY:
+		var da: Dictionary = a
+		var db: Dictionary = b
+		if da.size() != db.size():
+			return false
+		for key in da.keys():
+			if not db.has(key):
+				return false
+			if not _deep_equal(da[key], db[key]):
+				return false
+		return true
+	if ta == TYPE_ARRAY:
+		var aa: Array = a
+		var ab: Array = b
+		if aa.size() != ab.size():
+			return false
+		for i in range(aa.size()):
+			if not _deep_equal(aa[i], ab[i]):
+				return false
+		return true
+	return a == b
+
+
+func _fail(message: String) -> void:
+	print(JSON.stringify({
+		"passed": false,
+		"result": "FAIL",
+		"run_mode": "REAL",
+		"engine": "godot4-2d",
+		"errors": [message],
+	}))
+	quit(1)
 '''
 
 RENDER_PREVIEW_TEMPLATE = r'''extends SceneTree
@@ -622,7 +1320,7 @@ func _init() -> void:
 '''
 
 MAIN_GD_TEMPLATE = r'''extends Node2D
-## Minimal playable shell for the Godot 4 project (preserved if already customized).
+## Godot 4 project bootstrap entry (preserved if already customized).
 
 var _title: String = "__TITLE__"
 var _modules: Array = []
@@ -630,9 +1328,14 @@ var _modules: Array = []
 ## 发布门真实入口契约：主场景根节点暴露可断言状态与核心交互驱动。
 ## 生产者实现真实玩法时保留这两个接口：se_state 反映当前可观测状态
 ## （终局为 "won"/"lost" 等终局值），se_drive(action) 执行命名核心交互。
+## 注意：本文件仅初始引导入口；联调实现（INTEG-RUNTIME）须经
+## res://tools/rule_runtime.gd 的真实 transitions 驱动状态推进，
+## 严禁保留或新增直写 se_state = "won" 的硬编码终局捷径。
 var se_state: String = "playing"
 
 func se_drive(action: String) -> void:
+	# 仅引导契约入口：真实玩法须经 rule_runtime.gd 的 transitions 驱动，
+	# 严禁直写 se_state = "won" 绕过规则求值。
 	if action == "finish" and se_state == "playing":
 		se_state = "won"
 		queue_redraw()
@@ -680,7 +1383,7 @@ window/size/viewport_height=720
 
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
-environment/defaults/default_clear_color=Color(0.078, 0.094, 0.122, 1)
+environment/defaults/default_clear_color=__CLEAR_COLOR__
 '''
 
 ICON_SVG = (
@@ -703,6 +1406,21 @@ TOOL_FILES = {
 
 def _quote_cmd(exe: str) -> str:
     return f'"{exe}"' if " " in exe else exe
+
+
+def _godot_clear_color(visual_style_contract: Optional[Dict[str, Any]]) -> str:
+    """Derive Godot default_clear_color from contract stage_bg (neutral fallback)."""
+    stage_bg = "#ECEBE5"
+    if isinstance(visual_style_contract, dict):
+        palette = visual_style_contract.get("palette_tokens")
+        if isinstance(palette, dict):
+            raw = str(palette.get("stage_bg") or "").strip()
+            if re.fullmatch(r"#[0-9A-Fa-f]{6}", raw):
+                stage_bg = raw
+    r = int(stage_bg[1:3], 16) / 255.0
+    g = int(stage_bg[3:5], 16) / 255.0
+    b = int(stage_bg[5:7], 16) / 255.0
+    return f"Color({r:.4f}, {g:.4f}, {b:.4f}, 1)"
 
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
@@ -747,17 +1465,30 @@ def _no_window_kwargs() -> Dict[str, Any]:
 
 
 def _console_sibling(path: Path) -> Path:
-    """Windows 下优先使用 *_console.exe，确保无头命令的 stdout 能被稳定捕获。"""
+    """Windows 下优先使用 *_console.exe，确保无头命令的 stdout 能被稳定捕获。
+
+    同时检查原路径目录与 ``resolve()`` 后的真实目录，兼容 WinGet/Scoop 等
+    通过软链接/重解析点暴露 Godot 主程序、而 ``*_console.exe`` 位于真实
+    安装目录中的情况。
+    """
     if not _is_windows() or path.name.lower().endswith("_console.exe"):
         return path
     if not path.name.lower().endswith(".exe"):
         return path
-    sibling = path.with_name(path.name[:-4] + "_console.exe")
+    bases: List[Path] = [path]
     try:
-        if sibling.is_file():
-            return sibling
+        resolved = path.resolve()
+        if resolved != path:
+            bases.append(resolved)
     except OSError:
         pass
+    for base in bases:
+        sibling = base.with_name(base.name[:-4] + "_console.exe")
+        try:
+            if sibling.is_file():
+                return sibling
+        except OSError:
+            continue
     return path
 
 
@@ -783,7 +1514,13 @@ def _looks_like_godot_exe(path: Path, *, from_which: bool = False) -> bool:
         return False
     name = path.name.lower()
     if _is_windows():
-        return name.endswith(".exe") and "godot" in name
+        if not name.endswith(".exe") or "godot" not in name:
+            return False
+        # 排除安装包、卸载器、崩溃处理与 MCP 伴生程序等非引擎 .exe
+        return not any(
+            token in name
+            for token in ("uninstall", "setup", "installer", "crashhandler", "mcp")
+        )
     if from_which:
         return "godot" in name
     return "godot" in name and os.access(str(path), os.X_OK)
@@ -1120,7 +1857,12 @@ def _select_godot_install(env_override: Optional[Path], candidates: List[Path]) 
 
     entries = [describe(c) for c in candidates]
     entries.sort(
-        key=lambda e: (e["key"], 1 if e["verified"] else 0, len(e["exe"])),
+        key=lambda e: (
+            e["key"],
+            1 if e["verified"] else 0,
+            1 if str(e["exe"]).lower().endswith("_console.exe") else 0,
+            len(e["exe"]),
+        ),
         reverse=True,
     )
     v4 = [e for e in entries if e["key"][0] == 4]
@@ -1687,11 +2429,25 @@ class Godot4Plugin(GameEnginePlugin):
         # 沿用标准 game/ 目录，使 Godot res:// 根（game/）直接对应平台契约路径。
         return None
 
-    def inject_harness(self, session: SessionState, workspace: Path) -> List[str]:
+    def inject_harness(
+        self,
+        session: SessionState,
+        workspace: Path,
+        *,
+        visual_style_contract: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
         workspace = Path(workspace)
         game_dir = workspace / "game"
         game_dir.mkdir(parents=True, exist_ok=True)
         modified: List[str] = []
+        theme_rel, theme_content = render_engine_theme_tokens(
+            "godot4-2d", visual_style_contract
+        )
+        theme_target = workspace / theme_rel
+        if isinstance(visual_style_contract, dict) or not theme_target.is_file():
+            theme_target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(theme_target, theme_content)
+            modified.append(theme_rel)
         # TECH 骨架可能写出大写系统路径；与内置 web-canvas-ts 共用同一小写归一化。
         modified.extend(normalize_system_skeleton_paths(workspace))
 
@@ -1703,8 +2459,11 @@ class Godot4Plugin(GameEnginePlugin):
 
         # 2. 仅在缺失时创建 Godot 工程骨架，保留执行层 AI 已产出的自定义内容
         title = str(getattr(session, "project_id", "") or "godot-game")
+        clear_color = _godot_clear_color(visual_style_contract)
         skeleton_files = {
-            "game/project.godot": PROJECT_GODOT_TEMPLATE.replace("__TITLE__", title),
+            "game/project.godot": PROJECT_GODOT_TEMPLATE.replace(
+                "__TITLE__", title
+            ).replace("__CLEAR_COLOR__", clear_color),
             "game/scenes/main.tscn": MAIN_TSCN_TEMPLATE,
             "game/src/main.gd": MAIN_GD_TEMPLATE.replace("__TITLE__", title),
             "game/icon.svg": ICON_SVG,
@@ -1714,6 +2473,19 @@ class Godot4Plugin(GameEnginePlugin):
             if not target.is_file():
                 atomic_write_text(target, content)
                 modified.append(rel)
+        if isinstance(visual_style_contract, dict):
+            project_path = workspace / "game" / "project.godot"
+            if project_path.is_file():
+                project_text = project_path.read_text(encoding="utf-8", errors="replace")
+                legacy_line = "environment/defaults/default_clear_color=Color(0.078, 0.094, 0.122, 1)"
+                if legacy_line in project_text:
+                    updated = project_text.replace(
+                        legacy_line,
+                        f"environment/defaults/default_clear_color={clear_color}",
+                    )
+                    if updated != project_text:
+                        atomic_write_text(project_path, updated)
+                        modified.append("game/project.godot")
 
         # 3. 保证 game/package.json 存在（L1 TECH 产物契约与元数据兼容）
         pkg_path = workspace / "game" / "package.json"
@@ -1816,3 +2588,293 @@ class Godot4Plugin(GameEnginePlugin):
                 if required not in normalized:
                     errors.append(f"TECH-001 缺少 Godot 工程必需文件: {required}")
         return errors
+
+    def get_runtime_media_guidance(self) -> str:
+        return (
+            "Godot 4 实时与真实媒体硬要求："
+            "（a）单一权威状态源：在 main.gd 维持唯一权威 se_state 状态源（严禁拆出脱离系统的空壳状态），所有节点与 HUD 必须读同一份由输入与帧步进更新的权威状态；"
+            "（b）实时帧推进与确定性入口：使用 _process(delta) 推进计时器、节拍与动画游标，同时保留确定性可测的 se_drive(action: String) -> void 入口；"
+            "（c）真实美术渲染：通过 Sprite2D / Texture2D（load()/preload() 自 res://assets/art/...）加载并展示真实生成的 SVG/PNG/WebP 资源；"
+            "（d）真实音频播放：通过 AudioStreamPlayer / AudioStreamWAV（load()/preload() 自 res://assets/audio/...）加载并播放真实生成的 WAV/OGG 资源，"
+            "严禁仅靠 print 日志或元数据字段假装已接媒体。"
+        )
+
+    def capture_visual_frames(
+        self,
+        workspace: Path,
+        contract: Any = None,
+        output_dir: Optional[Path] = None,
+        timeout_sec: float = 30.0,
+    ):
+        """Delegate Godot keyframe capture to the offscreen GL Compatibility collector."""
+        from execution_plane.godot_release_entry import capture_godot_visual_frames
+
+        visual_contract = None
+        release_contract = None
+        if isinstance(contract, dict) and (
+            contract.get("schema_version") == "visual_style_contract/v1"
+            or "palette_tokens" in contract
+            or "render_mode" in contract
+        ):
+            visual_contract = contract
+        else:
+            release_contract = contract
+        return capture_godot_visual_frames(
+            Path(workspace),
+            contract=release_contract,
+            visual_style_contract=visual_contract,
+            output_dir=output_dir,
+            timeout_sec=timeout_sec,
+        )
+
+    def verify_playable_entry(
+        self,
+        workspace: Path,
+        *,
+        timeout_sec: float = 25.0,
+    ) -> Dict[str, Any]:
+        root = Path(workspace) / "game"
+        project_godot = root / "project.godot"
+        art_suffixes = {".svg", ".png", ".jpg", ".jpeg", ".webp"}
+        audio_suffixes = {".wav", ".mp3", ".ogg"}
+
+        def _collect(subdir: str, suffixes: set[str]) -> List[str]:
+            base = root / "assets" / subdir
+            if not base.is_dir():
+                return []
+            return sorted(
+                p.relative_to(root).as_posix()
+                for p in base.rglob("*")
+                if p.is_file() and p.suffix.lower() in suffixes
+            )
+
+        art_files = _collect("art", art_suffixes)
+        audio_files = _collect("audio", audio_suffixes)
+
+        project_text = ""
+        project_godot_exists = project_godot.is_file()
+        main_scene_res = ""
+        main_scene_path: Optional[Path] = None
+        if project_godot_exists:
+            try:
+                project_text = project_godot.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                project_text = ""
+            m_scene = re.search(r'^\s*run/main_scene\s*=\s*"([^"]+)"', project_text, re.MULTILINE)
+            if m_scene:
+                main_scene_res = m_scene.group(1).strip()
+                if main_scene_res.startswith("res://"):
+                    cand = (root / main_scene_res[len("res://"):]).resolve()
+                    try:
+                        cand.relative_to(root.resolve())
+                        main_scene_path = cand
+                    except ValueError:
+                        main_scene_path = None
+
+        main_scene_text = ""
+        main_scene_exists = bool(main_scene_path and main_scene_path.is_file())
+        if main_scene_exists and main_scene_path is not None:
+            try:
+                main_scene_text = main_scene_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                main_scene_text = ""
+            if "[gd_scene" not in main_scene_text:
+                main_scene_exists = False
+
+        # 解析主场景引用的 .gd 脚本，未引用时回退到 game/src/main.gd
+        main_script_path: Optional[Path] = None
+        main_script_res = ""
+        if main_scene_text:
+            m_gd = re.search(r'path\s*=\s*"(res://[^"]+\.gd)"', main_scene_text)
+            if m_gd:
+                main_script_res = m_gd.group(1).strip()
+                cand = (root / main_script_res[len("res://"):]).resolve()
+                try:
+                    cand.relative_to(root.resolve())
+                    main_script_path = cand
+                except ValueError:
+                    main_script_path = None
+        if main_script_path is None:
+            fallback_gd = root / "src" / "main.gd"
+            if fallback_gd.is_file():
+                main_script_path = fallback_gd
+                main_script_res = "res://src/main.gd"
+
+        main_script_text = ""
+        main_script_exists = bool(main_script_path and main_script_path.is_file())
+        if main_script_exists and main_script_path is not None:
+            try:
+                main_script_text = main_script_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                main_script_text = ""
+
+        has_state_hook = bool(
+            re.search(r"\b(?:var\s+se_state|func\s+se_get_state)\b", main_script_text)
+        )
+        has_drive_or_process = bool(
+            re.search(r"\bfunc\s+(?:se_drive|_process)\s*\(", main_script_text)
+        )
+        entry_hooks_present = bool(main_script_exists and has_state_hook and has_drive_or_process)
+
+        # 汇总工程运行时源代码（排除 tools/tests/addons）核对真实媒体接线
+        source_chunks: List[str] = []
+        if root.is_dir():
+            for ext in ("*.gd", "*.tscn"):
+                for path in sorted(root.rglob(ext)):
+                    if not path.is_file():
+                        continue
+                    rel = path.relative_to(root).as_posix()
+                    if rel.startswith(("tools/", "tests/", "addons/")):
+                        continue
+                    try:
+                        source_chunks.append(path.read_text(encoding="utf-8", errors="replace"))
+                    except OSError:
+                        continue
+        combined_source = "\n".join(source_chunks)
+
+        if art_files:
+            has_art_node_or_type = bool(
+                re.search(r"\b(?:Sprite2D|AnimatedSprite2D|TextureRect|Texture2D)\b", combined_source)
+            )
+            has_art_load = bool(
+                re.search(r"\b(?:load|preload)\s*\(|res://assets/art/|Image\.load_from_file", combined_source)
+            )
+            art_assets_wired = bool(has_art_node_or_type and has_art_load)
+        else:
+            art_assets_wired = True
+
+        if audio_files:
+            has_audio_node_or_type = bool(
+                re.search(r"\b(?:AudioStreamPlayer2D|AudioStreamPlayer|AudioStreamWAV|AudioStreamOggVorbis|AudioStreamMP3)\b", combined_source)
+            )
+            has_audio_load = bool(
+                re.search(r"\b(?:load|preload)\s*\(|res://assets/audio/", combined_source)
+            )
+            audio_assets_wired = bool(has_audio_node_or_type and has_audio_load)
+        else:
+            audio_assets_wired = True
+
+        checks: Dict[str, bool] = {
+            "project_godot_exists": project_godot_exists and bool(main_scene_res),
+            "main_scene_exists": main_scene_exists,
+            "main_script_exists": main_script_exists,
+            "entry_hooks_present": entry_hooks_present,
+            "art_assets_wired": art_assets_wired,
+            "audio_assets_wired": audio_assets_wired,
+        }
+        failures: List[str] = []
+        if not project_godot_exists:
+            failures.append("缺少 Godot 工程入口 game/project.godot")
+        elif not main_scene_res:
+            failures.append("game/project.godot 未声明 run/main_scene")
+        if not main_scene_exists:
+            failures.append(f"Godot 主场景缺失或缺少 [gd_scene] 头: {main_scene_res or 'res://scenes/main.tscn'}")
+        if not main_script_exists:
+            failures.append(f"Godot 主脚本缺失: {main_script_res or 'res://src/main.gd'}")
+        elif not entry_hooks_present:
+            missing_hooks: List[str] = []
+            if not has_state_hook:
+                missing_hooks.append("se_state / se_get_state")
+            if not has_drive_or_process:
+                missing_hooks.append("se_drive / _process")
+            failures.append(f"Godot 主脚本缺少可玩入口钩子: {', '.join(missing_hooks)}")
+        if not art_assets_wired:
+            failures.append(
+                f"项目包含 {len(art_files)} 个美术资源（如 {art_files[0]}），但未检测到 Sprite2D/Texture2D 加载引用（load/preload/res://assets/art/）"
+            )
+        if not audio_assets_wired:
+            failures.append(
+                f"项目包含 {len(audio_files)} 个音频资源（如 {audio_files[0]}），但未检测到 AudioStreamPlayer/AudioStreamWAV 加载引用（load/preload/res://assets/audio/）"
+            )
+
+        # 中文豆腐块风险自检（仅告警，不误杀纯 ASCII 测试夹具或既有无字体夹具测试）
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        font_suffixes = {".ttf", ".otf", ".ttc", ".woff", ".woff2"}
+        has_cjk_text = False
+        cjk_sample_file = ""
+        font_files: List[str] = []
+        if root.is_dir():
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root).as_posix()
+                if rel.startswith((".godot/", "addons/")):
+                    continue
+                suffix = path.suffix.lower()
+                if suffix in font_suffixes:
+                    font_files.append(rel)
+                if (
+                    not has_cjk_text
+                    and suffix in {".gd", ".tscn", ".json"}
+                    and not rel.startswith(("tools/", "tests/"))
+                ):
+                    try:
+                        text = path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        text = ""
+                    if cjk_re.search(text):
+                        has_cjk_text = True
+                        cjk_sample_file = rel
+        has_custom_font_config = bool(
+            project_text
+            and re.search(r'^\s*(?:gui/theme/)?(?:theme/)?custom_font\s*=\s*"[^"]+"', project_text, re.MULTILINE)
+        )
+        font_warnings: List[str] = []
+        if has_cjk_text and not font_files and not has_custom_font_config:
+            font_warnings.append(
+                f"检测到中文文本（如 {cjk_sample_file}），但未发现内嵌字体文件（.ttf/.otf/.ttc/.woff/.woff2）且 project.godot 未配置 gui/theme/custom_font，导出后可能出现中文豆腐块。"
+            )
+
+        details: Dict[str, Any] = {
+            "project_godot_exists": project_godot_exists,
+            "main_scene": main_scene_res,
+            "main_script": main_script_res,
+            "art_asset_count": len(art_files),
+            "audio_asset_count": len(audio_files),
+            "headless_parse_skipped": True,
+            "has_cjk_text": has_cjk_text,
+            "font_files": font_files,
+            "has_custom_font_config": has_custom_font_config,
+            "font_warnings": font_warnings,
+        }
+
+        env = self.detect_environment()
+        godot_exe = str(env.executable_path or "").strip()
+        if godot_exe and Path(godot_exe).is_file() and project_godot_exists and main_scene_exists:
+            details["headless_parse_skipped"] = False
+            details["godot_executable"] = godot_exe
+            try:
+                proc = subprocess.run(
+                    [godot_exe, "--headless", "--path", str(root), "--quit"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=max(5.0, min(float(timeout_sec), 60.0)),
+                    check=False,
+                )
+                output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                has_script_error = ("SCRIPT ERROR" in output) or ("Parse Error" in output)
+                headless_ok = (proc.returncode == 0) and (not has_script_error)
+                checks["headless_parse_ok"] = headless_ok
+                details["headless_rc"] = proc.returncode
+                details["headless_output_excerpt"] = output[:1200]
+                if not headless_ok:
+                    failures.append(
+                        f"Godot 无头解析检查未通过（rc={proc.returncode}）: {output[:300] or '未知错误'}"
+                    )
+            except Exception as exc:
+                checks["headless_parse_ok"] = False
+                details["headless_error"] = str(exc)
+                failures.append(f"Godot 无头解析检查执行异常: {exc}")
+
+        return {
+            "ok": all(checks.values()),
+            "skipped": False,
+            "engine_plugin_id": "godot4-2d",
+            "checks": checks,
+            "failures": failures,
+            "warnings": list(font_warnings),
+            "font_warnings": list(font_warnings),
+            "details": details,
+        }

@@ -383,16 +383,24 @@ class TestEscalationAndCircuitBreakerGuards(unittest.TestCase):
 
         calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker(threshold=2, cooldown_sec=60.0))
         for banned in ("opencode-go/qwen3.7-plus", "doubao-work/deepseek-v4-pro"):
+            # On magpie multi-vendor gateway: skips banned fallback and uses peer mapping.
             spec = Model(
-                provider="compatible",
+                provider="magpie",
                 model="qwen3.8-max",
                 api_base="http://127.0.0.1:9/v1",
                 fallback_model=banned,
             )
             alt = calls._circuit_alternate(spec)
             self.assertIsNotNone(alt)
-            # Must skip banned fallback and fall through to peer mapping (qwen4-max)
             self.assertEqual(alt.model, "qwen4-max")
+            # On non-magpie compatible gateway: never injects hardcoded qwen4-max peer mapping.
+            non_magpie = Model(
+                provider="compatible",
+                model="qwen3.8-max",
+                api_base="http://127.0.0.1:9/v1",
+                fallback_model=banned,
+            )
+            self.assertIsNone(calls._circuit_alternate(non_magpie))
 
     def test_configured_fallback_skips_banned_and_cross_protocol_cli_models(self) -> None:
         calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker(threshold=99, cooldown_sec=60.0))

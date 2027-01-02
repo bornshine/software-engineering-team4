@@ -15,6 +15,11 @@ from .deliverable_specs import (
 from .entry_contract import entry_contract_prompt
 from .integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
+from .visual_contract import (
+    compact_visual_style_contract,
+    compile_visual_style_contract,
+    summarize_art_global_constraints,
+)
 
 logger = logging.getLogger("se_contracts.context")
 
@@ -27,15 +32,18 @@ logger = logging.getLogger("se_contracts.context")
 # 标识符"，让审校把 submittedEvidence、currentDay、phase、final_state 等合法内部键
 # 误判成契约 ID。修复口径：
 #   * 契约 ID 白名单只从真实 state/event/input 契约读取（contract_id_whitelist）；
-#   * 只有全大写的 ST_/EVT_/IN_* 才是契约 ID；小写开头的驼峰/蛇形键是内部符号键，
-#     不参与契约白名单判定（classify_contract_symbol / collect_unknown_contract_references）；
+#   * 只有前缀为大写 ST_/EVT_/IN_ 且前缀后首字符为大写字母或数字的标识符才是契约 ID
+#     （后续允许混合大小写，如 ST_Mode / IN_PrimaryFire / EVT_ShotFired）；小写开头的
+#     驼峰/蛇形键（如 ST_lowercase、submittedEvidence）是内部符号键，不参与契约白名单判定；
 #   * 提示、allowed_contract_ids、自检守卫共用同一白名单，绝不再手写契约 ID 字面量。
 CONTRACT_ID_PREFIXES = ("ST_", "EVT_", "IN_")
 
 #: 与 se_contracts.level1 的 CONTRACT.ID.CLOSED 共用同一识别函数；显式用 ASCII
 #: 邻接排除：Python 里中文字符属于 \w，\b 会漏掉紧贴中文的 ST_XXX；这里取更严格的
 #: ASCII 边界，并保证提示/自检与 L1 校验器不会出现更宽松一侧。
-CONTRACT_ID_PATTERN = re.compile(r"(?<![A-Za-z0-9_])(?:ST|EVT|IN)_[A-Z0-9_]+(?![A-Za-z0-9_])")
+CONTRACT_ID_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:ST|EVT|IN)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])"
+)
 
 #: 合法内部符号键的代表性样例（小写开头的 camelCase / snake_case 持久化键、数据结构键）。
 #: 仅用于统一提示口径，不是穷举清单，也不参与契约白名单。
@@ -105,6 +113,93 @@ def _item_field(item: Any, field: str, default: Any = None) -> Any:
     return getattr(item, field, default)
 
 
+_NAR_STYLE_GUIDE_SPEC_MARKERS = (
+    "【整体文案基调】",
+    "【角色名册】",
+    "【极简 HUD 文案约定】",
+    "【使用说明】",
+)
+_NAR_STYLE_GUIDE_TITLE_MARKERS = (
+    "文案总则",
+    "文案风格",
+    "风格指南",
+    "全局文案",
+    "角色名册",
+)
+
+
+def is_non_runtime_nar_style_guide(
+    nar_item: Any,
+    global_constraints: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """单一事实源：基于语义元数据判定 NAR 交付项是否为非运行时文案风格指南。
+
+    供 L2 ``orchestrator/e1_planner.py`` 与 L3 ``execution_plane/plan.py`` 共同调用，
+    确保双层对 ``landing="none"`` / ``landing="required"`` 的口径 100% 一致：
+
+    1. ``global_constraints`` 显式列出该 ``req_id``（``non_runtime_style_guide_req_ids``
+       或 ``non_runtime_req_ids``）→ ``True``；
+    2. ``nar_item`` 显式携带 ``copy_role == "style_guide"`` 或 ``is_style_guide is True`` → ``True``；
+    3. 仅当无运行时状态/事件绑定（``linked_state_ids`` 与 ``trigger_event_ids`` 均为空）时：
+       - ``tree_path`` 以 ``/COPY-GUIDE``（或精确 ``COPY-GUIDE``）结尾 → ``True``；
+       - 标题/规格命中通用风格指南语义标记（文案总则/风格指南/角色名册等）→ ``True``；
+    4. 反向红线：不带上述任何语义标记、仅仅 ID 叫 ``NAR-COPY-GUIDE`` 的普通场景文案必须返回 ``False``。
+    """
+    if nar_item is None:
+        return False
+
+    req_id = str(
+        _item_field(nar_item, "req_id", "") or _item_field(nar_item, "task_id", "") or ""
+    ).strip()
+
+    if isinstance(global_constraints, dict) and req_id:
+        non_runtime_ids = {
+            str(x).strip()
+            for key in ("non_runtime_style_guide_req_ids", "non_runtime_req_ids")
+            for x in (global_constraints.get(key) or [])
+            if str(x).strip()
+        }
+        if req_id in non_runtime_ids:
+            return True
+
+    copy_role = str(_item_field(nar_item, "copy_role", "") or "").strip().lower()
+    if copy_role == "style_guide" or _item_field(nar_item, "is_style_guide", False) is True:
+        return True
+
+    linked_states = [
+        str(x).strip()
+        for x in (_item_field(nar_item, "linked_state_ids", None) or [])
+        if str(x).strip()
+    ]
+    trigger_events = [
+        str(x).strip()
+        for x in (_item_field(nar_item, "trigger_event_ids", None) or [])
+        if str(x).strip()
+    ]
+    if linked_states or trigger_events:
+        return False
+
+    tree_path = (
+        str(_item_field(nar_item, "tree_path", "") or "")
+        .replace("\\", "/")
+        .strip()
+        .rstrip("/")
+        .upper()
+    )
+    if tree_path == "COPY-GUIDE" or tree_path.endswith("/COPY-GUIDE"):
+        return True
+
+    spec = str(_item_field(nar_item, "deliverable_spec", "") or "")
+    if any(marker in spec for marker in _NAR_STYLE_GUIDE_SPEC_MARKERS):
+        return True
+
+    title = str(_item_field(nar_item, "title", "") or "")
+    if any(marker in title for marker in _NAR_STYLE_GUIDE_TITLE_MARKERS):
+        return True
+
+    return False
+
+
 def _dedupe_ids(values: Any) -> List[str]:
     out: List[str] = []
     for raw in values or []:
@@ -132,7 +227,7 @@ def task_owned_contract_symbols(
     - ``states``：本任务允许在 ``expect.final_state`` 与 ``state_event_contract.states`` 使用的状态 ID；
     - ``events``：本任务拥有且允许在 ``expect.events_include`` 断言发射的事件 ID（无自有事件时为 ``[]``）；
     - ``context_events``：``events`` 并上本任务在契约 ``referenced_by`` 中引用的事件（用于
-      ``state_event_contract.events`` / ``frame_policy`` / ``inject_event`` 兼容，如西游破咒压制外事件）；
+      ``state_event_contract.events`` / ``frame_policy`` / ``inject_event`` 兼容）；
     - ``consumer_only``：当且仅当系统自身无暴露状态且无自有/引用事件（如纯表现/构图编排型
       ``SYS-004``）时为 ``True``；此时 ``events`` 严格为空 ``[]``，``states`` 确定性推导为
       共享其 ``owned_inputs`` 的上游/同辈系统所拥有的状态（若无共享输入则回退全契约状态），
@@ -283,7 +378,7 @@ def flatten_contract_ids(whitelist: Any) -> Set[str]:
 
 
 def is_contract_identifier(symbol: Any) -> bool:
-    """是否形如 ST_*/EVT_*/IN_* 的契约标识符（前缀大写且整体全大写）。
+    """是否形如 ST_*/EVT_*/IN_* 的契约标识符（前缀大写，前缀后首字符大写/数字，后续可混合大小写）。
 
     ``submittedEvidence``、``currentDay``、``phase``、``final_state`` 等内部符号键
     返回 False：它们不受契约 ID 白名单约束。
@@ -302,10 +397,12 @@ def classify_contract_symbol(symbol: Any, allowed_ids: Any) -> str:
     - ``"internal-key"``：其它内部符号键（不参与契约 ID 白名单判定）。
     """
     name = str(symbol or "").strip()
+    allowed = allowed_ids if isinstance(allowed_ids, (set, frozenset)) else flatten_contract_ids(allowed_ids)
+    if name in allowed:
+        return "allowed-contract-id"
     if not is_contract_identifier(name):
         return "internal-key"
-    allowed = allowed_ids if isinstance(allowed_ids, (set, frozenset)) else flatten_contract_ids(allowed_ids)
-    return "allowed-contract-id" if name in allowed else "unknown-contract-id"
+    return "unknown-contract-id"
 
 
 def find_contract_identifiers(text: Any) -> List[str]:
@@ -355,7 +452,7 @@ def build_symbol_rule() -> str:
     internal_keys = "、".join(INTERNAL_SYMBOL_KEY_EXAMPLES)
     return (
         "契约 ID 与内部符号键分开判定："
-        "仅形如 ST_*/EVT_*/IN_*（前缀大写且整体全大写）的契约标识符必须出现在 "
+        "仅形如 ST_*/EVT_*/IN_*（前缀大写，前缀后首字符为大写字母或数字，后续允许混合大小写）的契约标识符必须出现在 "
         "output_contract.allowed_contract_ids 中，"
         "严禁在任何产物文件（.json/.ts/.js/.py 等，含注释、类型名、字符串与示例）中自造或引用白名单外的 "
         "ST_*/EVT_*/IN_* 标识符；"
@@ -365,80 +462,17 @@ def build_symbol_rule() -> str:
     )
 
 
-#: TECH 契约语义提示（项目领域提示，仅在真实契约确实声明了所引用 ID 时才呈现）。
-#: 每条文本引用的契约 ID 由 find_contract_identifiers 自动提取，渲染时逐条与真实
-#: 契约白名单取交集：不存在的 ID 既不出现在提示里，也不会凭空新造状态。
-_FRAME_PRIORITY_SEMANTICS_HINT = (
-    "破咒后 ST_WATER_CURSE_STAGE 归 0 并锁定不可再升（“锁定”是状态的取值语义，"
-    "不是额外的契约状态，不得为此新造 ST_ 标识符）；"
-    "SYS-002 的 ST_COURT_SUSPICION 结算与 EVT_DEBATE_EXPOSED 触发在后续帧独立生效。"
-    "仅在同一结算帧同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，按契约强制优先结算 "
-    "EVT_BREAK_CURSE、丢弃该帧的 EVT_DEBATE_EXPOSED；不得永久抑制之后帧的疑心结算与暴露事件。"
-)
+def contract_hints_for(allowed_ids: Any, bundle: Any = None) -> Dict[str, Any]:
+    """返回契约面通用提示（零项目特判）。
 
-_CONTRACT_ACTION_EVENT_MAPPING_HINTS: List[Dict[str, str]] = [
-    {
-        "term_in_requirements": "误饮子母河水",
-        "contract_ref": "EVT_DRINK_RIVER_WATER",
-        "kind": "event",
-        "guidance": "通过 scenario steps[].actions[].inject_event 注入；状态 ST_WATER_CURSE_STAGE 由 0 变为 1；不是 input，不得新造 IN_ 标识符。",
-    },
-    {
-        "term_in_requirements": "隐瞒/伪装",
-        "contract_ref": "IN_CONCEAL_DISGUISE",
-        "kind": "input",
-        "guidance": "通过 scenario steps[].actions[].input 触发；未被拆穿时 ST_WATER_CURSE_STAGE +1（上限 3）；阶段 3 再隐瞒立即触发 EVT_DEBATE_EXPOSED。",
-    },
-    {
-        "term_in_requirements": "宵禁阶段使用落胎泉试样",
-        "contract_ref": "IN_SPRING_SAMPLE_SAMPLE",
-        "kind": "input",
-        "guidance": "仅当处于宵禁阶段且 action.context.is_genuine === true（核验为真品落胎泉）时成功触发 EVT_BREAK_CURSE，ST_WATER_CURSE_STAGE 归 0 并锁定不可再升；伪造或未核验不得破咒。",
-    },
-    {
-        "term_in_requirements": "向案台呈递证物卡（伪证/实证）",
-        "contract_ref": "IN_SUBMIT_EVIDENCE_SUBMIT",
-        "kind": "input",
-        "guidance": "真伪通过共享状态或动作上下文的显式确定性字段区分；伪证 +25、实证 -15，结果钳位到 [0,100]；不得新造 IN_ 标识符。",
-    },
-    {
-        "term_in_requirements": "昼夜阶段切换",
-        "contract_ref": "IN_ADVANCE_PHASE_SWITCH_PHASE",
-        "kind": "input",
-        "guidance": "驱动第 1 日至第 7 日及昼夜/宵禁阶段确定性切换，并处理第 7 日终局边界。",
-    },
-]
-
-
-def contract_hints_for(allowed_ids: Any) -> Dict[str, Any]:
-    """按真实契约白名单过滤领域提示：只呈现引用 ID 全部已声明的条目。
-
-    ``allowed_ids`` 可为 contract_id_whitelist 的结果、裸 ID 集合，或任意含
-    states/events/inputs 的契约字典/对象。没有真实契约时返回 {}，绝不把某个
-    项目（西游）的领域 ID 注入其它项目的提示。
+    历史版本曾在此硬编码单个项目的领域状态机语义与自然语言动作映射；现已彻底
+    移除。项目自身的契约、ADR 与需求原文已分别通过 ``state_event_contract``、
+    ``adr_entries`` 与 ``requirement.system_deliverables`` 注入，无需也不得再由
+    某个项目的领域常量向其它项目提示里注入语义。``allowed_ids``/``bundle`` 保留
+    参数位以兼容调用方；没有通用领域提示可生成时安全返回空映射。
     """
-    if isinstance(allowed_ids, (set, frozenset)):
-        allowed = {str(x).strip() for x in allowed_ids if str(x).strip()}
-    elif isinstance(allowed_ids, dict) and "states" in allowed_ids and "events" in allowed_ids:
-        allowed = flatten_contract_ids(allowed_ids)
-    elif isinstance(allowed_ids, (list, tuple)):
-        allowed = {str(x).strip() for x in allowed_ids if str(x).strip()}
-    else:
-        allowed = flatten_contract_ids(contract_id_whitelist(allowed_ids))
-    hints: Dict[str, Any] = {}
-    if not allowed:
-        return hints
-    frame_refs = set(find_contract_identifiers(_FRAME_PRIORITY_SEMANTICS_HINT))
-    if frame_refs and frame_refs <= allowed:
-        hints["frame_priority_semantics"] = _FRAME_PRIORITY_SEMANTICS_HINT
-    mapping: List[Dict[str, str]] = []
-    for entry in _CONTRACT_ACTION_EVENT_MAPPING_HINTS:
-        refs = set(find_contract_identifiers(json.dumps(entry, ensure_ascii=False)))
-        if entry.get("contract_ref") in allowed and refs <= allowed:
-            mapping.append(copy.deepcopy(entry))
-    if mapping:
-        hints["contract_action_event_mapping"] = mapping
-    return hints
+    del allowed_ids, bundle
+    return {}
 
 
 def _replace_unauthorized_symbols(value: Any, allowed_ids: Set[str]) -> Any:
@@ -558,8 +592,7 @@ def skeleton_review_requirement(requirement_obj: Any) -> Dict[str, Any]:
     """把 TECH requirement 收窄为骨架审校视图：剥掉 SYS 业务规则注入。
 
     pack_task_context 的 TECH 分支把每个 SYS 的 business_rules / edge_cases /
-    acceptance_criteria、frame_priority_semantics 与 contract_action_event_mapping
-    全量塞进 requirement，审校 AI 据此按 SYS 全业务规则打回骨架。这里只保留
+    acceptance_criteria 全量塞进 requirement，审校 AI 据此按 SYS 全业务规则打回骨架。这里只保留
     骨架审校需要的契约面：每个 deliverable 的 req_id/title 与 exposed/emitted
     契约 ID（核对契约完整一致），业务散文一律去掉。非 dict 输入原样返回 {}。
     """
@@ -640,6 +673,8 @@ def scenario_prompt_section(scenarios: Any, *, audience: str = "produce") -> str
             "审校推演必须严格遵循冻结场景的帧数与动作序列：当确定性检查 SYS.L1.v1 已全部 PASS "
             "且冻结场景本身为单帧单动作直达终态时，不得以「缺少多帧动画/物理时长/静默计时器」为由"
             "推翻已通过回放的单步声明式实现。"
+            "注意：steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
+            "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出。"
         )
     else:
         directive = (
@@ -1043,6 +1078,57 @@ def _dedupe_requirement(requirement_obj: Dict[str, Any], task: TaskRecord, accep
         requirement_obj.pop("gdd_module", None)
 
 
+MAX_COMPILE_WARNINGS_PER_TASK = 8
+_AC_OWNER_PREFIX_RE = re.compile(r"^(.+)-AC\d+$")
+
+
+def filter_compile_warnings_for_task(
+    warnings: Any,
+    *,
+    task_id: Optional[str] = None,
+    req_id: Optional[str] = None,
+    max_warnings: int = MAX_COMPILE_WARNINGS_PER_TASK,
+) -> List[Any]:
+    """Filter ``acceptance_contract_compile_warnings`` to current-task + global warnings.
+
+    Drops warnings explicitly attributed to other tasks/requirements (via ``task_id``,
+    ``req_id``/``source_req_id``, or ``<owner>-AC<n>`` prefix in ``ac_id`` when explicit
+    owner fields are absent). Keeps warnings matching the current ``task_id`` or
+    ``req_id`` and global warnings with no task ownership, capped at ``max_warnings``
+    (default 8) with task-specific warnings prioritized ahead of global warnings.
+    """
+    if not isinstance(warnings, (list, tuple)):
+        return []
+    limit = max(0, int(max_warnings))
+    if limit == 0:
+        return []
+    target_ids = {
+        ident
+        for ident in (str(task_id or "").strip(), str(req_id or "").strip())
+        if ident
+    }
+    task_specific: List[Any] = []
+    global_level: List[Any] = []
+    for entry in warnings:
+        if isinstance(entry, dict):
+            w_task = str(entry.get("task_id") or "").strip()
+            w_req = str(entry.get("req_id") or entry.get("source_req_id") or "").strip()
+            if w_task or w_req:
+                if (w_task and w_task in target_ids) or (w_req and w_req in target_ids):
+                    task_specific.append(copy.deepcopy(entry))
+                continue
+            w_ac = str(entry.get("ac_id") or "").strip()
+            ac_match = _AC_OWNER_PREFIX_RE.match(w_ac) if w_ac else None
+            if ac_match is not None:
+                if ac_match.group(1) in target_ids:
+                    task_specific.append(copy.deepcopy(entry))
+                continue
+            global_level.append(copy.deepcopy(entry))
+        else:
+            global_level.append(copy.deepcopy(entry))
+    return (task_specific + global_level)[:limit]
+
+
 def pack_task_context(
     session: SessionState,
     bundle: HandoffBundle,
@@ -1093,7 +1179,12 @@ def pack_task_context(
             "task_id": task.task_id,
             "scope_tier": bundle.manifest.scope_tier,
             "lead_pillars": bundle.manifest.lead_pillars,
-            "runtime_environment_note": "本机 Node.js v24 原生支持可擦除语法 TypeScript，可直接执行 import 路径含 .ts 的模块，无需 ts-node/esbuild 或任何第三方包。",
+            "runtime_environment_note": (
+                "本机 Node.js v24 原生支持可擦除语法 TypeScript，可用于 Node 命令行构建/测试脚本"
+                "（tools/、tests/ 等）直接 import 含 .ts 的模块，无需 ts-node/esbuild 或第三方包；"
+                "但浏览器 game/index.html 的 <script> 标签必须引用构建产物 ./src/main.js，"
+                "严禁在 <script> 中直接引用 .ts 文件。"
+            ),
             "system_inputs": [
                 {"req_id": d.req_id, "inputs": d.inputs}
                 for d in bundle.system_requirements.stage_deliverables
@@ -1112,7 +1203,7 @@ def pack_task_context(
                 for d in bundle.system_requirements.stage_deliverables
             ],
         }
-        tech_hints = contract_hints_for(contract_id_whitelist(contract))
+        tech_hints = contract_hints_for(contract_id_whitelist(contract), bundle)
         if tech_hints:
             requirement_obj.update(tech_hints)
         # GDD 原文的 business_rules/edge_cases 等可能手写未声明的契约 ID；
@@ -1413,6 +1504,50 @@ def pack_task_context(
         if req_sc_inputs:
             out_contract["required_scenario_inputs"] = req_sc_inputs
 
+    # Item 46 Phase 1A：统一视觉风格契约跨层贯通（TECH-001 / ART /
+    # INTEG-RUNTIME / QA-FINAL 共享同一份轻量 visual_style_contract；同时向
+    # INTEG-RUNTIME 与 QA-FINAL 透传精简的 art_global_constraints 摘要）。
+    is_runtime_integ = (
+        task.kind == TaskKind.SYS
+        and task.task_id == RUNTIME_INTEG_TASK_ID
+        and not task.req_id
+    )
+    visual_roles = (
+        task.kind in (TaskKind.TECH, TaskKind.ART, TaskKind.QA_FINAL)
+        or is_runtime_integ
+    )
+    visual_contract_payload: Optional[Dict[str, Any]] = None
+    art_gc_summary: Optional[Dict[str, Any]] = None
+    if visual_roles:
+        art_gc_raw = (
+            getattr(bundle.art_requirements, "global_constraints", None)
+            if getattr(bundle, "art_requirements", None) is not None
+            else None
+        )
+        gdd_summary: Dict[str, Any] = {}
+        try:
+            gdd_summary["scope_tier"] = getattr(bundle.manifest, "scope_tier", "")
+            sys_gc = getattr(bundle.system_requirements, "global_constraints", {}) or {}
+            nfr = sys_gc.get("non_functional_targets", {}) if isinstance(sys_gc, dict) else {}
+            if isinstance(nfr, dict):
+                for key in (
+                    "min_supported_resolution",
+                    "base_aspect_ratio",
+                    "target_frame_rate_hz",
+                ):
+                    if key in nfr:
+                        gdd_summary[key] = nfr[key]
+        except Exception:
+            gdd_summary = {}
+        compiled_visual = compile_visual_style_contract(
+            art_gc_raw,
+            gdd_summary=gdd_summary,
+            engine=_engine,
+        )
+        visual_contract_payload = compact_visual_style_contract(compiled_visual)
+        if is_runtime_integ or task.kind == TaskKind.QA_FINAL:
+            art_gc_summary = summarize_art_global_constraints(art_gc_raw)
+
     payload = {
         "task_id": task.task_id,
         "kind": task.kind.value,
@@ -1443,6 +1578,10 @@ def pack_task_context(
         },
         "injected_faults": list(session.demo_faults.get(task.task_id, [])),
     }
+    if visual_contract_payload is not None:
+        payload["visual_style_contract"] = visual_contract_payload
+    if art_gc_summary:
+        payload["art_global_constraints_summary"] = art_gc_summary
     if understanding_echo is not None:
         payload["understanding_echo"] = understanding_echo
     if system_interaction_rules:
@@ -1453,15 +1592,28 @@ def pack_task_context(
         from .acceptance_contract import contract_context
 
         compiled = contract_context(published_plan, task.task_id)
+        if "acceptance_contract_compile_warnings" in compiled:
+            compiled["acceptance_contract_compile_warnings"] = filter_compile_warnings_for_task(
+                compiled.get("acceptance_contract_compile_warnings"),
+                task_id=task.task_id,
+                req_id=task.req_id,
+            )
         if compiled.get("acceptance_items"):
             payload["requirement"].pop("acceptance_criteria", None)
         payload.update(compiled)
     if not payload.get("acceptance_items"):
-        # 遗留入口/旧批次无编译契约：回退 L1 原文口径，显式告警不得静默。
-        # 不新增顶层键（下游 context 指纹与旧契约锁定固定键集合），经日志告警。
-        logger.warning(
-            "NO_COMPILED_CONTRACT_RAW_L1_FALLBACK project=%s task=%s spec=%s",
-            getattr(session, "project_id", ""), getattr(task, "task_id", ""),
-            getattr(session, "spec_version", ""),
-        )
+        # L2 合成的基础设施任务（如 TECH-001 / INTEG-RUNTIME，req_id 为空）不在 L1
+        # 四张需求表内，本就无 L1 编译条款；仅对真正的 L1 需求任务打印 WARNING，避免刷屏。
+        if getattr(task, "req_id", None):
+            logger.warning(
+                "NO_COMPILED_CONTRACT_RAW_L1_FALLBACK project=%s task=%s spec=%s",
+                getattr(session, "project_id", ""), getattr(task, "task_id", ""),
+                getattr(session, "spec_version", ""),
+            )
+        else:
+            logger.debug(
+                "NO_COMPILED_CONTRACT_SYNTHETIC_TASK project=%s task=%s spec=%s",
+                getattr(session, "project_id", ""), getattr(task, "task_id", ""),
+                getattr(session, "spec_version", ""),
+            )
     return payload

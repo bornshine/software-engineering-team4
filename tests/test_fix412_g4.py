@@ -324,6 +324,7 @@ class TestAutoApproveRequiresExplicitAuthorization(_Fixture):
         item = self.group(rt, G4)["items"]["NAR-001"]
         self.assertEqual(item["state"], "WAITING_DISPOSITION")
         self.assertTrue(item.get("blocking"))
+        self.assertEqual(item["blocking"]["kind"], "total_rework_exhausted")
 
         # 默认 autorun 不重开阻塞。
         out = rt.autorun_group(PROJECT, group_id=G4, max_workers=1)
@@ -332,21 +333,43 @@ class TestAutoApproveRequiresExplicitAuthorization(_Fixture):
         self.assertFalse([s for s in out["steps"]
                           if s["action"] == "retryround"])
 
-        # 显式授权后自动重开并完成，审计为 auto + 来源。
+        # 硬停车 kind=total_rework_exhausted 的 level3 挂起必须人工裁决：
+        # 显式 approve_pending 的 auto retryround 也不得自动重开。
+        out_auto = rt.autorun_group(PROJECT, group_id=G4, max_workers=1,
+                                    approve_pending=True)
+        item = self.group(rt, G4)["items"]["NAR-001"]
+        self.assertEqual(item["state"], "WAITING_DISPOSITION")
+        self.assertFalse(out_auto["delivered"])
+        self.assertFalse([s for s in out_auto["steps"]
+                          if s["action"] == "retryround"])
+        # Step 1.1 后 server._HARD_PARKED_KINDS 引用 rework.HARD_PARKED_KINDS
+        # （含 total_rework_exhausted），自动审批直接预跳过硬挂起并写入
+        # stopped_reason「自动审批不得重开」；若服务端层拒绝也会记录
+        # action=retryround 的错误。两种拒绝路径都必须阻断自动重开。
+        self.assertTrue(
+            any(e.get("action") == "retryround"
+                for e in out_auto.get("errors") or [])
+            or "自动审批不得重开" in str(out_auto.get("stopped_reason") or ""),
+            out_auto,
+        )
+
+        # 人工显式 retryround 解挂后，autorun 可继续完成。
+        grp = self.group(rt, G4)
+        block = item["blocking"]
+        self.cmd(rt, "retryround", G4, task_id="NAR-001",
+                 expected_revision=grp["state_revision"],
+                 block_id=block["block_id"],
+                 reason="人工确认开启新一轮重做")
+        item = self.group(rt, G4)["items"]["NAR-001"]
+        self.assertEqual(item["state"], "REJECTED_BY_GOD")
         out = rt.autorun_group(PROJECT, group_id=G4, max_workers=1,
                                approve_pending=True)
         self.assertTrue(out["delivered"], out)
-        retry_steps = [s for s in out["steps"] if s["action"] == "retryround"]
-        self.assertEqual(retry_steps[0]["approval_mode"], "auto")
-        self.assertEqual(retry_steps[0]["approval_source"],
-                         "explicit_request:approve_pending")
         # list_events 只回最近 100 条中的前段，七轮打回后改看组 timeline。
         dispositions = [e for e in self.group(rt, G4).get("timeline", [])
                         if e["event_type"] == "god_disposition"]
-        self.assertEqual(dispositions[0]["emitted_by"], "auto_approver")
-        self.assertEqual(dispositions[0]["payload"]["approval_mode"], "auto")
-        self.assertEqual(dispositions[0]["payload"]["approval_source"],
-                         "explicit_request:approve_pending")
+        self.assertTrue(any(e["payload"].get("approval_mode") == "human"
+                            for e in dispositions))
 
 
 if __name__ == "__main__":

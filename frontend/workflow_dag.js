@@ -16,10 +16,10 @@
   "use strict";
 
   const BUCKET_META = {
-    resolved: { label: "已解决", cls: "bk-resolved" },
-    running: { label: "正在运行", cls: "bk-running" },
-    queued: { label: "正在排队", cls: "bk-queued" },
-    blocked: { label: "阻塞/异常", cls: "bk-blocked" },
+    resolved: { label: "已完成", cls: "bk-resolved" },
+    running: { label: "正在制作", cls: "bk-running" },
+    queued: { label: "待办", cls: "bk-queued" },
+    blocked: { label: "异常/待审", cls: "bk-blocked" },
   };
 
   const DISC_LABEL = {
@@ -37,8 +37,8 @@
     SCREENING: { bucket: "running", label: "审校中" },
     PENDING_GOD: { bucket: "blocked", label: "待你审批" },
     APPROVED: { bucket: "resolved", label: "已通过" },
-    QUEUED: { bucket: "queued", label: "排队中" },
-    WAITING: { bucket: "queued", label: "待派发" },
+    QUEUED: { bucket: "queued", label: "待办" },
+    WAITING: { bucket: "queued", label: "未开始" },
     SCREEN_REJECTED: { bucket: "blocked", label: "需重做" },
     REJECTED_BY_GOD: { bucket: "blocked", label: "已退回" },
     BLOCKED: { bucket: "blocked", label: "前置受阻" },
@@ -107,7 +107,7 @@
     }
     if ([
       "RUNNING", "EXECUTING", "SCREENING", "SUBMITTED", "WAITING_VERIFY",
-      "VERIFYING", "ACTIVE", "DISPATCHED", "TECH_ACCEPTED", "QA_FINAL_RUNNING",
+      "VERIFYING", "ACTIVE", "TECH_ACCEPTED", "QA_FINAL_RUNNING",
     ].includes(st)) {
       return "running";
     }
@@ -115,7 +115,44 @@
   }
 
   function bucketLabel(bucket) {
-    return (BUCKET_META[bucket] && BUCKET_META[bucket].label) || "正在排队";
+    return (BUCKET_META[bucket] && BUCKET_META[bucket].label) || "待办";
+  }
+
+  function queuedVisualKindForTask(t) {
+    if (!t || t.status_bucket !== "queued") return "";
+    const l3St = str(t.l3_state, "").toUpperCase();
+    if (l3St === "QUEUED") return "is-ready-todo";
+    if (l3St === "WAITING") return "is-untouched";
+    const st = str(t.state, "").toUpperCase();
+    if (["QUEUED", "READY", "DISPATCHED"].includes(st)) return "is-ready-todo";
+    return "is-untouched";
+  }
+
+  function queuedVisualKindForNode(node) {
+    if (!node || node.status_bucket !== "queued") return "";
+    const nt = node.node_type || node.kind || "module";
+    if (["module_merge", "xintegr", "join", "runtime_merge", "deliverable"].includes(nt)) {
+      const l3St = str(node.l3_state, "").toUpperCase();
+      if (l3St === "QUEUED") return "is-ready-todo";
+      const st = str(node.state, "").toUpperCase();
+      if (["QUEUED", "READY", "DISPATCHED"].includes(st)) return "is-ready-todo";
+      return "is-untouched";
+    }
+    const tasks = arr(node.tasks);
+    if (tasks.length) {
+      if (tasks.some((t) => queuedVisualKindForTask(t) === "is-ready-todo")) {
+        return "is-ready-todo";
+      }
+      if (tasks.some((t) => t.status_bucket === "resolved")) {
+        return "is-ready-todo";
+      }
+      return "is-untouched";
+    }
+    const l3St = str(node.l3_state, "").toUpperCase();
+    if (l3St === "QUEUED") return "is-ready-todo";
+    const st = str(node.state, "").toUpperCase();
+    if (["QUEUED", "READY", "DISPATCHED"].includes(st)) return "is-ready-todo";
+    return "is-untouched";
   }
 
   function inferDiscipline(t) {
@@ -421,25 +458,179 @@
 
     const model = JSON.parse(JSON.stringify(raw));
 
-    // Build L3 live item lookup
-    const l3ItemsByTask = new Map();
-    if (l3Snapshot && l3Snapshot.groups && typeof l3Snapshot.groups === "object") {
-      for (const grp of Object.values(l3Snapshot.groups)) {
-        if (!grp || grp.abandoned || !grp.items) continue;
+    // ===== Uniform L3 live-state lookup =====
+    // Accepts both adapted `groups[gid].items[tid]` snapshots and raw `/live-status`
+    // payloads (`item_states` / `executing` / `pending_reviews` / `pending_group_reviews`
+    // / `waiting_dispositions` / `ai_errors`). Everything is keyed by real task_id or
+    // group_id so ANY DAG node (including 总合流 · RUNTIME / TG-INTEG-RUNTIME) can overlay it.
+    const l3TaskLive = new Map();
+    const l3GroupLive = new Map();
+    const livePriority = (bucket) =>
+      bucket === "running" ? 40 : bucket === "blocked" ? 30 : bucket === "resolved" ? 20 : 10;
+    const setLiveEntry = (map, key, entry, bucket) => {
+      const k = str(key, "").trim();
+      if (!k || !entry || !bucket) return;
+      const prio = livePriority(bucket);
+      const prev = map.get(k);
+      if (!prev || prio >= (prev._prio || 0)) {
+        map.set(k, { ...entry, _prio: prio });
+      }
+    };
+    const stageToLive = (rawState, extra) => {
+      const u = str(rawState, "").toUpperCase();
+      if (!u) return null;
+      const mapped = L3_ITEM_STAGE[u];
+      if (mapped) {
+        return { state: u, bucket: mapped.bucket, label: mapped.label, ...(extra || {}) };
+      }
+      const bk = statusBucket(u);
+      return { state: u, bucket: bk, label: bucketLabel(bk), ...(extra || {}) };
+    };
+    const registerGroupLive = (groupId, bucket, label, extra) => {
+      const gid = str(groupId, "").trim();
+      if (!gid || !bucket) return;
+      setLiveEntry(
+        l3GroupLive,
+        gid,
+        { state: str(extra && extra.state, bucket), bucket, label: label || bucketLabel(bucket), ...(extra || {}) },
+        bucket
+      );
+    };
+    const markBlockedList = (list, { label, withGroup = false } = {}) => {
+      for (const entry of arr(list)) {
+        if (!entry || typeof entry !== "object") continue;
+        const tid = str(entry.task_id, "");
+        const gid = str(entry.group_id, "");
+        const info = {
+          state: "BLOCKED",
+          bucket: "blocked",
+          label: label || "异常/待审",
+          groupId: gid,
+          title: str(entry.title, ""),
+        };
+        if (tid) setLiveEntry(l3TaskLive, tid, info, "blocked");
+        if (withGroup && gid) setLiveEntry(l3GroupLive, gid, info, "blocked");
+      }
+    };
+
+    const snapGroups = l3Snapshot && l3Snapshot.groups && typeof l3Snapshot.groups === "object"
+      ? l3Snapshot.groups
+      : null;
+    if (snapGroups) {
+      for (const [gid, grp] of Object.entries(snapGroups)) {
+        if (!grp || grp.abandoned || !grp.items || typeof grp.items !== "object") continue;
+        const groupId = str(grp.group_id, gid);
+        let groupBest = null;
+        let allResolved = true;
+        let itemCount = 0;
         for (const [itemId, item] of Object.entries(grp.items)) {
           if (!item || typeof item !== "object") continue;
-          const srcTid = str(item.source_task_id || itemId);
-          const prev = l3ItemsByTask.get(srcTid);
-          if (!prev || itemId === srcTid) {
-            l3ItemsByTask.set(srcTid, { itemId, groupId: grp.group_id, ...item });
+          itemCount += 1;
+          const state = str(item.state, "").toUpperCase();
+          if (!state || (state !== "APPROVED" && state !== "SUCCEEDED")) allResolved = false;
+          const info = stageToLive(state, { groupId, title: str(item.title, "") });
+          if (!info) continue;
+          const keys = [str(item.source_task_id, ""), str(item.task_id, ""), str(itemId, "")].filter(Boolean);
+          for (const k of keys) setLiveEntry(l3TaskLive, k, info, info.bucket);
+          if (!groupBest || livePriority(info.bucket) > livePriority(groupBest.bucket)) groupBest = info;
+        }
+        if (itemCount > 0) {
+          if (groupBest && groupBest.bucket === "blocked") {
+            registerGroupLive(groupId, "blocked", groupBest.label, { state: groupBest.state });
+          } else if (groupBest && groupBest.bucket === "running") {
+            registerGroupLive(groupId, "running", groupBest.label, { state: groupBest.state });
+          } else if (allResolved) {
+            registerGroupLive(groupId, "resolved", "已完成", { state: "APPROVED" });
+          } else {
+            registerGroupLive(groupId, "queued", "待办", { state: "QUEUED" });
           }
         }
+      }
+    }
+    if (l3Snapshot && l3Snapshot.item_states && typeof l3Snapshot.item_states === "object") {
+      for (const [gid, taskMap] of Object.entries(l3Snapshot.item_states)) {
+        if (!taskMap || typeof taskMap !== "object") continue;
+        for (const [tid, st] of Object.entries(taskMap)) {
+          const stateStr = typeof st === "string" ? st : (st && typeof st === "object" ? st.state : "");
+          const info = stageToLive(stateStr, { groupId: gid });
+          if (info && tid) setLiveEntry(l3TaskLive, tid, info, info.bucket);
+        }
+      }
+    }
+    if (l3Snapshot) {
+      // Live execution always wins over stale L2 READY / resolved.
+      for (const ex of arr(l3Snapshot.executing)) {
+        if (!ex || typeof ex !== "object") continue;
+        const gid = str(ex.group_id, "");
+        const tid = str(ex.task_id, "");
+        const info = {
+          state: "EXECUTING",
+          bucket: "running",
+          label: L3_ITEM_STAGE.EXECUTING.label,
+          groupId: gid,
+          title: str(ex.title, ""),
+        };
+        if (tid) setLiveEntry(l3TaskLive, tid, info, "running");
+        if (gid) setLiveEntry(l3GroupLive, gid, info, "running");
+      }
+      // Project/group active_autoruns keep active modules/tasks stably highlighted across claim/submit/merge gaps.
+      for (const ar of arr(l3Snapshot.active_autoruns)) {
+        if (!ar || typeof ar !== "object") continue;
+        const arLabel = str(ar.stage_label || ar.label, L3_ITEM_STAGE.EXECUTING.label);
+        const arGids = [];
+        const addArGid = (v) => {
+          const s = str(v, "").trim();
+          if (s && s !== "__total__" && !arGids.includes(s)) arGids.push(s);
+        };
+        addArGid(ar.group_id);
+        addArGid(ar.current_group_id);
+        for (const ag of arr(ar.active_group_ids)) addArGid(ag);
+        const arTid = str(ar.current_task_id, "").trim();
+        const arTaskTitle = str(ar.current_task_title, "").trim();
+        for (const gid of arGids) {
+          setLiveEntry(
+            l3GroupLive,
+            gid,
+            { state: "EXECUTING", bucket: "running", label: arLabel, groupId: gid, title: arTaskTitle },
+            "running"
+          );
+        }
+        if (arTid) {
+          setLiveEntry(
+            l3TaskLive,
+            arTid,
+            { state: "EXECUTING", bucket: "running", label: arLabel, groupId: arGids[0] || "", title: arTaskTitle },
+            "running"
+          );
+        }
+        if (ar.action === "run_qa_final" || ar.group_id === "__total__") {
+          setLiveEntry(
+            l3TaskLive,
+            "QA-FINAL",
+            { state: "QA_FINAL_RUNNING", bucket: "running", label: arLabel, groupId: "__total__", title: arLabel },
+            "running"
+          );
+        }
+      }
+      markBlockedList(l3Snapshot.pending_reviews, { label: L3_ITEM_STAGE.PENDING_GOD.label, withGroup: true });
+      markBlockedList(l3Snapshot.waiting_dispositions, { label: L3_ITEM_STAGE.WAITING_DISPOSITION.label, withGroup: true });
+      markBlockedList(l3Snapshot.ai_errors, { label: "AI 模型异常", withGroup: true });
+      for (const pg of arr(l3Snapshot.pending_group_reviews)) {
+        if (!pg || typeof pg !== "object") continue;
+        const gid = str(pg.group_id, "");
+        if (!gid) continue;
+        setLiveEntry(
+          l3GroupLive,
+          gid,
+          { state: "PENDING_REVIEW", bucket: "blocked", label: "待人工处理", groupId: gid, title: str(pg.title, "") },
+          "blocked"
+        );
       }
     }
 
     const nodeById = new Map();
     const taskToNodeId = new Map();
-    const bucketCounts = { resolved: 0, running: 0, queued: 0, blocked: 0 };
+    const bucketCounts = { resolved: 0, running: 0, queued: 0, blocked: 0, queued_ready: 0, queued_untouched: 0 };
 
     for (const node of arr(model.nodes)) {
       nodeById.set(node.id, node);
@@ -453,27 +644,25 @@
       if (Array.isArray(node.tasks) && node.tasks.length) {
         for (const t of node.tasks) {
           taskToNodeId.set(t.task_id, node.id);
-          const baseBk = t.status_bucket || statusBucket(t.state, t.done);
-          const liveItem = l3ItemsByTask.get(t.task_id);
-          if (liveItem && liveItem.state) {
-            const mapped = L3_ITEM_STAGE[String(liveItem.state).toUpperCase()];
-            if (mapped) {
-              const canOverride =
-                mapped.bucket !== "queued" || (baseBk !== "running" && baseBk !== "resolved");
-              if (canOverride) {
-                t.l3_state = liveItem.state;
-                t.status_bucket = mapped.bucket;
-                t.status_bucket_label = bucketLabel(mapped.bucket);
-                t.state_label = mapped.label;
-                t.done = mapped.bucket === "resolved";
-              }
-              if (liveItem.groupId && !t.group_id) t.group_id = liveItem.groupId;
-            }
+          const rawTaskState = str(t.state, "").toUpperCase();
+          let baseBk = t.status_bucket || statusBucket(t.state, t.done);
+          // 纯 DISPATCHED 尚未经 L3 确认正在执行时，归类为 queued（已派发待执行），避免 L2 假标 running
+          if (rawTaskState === "DISPATCHED" && baseBk === "running") {
+            baseBk = "queued";
           }
-          const bk = t.status_bucket || baseBk;
-          t.status_bucket = bk;
-          t.status_bucket_label = bucketLabel(bk);
-          bucketCounts[bk] = (bucketCounts[bk] || 0) + 1;
+          t.status_bucket = baseBk;
+          const liveItem = l3TaskLive.get(t.task_id);
+          if (liveItem) {
+            if (liveItem.state) t.l3_state = liveItem.state;
+            // 以 L3 实时状态为准：正在执行/异常待审优先于 L2 状态；仅 L2 已 resolved 且 L3 只是排队/已通过时保留 resolved。
+            const keepL2Resolved = baseBk === "resolved" && liveItem.bucket !== "blocked" && liveItem.bucket !== "running";
+            if (!keepL2Resolved) {
+              t.status_bucket = liveItem.bucket;
+              t.state_label = liveItem.label || bucketLabel(liveItem.bucket);
+              t.done = liveItem.bucket === "resolved";
+            }
+            if (liveItem.groupId && !t.group_id) t.group_id = liveItem.groupId;
+          }
         }
         node.done = node.tasks.filter((t) => t.status_bucket === "resolved").length;
         node.total = node.tasks.length;
@@ -482,10 +671,13 @@
         node.queued = Math.max(0, node.total - node.done - node.running - node.blocked);
         node.progress_pct = node.total ? Math.round((node.done / node.total) * 100) : 0;
         node.status_bucket = recomputeModuleBucket(node.tasks, node.status_bucket);
-        node.status_bucket_label = bucketLabel(node.status_bucket);
       } else {
-        node.status_bucket = node.status_bucket || statusBucket(node.state);
-        node.status_bucket_label = bucketLabel(node.status_bucket);
+        const rawNodeState = str(node.state, "").toUpperCase();
+        let nodeBk = node.status_bucket || statusBucket(node.state);
+        if (rawNodeState === "DISPATCHED" && nodeBk === "running") {
+          nodeBk = "queued";
+        }
+        node.status_bucket = nodeBk;
       }
     }
 
@@ -522,9 +714,11 @@
         if (l3Integ.head_commit_short) rtNode.head_commit_short = l3Integ.head_commit_short;
         if (l3Integ.state === "RELEASED" || l3Integ.state === "AWAITING_TOTAL_ACCEPTANCE") {
           rtNode.status_bucket = "resolved";
+          rtNode.queued_kind = "";
           rtNode.status_bucket_label = bucketLabel("resolved");
         } else if (Number((l3Integ.counts || {}).verifying || 0) > 0) {
           rtNode.status_bucket = "running";
+          rtNode.queued_kind = "";
           rtNode.status_bucket_label = bucketLabel("running");
         }
       }
@@ -547,20 +741,107 @@
         if (fd && fd.release_tag) delivNode.release_tag = fd.release_tag;
         if (l3Integ.state === "RELEASED") {
           delivNode.status_bucket = "resolved";
+          delivNode.queued_kind = "";
           delivNode.state_label = "已产出最终交付包";
         } else if (l3Integ.state === "QA_FINAL_RUNNING") {
           delivNode.status_bucket = "running";
+          delivNode.queued_kind = "";
           delivNode.state_label = "终检验收中";
         } else if (l3Integ.state === "AWAITING_TOTAL_ACCEPTANCE") {
           delivNode.status_bucket = "resolved";
+          delivNode.queued_kind = "";
           delivNode.state_label = "终检通过 · 待封版";
         }
-        delivNode.status_bucket_label = bucketLabel(delivNode.status_bucket);
+        delivNode.queued_kind = queuedVisualKindForNode(delivNode);
+        delivNode.status_bucket_label = delivNode.status_bucket === "queued"
+          ? (delivNode.queued_kind === "is-untouched" ? "未开始" : "待办")
+          : bucketLabel(delivNode.status_bucket);
         if (delivNode.release_tag) {
           delivNode.artifact_summary = `已封版 ${delivNode.release_tag} · ${delivNode.engine_label}`;
         } else if (delivNode.total_groups) {
           delivNode.artifact_summary = `${delivNode.engine_label} · 已合流 ${delivNode.merged_groups || 0}/${delivNode.total_groups} 组`;
         }
+      }
+    }
+
+    // ===== Overlay L3 real-time state on EVERY DAG node =====
+    // Resolves task_id / node.id / group_ids / TG-<id> aliases against the live maps
+    // above, so aggregate nodes without task rows (总合流 · RUNTIME, 模块合并, 终验)
+    // receive the exact same live running / blocked semantics as module task rows.
+    const findNodeLive = (node) => {
+      const taskKeys = [];
+      const groupKeys = [];
+      const addKey = (list, val) => {
+        const s = str(val, "").trim();
+        if (s && !list.includes(s)) list.push(s);
+      };
+      addKey(taskKeys, node.task_id);
+      addKey(taskKeys, node.id);
+      if (Array.isArray(node.tasks)) {
+        for (const t of node.tasks) {
+          addKey(taskKeys, t.task_id);
+          addKey(groupKeys, t.group_id);
+        }
+      }
+      addKey(groupKeys, node.group_id);
+      for (const g of arr(node.group_ids)) addKey(groupKeys, g);
+      for (const tk of [...taskKeys]) addKey(groupKeys, `TG-${tk}`);
+
+      let taskHit = null;
+      for (const tk of taskKeys) {
+        const hit = l3TaskLive.get(tk);
+        if (hit && (!taskHit || livePriority(hit.bucket) > livePriority(taskHit.bucket))) taskHit = hit;
+      }
+      let groupHit = null;
+      const takeGroup = (hit) => {
+        if (hit && (!groupHit || livePriority(hit.bucket) > livePriority(groupHit.bucket))) groupHit = hit;
+      };
+      for (const gk of groupKeys) takeGroup(l3GroupLive.get(gk));
+      if (!groupHit) {
+        for (const [gid, hit] of l3GroupLive) {
+          if (taskKeys.some((tk) => gid === tk || gid.endsWith(`-${tk}`))) takeGroup(hit);
+        }
+      }
+      return { taskHit, groupHit };
+    };
+
+    for (const node of arr(model.nodes)) {
+      const { taskHit, groupHit } = findNodeLive(node);
+      const hasTasks = Array.isArray(node.tasks) && node.tasks.length;
+      let live = null;
+      if (hasTasks) {
+        // Task-level states already overlaid; group-level can still surface fallback active autoruns / group review blocks.
+        if (groupHit && (groupHit.bucket === "running" || groupHit.bucket === "blocked")) live = groupHit;
+      } else {
+        for (const cand of [taskHit, groupHit]) {
+          if (cand && (!live || livePriority(cand.bucket) > livePriority(live.bucket))) live = cand;
+        }
+      }
+      if (!live) continue;
+      const lbk = live.bucket;
+      if (hasTasks) {
+        if (lbk === "blocked") {
+          node.status_bucket = "blocked";
+          node.state_label = live.label || bucketLabel("blocked");
+          node.queued_kind = "";
+          node._live_overlay = true;
+        } else if (lbk === "running" && node.status_bucket !== "blocked") {
+          node.status_bucket = "running";
+          node.state_label = live.label || bucketLabel("running");
+          node.queued_kind = "";
+          node._live_overlay = true;
+        }
+      } else if (lbk === "running" || lbk === "blocked") {
+        node.status_bucket = lbk;
+        node.state_label = live.label || bucketLabel(lbk);
+        node.status_bucket_label = bucketLabel(lbk);
+        node.queued_kind = "";
+        node._live_overlay = true;
+      } else if (node.status_bucket === "queued" && (lbk === "resolved" || lbk === "queued")) {
+        node.status_bucket = lbk;
+        node.state_label = live.label || bucketLabel(lbk);
+        node.queued_kind = "";
+        node._live_overlay = true;
       }
     }
 
@@ -584,13 +865,65 @@
       }
     }
 
+    // ===== Final pass: labels + unified DAG counts =====
+    // One count = one status-bearing canvas unit: every task row inside module/bootstrap
+    // nodes, plus every task-less node (module_merge / xintegr / runtime_merge / deliverable)
+    // counted once by its own live bucket. This keeps 全部/已完成/正在制作/待办/异常待审
+    // consistent with what the canvas actually shows and makes status filters include 总合流.
+    for (const node of arr(model.nodes)) {
+      const hasTasks = Array.isArray(node.tasks) && node.tasks.length;
+      if (hasTasks) {
+        for (const t of node.tasks) {
+          const bk = t.status_bucket || statusBucket(t.state, t.done);
+          t.status_bucket = bk;
+          t.status_bucket_label = bucketLabel(bk);
+          if (bk === "queued") {
+            t.queued_kind = queuedVisualKindForTask(t);
+            t.state_label = t.queued_kind === "is-untouched" ? "未开始" : "待办";
+            t.status_bucket_label = t.state_label;
+            if (t.queued_kind === "is-untouched") bucketCounts.queued_untouched += 1;
+            else bucketCounts.queued_ready += 1;
+          } else {
+            t.queued_kind = "";
+            if (!t.state_label) t.state_label = t.status_bucket_label;
+          }
+          bucketCounts[bk] = (bucketCounts[bk] || 0) + 1;
+        }
+        node.done = node.tasks.filter((t) => t.status_bucket === "resolved").length;
+        node.total = node.tasks.length;
+        node.running = node.tasks.filter((t) => t.status_bucket === "running").length;
+        node.blocked = node.tasks.filter((t) => t.status_bucket === "blocked").length;
+        node.queued = Math.max(0, node.total - node.done - node.running - node.blocked);
+        node.progress_pct = node.total ? Math.round((node.done / node.total) * 100) : 0;
+        if (!node._live_overlay) {
+          node.status_bucket = recomputeModuleBucket(node.tasks, node.status_bucket);
+        }
+        node.queued_kind = queuedVisualKindForNode(node);
+        node.status_bucket_label = node.status_bucket === "queued"
+          ? (node.queued_kind === "is-untouched" ? "未开始" : "待办")
+          : bucketLabel(node.status_bucket);
+      } else {
+        node.status_bucket = node.status_bucket || statusBucket(node.state);
+        node.queued_kind = queuedVisualKindForNode(node);
+        node.status_bucket_label = node.status_bucket === "queued"
+          ? (node.queued_kind === "is-untouched" ? "未开始" : "待办")
+          : bucketLabel(node.status_bucket);
+        const nbk = node.status_bucket;
+        if (nbk === "queued") {
+          if (node.queued_kind === "is-untouched") bucketCounts.queued_untouched += 1;
+          else bucketCounts.queued_ready += 1;
+        }
+        bucketCounts[nbk] = (bucketCounts[nbk] || 0) + 1;
+      }
+    }
+
     model.station_board = (l3Snapshot && l3Snapshot.station_board) || model.station_fallback || null;
     model.nodeById = nodeById;
     model.taskToNodeId = taskToNodeId;
     const totalCountedTasks = bucketCounts.resolved + bucketCounts.running + bucketCounts.queued + bucketCounts.blocked;
     model.live_counts = totalCountedTasks > 0
       ? { ...bucketCounts, total_tasks: totalCountedTasks }
-      : (model.counts || { resolved: 0, running: 0, queued: 0, blocked: 0, total_tasks: 0 });
+      : (model.counts || { resolved: 0, running: 0, queued: 0, blocked: 0, queued_ready: 0, queued_untouched: 0, total_tasks: 0 });
     model.arch = (topology && topology.architecture) || null;
     return model;
   }
@@ -1328,10 +1661,16 @@
       || node.status_bucket === ctx.statusFilter
       || (Array.isArray(node.tasks) && node.tasks.some((t) => t.status_bucket === ctx.statusFilter));
     const dimmed = (ctx.lineage && !inLineage) || !statusMatch;
+    const nodeBk = node.status_bucket || "queued";
+    const nodeQueuedCls = nodeBk === "queued" ? (node.queued_kind || queuedVisualKindForNode(node)) : "";
+    const nodeBadgeLabel = nodeBk === "queued"
+      ? (nodeQueuedCls === "is-untouched" ? "未开始" : "待办")
+      : (node.status_bucket_label || bucketLabel(nodeBk));
     const cls = [
       "wf-node",
       `wf-type-${nt}`,
-      `bk-${node.status_bucket || "queued"}`,
+      `bk-${nodeBk}`,
+      nodeQueuedCls,
       isSelected ? "is-selected" : "",
       ctx.lineage && inLineage && !isSelected ? "is-lineage" : "",
       dimmed ? "is-dimmed" : "",
@@ -1339,16 +1678,20 @@
     const style = `left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px;`;
 
     if (nt === "bootstrap") {
-      const rows = arr(node.tasks).slice(0, 4).map((t) => `
-        <button type="button" class="wf-task-row bk-${t.status_bucket}${ctx.focusTaskId === t.task_id ? " is-selected" : ""}" data-wf-task="${esc(t.task_id)}" title="${esc(`${t.task_id} · ${t.title} · ${t.state_label || t.status_bucket_label}`)}">
-          <span class="wf-bk-dot bk-${t.status_bucket}"></span>
+      const rows = arr(node.tasks).slice(0, 4).map((t) => {
+        const tq = t.status_bucket === "queued" ? (t.queued_kind || queuedVisualKindForTask(t)) : "";
+        const tLbl = t.status_bucket === "queued" ? (tq === "is-untouched" ? "未开始" : "待办") : (t.state_label || t.status_bucket_label);
+        return `
+        <button type="button" class="wf-task-row bk-${t.status_bucket}${tq ? ` ${tq}` : ""}${ctx.focusTaskId === t.task_id ? " is-selected" : ""}" data-wf-task="${esc(t.task_id)}" title="${esc(`${t.task_id} · ${t.title} · ${tLbl}`)}">
+          <span class="wf-bk-dot bk-${t.status_bucket}${tq ? ` ${tq}` : ""}"></span>
           <span class="wf-task-title">${esc(t.title)}</span>
-          <span class="wf-task-st bk-${t.status_bucket}">${esc(t.state_label || t.status_bucket_label)}</span>
-        </button>`).join("");
+          <span class="wf-task-st bk-${t.status_bucket}${tq ? ` ${tq}` : ""}">${esc(tLbl)}</span>
+        </button>`;
+      }).join("");
       return `<article class="${cls}" data-wf-node="${esc(node.id)}" data-wf-type="bootstrap" data-wf-rank="${rect.rank}" style="${style}" tabindex="0" role="button">
         <header class="wf-node-head">
           <span class="wf-node-code">起点 · TECH</span>
-          <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.status_bucket_label)}</span>
+          <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(nodeBadgeLabel)}</span>
         </header>
         <div class="wf-node-title">${esc(node.title)}</div>
         <div class="wf-node-sub">${esc(node.subtitle || "")}</div>
@@ -1373,15 +1716,17 @@
           </div>`
         : "";
       const rows = isCollapsed
-        ? `<div class="wf-collapsed-hint">已收起 ${tasks.length} 项小任务（已解决 ${node.done}/${node.total}）</div>`
+        ? `<div class="wf-collapsed-hint">已收起 ${tasks.length} 项小任务（已完成 ${node.done}/${node.total}）</div>`
         : (visTasks.length
           ? visTasks.map((t) => {
               const tDim = ctx.statusFilter !== "all" && t.status_bucket !== ctx.statusFilter;
-              return `<button type="button" class="wf-task-row bk-${t.status_bucket}${ctx.focusTaskId === t.task_id ? " is-selected" : ""}${tDim ? " is-dimmed" : ""}" data-wf-task="${esc(t.task_id)}" title="${esc(`${t.task_id} · ${t.title} · ${t.discipline_label || ""} · ${t.state_label || t.status_bucket_label}`)}">
-                <span class="wf-bk-dot bk-${t.status_bucket}"></span>
+              const tq = t.status_bucket === "queued" ? (t.queued_kind || queuedVisualKindForTask(t)) : "";
+              const tLbl = t.status_bucket === "queued" ? (tq === "is-untouched" ? "未开始" : "待办") : (t.state_label || t.status_bucket_label);
+              return `<button type="button" class="wf-task-row bk-${t.status_bucket}${tq ? ` ${tq}` : ""}${ctx.focusTaskId === t.task_id ? " is-selected" : ""}${tDim ? " is-dimmed" : ""}" data-wf-task="${esc(t.task_id)}" title="${esc(`${t.task_id} · ${t.title} · ${t.discipline_label || ""} · ${tLbl}`)}">
+                <span class="wf-bk-dot bk-${t.status_bucket}${tq ? ` ${tq}` : ""}"></span>
                 <span class="wf-disc-tag disc-${esc(t.discipline || "system")}">${esc(t.discipline_label || "")}</span>
                 <span class="wf-task-title">${esc(t.title)}</span>
-                <span class="wf-task-st bk-${t.status_bucket}">${esc(t.state_label || t.status_bucket_label)}</span>
+                <span class="wf-task-st bk-${t.status_bucket}${tq ? ` ${tq}` : ""}">${esc(tLbl)}</span>
               </button>`;
             }).join("")
           : `<div class="wf-collapsed-hint">尚未拆解子任务</div>`);
@@ -1394,14 +1739,14 @@
           <div class="wf-head-tags">
             ${node.core ? `<span class="wf-tag-core">核心</span>` : ""}
             ${node.pilot_role === "pilot" ? `<span class="wf-tag-pilot">试点</span>` : ""}
-            <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.status_bucket_label)}</span>
+            <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(nodeBadgeLabel)}</span>
             <button type="button" class="wf-collapse-icon" data-wf-collapse="${esc(node.id)}" title="${isCollapsed ? "展开任务" : "收起任务"}">${isCollapsed ? "▸" : "▾"}</button>
           </div>
         </header>
         <div class="wf-node-title" title="${esc(node.title)}">${esc(node.title)}</div>
         ${combineHtml}
         <div class="wf-node-prog">
-          <div class="wf-prog-bar"><i class="bk-${node.status_bucket}" style="width:${clamp(Number(node.progress_pct || 0), 0, 100)}%"></i></div>
+          <div class="wf-prog-bar"><i class="bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}" style="width:${clamp(Number(node.progress_pct || 0), 0, 100)}%"></i></div>
           <span class="wf-prog-num">${node.done || 0}/${node.total || 0}</span>
         </div>
         <div class="wf-task-list">${rows}${moreBtn}</div>
@@ -1425,7 +1770,7 @@
       return `<article class="${cls}" data-wf-node="${esc(node.id)}" data-wf-type="${esc(nt)}" data-wf-rank="${rect.rank}" style="${style}" tabindex="0" role="button">
         <header class="wf-node-head">
           <span class="wf-node-code">${esc(kindLabel)} · ${esc(node.id)}</span>
-          <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.status_bucket_label)}</span>
+          <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(nodeBadgeLabel)}</span>
         </header>
         <div class="wf-node-title" title="${esc(node.title)}">${esc(node.title)}</div>
         <div class="wf-merge-sources">${srcChips || `<span class="wf-node-sub">待关联模块</span>`}</div>
@@ -1438,12 +1783,12 @@
       return `<article class="${cls}" data-wf-node="${esc(node.id)}" data-wf-type="runtime_merge" data-wf-rank="${rect.rank}" style="${style}" tabindex="0" role="button">
         <header class="wf-node-head">
           <span class="wf-node-code">总合流 · RUNTIME</span>
-          <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.status_bucket_label)}</span>
+          <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(nodeBadgeLabel)}</span>
         </header>
         <div class="wf-node-title">${esc(node.title)}</div>
         <div class="wf-node-sub">${esc(node.subtitle || "")}</div>
         <div class="wf-node-prog">
-          <div class="wf-prog-bar"><i class="bk-${node.status_bucket}" style="width:${pct}%"></i></div>
+          <div class="wf-prog-bar"><i class="bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}" style="width:${pct}%"></i></div>
           <span class="wf-prog-num">${node.merged_groups || 0}/${node.total_groups || 0} 组</span>
         </div>
         ${node.head_commit_short ? `<div class="wf-node-sub">基线提交 <code>${esc(node.head_commit_short)}</code></div>` : ""}
@@ -1456,10 +1801,13 @@
       : node.qa_passed === false
         ? "✕ 终检未通过"
         : "等待全部上游合流后终检";
+    const delivBadgeLabel = nodeBk === "queued"
+      ? (nodeQueuedCls === "is-untouched" ? "未开始" : "待办")
+      : (node.state_label || nodeBadgeLabel);
     return `<article class="${cls}" data-wf-node="${esc(node.id)}" data-wf-type="deliverable" data-wf-rank="${rect.rank}" style="${style}" tabindex="0" role="button">
       <header class="wf-node-head">
         <span class="wf-node-code">✦ 最终交付产物</span>
-        <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.state_label || node.status_bucket_label)}</span>
+        <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(delivBadgeLabel)}</span>
       </header>
       <div class="wf-node-title">${esc(node.project_name || node.title)}</div>
       <div class="wf-deliv-meta">
@@ -1482,11 +1830,25 @@
       const touchesFocus = ctx.focusNodeId && (e.from === ctx.focusNodeId || e.to === ctx.focusNodeId);
       const dimmed = Boolean(ctx.lineage) && !inLin;
       const rel = RELATION_META[e.relation] ? e.relation : "dependency";
+      const nodeMap = ctx && ctx.model && ctx.model.nodeById;
+      const fromNode = nodeMap ? nodeMap.get(e.from) : null;
+      const toNode = nodeMap ? nodeMap.get(e.to) : null;
+      const touchesRunning = Boolean(
+        (fromNode && fromNode.status_bucket === "running")
+        || (toNode && toNode.status_bucket === "running")
+      );
+      const isUntouchedEdge = Boolean(
+        fromNode && toNode
+        && fromNode.status_bucket === "queued" && fromNode.queued_kind === "is-untouched"
+        && toNode.status_bucket === "queued" && toNode.queued_kind === "is-untouched"
+      );
       const cls = [
         "wf-edge",
         `wf-edge-${rel}`,
         e.isSkip ? "is-skip" : "is-direct",
         e.isBack || e.is_cyclic_back ? "is-back" : "",
+        touchesRunning ? "is-active-flow" : "",
+        isUntouchedEdge ? "is-untouched" : "",
         inLin ? "is-lineage" : "",
         touchesFocus ? "is-direct-focus" : "",
         dimmed ? "is-dimmed" : "",
@@ -1538,7 +1900,7 @@
     const lineage = computeLineage(model, focus, edges);
     const focusNodeId = focus ? (focus.type === "task" ? (model.taskToNodeId.get(focus.id) || focus.id) : focus.id) : "";
     const focusTaskId = focus && focus.type === "task" ? focus.id : "";
-    const ctx = { collapsed, expandedLists, statusFilter, lineage, focusNodeId, focusTaskId };
+    const ctx = { model, collapsed, expandedLists, statusFilter, lineage, focusNodeId, focusTaskId };
 
     // Pure open DAG canvas: ZERO hardcoded column frames or fixed stage headers!
     const nodesHtml = layout.ranks.flatMap((rm) =>
@@ -1546,13 +1908,20 @@
     ).join("");
     const svgHtml = renderEdgesSvgHtml(layout, edges, ctx);
 
-    const counts = model.live_counts || model.counts || { resolved: 0, running: 0, queued: 0, blocked: 0, total_tasks: 0 };
+    const counts = model.live_counts || model.counts || { resolved: 0, running: 0, queued: 0, blocked: 0, queued_ready: 0, queued_untouched: 0, total_tasks: 0 };
+    const queuedReady = Number(counts.queued_ready || 0);
+    const queuedUntouched = Number(counts.queued_untouched || 0);
+    const queuedBtnLabel = queuedReady > 0 && queuedUntouched > 0
+      ? `待办 ${queuedReady} · 未开始 ${queuedUntouched}`
+      : (queuedUntouched > 0 && queuedReady === 0
+        ? `未开始 ${queuedUntouched}`
+        : `待办 ${counts.queued || 0}`);
     const filterBtns = [
       ["all", `全部 ${counts.total_tasks || 0}`],
-      ["resolved", `已解决 ${counts.resolved || 0}`],
-      ["running", `运行中 ${counts.running || 0}`],
-      ["queued", `排队中 ${counts.queued || 0}`],
-      ["blocked", `异常/待批 ${counts.blocked || 0}`],
+      ["resolved", `已完成 ${counts.resolved || 0}`],
+      ["running", `正在制作 ${counts.running || 0}`],
+      ["queued", queuedBtnLabel],
+      ["blocked", `异常/待审 ${counts.blocked || 0}`],
     ].map(([k, lbl]) =>
       `<button type="button" class="wf-filter-btn bk-${k}${statusFilter === k ? " is-active" : ""}" data-wf-filter="${k}">${esc(lbl)}</button>`
     ).join("");
@@ -1590,6 +1959,12 @@
           </div>
         </div>
         <div class="wf-canvas-legend" aria-hidden="true">
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-running"></i>正在制作</span>
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-queued is-ready-todo"></i>待办</span>
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-queued is-untouched"></i>未开始</span>
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-resolved"></i>已完成</span>
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-blocked"></i>异常/待审</span>
+          <span class="wf-leg-sep">|</span>
           <span><i class="wf-leg-line k-dispatch"></i>启动分发</span>
           <span><i class="wf-leg-line k-dependency"></i>硬依赖</span>
           <span><i class="wf-leg-line k-combine"></i>模块契约结合</span>

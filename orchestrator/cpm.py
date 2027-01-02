@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .dag_builder import validate_dag_acyclic
-from .schemas import CpmSummary, TaskKind, TaskRecord, TaskStatus
+from se_contracts.schemas import CpmSummary, TaskKind, TaskRecord, TaskStatus
 
 KIND_ORDER = {
     TaskKind.TECH: 0,

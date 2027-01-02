@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class DeliberationError(Exception):
@@ -76,6 +76,9 @@ class Step0FormInput(BaseModel):
     ideation_mode: Literal["auto", "diverge", "refine"] = "auto"
     reference_or_parent_project: Optional[str] = None
     preferred_engine_plugin: Optional[str] = None
+    target_dev_hours: Optional[float] = Field(default=None, ge=1.0, le=2000.0)
+    zero_player_text: Optional[bool] = None
+    sandbox_no_win_loss: bool = False
     raw_paragraph: str = ""
 
 
@@ -95,6 +98,9 @@ class Step0Boundary(BaseModel):
     ideation_mode: IdeationMode = "diverge"
     reference_or_parent_project: Optional[str] = None
     preferred_engine_plugin: Optional[str] = None
+    target_dev_hours: Optional[float] = Field(default=None, ge=1.0, le=2000.0)
+    zero_player_text: bool = False
+    sandbox_no_win_loss: bool = False
     explicit_anchors: List[ExplicitAnchor] = Field(default_factory=list)
     open_slots_for_step1: List[str] = Field(default_factory=list)
     hard_flaw_passed: bool = True
@@ -471,6 +477,71 @@ class DeliverableDraft(BaseModel):
     deliverable_spec: str = ""
     acceptance_criteria: List[str] = Field(default_factory=list)
 
+    @field_validator(
+        "inputs",
+        "business_rules",
+        "edge_cases",
+        "exposed_state_ids",
+        "emitted_event_ids",
+        "linked_state_ids",
+        "trigger_event_ids",
+        "canon_refs",
+        "acceptance_criteria",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+    @field_validator("acceptance_criteria", mode="before")
+    @classmethod
+    def _normalize_acceptance_criteria(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple)):
+            return value
+        normalized: List[str] = []
+        for item in value:
+            if isinstance(item, str):
+                normalized.append(item)
+            elif isinstance(item, (list, tuple)):
+                parts = [str(p).strip() for p in item if p is not None and str(p).strip()]
+                if not parts:
+                    continue
+                if len(parts) == 1:
+                    normalized.append(parts[0])
+                else:
+                    tag = parts[0]
+                    body = " ".join(parts[1:])
+                    normalized.append(f"{tag} {body}" if (tag.startswith("[") and tag.endswith("]")) else f"[{tag}] {body}")
+            elif isinstance(item, dict):
+                tag = str(
+                    item.get("strength")
+                    or item.get("level")
+                    or item.get("tag")
+                    or item.get("kind")
+                    or ""
+                ).strip()
+                body = str(
+                    item.get("text")
+                    or item.get("criterion")
+                    or item.get("description")
+                    or item.get("desc")
+                    or item.get("message")
+                    or ""
+                ).strip()
+                if tag and body:
+                    normalized.append(f"{tag} {body}" if (tag.startswith("[") and tag.endswith("]")) else f"[{tag}] {body}")
+                elif body:
+                    normalized.append(body)
+                elif tag:
+                    normalized.append(tag)
+                else:
+                    normalized.append(str(item))
+            elif item is not None:
+                normalized.append(str(item))
+        return normalized
+
 
 class SystemNodeFill(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -489,6 +560,11 @@ class SystemNodeFill(BaseModel):
     system_deliverable: DeliverableDraft
     common_deliverables: List[DeliverableDraft] = Field(default_factory=list)
 
+    @field_validator("common_deliverables", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class WorldSceneFill(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -502,6 +578,11 @@ class WorldSceneFill(BaseModel):
     deliverables: List[DeliverableDraft] = Field(default_factory=list)
     skipped_disciplines: Dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("linked_gdd_refs", "emotion_beats", "deliverables", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class SystemInteractionRuleDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -510,12 +591,22 @@ class SystemInteractionRuleDraft(BaseModel):
     concurrent_trigger: str
     resolution_rule: str
 
+    @field_validator("pair", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 class UnderstandingEchoDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     summary: str
     anti_examples: List[str] = Field(default_factory=list)
+
+    @field_validator("anti_examples", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
 
 
 class Step3State(BaseModel):
@@ -529,6 +620,11 @@ class Step3State(BaseModel):
     reduced_master_gdd_md: str = ""
     reduced_gdd_index: Dict[str, Any] = Field(default_factory=dict)
     reduced_requirements: Dict[DisciplineName, Dict[str, Any]] = Field(default_factory=dict)
+
+    @field_validator("system_interaction_matrix", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
 
 
 # ---------------------------------------------------------------------------

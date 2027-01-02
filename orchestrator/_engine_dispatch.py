@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import yaml
 from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request
 from uuid import uuid4
+
+from se_llm.http_client import open_http_request as _open_http_request
 
 from se_contracts.hashing import DELIVERY_INDEX_FIELDS
 from se_contracts.schemas import (
@@ -18,7 +24,17 @@ from se_contracts.schemas import (
     TaskStatus,
 )
 
-from ._engine_helpers import _ScenarioAuthoringRequired, _eng
+from ._engine_helpers import (
+    _ScenarioAuthoringRequired,
+    _eng,
+    heal_pending_rework_tasks,
+    is_l3_reject_total_rework,
+)
+
+
+def urlopen(req, timeout=30.0):
+    """Wrapper delegating to se_llm.open_http_request so loopback bypasses system proxy."""
+    return _open_http_request(req, timeout=timeout)
 
 
 class _EngineDispatchMixin:
@@ -123,6 +139,376 @@ class _EngineDispatchMixin:
         )
         reserved["settled"] = True
 
+    @staticmethod
+    def _is_valid_carried_credential(cred: Any) -> bool:
+        if not isinstance(cred, dict):
+            return False
+        if not str(cred.get("from_spec_version") or "").strip():
+            return False
+        if not str(cred.get("candidate_commit") or "").strip():
+            return False
+        file_hashes = cred.get("file_hashes")
+        if not isinstance(file_hashes, dict) or not file_hashes:
+            return False
+        return all(
+            isinstance(p, str) and bool(p.strip()) and isinstance(h, str) and len(h.strip()) == 64
+            for p, h in file_hashes.items()
+        )
+
+    def _downgrade_carried_tasks_locked(
+        self,
+        session: SessionState,
+        state: Dict[str, Any],
+        task_ids: List[str],
+        *,
+        reason: str,
+        code: str = "CARRIED_REUSE_FALLBACK",
+    ) -> None:
+        carried_store = state.get("carried_reused_tasks")
+        for tid in task_ids:
+            t = session.tasks.get(tid)
+            if t is None:
+                continue
+            if t.state == TaskStatus.SUCCEEDED and getattr(t, "delta_tag", None) == "REUSED":
+                t.state = TaskStatus.READY
+                t.delta_tag = "DIRTY_RERUN"
+                t.last_commit = None
+                t.artifacts = []
+                if isinstance(carried_store, dict):
+                    carried_store.pop(tid, None)
+        msg = f"{code}: {reason}"
+        if msg not in session.warnings:
+            session.warnings.append(msg)
+        self._emit(
+            session,
+            "CONSISTENCY_WARNING",
+            payload={"code": code, "task_ids": list(task_ids), "message": msg},
+        )
+
+    def _reconcile_carried_and_waived_groups_locked(
+        self,
+        session: SessionState,
+        bundle: Any,
+        state: Dict[str, Any],
+        plan_groups: Dict[str, Any],
+        active_groups: set[str],
+        *,
+        group_id: Optional[str] = None,
+    ) -> set[str]:
+        """Activate verified fully-reused/waived groups or queue L3 carried-baseline grants.
+
+        - Fully waived groups (all tasks ``SKIPPED(waiver=True)``) activate in both modes.
+        - Fully reused groups in ``orchestrator`` mode verify every file SHA-256 on ``main``
+          before projecting ``MILESTONE_ACTIVE``; mismatch downgrades to ``DIRTY_RERUN``.
+        - Fully reused groups in ``execution`` mode NEVER self-activate on L2; they are
+          returned in ``carried_execution_candidates`` so L2 dispatches a 0-Token carried
+          grant to L3 and waits for L3's verified ``carried_merge_receipt``.
+        """
+        carried_execution_candidates: set[str] = set()
+        carried_store = state.get("carried_reused_tasks") if isinstance(state.get("carried_reused_tasks"), dict) else {}
+        state_dirty = False
+        progressed = True
+        while progressed:
+            progressed = False
+            for gid, entry in sorted(plan_groups.items()):
+                if gid in active_groups:
+                    continue
+                if any(dep not in active_groups for dep in (entry.get("depends_on") or [])):
+                    continue
+                tids = list(entry.get("task_ids") or [])
+                if not tids:
+                    continue
+                if not all(_eng().is_task_reused_or_waived(session.tasks.get(tid)) for tid in tids):
+                    continue
+                reused_tids = [
+                    tid for tid in tids
+                    if session.tasks[tid].state == TaskStatus.SUCCEEDED
+                    and getattr(session.tasks[tid], "delta_tag", None) == "REUSED"
+                ]
+                if not reused_tids:
+                    # Fully waived group (all SKIPPED with waiver=True): no files to materialize.
+                    now_iso = _eng().utc_now_iso()
+                    state["dispatched"][gid] = {
+                        "group_id": gid,
+                        "group_kind": entry.get("group_kind", "production"),
+                        "status": "MILESTONE_ACTIVE",
+                        "waived": True,
+                        "task_ids": tids,
+                        "activated_at": now_iso,
+                        "budget_reserved": {"calls": 0, "cost": 0.0, "settled": True},
+                    }
+                    active_groups.add(gid)
+                    self._emit(
+                        session,
+                        "E8_MILESTONE_ACTIVE",
+                        payload={"group_id": gid, "waived": True, "task_ids": tids},
+                    )
+                    state_dirty = True
+                    progressed = True
+                    continue
+
+                # Fully reused group: validate L2 credentials first (fail-closed, never fake-green).
+                missing_creds = [
+                    tid for tid in reused_tids
+                    if not self._is_valid_carried_credential(carried_store.get(tid))
+                ]
+                if missing_creds:
+                    self._downgrade_carried_tasks_locked(
+                        session,
+                        state,
+                        reused_tids,
+                        reason=f"复用组 {gid} 缺少完整提交/哈希凭证 ({missing_creds})，已强制重跑。",
+                        code="CARRIED_REUSE_EVIDENCE_MISSING",
+                    )
+                    state_dirty = True
+                    continue
+
+                if self.integration_owner == "orchestrator":
+                    main_ws = self.workspace_mgr.main_workspace(session.project_id)
+                    verified_hashes: Dict[str, str] = {}
+                    mismatch_detail = ""
+                    for tid in reused_tids:
+                        cred = carried_store[tid]
+                        for rel_path, expected_sha in (cred.get("file_hashes") or {}).items():
+                            full = (main_ws / rel_path).resolve()
+                            if not full.is_file():
+                                mismatch_detail = f"主仓库缺少复用文件 {rel_path}"
+                                break
+                            actual_sha = _eng().compute_file_sha256(full)
+                            if actual_sha != expected_sha:
+                                mismatch_detail = f"复用文件 {rel_path} 哈希漂移 ({actual_sha[:12]} != {expected_sha[:12]})"
+                                break
+                            verified_hashes[rel_path] = actual_sha
+                        if mismatch_detail:
+                            break
+                    if mismatch_detail:
+                        self._downgrade_carried_tasks_locked(
+                            session,
+                            state,
+                            reused_tids,
+                            reason=f"复用组 {gid} 主仓库校验未通过: {mismatch_detail}",
+                            code="CARRIED_REUSE_HASH_MISMATCH",
+                        )
+                        state_dirty = True
+                        continue
+
+                    first_cred = carried_store[reused_tids[0]]
+                    from_spec = str(state.get("carried_from_spec") or first_cred.get("from_spec_version") or "")
+                    commit_ref = str(first_cred.get("candidate_commit") or "")
+                    now_iso = _eng().utc_now_iso()
+                    state["dispatched"][gid] = {
+                        "group_id": gid,
+                        "group_kind": entry.get("group_kind", "production"),
+                        "status": "MILESTONE_ACTIVE",
+                        "carried_baseline": True,
+                        "carried_from_spec": from_spec,
+                        "task_ids": tids,
+                        "reused_task_ids": list(reused_tids),
+                        "activated_at": now_iso,
+                        "budget_reserved": {"calls": 0, "cost": 0.0, "settled": True},
+                        "receipt": {
+                            "verdict": "TECH_ACCEPTED",
+                            "status": "MILESTONE_ACTIVE",
+                            "group_id": gid,
+                            "candidate_commit": commit_ref,
+                            "tree_files": verified_hashes,
+                            "carried_from_spec": from_spec,
+                            "verification_mode": "carried_baseline",
+                        },
+                    }
+                    active_groups.add(gid)
+                    self._emit(
+                        session,
+                        "E8_MILESTONE_ACTIVE",
+                        payload={
+                            "group_id": gid,
+                            "carried_baseline": True,
+                            "carried_from_spec": from_spec,
+                            "candidate_commit": commit_ref,
+                        },
+                    )
+                    state_dirty = True
+                    progressed = True
+                else:
+                    # integration_owner == "execution": NEVER self-activate on L2.
+                    if group_id and gid != group_id:
+                        continue
+                    cur = state["dispatched"].get(gid) or {}
+                    if cur.get("status") in (None, "", "TECH_REJECTED", "REWORK_REQUESTED", "DISPATCH_REJECTED"):
+                        carried_execution_candidates.add(gid)
+
+        if state_dirty:
+            self._refresh_dependencies_locked(session)
+            self._save_e1_e8_state(session.project_id, state)
+            self.store.save_session(session)
+        return carried_execution_candidates
+
+    def _verify_carried_merge_receipt(
+        self,
+        session: SessionState,
+        state: Dict[str, Any],
+        gid: str,
+        disp: Dict[str, Any],
+        payload: Dict[str, Any],
+        arts: Dict[str, Any],
+    ) -> Tuple[bool, str]:
+        receipt = payload.get("carried_merge_receipt")
+        if not isinstance(receipt, dict):
+            return False, "缺少 carried_merge_receipt"
+        expected_sha = str(receipt.get("receipt_sha256") or "")
+        body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+        if not expected_sha or _eng().stable_json_sha256(body) != expected_sha:
+            return False, "carried_merge_receipt 摘要校验失败"
+        if (
+            receipt.get("project_id") != session.project_id
+            or receipt.get("spec_version") != session.spec_version
+            or receipt.get("group_id") != gid
+            or receipt.get("authorization_id") != disp.get("authorization_id")
+            or receipt.get("revision_seq") != disp.get("revision_seq")
+        ):
+            return False, "carried_merge_receipt 项目/版本/组/授权身份不匹配"
+        expected_from = str(disp.get("carried_from_spec") or state.get("carried_from_spec") or session.parent_version or "")
+        if expected_from and receipt.get("from_spec_version") != expected_from:
+            return False, f"from_spec_version 不匹配 ({receipt.get('from_spec_version')} != {expected_from})"
+        commit = str(receipt.get("candidate_commit") or "")
+        tree = str(receipt.get("candidate_tree") or "")
+        if not (commit and len(commit) >= 7 and all(c in "0123456789abcdef" for c in commit.lower())):
+            return False, "candidate_commit 无效"
+        if not (tree and len(tree) >= 7 and all(c in "0123456789abcdef" for c in tree.lower())):
+            return False, "candidate_tree 无效"
+        verified_hashes = receipt.get("verified_file_hashes")
+        tree_files = receipt.get("tree_files")
+        if not isinstance(verified_hashes, dict) or not isinstance(tree_files, dict):
+            return False, "缺少 verified_file_hashes 或 tree_files"
+        carried_store = state.get("carried_reused_tasks") if isinstance(state.get("carried_reused_tasks"), dict) else {}
+        reused_tids = list(disp.get("reused_task_ids") or [])
+        if not reused_tids:
+            reused_tids = [
+                tid for tid in (disp.get("task_ids") or [])
+                if tid in session.tasks and getattr(session.tasks[tid], "delta_tag", None) == "REUSED"
+            ]
+        reported_tids = set(receipt.get("reused_task_ids") or [])
+        if not reused_tids or not set(reused_tids) <= reported_tids:
+            return False, "reused_task_ids 覆盖不完整"
+        for tid in reused_tids:
+            cred = carried_store.get(tid)
+            if not self._is_valid_carried_credential(cred):
+                return False, f"L2 缺少 {tid} 复用凭证"
+            art_files = {
+                str(f.get("path")): str(f.get("sha256"))
+                for f in ((arts.get(tid) or {}).get("files") or [])
+                if isinstance(f, dict) and f.get("path")
+            }
+            for rel_path, expected_file_sha in (cred.get("file_hashes") or {}).items():
+                if verified_hashes.get(rel_path) != expected_file_sha:
+                    return False, f"复用文件 {rel_path} verified_file_hashes 不匹配"
+                if tree_files.get(rel_path) != expected_file_sha:
+                    return False, f"复用文件 {rel_path} 未落盘至目标树或哈希漂移"
+                if art_files.get(rel_path) != expected_file_sha:
+                    return False, f"交付附件 {rel_path} 哈希与复用凭证不匹配"
+        return True, ""
+
+    def _try_reload_l3_binding(
+        self,
+        project_id: str,
+        session: SessionState,
+        state: Dict[str, Any],
+        pending: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Attempt one-shot L3 pre-merge binding reconciliation after a stale HTTP 409.
+
+        When L2 switches engine (``force_new_project`` / G1 engine change), L3's
+        ``_loaded_projects.json`` may still hold the previous pre-merge engine or
+        ``plan_sha256`` binding. Returns ``(True, response_body)`` only when L3
+        responds with HTTP 200 OK; any error (older L3 404, already-merged 409,
+        network timeout) fails gracefully and returns ``(False, None)``.
+        """
+        channel = getattr(self, "channel", None)
+        if channel is None:
+            return False, None
+        base_url = str(getattr(channel, "base_url", "") or "").rstrip("/")
+        mode = str(getattr(channel, "mode", "") or "").lower()
+        if not base_url and mode != "http":
+            return False, None
+        has_merged = any(
+            isinstance(rec, dict) and rec.get("status") in ("MILESTONE_ACTIVE", "TECH_ACCEPTED")
+            for rec in (state.get("dispatched") or {}).values()
+        )
+        if has_merged:
+            return False, None
+
+        attachment = pending.get("attachment") if isinstance(pending.get("attachment"), dict) else {}
+        handoff_dir = str(attachment.get("handoff_dir") or session.handoff_dir or "")
+        engine_plugin_id = attachment.get("engine_plugin_id") or (
+            session.tech_profile.engine_plugin_id if session.tech_profile is not None else None
+        )
+        current_plan_sha256 = (
+            ((attachment.get("published_plan") or {}).get("plan_sha256"))
+            or (((state.get("plan") or {}).get("published_plan") or {}).get("plan_sha256"))
+        )
+        api_base = str(getattr(channel, "_api_base", "") or "").rstrip("/")
+        if not api_base:
+            if not base_url:
+                return False, None
+            api_base = f"{base_url}/api" if base_url.endswith("/execution") else f"{base_url}/execution/api"
+        url = f"{api_base}/projects/{quote(str(project_id), safe='')}/reload-binding"
+        body = {
+            "handoff_dir": handoff_dir,
+            "engine_plugin_id": engine_plugin_id,
+            "plan_sha256": current_plan_sha256,
+        }
+        try:
+            req = Request(
+                url,
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=8.0) as resp:
+                status = getattr(resp, "status", None)
+                if status is None:
+                    status = resp.getcode()
+                raw = resp.read()
+                if int(status or 0) != 200:
+                    return False, None
+                parsed: Dict[str, Any] = {}
+                if raw:
+                    try:
+                        loaded = json.loads(raw.decode("utf-8"))
+                        if isinstance(loaded, dict):
+                            parsed = loaded
+                    except Exception:
+                        parsed = {}
+                return True, parsed
+        except HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:
+                pass
+            _eng().logger.info(
+                "L3 reload-binding declined [project=%s http=%s url=%s]",
+                project_id,
+                exc.code,
+                url,
+            )
+            return False, None
+        except (URLError, TimeoutError, ConnectionError, OSError) as exc:
+            _eng().logger.info(
+                "L3 reload-binding skipped [project=%s url=%s]: %s",
+                project_id,
+                url,
+                exc,
+            )
+            return False, None
+        except Exception as exc:
+            _eng().logger.warning(
+                "L3 reload-binding unexpected error [project=%s url=%s]: %s",
+                project_id,
+                url,
+                exc,
+            )
+            return False, None
+
     def dispatch_ready_groups(self, project_id: str, *, group_id: Optional[str] = None) -> Dict[str, Any]:
         """Lock QA acceptance scenarios for SYS tasks, then issue E1_DISPATCH authorizations to L3.
 
@@ -182,8 +568,9 @@ class _EngineDispatchMixin:
                     self.store.save_session(session)
                     self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": exhaustion_reason})
                     return {"dispatched_groups": [], "paused": True, "reason": exhaustion_reason}
-                # 剩余预算已被在途组预留，暂停新派单但不要把项目误判为预算耗尽。
-                return {"dispatched_groups": [], "paused": False, "reason": budget_reason}
+                # 剩余预算已被在途组预留，不要把项目误判为预算耗尽；
+                # 继续走就绪判定以返回各组真实阻断原因（依赖未就绪优先 readiness，
+                # 就绪组才标记 budget），真正派发时仍受 budget_blocked 拦截。
 
             if state.get("paused_by_control"):
                 return {"dispatched_groups": [], "paused": True}
@@ -201,6 +588,46 @@ class _EngineDispatchMixin:
             active_groups = {
                 gid for gid, rec in state["dispatched"].items() if rec.get("status") == "MILESTONE_ACTIVE"
             }
+            carried_execution_candidates = self._reconcile_carried_and_waived_groups_locked(
+                session,
+                bundle,
+                state,
+                plan_groups,
+                active_groups,
+                group_id=group_id,
+            )
+            _dispatched_for_budget = state.get("dispatched") or {}
+
+            def _is_unfinished_plan_group(pgid: str, pentry: Any) -> bool:
+                rec = _dispatched_for_budget.get(pgid) or {}
+                if isinstance(rec, dict):
+                    if rec.get("status") == "MILESTONE_ACTIVE":
+                        return False
+                    if rec.get("cancelled") or rec.get("canceled"):
+                        return False
+                    if str(rec.get("status") or "").upper() in {
+                        "CANCELLED", "CANCELED", "ABANDONED", "REVOKED",
+                    }:
+                        return False
+                if isinstance(pentry, dict) and (pentry.get("cancelled") or pentry.get("canceled")):
+                    return False
+                group_tids = list((pentry or {}).get("task_ids") or []) if isinstance(pentry, dict) else []
+                if group_tids and all(
+                    _eng().is_task_reused_or_waived(session.tasks.get(_tid))
+                    or (
+                        session.tasks.get(_tid) is not None
+                        and session.tasks[_tid].state == TaskStatus.SKIPPED
+                    )
+                    for _tid in group_tids
+                ):
+                    return False
+                return True
+
+            remaining_unfinished_groups = sum(
+                1
+                for _pgid, _pentry in plan_groups.items()
+                if _is_unfinished_plan_group(_pgid, _pentry)
+            )
             # R-02 vertical slice gate: until the pilot slice passes its exit criteria,
             # expansion groups MUST NOT receive new dispatch authorization through
             # this normal entry. Already-emitted pending events are re-sent below
@@ -223,36 +650,79 @@ class _EngineDispatchMixin:
                 # Failed tasks block their entire group for this invocation only.
                 if any("failure" in authored.get(tid, {}) for tid in entry["task_ids"]):
                     continue
-                if gid in pilot_blocked_gids:
+                cur = state["dispatched"].get(gid)
+                cur_rework = (
+                    cur.get("rework")
+                    if isinstance(cur, dict) and isinstance(cur.get("rework"), dict)
+                    else {}
+                )
+                is_rework_reauth = bool(
+                    isinstance(cur, dict)
+                    and (
+                        is_l3_reject_total_rework(cur)
+                        or (
+                            str(cur.get("status") or "") in (
+                                "REWORK_REQUESTED", "DISPATCH_REJECTED",
+                            )
+                            and bool(cur.get("rework_task_ids"))
+                        )
+                    )
+                )
+                if gid in pilot_blocked_gids and not is_rework_reauth:
+                    # R-02 expansion gate guards new expansion grants only: a
+                    # legal rework re-authorization of an already approved
+                    # group must not deadlock behind pilot tasks being reworked.
                     blockers[gid] = {"stage": "pilot", "reason": pilot_gate.get("reason")}
                     # 扩面组在切片通过前不获得授权（不是隐藏：返回明确状态/停因）。
                     continue
-                if budget_blocked:
-                    blockers[gid] = {"stage": "budget", "reason": budget_reason}
+                if gid in carried_execution_candidates:
+                    # Batch B (#09): 全复用组在 integration_owner=execution 模式下必须
+                    # 发送 0-Token 复用基线物化授权至 L3，由 L3 验真物化并回传
+                    # carried_merge_receipt 后才置 MILESTONE_ACTIVE，不走普通 LLM 预算。
+                    candidates.append(entry)
                     continue
-                cur = state["dispatched"].get(gid)
-                if cur and cur.get("status") not in ("TECH_REJECTED", "REWORK_REQUESTED"):
+                if cur and cur.get("status") not in (
+                    "TECH_REJECTED", "REWORK_REQUESTED", "DISPATCH_REJECTED",
+                ):
                     continue
                 rework_ids = set(cur.get("rework_task_ids") or []) if cur else set()
-                if _eng().group_is_ready(session, entry, active_groups, rework_ids=rework_ids or None,
-                                  replaces_inflight=bool(cur and cur.get("criteria_change_id"))):
-                    max_attempts = self._max_attempts()
-                    if any(
-                        (session.tasks.get(tid) is not None)
-                        and session.tasks[tid].attempts_failed >= max_attempts
-                        for tid in (rework_ids or entry["task_ids"])
-                    ):
-                        blockers[gid] = {"stage": "attempts", "limit": max_attempts,
-                                         "attempts": {t: session.tasks[t].attempts_failed for t in entry["task_ids"]}}
-                        continue
-                    candidates.append(entry)
-                else:
+                replaces_inflight = bool(
+                    cur and (
+                        cur.get("criteria_change_id")
+                        or (
+                            cur.get("status") == "REWORK_REQUESTED"
+                            and (
+                                cur_rework.get("source") == "l3_reject_total"
+                                or bool(cur.get("rework_task_ids"))
+                            )
+                        )
+                    )
+                )
+                is_ready = _eng().group_is_ready(
+                    session, entry, active_groups, rework_ids=rework_ids or None,
+                    replaces_inflight=replaces_inflight,
+                )
+                if not is_ready:
                     blockers[gid] = {
                         "stage": "readiness",
                         "missing_active_groups": sorted(set(entry.get("depends_on", [])) - active_groups),
                         "task_states": {t: session.tasks[t].state.value if t in session.tasks else "MISSING"
                                         for t in entry["task_ids"]},
                     }
+                    continue
+                if budget_blocked:
+                    blockers[gid] = {"stage": "budget", "reason": budget_reason}
+                    continue
+                max_attempts = self._max_attempts()
+                if any(
+                    (session.tasks.get(tid) is not None)
+                    and session.tasks[tid].attempts_failed >= max_attempts
+                    for tid in (rework_ids or entry["task_ids"])
+                ):
+                    blockers[gid] = {"stage": "attempts", "limit": max_attempts,
+                                     "attempts": {t: session.tasks[t].attempts_failed for t in entry["task_ids"]}}
+                    continue
+                candidates.append(entry)
 
             # 正式未冻结批次（新批次或旧批次迁移）即使暂无就绪候选，也要
             # 先著写场景并返回批准提案，否则批准入口永远等不到（联调组
@@ -374,29 +844,112 @@ class _EngineDispatchMixin:
 
             dispatch_errors = []
 
+            reconcile_attempted = False
+
             def send_pending(record):
+                nonlocal reconcile_attempted
                 pending = record["pending_event"]
-                try:
-                    self.channel.send_event(
-                        project_id, session.spec_version, "group_dispatched",
-                        pending["payload"], attachment=pending.get("attachment") or {},
-                        event_id=pending["event_id"], emitted_at=pending.get("emitted_at"),
+                last_exc: Optional[Exception] = None
+                for attempt in range(2):
+                    try:
+                        self.channel.send_event(
+                            project_id, session.spec_version, "group_dispatched",
+                            pending["payload"], attachment=pending.get("attachment") or {},
+                            event_id=pending["event_id"], emitted_at=pending.get("emitted_at"),
+                        )
+                        if attempt == 1:
+                            record["binding_reconciled_at"] = _eng().utc_now_iso()
+                        record.pop("last_dispatch_error", None)
+                        return True
+                    except Exception as exc:
+                        last_exc = exc
+                        http_status = (
+                            exc.details.get("http_status")
+                            if isinstance(exc, OrchestratorError) and isinstance(exc.details, dict)
+                            else None
+                        )
+                        is_conflict = (
+                            http_status == 409
+                            or (getattr(exc, "code", None) == "ERR_EXEC_CONFLICT" and http_status is None)
+                        )
+                        if attempt == 0 and not reconcile_attempted and is_conflict:
+                            reconcile_attempted = True
+                            reloaded, reload_resp = self._try_reload_l3_binding(
+                                project_id, session, state, pending
+                            )
+                            if reloaded:
+                                _eng().logger.info(
+                                    "L3 pre-merge binding auto-reconciled [project=%s group=%s]; retrying E1 dispatch",
+                                    project_id,
+                                    record["group_id"],
+                                )
+                                self._emit(
+                                    session,
+                                    "L3_BINDING_AUTO_RECONCILED",
+                                    payload={
+                                        "group_id": record["group_id"],
+                                        "event_id": pending["event_id"],
+                                        "engine_plugin_id": (pending.get("attachment") or {}).get("engine_plugin_id"),
+                                        "plan_sha256": ((pending.get("attachment") or {}).get("published_plan") or {}).get("plan_sha256"),
+                                        "reloaded": True,
+                                        **({"response": self.guard.redact_obj(reload_resp)} if isinstance(reload_resp, dict) and reload_resp else {}),
+                                    },
+                                )
+                                continue
+                        break
+                assert last_exc is not None
+                err_code = getattr(last_exc, "code", type(last_exc).__name__)
+                err_msg = str(last_exc)[:1000]
+                is_channel_mismatch = err_code == "ERR_EXEC_CHANNEL" and "不匹配" in err_msg
+                http_status = last_exc.details.get("http_status") if isinstance(last_exc, OrchestratorError) else None
+                deterministic_reject = (
+                    is_channel_mismatch
+                    or err_code == "ERR_EXEC_CHANNEL"
+                    or http_status in (400, 409, 422)
+                    or (err_code == "ERR_EXEC_CONFLICT" and http_status is None)
+                )
+                error = self.guard.redact_obj({
+                    "group_id": record["group_id"], "event_id": pending["event_id"],
+                    "authorization_id": record["authorization_id"], "at": _eng().utc_now_iso(),
+                    "code": err_code,
+                    "message": err_msg, "retryable": not is_channel_mismatch and not deterministic_reject,
+                    "http_status": http_status,
+                })
+                _eng().logger.warning(
+                    "E1 派单失败 [project=%s group=%s code=%s]: %s",
+                    project_id,
+                    record["group_id"],
+                    error["code"],
+                    error["message"],
+                )
+                record["last_dispatch_error"] = error
+                dispatch_errors.append(error)
+                if deterministic_reject:
+                    # 确定性业务/协议拒绝：不再永久停在 DISPATCH_PENDING 锁死预留，
+                    # 标记为显式失败态并立即释放该组预算预留；网络超时/5xx 瞬态
+                    # 仍保留 DISPATCH_PENDING 以支持重启后同事件重送。
+                    record["status"] = "DISPATCH_REJECTED"
+                    record["dispatch_rejected_at"] = _eng().utc_now_iso()
+                    record.pop("pending_event", None)
+                    for _tid in record.get("task_ids") or []:
+                        _t = session.tasks.get(_tid)
+                        if _t is not None and _t.state == TaskStatus.RUNNING:
+                            _t.state = TaskStatus.READY
+                    if record.get("carried_baseline"):
+                        self._downgrade_carried_tasks_locked(
+                            session,
+                            state,
+                            list(record.get("task_ids") or []),
+                            reason=f"L3 拒绝复用基线物化 ({err_code}): {err_msg}",
+                            code="CARRIED_BASELINE_REJECTED_FALLBACK_RERUN",
+                        )
+                    self._release_group_budget_reservation(
+                        session, state, str(record.get("group_id") or "")
                     )
-                except Exception as exc:
-                    error = self.guard.redact_obj({
-                        "group_id": record["group_id"], "event_id": pending["event_id"],
-                        "authorization_id": record["authorization_id"], "at": _eng().utc_now_iso(),
-                        "code": getattr(exc, "code", type(exc).__name__),
-                        "message": str(exc)[:1000], "retryable": True,
-                        "http_status": exc.details.get("http_status") if isinstance(exc, OrchestratorError) else None,
-                    })
-                    record["last_dispatch_error"] = error
-                    dispatch_errors.append(error)
-                    self._save_e1_e8_state(project_id, state)
-                    self._emit(session, "E1_GROUP_DISPATCH_FAILED", payload=error)
-                    return False
-                record.pop("last_dispatch_error", None)
-                return True
+                self._save_e1_e8_state(project_id, state)
+                self.store.save_session(session)
+                self._emit(session, "E1_GROUP_DISPATCH_FAILED", payload=error)
+                return False
 
             for idx, entry in enumerate(candidates):
                 if entry["group_id"] in pending_gids:
@@ -410,7 +963,7 @@ class _EngineDispatchMixin:
                     for tid in entry["task_ids"]:
                         if resent_rework_ids and tid not in resent_rework_ids:
                             continue
-                        if tid in session.tasks:
+                        if tid in session.tasks and not _eng().is_task_reused_or_waived(session.tasks[tid]):
                             session.tasks[tid].state = TaskStatus.RUNNING
                     if not send_pending(rec):
                         continue
@@ -426,35 +979,93 @@ class _EngineDispatchMixin:
                     self._save_e1_e8_state(project_id, state)
                     self.store.save_session(session)
                     continue
-                candidates_left = max(1, len(candidates) - idx)
-                if session.budget.calls_cap > 0:
-                    calls_left = session.budget.calls_cap - session.budget.calls_used - session.budget.calls_reserved
-                else:
-                    calls_left = 2000
-                if session.budget.cost_cap > 0:
-                    cost_left = round(
-                        session.budget.cost_cap - session.budget.cost_used - session.budget.cost_reserved, 6
-                    )
-                else:
-                    cost_left = 50.0
-                if calls_left <= 0 or cost_left <= 0:
-                    budget_limited = True
-                    budget_limit_reason = "项目剩余预算已被在途任务预留"
-                    break
-                slice_calls = max(1, int(calls_left) // candidates_left)
-                slice_cost = round(float(cost_left) / candidates_left, 6)
-                ok_reserve, reserve_reason = self.guard.reserve_dispatch(
-                    session.budget, est_calls=slice_calls, est_cost=slice_cost
-                )
-                if not ok_reserve:
-                    budget_limited = True
-                    budget_limit_reason = reserve_reason
-                    break
                 gid = entry["group_id"]
+                is_full_carried = gid in carried_execution_candidates
+                carried_store = state.get("carried_reused_tasks") if isinstance(state.get("carried_reused_tasks"), dict) else {}
+                raw_reused_tids = [
+                    tid for tid in entry["task_ids"]
+                    if tid in session.tasks
+                    and session.tasks[tid].state == TaskStatus.SUCCEEDED
+                    and getattr(session.tasks[tid], "delta_tag", None) == "REUSED"
+                ]
+                reused_tids: List[str] = []
+                for _rtid in raw_reused_tids:
+                    _cred = carried_store.get(_rtid)
+                    if self._is_valid_carried_credential(_cred):
+                        reused_tids.append(_rtid)
+                    else:
+                        self._downgrade_carried_tasks_locked(
+                            session,
+                            state,
+                            [_rtid],
+                            reason=f"复用任务 {_rtid} 缺少完整哈希/提交凭证，已降级重跑。",
+                            code="CARRIED_REUSE_EVIDENCE_MISSING",
+                        )
+                        is_full_carried = False
+
+                if is_full_carried:
+                    slice_calls = 0
+                    slice_cost = 0.0
+                else:
+                    candidates_left = max(1, len(candidates) - idx)
+                    denom = max(candidates_left, remaining_unfinished_groups)
+                    if session.budget.calls_cap > 0:
+                        calls_left = session.budget.calls_cap - session.budget.calls_used - session.budget.calls_reserved
+                    else:
+                        calls_left = 2000
+                    if session.budget.cost_cap > 0:
+                        cost_left = round(
+                            session.budget.cost_cap - session.budget.cost_used - session.budget.cost_reserved, 6
+                        )
+                    else:
+                        cost_left = 50.0
+                    if calls_left <= 0 or cost_left <= 0:
+                        budget_limited = True
+                        budget_limit_reason = "项目剩余预算已被在途任务预留"
+                        break
+                    slice_calls = max(1, int(calls_left) // denom)
+                    slice_cost = round(float(cost_left) / denom, 6)
+                    if slice_cost <= 0.0:
+                        # 极小剩余预算下也保持正数份额（不超过剩余预算），避免
+                        # reserve_dispatch 被 0 成本绕过或切片检查失真。
+                        slice_cost = min(round(float(cost_left), 6), 0.000001)
+                        if slice_cost <= 0.0:
+                            slice_cost = float(cost_left) if cost_left > 0 else 0.000001
+                    ok_reserve, reserve_reason = self.guard.reserve_dispatch(
+                        session.budget, est_calls=slice_calls, est_cost=slice_cost
+                    )
+                    if not ok_reserve:
+                        budget_limited = True
+                        budget_limit_reason = reserve_reason
+                        break
                 auth_id = str(uuid4())
                 task_contexts: Dict[str, Any] = {}
                 write_scopes: Dict[str, List[str]] = {}
                 prev_rec = state["dispatched"].get(entry["group_id"]) or {}
+                prev_status = str(prev_rec.get("status") or "")
+                accepted_authorization_id = (
+                    prev_rec.get("accepted_authorization_id")
+                    or prev_rec.get("rework_previous_authorization_id")
+                )
+                if prev_rec.get("authorization_id") and prev_status != "DISPATCH_REJECTED":
+                    # A converted failed greenfield re-dispatch may still carry
+                    # the rejected auth in authorization_id; prefer the explicit
+                    # L3-accepted auth recorded from the revocation receipt.
+                    if not (
+                        prev_status == "REWORK_REQUESTED"
+                        and prev_rec.get("rework_previous_authorization_id")
+                        and accepted_authorization_id
+                    ):
+                        accepted_authorization_id = prev_rec["authorization_id"]
+                last_delivery_meta = (
+                    prev_rec.get("last_delivery_meta")
+                    or prev_rec.get("delivery_meta")
+                )
+                last_delivery_meta = (
+                    deepcopy(last_delivery_meta)
+                    if isinstance(last_delivery_meta, dict) and last_delivery_meta
+                    else None
+                )
                 rework_ids = set(prev_rec.get("rework_task_ids") or [])
                 prev_l2_reports = _eng()._l2_reports_from_receipt(prev_rec.get("receipt"))
                 if not prev_l2_reports:
@@ -473,9 +1084,14 @@ class _EngineDispatchMixin:
                                             seam_constraints_readonly=seam_constraints or None)
                     ctx["writable_paths"] = scope
                     task_contexts[tid] = ctx
-                    # v6.3: only the failed subset is re-produced; already-approved
-                    # items remain WAITING_VERIFY and keep their artifacts in L3.
-                    if not rework_ids or tid in rework_ids:
+                    # v6.3 + Batch B (#09): only actionable tasks enter RUNNING;
+                    # already-approved rework siblings, REUSED+SUCCEEDED tasks,
+                    # and SKIPPED(waiver) tasks keep their satisfied states.
+                    if (
+                        not is_full_carried
+                        and not _eng().is_task_reused_or_waived(task)
+                        and (not rework_ids or tid in rework_ids)
+                    ):
                         task.state = TaskStatus.RUNNING
 
                 budget_slice = {
@@ -497,6 +1113,20 @@ class _EngineDispatchMixin:
                     "budget_slice": budget_slice,
                     "reuse_groups": entry.get("reuse_groups", []),
                 }
+                carried_from_spec = ""
+                if reused_tids:
+                    carried_from_spec = str(
+                        state.get("carried_from_spec")
+                        or session.parent_version
+                        or (carried_store.get(reused_tids[0]) or {}).get("from_spec_version")
+                        or ""
+                    )
+                    e1_payload["reused_task_ids"] = sorted(reused_tids)
+                    e1_payload["carried_baseline"] = {
+                        "from_spec_version": carried_from_spec,
+                        "reused_task_ids": sorted(reused_tids),
+                        "full_group_reused": bool(is_full_carried),
+                    }
                 arch_directive = quality_directives = None
                 if architecture is not None and desc_state is not None:
                     arch_directive = _eng().build_architecture_directive(architecture, entry["task_ids"])
@@ -534,12 +1164,29 @@ class _EngineDispatchMixin:
                             or {}
                         ),
                     }
-                    if (prev_rec.get("rework") or {}).get("release_rework_id"):
-                        e1_payload["rework_directive"].update(
-                            release_rework_id=prev_rec["rework"]["release_rework_id"],
-                            previous_authorization_id=prev_rec["authorization_id"],
-                            rework_generation=prev_rec["rework"]["rework_generation"],
+                    prev_rework = (
+                        prev_rec.get("rework")
+                        if isinstance(prev_rec.get("rework"), dict)
+                        else {}
+                    )
+                    if prev_rework.get("release_rework_id"):
+                        # previous_authorization_id must be the authorization L3
+                        # actually accepted (receipt-bound), never a failed
+                        # DISPATCH_REJECTED authorization_id.
+                        previous_auth = (
+                            prev_rec.get("rework_previous_authorization_id")
+                            or prev_rework.get("previous_authorization_id")
+                            or accepted_authorization_id
                         )
+                        if not previous_auth and prev_status != "DISPATCH_REJECTED":
+                            previous_auth = prev_rec.get("authorization_id")
+                        directive = {
+                            "release_rework_id": prev_rework["release_rework_id"],
+                            "rework_generation": prev_rework.get("rework_generation"),
+                        }
+                        if previous_auth:
+                            directive["previous_authorization_id"] = previous_auth
+                        e1_payload["rework_directive"].update(directive)
                     if prev_rec.get("criteria_change_id"):
                         e1_payload["rework_directive"]["criteria_change_id"] = prev_rec["criteria_change_id"]
                 tech_commit = None if entry.get("group_kind") == "bootstrap" else (
@@ -574,6 +1221,12 @@ class _EngineDispatchMixin:
                     "write_scopes": write_scopes,
                     "task_contexts": task_contexts,
                 }
+                if reused_tids:
+                    attachment["carried_reused_tasks"] = {
+                        tid: deepcopy(carried_store[tid]) for tid in reused_tids
+                    }
+                    if carried_from_spec:
+                        attachment["parent_version"] = carried_from_spec
                 if state["plan"].get("published_plan"):
                     attachment["published_plan"] = state["plan"]["published_plan"]
                 elif state["plan"].get("architecture_hash"):
@@ -615,10 +1268,24 @@ class _EngineDispatchMixin:
                     "budget_reserved": {
                         "calls": slice_calls,
                         "cost": slice_cost,
-                        "settled": False,
+                        "settled": bool(is_full_carried),
                     },
                     "baseline": attachment["baseline"],
                     "task_ids": list(entry["task_ids"]),
+                    **(
+                        {"accepted_authorization_id": accepted_authorization_id}
+                        if accepted_authorization_id else {}
+                    ),
+                    **(
+                        {"last_delivery_meta": last_delivery_meta}
+                        if last_delivery_meta else {}
+                    ),
+                    **({"reused_task_ids": sorted(reused_tids)} if reused_tids else {}),
+                    **(
+                        {"carried_baseline": True, "carried_from_spec": carried_from_spec}
+                        if is_full_carried
+                        else {}
+                    ),
                     **({"rework_task_ids": sorted(rework_ids)} if rework_ids else {}),
                     **(
                         {"previous_l2_reports": prev_l2_reports}
@@ -918,8 +1585,62 @@ class _EngineDispatchMixin:
                         "baseline": payload.get("baseline"),
                         "package_revision": revision,
                     }
+                    if disp.get("carried_baseline") and isinstance(payload.get("carried_merge_receipt"), dict):
+                        ok_carried, carried_reason = self._verify_carried_merge_receipt(
+                            session, state, gid, disp, payload, arts
+                        )
+                        if not ok_carried:
+                            self._downgrade_carried_tasks_locked(
+                                session,
+                                state,
+                                list(disp.get("task_ids") or []),
+                                reason=f"复用基线回执校验失败: {carried_reason}",
+                                code="CARRIED_MERGE_RECEIPT_INVALID",
+                            )
+                            disp["status"] = "TECH_REJECTED"
+                            _reject_business(msg, eid, digest, f"复用基线回执校验失败: {carried_reason}")
+                            continue
+                        carried_receipt = deepcopy(payload["carried_merge_receipt"])
+                        disp["status"] = "MILESTONE_ACTIVE"
+                        disp.pop("pending_event", None)
+                        disp["receipt"] = carried_receipt
+                        disp["carried_merge_receipt"] = carried_receipt
+                        disp["activated_at"] = carried_receipt.get("merged_at") or _eng().utc_now_iso()
+                        disp["delivery_meta"] = {
+                            "candidate_id": payload.get("candidate_id"),
+                            "package_sha256": payload.get("package_sha256"),
+                            "manifest_sha256": payload.get("manifest_sha256"),
+                            "baseline": payload.get("baseline"),
+                            "package_revision": revision,
+                        }
+                        for tid in state["plan"]["groups"][gid]["task_ids"]:
+                            if tid in session.tasks and session.tasks[tid].state == TaskStatus.SUCCEEDED:
+                                session.tasks[tid].last_commit = carried_receipt["candidate_commit"]
+                        received_deliveries.append(gid)
+                        self._emit(
+                            session,
+                            "E8_MILESTONE_ACTIVE",
+                            payload={
+                                "group_id": gid,
+                                "carried_baseline": True,
+                                "carried_from_spec": carried_receipt.get("from_spec_version"),
+                                "candidate_commit": carried_receipt.get("candidate_commit"),
+                            },
+                        )
+                        if eid:
+                            seen_ids[eid] = digest
+                        self._save_e1_e8_state(project_id, state)
+                        self.store.save_session(session)
+                        try:
+                            self.channel.ack_incoming(project_id, session.spec_version, msg)
+                        except Exception as exc:
+                            errors.append({"event_id": eid, "reason": f"ACK 落盘失败: {exc}"})
+                        continue
                     for tid in state["plan"]["groups"][gid]["task_ids"]:
-                        if tid in session.tasks:
+                        if tid in session.tasks and not (
+                            session.tasks[tid].state == TaskStatus.SKIPPED
+                            and bool(getattr(getattr(session.tasks[tid], "skip", None), "waiver", False))
+                        ):
                             session.tasks[tid].state = TaskStatus.WAITING_VERIFY
                     received_deliveries.append(gid)
                     self._emit(session, "E8_DELIVERY_RECEIVED", payload={"group_id": gid})
@@ -1141,6 +1862,33 @@ class _EngineDispatchMixin:
                                     _rework_sync.get("rework_generation"))
             if _rework_sync.get("synced_at") and _rework_marker_after != _rework_marker_before:
                 result["rework_groups"] = list(_rework_sync.get("groups") or [])
+            # Idempotent self-heal for projects already synced before the fix:
+            # a group may already be REWORK_REQUESTED with failed rework tasks
+            # while L3 still reports rework_authorization_required.  Re-collect
+            # those groups from the fresh projection issues, normalize stale
+            # FAILED rework tasks to READY, and re-dispatch this sync pass.
+            if l3_qa_sync is not None:
+                _issues = (
+                    state.get("l3_projection_issues")
+                    if isinstance(state.get("l3_projection_issues"), dict)
+                    else {}
+                )
+                projection_rework = [
+                    str(_gid)
+                    for _gid, _grant in (state.get("dispatched") or {}).items()
+                    if isinstance(_grant, dict)
+                    and isinstance(_issues.get(_gid), dict)
+                    and str(_issues[_gid].get("reason") or "") == "rework_authorization_required"
+                    and is_l3_reject_total_rework(_grant)
+                ]
+                if projection_rework:
+                    healed = heal_pending_rework_tasks(
+                        session, state.get("dispatched") or {}, projection_rework)
+                    if healed:
+                        self.store.save_session(session)
+                        result["rework_healed_tasks"] = healed
+                    result["rework_groups"] = sorted(
+                        set(result.get("rework_groups", ())) | set(projection_rework))
             criteria_rework = [gid for gid, grant in state["dispatched"].items()
                                if ((grant.get("criteria_change_id") and grant.get("status") == "REWORK_REQUESTED")
                                    or ((grant.get("pending_event") or {}).get("payload") or {}).get(

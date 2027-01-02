@@ -357,7 +357,13 @@ class TestAutorunParallelScheduler(unittest.TestCase):
                 ("deliver", None),
             ],
         )
-        self.assertEqual(set(result.keys()), {"snapshot", "steps", "group_id", "delivered", "errors", "stopped_reason"})
+        self.assertEqual(
+            set(result.keys()),
+            {
+                "snapshot", "steps", "group_id", "delivered", "errors", "stopped_reason",
+                "paused_for_human", "stop_category", "pending_review_tasks", "waiting_disposition_tasks",
+            },
+        )
         self.assertEqual(result["errors"], [])
         self.assertIsNone(result["stopped_reason"])
 
@@ -452,7 +458,13 @@ class TestAutorunParallelScheduler(unittest.TestCase):
     def test_steps_and_errors_structure_compatible(self) -> None:
         rt = _FakeRuntime(_four_discipline_items(), submit_delay=0.01, fail_task="AUD-001")
         result = StandaloneExecutionRuntime.autorun_group(rt, PROJECT, group_id=rt.group_id, max_workers=4)
-        self.assertEqual(set(result.keys()), {"snapshot", "steps", "group_id", "delivered", "errors", "stopped_reason"})
+        self.assertEqual(
+            set(result.keys()),
+            {
+                "snapshot", "steps", "group_id", "delivered", "errors", "stopped_reason",
+                "paused_for_human", "stop_category", "pending_review_tasks", "waiting_disposition_tasks",
+            },
+        )
         self.assertEqual(result["group_id"], rt.group_id)
         for step in result["steps"]:
             self.assertIn(step["action"], {"claim", "submit", "approve", "candidate", "deliver"})

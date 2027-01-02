@@ -26,12 +26,21 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / "tests"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from se_contracts.limits import (  # noqa: E402
+    TEST_GATE_FAILURE_OUTPUT_CHARS,
+    clip_head_tail,
+)
+
 DEFAULT_JOBS = max(1, min(8, os.cpu_count() or 1))
 # test_total_merger runs 27 real state-machine tests sequentially; 2026-12-24 L0
 # measured 604.9s on this Windows host (all OK), just over the old 600s module cap.
@@ -710,24 +719,46 @@ def _parse_output(module: str, output: str, returncode: int, elapsed: float) -> 
     return result
 
 
-def _run_module(module: str, timeout: float) -> ModuleResult:
-    env = os.environ.copy()
+def _build_module_env(
+    tmp_dir: Path | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build subprocess environment with an isolated empty model pool file.
+
+    Unless ``SE_TEST_KEEP_REAL_POOL=1`` is explicitly set, each test module
+    gets a fresh temp JSON file via ``SE_MODEL_POOL_PATH`` so pool failover /
+    probe calls inside tests can never contaminate the operator's real
+    ``%LOCALAPPDATA%\\se-game-studio\\model_pool.json`` or fall back to legacy
+    ``.deliberation/_model_pool.json``.
+    """
+    env = dict(base_env) if base_env is not None else os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env["PYTHONUNBUFFERED"] = "1"
+    if tmp_dir is not None and env.get("SE_TEST_KEEP_REAL_POOL") != "1":
+        pool_path = tmp_dir / "model_pool.json"
+        if not pool_path.is_file():
+            pool_path.write_text('{"models": []}\n', encoding="utf-8")
+        env["SE_MODEL_POOL_PATH"] = str(pool_path)
+    return env
+
+
+def _run_module(module: str, timeout: float) -> ModuleResult:
     cmd = [sys.executable, "-m", "unittest", f"tests.{module}"]
     start = time.perf_counter()
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(ROOT),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout if timeout and timeout > 0 else None,
-        )
+        with tempfile.TemporaryDirectory(prefix="se_test_pool_") as tmp_dir:
+            env = _build_module_env(Path(tmp_dir))
+            proc = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout if timeout and timeout > 0 else None,
+            )
         elapsed = time.perf_counter() - start
         return _parse_output(module, proc.stdout or "", proc.returncode, elapsed)
     except subprocess.TimeoutExpired as exc:
@@ -863,7 +894,10 @@ def run_modules(
     return [results[m] for m in modules if m in results]
 
 
-def _failure_details(results: list[ModuleResult], max_chars: int = 20000) -> None:
+def _failure_details(
+    results: list[ModuleResult],
+    max_chars: int = TEST_GATE_FAILURE_OUTPUT_CHARS,
+) -> None:
     failed = [r for r in results if not r.ok]
     if not failed:
         return
@@ -876,8 +910,8 @@ def _failure_details(results: list[ModuleResult], max_chars: int = 20000) -> Non
         if result.detail:
             print(f"[{result.detail}]")
         if len(output) > max_chars:
-            print(output[:max_chars])
-            print(f"... [truncated {len(output) - max_chars} chars]")
+            marker = f"\n... [truncated {len(output) - max_chars} chars] ...\n"
+            print(clip_head_tail(output, max_chars, marker))
         else:
             print(output)
 
@@ -918,6 +952,42 @@ def _print_failures_quiet(results: list[ModuleResult]) -> None:
         print("Flaky modules (passed on retry): " + ", ".join(r.module for r in flaky))
 
 
+# ---------------------------------------------------------------------------
+# impact matrix soft warning step (Item44/45 Wave 0 guardrail)
+# ---------------------------------------------------------------------------
+def run_impact_matrix_soft_check(*, quiet: bool = False, timeout: float = 4.0) -> list[str]:
+    """Run ``tools/check_impact_matrix.py`` as a soft-warning step.
+
+    Never changes the gate exit code; bounded by ``timeout`` (<=5s) so the
+    existing gate logic slows down by at most a few seconds.
+    """
+    script = ROOT / "tools" / "check_impact_matrix.py"
+    if not script.is_file():
+        return []
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except Exception as exc:
+        lines = [f"[impact-matrix] skipped: {exc}"]
+        if not quiet:
+            print(lines[0], flush=True)
+        return lines
+    lines = [ln.rstrip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if quiet:
+        lines = [ln for ln in lines if "[WARN]" in ln or "warnings=" in ln]
+    elif lines:
+        print("\n".join(lines), flush=True)
+    return lines
+
+
 def _validate_jobs(jobs: int) -> int:
     if jobs < 1:
         raise SystemExit("--jobs must be >= 1")
@@ -946,7 +1016,9 @@ def cmd_full(args: argparse.Namespace) -> int:
         _failure_details(results)
     else:
         _print_failures_quiet(results)
-    return _print_summary(results, wall, jobs, title="FULL SUMMARY")
+    rc = _print_summary(results, wall, jobs, title="FULL SUMMARY")
+    run_impact_matrix_soft_check(quiet=args.quiet)
+    return rc
 
 
 def cmd_fast(args: argparse.Namespace) -> int:
@@ -980,7 +1052,9 @@ def cmd_fast(args: argparse.Namespace) -> int:
         _failure_details(results)
     else:
         _print_failures_quiet(results)
-    return _print_summary(results, wall, jobs, title="FAST SUMMARY")
+    rc = _print_summary(results, wall, jobs, title="FAST SUMMARY")
+    run_impact_matrix_soft_check(quiet=args.quiet)
+    return rc
 
 
 def cmd_timing(args: argparse.Namespace) -> int:
@@ -1047,7 +1121,9 @@ def cmd_affected(args: argparse.Namespace) -> int:
             _failure_details(results)
         else:
             _print_failures_quiet(results)
-        return _print_summary(results, wall, jobs, title="AFFECTED (FULL FALLBACK) SUMMARY")
+        rc = _print_summary(results, wall, jobs, title="AFFECTED (FULL FALLBACK) SUMMARY")
+        run_impact_matrix_soft_check(quiet=args.quiet)
+        return rc
     if not args.quiet:
         print(f"test_gate affected: {len(modules)} matched module(s), jobs={jobs}")
     start = time.perf_counter()
@@ -1057,7 +1133,9 @@ def cmd_affected(args: argparse.Namespace) -> int:
         _failure_details(results)
     else:
         _print_failures_quiet(results)
-    return _print_summary(results, wall, jobs, title="AFFECTED SUMMARY")
+    rc = _print_summary(results, wall, jobs, title="AFFECTED SUMMARY")
+    run_impact_matrix_soft_check(quiet=args.quiet)
+    return rc
 
 
 def build_parser() -> argparse.ArgumentParser:

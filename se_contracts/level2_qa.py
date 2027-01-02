@@ -8,8 +8,8 @@ import json
 import logging
 import mimetypes
 import os
+import posixpath
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -24,13 +24,32 @@ from .context import (
     skeleton_review_context,
 )
 from .hashing import compute_file_sha256
+from . import limits as _limits
+from .limits import (
+    L2_QA_FINAL_EXCERPT_TOTAL_CHARS,
+    L2_QA_FINAL_TIER1_RESERVE_CHARS,
+    L2_QA_MANAGED_FILE_MAX_READ_BYTES,
+    L2_QA_RUNTIME_ENTRY_READ_CHARS,
+    L2_QA_SVG_MAX_READ_BYTES,
+    L2_QA_SVG_MAX_TEXT_LABELS,
+    L2_QA_SVG_SUMMARY_SNIPPET_CHARS,
+)
+from .visual_review import (
+    VisualReviewResult,
+    build_visual_review_messages,
+    normalize_image_attachment_to_block,
+    parse_visual_review_response,
+    prepare_visual_frame_attachments,
+)
 from .contract_checks import (
     apply_contract_strength,
     collect_contract_evidence,
     contract_strength_summary,
     evaluate_contract_items,
 )
-from .numeric_grounding import NumericGroundingConfig, extract_numbers
+from . import integ_runtime_contract as _integ_contract
+from .model_pool import normalize_model_bare_name
+from .state_owner import safe_temp_dir
 from .schemas import (
     FAILURE_CATEGORY_VALUES,
     HandoffBundle,
@@ -41,6 +60,7 @@ from .schemas import (
     TaskRecord,
     VerifyFinding,
 )
+from .write_scope import is_path_allowed as _is_path_allowed
 from se_llm import (
     DEFAULT_MAGPIE_API_BASE,
     clamp_http_timeout,
@@ -52,17 +72,118 @@ from se_llm import (
 )
 from se_llm.http_client import (
     DEFAULT_OPENAI_API_BASE,
+    _ENDPOINT_PARAM_CAPS,
+    _ENDPOINT_PARAM_CAPS_LOCK,
     build_messages_http_request,
+    compute_retry_delay,
     default_api_base_for_provider,
     default_api_key_env_for_provider,
+    default_reasoning_guard_chars,
+    get_endpoint_param_caps,
+    is_vision_marked_unsupported,
+    is_vision_unsupported_error,
+    mark_stream_options_unsupported,
+    mark_vision_capability,
     normalize_http_provider,
     normalize_llm_response_to_choices,
+    parse_max_tokens_limit_from_error,
+    read_openai_stream,
     resolve_provider_api_key,
+    update_endpoint_param_caps,
 )
 
 # Logger name kept as the legacy "orchestrator.level2_qa" after the sink into
 # se_contracts so existing log capture/assertions keep matching.
 logger = logging.getLogger("orchestrator.level2_qa")
+
+
+class L2QaUpstreamError(OSError):
+    """Retryable transport-level failure carrying the real upstream error message.
+
+    Subclasses ``OSError`` so the shared ``is_retryable_http_error`` check treats it
+    as a transport failure (retry with backoff) instead of a non-retryable
+    ``ValueError`` that silently swallowed the upstream error into empty content.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        upstream_message: str = "",
+        reason: str = "transport_error",
+        upstream_status: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.upstream_message = upstream_message or message
+        self.reason = reason
+        self.upstream_status = upstream_status
+        self.retryable = True
+
+
+def _clip_error_detail(value: Any, limit: int = 1200, *, tail_ratio: float = 0.7) -> str:
+    """Keep both the head and (preferentially) the tail of long upstream errors."""
+    text = str(value if value is not None else "").replace("\r\n", "\n").strip()
+    if limit <= 0 or len(text) <= limit:
+        return text
+    marker = " …(截断)… "
+    keep = max(0, limit - len(marker))
+    if keep <= 0:
+        return text[-limit:]
+    head_len = int(keep * (1.0 - tail_ratio))
+    tail_len = keep - head_len
+    head = text[:head_len]
+    tail = text[-tail_len:] if tail_len > 0 else ""
+    return f"{head}{marker}{tail}"
+
+
+def extract_upstream_error_message(error_obj: Any) -> str:
+    """Pull a human-readable error message from common provider error shapes."""
+    if error_obj is None:
+        return ""
+    if isinstance(error_obj, str):
+        return error_obj.strip()
+    if isinstance(error_obj, dict):
+        for key in ("message", "error", "detail", "msg", "reason"):
+            value = error_obj.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            if isinstance(value, (dict, list)):
+                nested = extract_upstream_error_message(value)
+                if nested:
+                    return nested
+        try:
+            return json.dumps(error_obj, ensure_ascii=False)
+        except Exception:
+            return str(error_obj)
+    if isinstance(error_obj, list):
+        parts = [extract_upstream_error_message(item) for item in error_obj]
+        return "; ".join(part for part in parts if part)
+    return str(error_obj)
+
+
+def _raise_if_upstream_error(data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    error_obj = data.get("error")
+    if not error_obj:
+        return
+    message = extract_upstream_error_message(error_obj) or _clip_error_detail(error_obj, 1000)
+    status: Optional[int] = None
+    if isinstance(error_obj, dict):
+        for key in ("code", "status", "status_code"):
+            value = error_obj.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                status = value
+                break
+            if isinstance(value, str) and value.strip().isdigit():
+                status = int(value.strip())
+                break
+    raise L2QaUpstreamError(
+        f"L2 QA 上游返回错误响应：{_clip_error_detail(message, 1200)}",
+        upstream_message=_clip_error_detail(message, 4000),
+        reason="transport_error",
+        upstream_status=status,
+    )
 
 __all__ = [
     "logger",
@@ -88,6 +209,7 @@ __all__ = [
     "evaluate_l2_contract_grounding",
     "build_l2_review_messages",
     "run_level2_qa",
+    "run_visual_vlm_review",
 ]
 
 L2_QA_TIMEOUT_DEFAULT_SEC = 180.0
@@ -117,7 +239,6 @@ _L2_QA_RULE_SOURCE_FUNCS = (
     "_refute_package_script_claim",
     "_refute_missing_file_claim",
     "_refute_content_mismatch_claim",
-    "_refute_sys_contract_claim",
     "_split_claim_clauses",
     "_apply_grounding_review",
     "build_l2_review_messages",
@@ -291,16 +412,16 @@ def resolve_l2_qa_route(
     it must run it through ``_redact_l2_qa_text`` (or ``sanitize_l2_qa_config``).
     """
     cfg = qa_config if isinstance(qa_config, dict) else {}
-    model_name = str(cfg.get("model") or ("gpt-4o-mini" if not is_mock_mode else "")).strip()
+    raw_model = str(cfg.get("model") or "").strip()
     raw_fallback = cfg.get("fallback_model")
     fallback_model = raw_fallback.strip() if isinstance(raw_fallback, str) else ""
-    if fallback_model == model_name:
-        fallback_model = ""
     if is_mock_mode:
+        if fallback_model == raw_model:
+            fallback_model = ""
         return {
             "provider": "mock",
             "api_base": "",
-            "model": model_name,
+            "model": raw_model,
             "fallback_model": fallback_model,
             "vision_enabled": False,
         }
@@ -319,16 +440,23 @@ def resolve_l2_qa_route(
             if raw_runtime in _CLI_QA_PROVIDERS
             else (provider if provider in _CLI_QA_PROVIDERS else (raw_runtime or provider))
         )
+        if fallback_model == raw_model:
+            fallback_model = ""
         return {
             "provider": provider if provider in _CLI_QA_PROVIDERS else runtime,
             "adapter": "cli",
             "runtime": runtime,
             "api_base": "",
-            "model": model_name,
+            "model": raw_model,
             "fallback_model": fallback_model,
             "vision_enabled": False,
         }
     provider = normalize_http_provider(provider)
+    # Magpie keeps its own gateway default; other providers never silently reuse
+    # gpt-4o-mini (missing model is surfaced as a clear config error by callers).
+    model_name = raw_model or ("auto/qwen4-max" if provider == "magpie" else "")
+    if fallback_model == model_name or fallback_model == raw_model:
+        fallback_model = ""
     raw_base = str(cfg.get("api_base") or "").strip()
     if raw_base:
         api_base = raw_base.rstrip("/")
@@ -380,12 +508,15 @@ def resolve_l2_qa_call_settings(qa_config: Optional[Dict[str, Any]]) -> Dict[str
     except (TypeError, ValueError):
         base_sec = 2.0
     base_sec = min(base_sec, L2_QA_MAX_BACKOFF_SEC)
+    raw_max_tokens = cfg.get("max_tokens")
     try:
-        tokens = int(cfg.get("max_tokens", 24576))
+        tokens = 24576 if raw_max_tokens is None else int(raw_max_tokens)
     except (TypeError, ValueError):
         tokens = 24576
+    if tokens <= 0:
+        tokens = 24576
     return {
-        "max_tokens": max(1, min(tokens, 32768)),
+        "max_tokens": min(tokens, 32768),
         "timeout_sec": timeout_sec,
         "attempts": attempts,
         "max_retries": max_retries,
@@ -437,7 +568,52 @@ def _qa_response_details(data, parsed):
 
 
 def _read_l2_qa_response(resp: Any, *, stream: bool, timeout: float = 180) -> Dict[str, Any]:
-    """将 OpenAI SSE 增量还原为下游审阅、纠正流程使用的 message。"""
+    """将 OpenAI SSE 增量还原为下游审阅、纠正流程使用的 message。
+
+    流式路径委托共享 ``read_openai_stream``（按 chunk 刷新空闲超时、含推理失控/停滞护栏、
+    严格中间行 JSON/choices 校验及普通 JSON 自动回退）；非流式路径直接整包读取。
+    """
+    if stream:
+        idle_sec = max(0.1, float(timeout or 180.0))
+        outcome = read_openai_stream(
+            resp,
+            idle_timeout_sec=idle_sec,
+            reasoning_guard_seconds=min(idle_sec, 180.0),
+            reasoning_guard_chars=default_reasoning_guard_chars(),
+            reasoning_stall_seconds=45.0,
+            strict_mid_stream_json=True,
+            strict_choices_schema=True,
+            allow_incomplete_read=True,
+            plain_json_fallback=True,
+        )
+        if outcome.timed_out:
+            raise TimeoutError("L2 QA 流式响应读取超时")
+        if outcome.reasoning_runaway:
+            raise TimeoutError("L2 QA 模型推理失控/停滞，未在限定窗口内产出内容")
+        if outcome.too_large:
+            raise ConnectionError("HTTP response exceeds byte limit")
+        if isinstance(outcome.raw, dict):
+            _raise_if_upstream_error(outcome.raw)
+        if outcome.error_message:
+            raise L2QaUpstreamError(
+                f"L2 QA SSE 返回错误事件：{_clip_error_detail(outcome.error_message, 1200)}",
+                upstream_message=_clip_error_detail(outcome.error_message, 4000),
+                reason="transport_error",
+            )
+        if not isinstance(outcome.raw, dict):
+            raise ValueError("L2 QA 模型响应不是 JSON 对象")
+        parsed = outcome.raw
+        choices = parsed.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            choice = dict(choices[0])
+            choice["finish_reason"] = outcome.finish_reason
+            if outcome.reasoning_chars and "reasoning_len" not in choice:
+                choice["reasoning_len"] = outcome.reasoning_chars
+            out: Dict[str, Any] = dict(parsed)
+            out["choices"] = [choice, *choices[1:]]
+            return out
+        return parsed
+
     try:
         body = read_body(resp, timeout)
     except IncompleteRead as exc:
@@ -445,51 +621,9 @@ def _read_l2_qa_response(resp: Any, *, stream: bool, timeout: float = 180) -> Di
             raise
         body = exc.partial
 
-    # 部分网关忽略 stream，直接返回完整 JSON。
-    if not stream or body.lstrip().startswith(b"{"):
-        return json.loads(body.decode("utf-8"))
-
-    parts: List[str] = []
-    reasoning_len = 0
-    finish_reason = None
-    lines = body.splitlines()
-    for index, line in enumerate(lines):
-        line = line.strip()
-        if not line.startswith(b"data:"):
-            continue
-        data = line[5:].strip()
-        if data == b"[DONE]":
-            break
-        if not data:
-            continue
-        try:
-            chunk = json.loads(data)
-        except ValueError:
-            # 断连可能截断最后一个事件。中间事件损坏时不能跳过审阅内容。
-            if index == len(lines) - 1 and parts:
-                break
-            raise
-        if not isinstance(chunk, dict) or "error" in chunk:
-            raise ValueError("L2 QA SSE 返回错误事件")
-        choices = chunk.get("choices")
-        if not choices:  # usage 或心跳
-            continue
-        if not isinstance(choices, list) or not isinstance(choices[0], dict):
-            raise ValueError("L2 QA SSE choices 格式错误")
-        choice = choices[0]
-        delta = choice.get("delta") or {}
-        if not isinstance(delta, dict):
-            raise ValueError("L2 QA SSE delta 格式错误")
-        reasoning_len += len(delta.get("reasoning_content") or "")
-        content = delta.get("content")
-        if isinstance(content, str) and content:
-            parts.append(content)
-        if choice.get("finish_reason"):
-            finish_reason = choice["finish_reason"]
-    choice = {"message": {"content": "".join(parts)}, "finish_reason": finish_reason}
-    if reasoning_len:
-        choice["reasoning_len"] = reasoning_len
-    return {"choices": [choice]}
+    parsed = json.loads(body.decode("utf-8"))
+    _raise_if_upstream_error(parsed)
+    return parsed
 
 
 _CLI_QA_PROVIDERS = ("agy-cli", "gemini-cli", "claude-cli", "codex-cli")
@@ -547,7 +681,7 @@ def _call_l2_qa_cli_model(
     last_error = ""
     for attempt_index in range(total_attempts):
         requests_made += 1
-        with tempfile.TemporaryDirectory(prefix="se-l2-qa-cli-") as cli_cwd:
+        with safe_temp_dir(prefix="se-l2-qa-cli-") as cli_cwd:
             res = client.invoke(
                 "l2_qa",
                 system_prompt,
@@ -589,6 +723,45 @@ def _call_l2_qa_cli_model(
     )
 
 
+_L2_QA_MAX_FORMAT_REBUILDS = 4
+
+
+def _get_endpoint_caps(provider: str, api_base: str, model_name: str) -> Dict[str, Any]:
+    return get_endpoint_param_caps(provider, api_base, model_name)
+
+
+def _update_endpoint_caps(provider: str, api_base: str, model_name: str, **updates: Any) -> None:
+    update_endpoint_param_caps(provider, api_base, model_name, **updates)
+
+
+def _extract_max_tokens_cap(error_text: str) -> Optional[int]:
+    return parse_max_tokens_limit_from_error(error_text)
+
+
+def _swap_max_tokens_key(req: urllib.request.Request) -> urllib.request.Request:
+    payload = json.loads((req.data or b"{}").decode("utf-8"))
+    if isinstance(payload, dict) and "max_tokens" in payload:
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+    return urllib.request.Request(
+        req.full_url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=dict(req.header_items()),
+        method=req.get_method(),
+    )
+
+
+def _messages_contain_images(messages: Sequence[Dict[str, Any]]) -> bool:
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and str(item.get("type") or "").strip().lower() == "image_url":
+                    return True
+    return False
+
+
 def _call_l2_qa_model(
     model_name: str,
     *,
@@ -601,6 +774,7 @@ def _call_l2_qa_model(
     stream: bool = False,
     max_tokens: int = 24576,
     provider: str = "openai",
+    temperature: float = 0.1,
 ) -> Tuple[Dict[str, Any], int]:
     """Single bounded L2 QA HTTP call loop. Every loop iteration is one real request.
 
@@ -609,13 +783,25 @@ def _call_l2_qa_model(
     Native Google/Anthropic calls gracefully fall back to non-stream JSON responses.
     """
     prov = normalize_http_provider(provider)
-    with_rf = True
-    with_temp = True
-    with_reasoning = True
+    caps = _get_endpoint_caps(prov, api_base, model_name)
+    with_rf = not bool(caps.get("no_rf"))
+    with_temp = not bool(caps.get("no_temp"))
+    with_reasoning = not bool(caps.get("no_reasoning"))
+    use_stream = bool(stream) and not bool(caps.get("no_stream"))
+    with_stream_options = not bool(caps.get("no_stream_options"))
+    use_max_completion_tokens = bool(caps.get("use_max_completion_tokens"))
+    effective_max_tokens = int(max_tokens)
+    cached_cap = caps.get("max_tokens_cap")
+    if isinstance(cached_cap, int) and cached_cap > 0 and effective_max_tokens > cached_cap:
+        effective_max_tokens = cached_cap
+
     total_attempts = max(1, int(attempts))
+    attempt_index = 0
+    format_rebuilds = 0
     last_failure: Dict[str, Any] = {}
     requests_made = 0
-    for attempt_index in range(total_attempts):
+    is_glm = normalize_model_bare_name(model_name).startswith("glm")
+    while attempt_index < total_attempts:
         requests_made += 1
         # max_tokens 必须显式给足：服务端默认上限会截断长 findings JSON
         # （Unterminated string），QA 结论整包作废（2026-12-20 真跑实证）。
@@ -623,7 +809,7 @@ def _call_l2_qa_model(
         if with_reasoning:
             # glm 系只认 low/high/max 且默认推理易超时：直接 low；
             # 其余模型 none。400 不兼容时下方去参重建兜底。
-            reasoning_effort = "low" if model_name.lower().startswith("glm") else "none"
+            reasoning_effort = "low" if is_glm else "none"
         req, protocol = build_messages_http_request(
             provider=prov,
             model=model_name,
@@ -633,28 +819,36 @@ def _call_l2_qa_model(
             include_response_format=with_rf,
             include_temperature=with_temp,
             reasoning_effort=reasoning_effort,
-            temperature=0.1,
-            max_tokens=max_tokens,
-            stream=stream,
+            temperature=float(temperature),
+            max_tokens=effective_max_tokens,
+            stream=use_stream,
+            include_stream_options=with_stream_options,
         )
+        if protocol == "openai_compat" and use_max_completion_tokens:
+            req = _swap_max_tokens_key(req)
         use_local_sem = is_loopback_url(req.full_url)
         try:
-            guard = gateway_slot(get_local_gateway_semaphore, timeout_sec) if use_local_sem else nullcontext()
+            guard = (
+                gateway_slot(lambda: get_local_gateway_semaphore(req.full_url), timeout_sec)
+                if use_local_sem
+                else nullcontext()
+            )
             with guard:
                 with open_http_request(req, timeout=timeout_sec) as resp:
                     if protocol == "openai_compat":
-                        raw = _read_l2_qa_response(resp, stream=stream, timeout=timeout_sec)
+                        raw = _read_l2_qa_response(resp, stream=use_stream, timeout=timeout_sec)
                     else:
                         raw = json.loads(read_body(resp, timeout_sec).decode("utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError("L2 QA 模型响应不是 JSON 对象")
+            _raise_if_upstream_error(raw)
             if protocol != "openai_compat":
                 raw = normalize_llm_response_to_choices(raw, protocol)
             return raw, requests_made
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
-                detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
+                detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")
             except Exception as read_exc:
                 logger.debug("L2 QA HTTPError body read failed: %s", read_exc)
             try:
@@ -662,54 +856,136 @@ def _call_l2_qa_model(
             except Exception as close_exc:
                 logger.debug("L2 QA HTTPError close failed: %s", close_exc)
             low = detail.lower()
+            if _messages_contain_images(messages) and is_vision_unsupported_error(exc.code, detail or str(exc.reason)):
+                mark_vision_capability(prov, api_base, model_name, supported=False)
+                raise OrchestratorError(
+                    "ERR_L2_QA_VISION_UNSUPPORTED",
+                    f"L2 QA 模型 {model_name} 不支持多模态图像输入（HTTP {exc.code}）",
+                    {
+                        "reason": "vision_unsupported",
+                        "provider": prov,
+                        "model": model_name,
+                        "api_base": _redact_l2_qa_text(api_base),
+                        "upstream_status": int(exc.code),
+                        "attempts": requests_made,
+                        "upstream_detail": _clip_error_detail(
+                            detail or str(exc.reason),
+                            int(_limits.L2_QA_ERROR_DETAIL_CHARS),
+                        ),
+                    },
+                ) from None
             rebuilt = False
+            cap_updates: Dict[str, Any] = {}
             if exc.code == 400:
                 if protocol == "openai_compat":
-                    if with_reasoning and "reasoning_effort" in low:
+                    if with_reasoning and ("reasoning_effort" in low or ("reasoning" in low and ("effort" in low or "unsupported" in low or "unknown" in low))):
                         # glm 等模型不接受 reasoning_effort=none（只认
                         # low/high/max）：去掉该参数重建请求，不降判卷标准。
                         with_reasoning = False
+                        cap_updates["no_reasoning"] = True
                         rebuilt = True
                     if with_temp and "temperature" in low:
                         with_temp = False
+                        cap_updates["no_temp"] = True
                         rebuilt = True
-                    if with_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
-                        if "temperature" not in low or "response_format" in low or "json_object" in low:
-                            with_rf = False
+                    if with_rf and any(k in low for k in ("response_format", "json_object", "structured_output", "structured output", "json_schema")):
+                        with_rf = False
+                        cap_updates["no_rf"] = True
+                        rebuilt = True
+                    stream_options_mentioned = (
+                        "stream_options" in low
+                        or "include_usage" in low
+                        or "include usage" in low
+                    )
+                    if use_stream and stream_options_mentioned:
+                        mark_stream_options_unsupported(prov, api_base, model_name)
+                        with_stream_options = False
+                        cap_updates["no_stream_options"] = True
+                        rebuilt = True
+                    if (
+                        use_stream
+                        and not stream_options_mentioned
+                        and re.search(r"\bstream(?:ing)?\b", low)
+                    ):
+                        use_stream = False
+                        cap_updates["no_stream"] = True
+                        rebuilt = True
+                    if not use_max_completion_tokens and "max_completion_tokens" in low:
+                        use_max_completion_tokens = True
+                        cap_updates["use_max_completion_tokens"] = True
+                        rebuilt = True
+                    elif ("max_tokens" in low or "max_completion_tokens" in low) and effective_max_tokens > 1024:
+                        parsed_cap = _extract_max_tokens_cap(low)
+                        new_limit = parsed_cap if (parsed_cap is not None and parsed_cap < effective_max_tokens) else max(1024, effective_max_tokens // 2)
+                        if new_limit < effective_max_tokens:
+                            effective_max_tokens = new_limit
+                            cap_updates["max_tokens_cap"] = new_limit
                             rebuilt = True
                 elif protocol == "google_native":
                     if with_temp and "temperature" in low:
                         with_temp = False
+                        cap_updates["no_temp"] = True
                         rebuilt = True
-                    if with_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
+                    if with_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json_mode")):
                         with_rf = False
+                        cap_updates["no_rf"] = True
                         rebuilt = True
                 elif protocol == "anthropic_native":
                     if with_temp and "temperature" in low:
                         with_temp = False
+                        cap_updates["no_temp"] = True
                         rebuilt = True
+                    if "max_tokens" in low and effective_max_tokens > 1024:
+                        parsed_cap = _extract_max_tokens_cap(low)
+                        new_limit = parsed_cap if (parsed_cap is not None and parsed_cap < effective_max_tokens) else max(1024, effective_max_tokens // 2)
+                        if new_limit < effective_max_tokens:
+                            effective_max_tokens = new_limit
+                            cap_updates["max_tokens_cap"] = new_limit
+                            rebuilt = True
             last_failure = {
                 "reason": "http_error",
                 "upstream_status": exc.code,
                 "error_type": "HTTPError",
-                "message": f"HTTP {exc.code}: {(detail or str(exc.reason))[:240]}",
+                "message": f"HTTP {exc.code}: {_clip_error_detail(detail or str(exc.reason), 1200)}",
             }
+            if detail:
+                last_failure["upstream_detail"] = _clip_error_detail(detail, 4000)
+            if rebuilt and format_rebuilds < _L2_QA_MAX_FORMAT_REBUILDS:
+                if cap_updates:
+                    _update_endpoint_caps(prov, api_base, model_name, **cap_updates)
+                format_rebuilds += 1
+                logger.warning(
+                    "L2 QA HTTP 400 参数不兼容重建 %s/%s（provider=%s, model=%s, caps=%s, %s）。",
+                    format_rebuilds,
+                    _L2_QA_MAX_FORMAT_REBUILDS,
+                    prov,
+                    model_name,
+                    sorted(cap_updates.keys()),
+                    _clip_error_detail(last_failure["message"], 600),
+                )
+                continue
             retryable = is_retryable_http_error(exc)
-            if attempt_index + 1 < total_attempts and (rebuilt or retryable):
+            if retryable and attempt_index + 1 < total_attempts:
                 logger.warning(
                     "L2 QA 模型请求第 %s/%s 次失败（provider=%s, model=%s, %s），将重试。",
                     attempt_index + 1,
                     total_attempts,
                     prov,
                     model_name,
-                    last_failure["message"][:200],
+                    _clip_error_detail(last_failure["message"], 600),
                 )
-                if retryable:
-                    time.sleep(min(base_sec * (2**attempt_index), L2_QA_MAX_BACKOFF_SEC))
+                time.sleep(
+                    compute_retry_delay(
+                        attempt_index, exc, base_sec=base_sec, max_sec=L2_QA_MAX_BACKOFF_SEC
+                    )
+                )
+                attempt_index += 1
                 continue
             break
         except (urllib.error.URLError, TimeoutError, HTTPException, OSError, ValueError) as exc:
-            if isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), TimeoutError):
+            if isinstance(exc, L2QaUpstreamError):
+                reason = exc.reason or "transport_error"
+            elif isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), TimeoutError):
                 reason = "timeout"
             elif isinstance(exc, TimeoutError):
                 reason = "timeout"
@@ -722,9 +998,15 @@ def _call_l2_qa_model(
             last_failure = {
                 "reason": reason,
                 "error_type": type(exc).__name__,
-                "message": ("请求超时" if reason == "timeout" else str(exc))[:240],
+                "message": (
+                    "请求超时" if reason == "timeout" else _clip_error_detail(str(exc), 1200)
+                ),
             }
-            retryable = is_retryable_http_error(exc)
+            if isinstance(exc, L2QaUpstreamError):
+                last_failure["upstream_detail"] = _clip_error_detail(exc.upstream_message, 4000)
+                if exc.upstream_status is not None:
+                    last_failure["upstream_status"] = exc.upstream_status
+            retryable = bool(getattr(exc, "retryable", True)) and is_retryable_http_error(exc)
             if retryable and attempt_index + 1 < total_attempts:
                 logger.warning(
                     "L2 QA 模型请求第 %s/%s 次失败（provider=%s, model=%s, %s），将重试。",
@@ -732,9 +1014,14 @@ def _call_l2_qa_model(
                     total_attempts,
                     prov,
                     model_name,
-                    last_failure["message"][:200],
+                    _clip_error_detail(last_failure["message"], 600),
                 )
-                time.sleep(min(base_sec * (2**attempt_index), L2_QA_MAX_BACKOFF_SEC))
+                time.sleep(
+                    compute_retry_delay(
+                        attempt_index, exc, base_sec=base_sec, max_sec=L2_QA_MAX_BACKOFF_SEC
+                    )
+                )
+                attempt_index += 1
                 continue
             break
     failure = last_failure or {"reason": "unknown", "error_type": "Error", "message": "模型调用失败"}
@@ -751,6 +1038,8 @@ def _call_l2_qa_model(
     }
     if failure.get("upstream_status") is not None:
         details["upstream_status"] = failure["upstream_status"]
+    if failure.get("upstream_detail") is not None:
+        details["upstream_detail"] = failure["upstream_detail"]
     message = (
         f"L2 QA 模型 {model_name} 调用失败（{failure.get('reason')}，已尝试 {requests_made} 次，"
         f"单次超时 {timeout_sec:g}s）：{failure.get('message')}"
@@ -784,8 +1073,11 @@ IMAGE_ARTIFACT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 def should_require_spot_check(
     kind: TaskKind,
     config: Dict[str, Any],
+    *,
+    artifact_paths: Optional[Sequence[str]] = None,
+    image_blocks: Optional[Sequence[Any]] = None,
 ) -> bool:
-    """§8.4：默认 AUD 开启人工抽检；未配置视觉模型时 ART 自动加入人工抽检。"""
+    """§8.4：默认 AUD 开启人工抽检；未配置视觉模型或 ART 仅含 SVG 且未附光栅预览图时自动加入人工抽检。"""
     spot_list = list(config.get("policy", {}).get("human_spot_check", ["AUD"]))
     if kind.value in spot_list:
         return True
@@ -798,6 +1090,19 @@ def should_require_spot_check(
         has_vision = bool(qa_cfg.get("vision", False))
         if not has_vision:
             return True
+        # 即使配置了 vision=true，IMAGE_ARTIFACT_SUFFIXES 不含 .svg：
+        # 当调用方提供产物路径或视觉附件且产物仅含 SVG（无任何实际光栅预览图送入视觉模型）时，
+        # 不得误判“已由视觉模型审图”而静默跳过抽检。
+        if artifact_paths is not None or image_blocks is not None:
+            has_attached_images = bool(image_blocks)
+            if not has_attached_images:
+                if artifact_paths is None:
+                    return True
+                suffixes = {Path(str(p)).suffix.lower() for p in artifact_paths if str(p).strip()}
+                has_raster = bool(suffixes & IMAGE_ARTIFACT_SUFFIXES)
+                has_svg = ".svg" in suffixes
+                if has_svg and not has_raster:
+                    return True
     return False
 
 
@@ -845,6 +1150,426 @@ def _normalize_findings(
     return normalized, " ".join(extra_notes)
 
 
+# ---------------------------------------------------------------------------
+# 单包/单组合流 L2 QA 跨写域归责确定性护栏（通用，无项目特判）
+# ---------------------------------------------------------------------------
+
+
+_L2_FAILING_PATH_LINE_RE = re.compile(r"(?::\d+){1,2}$")
+
+
+def _l2_failing_path_candidates(value: Any) -> List[str]:
+    """Normalize a failing_symbol_or_path into repo-relative path candidates.
+
+    Supports ``res://`` prefix removal, ``\\`` -> ``/``, ``:line``/``:line:col``
+    and ``::symbol`` suffix stripping. Free-form prose / non-path symbols return
+    an empty list so callers never treat a vague symbol as a repo file.
+    """
+    if not isinstance(value, str):
+        return []
+    raw = value.strip().strip("`'\"")
+    if not raw or any(ch.isspace() for ch in raw):
+        return []
+    text = raw
+    res_scheme = text.lower().startswith("res://")
+    if res_scheme:
+        text = text[6:]
+    text = text.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    if "::" in text:
+        text = text.split("::", 1)[0]
+    text = _L2_FAILING_PATH_LINE_RE.sub("", text)
+    text = text.strip().rstrip(".,;")
+    if not text or text.startswith("../") or "/../" in text or text.endswith("/.."):
+        return []
+    if ":" in text:
+        return []
+    candidates: List[str] = []
+    if res_scheme and not text.startswith("game/"):
+        candidates.append("game/" + text)
+    candidates.append(text)
+    seen: List[str] = []
+    for item in candidates:
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
+def normalize_l2_failing_path(value: Any, workdir: Optional[Path] = None) -> Optional[str]:
+    """Resolve a finding's failing_symbol_or_path to a real repo file path.
+
+    When ``workdir`` is provided the returned path MUST exist as a file in the
+    candidate worktree (fail-closed: hallucinated paths stay blocking).
+    """
+    candidates = _l2_failing_path_candidates(value)
+    if not candidates:
+        return None
+    if workdir is None:
+        return candidates[0]
+    root = Path(workdir)
+    for candidate in candidates:
+        try:
+            if (root / candidate).is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _l2_path_in_scope(
+    path: str,
+    write_scope: Optional[List[str]],
+    changed_paths: Optional[List[str]],
+) -> bool:
+    normalized = str(path or "").replace("\\", "/")
+    if not normalized:
+        return False
+    changed = {
+        str(item).replace("\\", "/").strip().casefold()
+        for item in (changed_paths or [])
+        if str(item or "").strip()
+    }
+    if normalized.casefold() in changed:
+        return True
+    scopes = [str(item) for item in (write_scope or []) if str(item or "").strip()]
+    if _is_path_allowed(normalized, scopes):
+        return True
+    lowered = normalized.casefold()
+    lowered_scopes = [item.replace("\\", "/").casefold() for item in scopes]
+    return bool(lowered_scopes) and _is_path_allowed(lowered, lowered_scopes)
+
+
+def _l2_published_groups(published_plan: Any) -> Dict[str, Any]:
+    if not isinstance(published_plan, dict):
+        return {}
+    groups = published_plan.get("groups")
+    if isinstance(groups, dict):
+        return groups
+    if published_plan and all(isinstance(v, dict) for v in published_plan.values()):
+        if any(
+            isinstance(v, dict)
+            and any(key in v for key in ("group_id", "task_ids", "item_policies"))
+            for v in published_plan.values()
+        ):
+            return published_plan
+    return {}
+
+
+_L2_SKELETON_GROUP_KINDS = ("bootstrap", "tech", "scaffold", "foundation")
+
+
+def _l2_is_skeleton_group(group_id: str, entry: Any) -> bool:
+    """True for bootstrap/tech skeleton groups that carry broad ``game/`` scope."""
+    if isinstance(entry, dict):
+        kind = str(entry.get("group_kind") or "").strip().lower()
+        if kind in _L2_SKELETON_GROUP_KINDS:
+            return True
+    gid = str(group_id or "").strip().upper()
+    if not gid:
+        return False
+    return gid == "TG-BOOTSTRAP-TECH" or "BOOTSTRAP" in gid
+
+
+def _l2_owner_group_for_finding(
+    failing_path: str,
+    suspect_upstream_task_id: Optional[str],
+    *,
+    current_group_id: Optional[str],
+    published_plan: Any,
+) -> Optional[str]:
+    groups = _l2_published_groups(published_plan)
+    if not groups:
+        return None
+    current = str(current_group_id or "")
+    suspect = str(suspect_upstream_task_id or "").strip()
+    if suspect:
+        for gid, entry in groups.items():
+            if not isinstance(entry, dict):
+                continue
+            group_id = str(entry.get("group_id") or gid)
+            if current and group_id == current:
+                continue
+            task_ids = {str(t) for t in (entry.get("task_ids") or []) if str(t)}
+            policy_ids = {
+                str(key) for key in (entry.get("item_policies") or {})
+                if isinstance(entry.get("item_policies"), dict)
+            }
+            if suspect in task_ids or suspect in policy_ids:
+                return group_id
+    normalized_path = (
+        normalize_l2_failing_path(failing_path)
+        or _norm_rel_path(failing_path)
+    )
+    if not normalized_path:
+        return None
+    group_scores: Dict[str, int] = {}
+    skeleton_flags: Dict[str, bool] = {}
+
+    def _scope_score(scope: str) -> int:
+        scope_text = str(scope or "").strip()
+        if not scope_text:
+            return 0
+        if not _l2_path_in_scope(normalized_path, [scope_text], []):
+            return 0
+        norm_scope = scope_text.replace("\\", "/").strip()
+        while norm_scope.startswith("./"):
+            norm_scope = norm_scope[2:]
+        norm_scope = norm_scope.lstrip("/")
+        body = norm_scope.rstrip("/")
+        if not body:
+            return 0
+        if normalized_path == body and not norm_scope.endswith("/"):
+            # Exact file match outranks any directory prefix.
+            return 1_000_000 + len(body)
+        return len(body)
+
+    for gid, entry in groups.items():
+        if not isinstance(entry, dict):
+            continue
+        group_id = str(entry.get("group_id") or gid)
+        if current and group_id == current:
+            continue
+        skeleton_flags[group_id] = _l2_is_skeleton_group(group_id, entry)
+        scopes: List[str] = []
+        raw_entry_scope = entry.get("write_scope") or entry.get("writable_paths")
+        if isinstance(raw_entry_scope, (list, tuple)):
+            scopes.extend(str(item) for item in raw_entry_scope if str(item or "").strip())
+        policies = entry.get("item_policies")
+        if isinstance(policies, dict):
+            for policy in policies.values():
+                if not isinstance(policy, dict):
+                    continue
+                raw_scope = policy.get("write_scope") or policy.get("writable_paths")
+                if isinstance(raw_scope, (list, tuple)):
+                    scopes.extend(str(item) for item in raw_scope if str(item or "").strip())
+        best = max((_scope_score(scope) for scope in scopes), default=0)
+        if best > 0:
+            group_scores[group_id] = max(best, group_scores.get(group_id, 0))
+    if not group_scores:
+        return None
+    non_skeleton = {
+        gid: score for gid, score in group_scores.items()
+        if not skeleton_flags.get(gid)
+    }
+    # Skeleton/bootstrap groups hold broad scopes (e.g. ``game/``): when a
+    # real business group also matches, always attribute to the business group.
+    candidates = non_skeleton or group_scores
+    top_score = max(candidates.values())
+    winners = [gid for gid, score in candidates.items() if score == top_score]
+    if len(winners) == 1:
+        return winners[0]
+    return None
+
+
+def classify_single_package_l2_finding(
+    finding: Any,
+    *,
+    workdir: Optional[Path],
+    group_write_scope: Optional[List[str]],
+    package_changed_paths: Optional[List[str]],
+    group_task_ids: Any = (),
+    current_group_id: Optional[str] = None,
+    published_plan: Any = None,
+) -> Dict[str, Any]:
+    """Deterministically classify one single-package L2 QA finding.
+
+    Only a FAIL finding whose ``failing_symbol_or_path`` resolves to a real
+    repository file OUTSIDE this group's write scope and OUTSIDE the package's
+    declared changed paths is diverted as a cross-scope upstream observation.
+    Everything ambiguous (no path, non-repo path, in-scope/changed path,
+    REQUIREMENT_DEFECT, suspect owned by this group) stays blocking.
+    """
+    if isinstance(finding, dict):
+        def _get(key: str, default: Any = None) -> Any:
+            return finding.get(key, default)
+    else:
+        def _get(key: str, default: Any = None) -> Any:
+            return getattr(finding, key, default)
+
+    defect_type = str(_get("defect_type") or "").strip().upper()
+    failure_category = str(
+        _get("failure_category") or _get("category") or ""
+    ).strip().upper()
+    suspect = str(_get("suspect_upstream_task_id") or "").strip() or None
+    raw_path = _get("failing_symbol_or_path")
+    result: Dict[str, Any] = {
+        "cross_scope_upstream": False,
+        "reason": "",
+        "failing_path": None,
+        "suspect_upstream_task_id": suspect,
+        "owner_group_id": None,
+        "record": None,
+    }
+    if defect_type == "REQUIREMENT_DEFECT" or failure_category == "REQUIREMENT_DEFECT":
+        result["reason"] = "requirement_defect"
+        return result
+    if workdir is None:
+        result["reason"] = "workdir_missing"
+        return result
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        result["reason"] = "missing_failing_path"
+        return result
+    normalized = normalize_l2_failing_path(raw_path, workdir=workdir)
+    if not normalized:
+        result["reason"] = "not_repo_file"
+        return result
+    result["failing_path"] = normalized
+    current_tasks = {str(t) for t in (group_task_ids or []) if str(t)}
+    if suspect and suspect in current_tasks:
+        result["reason"] = "suspect_in_current_group"
+        return result
+    if _l2_path_in_scope(normalized, group_write_scope, package_changed_paths):
+        result["reason"] = "in_current_group_scope"
+        return result
+    scopes = [str(item) for item in (group_write_scope or []) if str(item or "").strip()]
+    if not scopes and not (suspect and suspect not in current_tasks):
+        result["reason"] = "scope_unknown"
+        return result
+    owner_group = _l2_owner_group_for_finding(
+        normalized,
+        suspect,
+        current_group_id=current_group_id,
+        published_plan=published_plan,
+    )
+    result.update(
+        cross_scope_upstream=True,
+        reason="cross_scope_upstream",
+        owner_group_id=owner_group,
+    )
+    result["record"] = {
+        "ac_id": str(_get("ac_id") or ""),
+        "failing_symbol_or_path": str(raw_path),
+        "failing_path": normalized,
+        "suspect_upstream_task_id": suspect,
+        "owner_group_id": owner_group,
+        "evidence": str(_get("evidence") or ""),
+        "fix_hint": str(_get("fix_hint") or ""),
+        "defect_type": defect_type or None,
+        "failure_category": failure_category or None,
+    }
+    return result
+
+
+def l2_group_write_scope(session: Any, group_entry: Dict[str, Any]) -> List[str]:
+    """Authoritative single-package write-scope union shared by L2/L3."""
+    entry = group_entry if isinstance(group_entry, dict) else {}
+    task_ids = [str(t) for t in (entry.get("task_ids") or [])]
+    policies = entry.get("item_policies")
+    policies = policies if isinstance(policies, dict) else {}
+    engine = getattr(getattr(session, "tech_profile", None), "engine_plugin_id", None)
+    tasks = getattr(session, "tasks", None)
+    tasks = tasks if isinstance(tasks, dict) else {}
+    scopes: List[str] = []
+
+    def _add(raw: Any) -> None:
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text:
+                scopes.append(text)
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    scopes.append(item.strip())
+
+    for tid in task_ids:
+        policy = policies.get(tid) if isinstance(policies.get(tid), dict) else {}
+        if str(policy.get("landing") or "none").lower() == "required":
+            _add(f"game/data/landings/{tid.lower()}/")
+        if _integ_contract.is_integ_task(tid):
+            _add(_integ_contract.runtime_write_scope(engine))
+            continue
+        task = tasks.get(tid)
+        if task is not None:
+            raw_scope = policy.get("write_scope") or getattr(task, "writable_paths", None)
+            _add(raw_scope)
+        elif policy:
+            _add(policy.get("write_scope") or policy.get("writable_paths"))
+    return list(dict.fromkeys(scopes))
+
+
+def l2_package_changed_paths(artifacts: Dict[str, Dict[str, Any]]) -> List[str]:
+    """Paths declared by one package's own artifacts (excludes managed outputs)."""
+    changed: List[str] = []
+    seen: set = set()
+    for artifact in (artifacts or {}).values():
+        if not isinstance(artifact, dict):
+            continue
+        for entry in artifact.get("files") or []:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            path = str(entry["path"]).replace("\\", "/").strip()
+            while path.startswith("./"):
+                path = path[2:]
+            path = path.lstrip("/")
+            if path and path not in seen:
+                seen.add(path)
+                changed.append(path)
+    return sorted(changed)
+
+
+def mark_report_finding_cross_scope(
+    report_entry: Dict[str, Any], finding: Any, record: Dict[str, Any]
+) -> None:
+    """Annotate the serialized QA finding as non-blocking cross-scope audit."""
+    findings = report_entry.get("findings")
+    if not isinstance(findings, list):
+        return
+    target_ac = str(getattr(finding, "ac_id", "") or "")
+    target_ev = str(getattr(finding, "evidence", "") or "")
+    target_path = str(getattr(finding, "failing_symbol_or_path", "") or "")
+    matched = False
+    for fd in findings:
+        if not isinstance(fd, dict) or fd.get("cross_scope_upstream"):
+            continue
+        if str(fd.get("result") or "").upper() != "FAIL":
+            continue
+        if (
+            str(fd.get("ac_id") or "") == target_ac
+            and str(fd.get("evidence") or "") == target_ev
+            and str(fd.get("failing_symbol_or_path") or "") == target_path
+        ):
+            matched = True
+        if not matched:
+            continue
+        fd["cross_scope_upstream"] = True
+        fd["non_blocking_cross_scope"] = True
+        fd["owner_group_id"] = record.get("owner_group_id")
+        fd["failing_path"] = record.get("failing_path")
+        if record.get("suspect_upstream_task_id"):
+            fd["suspect_upstream_task_id"] = record["suspect_upstream_task_id"]
+        return
+    # Fallback: match by ac_id + failing path, then first unmarked FAIL AC.
+    for fd in findings:
+        if not isinstance(fd, dict) or fd.get("cross_scope_upstream"):
+            continue
+        if str(fd.get("result") or "").upper() != "FAIL":
+            continue
+        if (
+            str(fd.get("ac_id") or "") == target_ac
+            and str(fd.get("failing_symbol_or_path") or "") == target_path
+        ):
+            matched = True
+            break
+    if not matched:
+        for fd in findings:
+            if not isinstance(fd, dict) or fd.get("cross_scope_upstream"):
+                continue
+            if str(fd.get("result") or "").upper() != "FAIL":
+                continue
+            if str(fd.get("ac_id") or "") == target_ac:
+                break
+        else:
+            return
+    fd["cross_scope_upstream"] = True
+    fd["non_blocking_cross_scope"] = True
+    fd["owner_group_id"] = record.get("owner_group_id")
+    fd["failing_path"] = record.get("failing_path")
+    if record.get("suspect_upstream_task_id"):
+        fd["suspect_upstream_task_id"] = record["suspect_upstream_task_id"]
+
+
 def _allocate_excerpt_budgets(
     lengths: List[int], *, per_file_limit: int, total_budget: int
 ) -> List[int]:
@@ -883,16 +1608,399 @@ def _allocate_excerpt_budgets(
     return alloc
 
 
+# ---------------------------------------------------------------------------
+# Item44 TrackC：L2 QA / QA-FINAL 摘录优先级与预算常量（通用机制）
+# ---------------------------------------------------------------------------
+# 默认（非契约绑定）摘录预算与关键文件预算同样命名化，避免裸魔数散落。
+_L2_DEFAULT_EXCERPT_MAX_CHARS_PER_FILE = 12000
+_L2_DEFAULT_EXCERPT_MAX_TOTAL_CHARS = 60000
+# 核心模块保底：预算溢出时核心源码/声明/冻结场景优先于文档、生成物与资产索引，
+# 避免核心模块被均分压低到几千字符。
+_L2_CORE_MODULE_MIN_EXCERPT_CHARS = 12000
+_L2_DOC_SUFFIXES = {".md", ".txt", ".rst", ".adoc"}
+_L2_SOURCE_CODE_SUFFIXES = {
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".gd", ".cs", ".py", ".lua",
+}
+_L2_HTML_SCRIPT_SRC_RE = re.compile(
+    r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.I
+)
+_L2_JS_IMPORT_RE = re.compile(
+    r"""(?:import\s+(?:[^'"]*?\sfrom\s+)?|export\s+[^'"]*?\sfrom\s+|require\s*\(\s*)["']([^"']+)["']""",
+    re.I,
+)
+_L2_GODOT_PRELOAD_RE = re.compile(
+    r"""(?:preload|load)\s*\(\s*["']([^"']+)["']\s*\)""", re.I
+)
+
+
+def _l2_join_relative_ref(base_rel: str, ref: str) -> str:
+    """把入口文件内的相对/绝对引用解析为仓库相对 POSIX 路径；越界或外链返回空串。"""
+    raw = str(ref or "").strip()
+    if not raw:
+        return ""
+    raw = raw.split("#", 1)[0].split("?", 1)[0].strip()
+    if not raw or raw.startswith(("http://", "https://", "//", "data:", "blob:")):
+        return ""
+    if raw.startswith("res://"):
+        raw = raw[len("res://"):]
+    raw = raw.replace("\\", "/")
+    if raw.startswith("/"):
+        joined = posixpath.normpath(raw.lstrip("/"))
+    else:
+        base_dir = posixpath.dirname(_norm_rel_path(base_rel))
+        joined = posixpath.normpath(posixpath.join(base_dir, raw))
+    if not joined or joined == "." or joined == ".." or joined.startswith("../"):
+        return ""
+    return joined.lstrip("/")
+
+
+def _l2_referenced_scripts_in_html(html_text: str, html_rel: str) -> List[str]:
+    out: List[str] = []
+    for match in _L2_HTML_SCRIPT_SRC_RE.finditer(str(html_text or "")):
+        rel = _l2_join_relative_ref(html_rel, match.group(1))
+        if rel and rel not in out:
+            out.append(rel)
+    return out
+
+
+def _l2_entry_dependency_paths(
+    workdir: Optional[Path], paths: List[str]
+) -> List[str]:
+    """读取真实入口文件，解析其直接依赖（html script / js import / godot preload）。"""
+    if workdir is None:
+        return []
+    root = Path(workdir)
+    normalized = _l2_normalize_candidate_files(paths)
+    known = set(normalized)
+    deps: List[str] = []
+
+    def _add(rel: str) -> None:
+        if rel and rel in known and rel not in deps:
+            deps.append(rel)
+
+    for rel in normalized:
+        base = rel.rsplit("/", 1)[-1].lower()
+        suffix = "." + base.rsplit(".", 1)[-1] if "." in base else ""
+        is_html = suffix in (".html", ".htm")
+        is_code = suffix in _L2_SOURCE_CODE_SUFFIXES
+        if not (is_html or is_code):
+            continue
+        if not (base in _L2_RUNTIME_ENTRY_NAMES or rel.startswith(("game/src/", "src/"))):
+            continue
+        try:
+            fpath = (root / rel).resolve()
+            if not fpath.is_relative_to(root.resolve()) or not fpath.is_file():
+                continue
+            text = fpath.read_text(encoding="utf-8", errors="replace")[:L2_QA_RUNTIME_ENTRY_READ_CHARS]
+        except Exception:
+            continue
+        if is_html:
+            for ref in _l2_referenced_scripts_in_html(text, rel):
+                _add(ref)
+        else:
+            for pattern in (_L2_JS_IMPORT_RE, _L2_GODOT_PRELOAD_RE):
+                for match in pattern.finditer(text):
+                    _add(_l2_join_relative_ref(rel, match.group(1)))
+    return deps
+
+
+def _l2_resolve_html_runtime_entries(
+    workdir: Optional[Path],
+    paths: List[str],
+    excerpts_by_path: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[str]:
+    """以 index.html 实际引用的脚本作为运行时入口；返回 [] 时调用方回退旧口径。
+
+    构建产物/历史遗留入口（如 web-canvas-ts 的旧 src/main.ts）不会被
+    index.html 引用，因此不再被误列为运行入口。
+    """
+    normalized = _l2_normalize_candidate_files(paths)
+    html_candidates = [
+        rel for rel in normalized
+        if rel.rsplit("/", 1)[-1].lower() in ("index.html", "index.htm")
+        and not _l2_is_test_file(rel)
+    ]
+    if not html_candidates:
+        html_candidates = [
+            rel for rel in normalized
+            if rel.lower().endswith((".html", ".htm")) and not _l2_is_test_file(rel)
+        ]
+    if not html_candidates:
+        return []
+    workdir_root = Path(workdir) if workdir is not None else None
+    resolved: List[str] = []
+    for html_rel in html_candidates:
+        html_text = ""
+        if excerpts_by_path and isinstance(excerpts_by_path.get(html_rel), dict):
+            html_text = str((excerpts_by_path.get(html_rel) or {}).get("content") or "")
+        if not html_text and workdir_root is not None:
+            try:
+                fpath = (workdir_root / html_rel).resolve()
+                if fpath.is_relative_to(workdir_root.resolve()) and fpath.is_file():
+                    html_text = fpath.read_text(encoding="utf-8", errors="replace")[
+                        :L2_QA_RUNTIME_ENTRY_READ_CHARS
+                    ]
+            except Exception:
+                html_text = ""
+        script_refs = _l2_referenced_scripts_in_html(html_text, html_rel)
+        if not script_refs:
+            continue
+        if html_rel not in resolved:
+            resolved.append(html_rel)
+        for ref in script_refs:
+            if _l2_is_test_file(ref):
+                continue
+            if ref not in resolved:
+                resolved.append(ref)
+    return resolved
+
+
+def _l2_artifact_tier(norm_rel: str, *, qa_final_mode: bool = False) -> int:
+    """摘录优先级分层：0=核心源码/入口/SYS 声明/冻结场景/契约，1=其它（QA-FINAL 含叙事/生成索引），2=文档/资产。"""
+    rel = _norm_rel_path(norm_rel).lower()
+    if not rel:
+        return 1
+    name = rel.rsplit("/", 1)[-1]
+    suffix = "." + name.rsplit(".", 1)[-1] if "." in name else ""
+    # 冻结场景与 SYS 声明/契约属于核心轨迹证据，优先于文档与索引。
+    if "/tests/scenarios/" in "/" + rel or rel.startswith("tests/scenarios/"):
+        if suffix in (".yaml", ".yml", ".json"):
+            return 0
+    if name.endswith("_system.json"):
+        return 0
+    if "/contracts/" in "/" + rel and suffix in (".json", ".yaml", ".yml"):
+        return 0
+    if suffix in _L2_DOC_SUFFIXES:
+        return 2
+    if "/generated/" in "/" + rel or name.endswith("_index.json"):
+        return 1 if qa_final_mode else 2
+    if "/assets/" in "/" + rel:
+        return 2
+    if suffix in _L2_SOURCE_CODE_SUFFIXES and (
+        "/src/" in "/" + rel or rel.startswith("src/")
+        or "/scripts/" in "/" + rel or name in _L2_RUNTIME_ENTRY_NAMES
+    ):
+        return 0
+    if name in _L2_RUNTIME_ENTRY_NAMES:
+        return 0
+    if suffix in (".html", ".htm"):
+        return 0
+    return 1
+
+
+_MANAGED_PLATFORM_HASH_CACHE: Optional[Dict[str, frozenset]] = None
+_SVG_ATTR_RE = re.compile(r"""\b(width|height|viewBox)\s*=\s*["']([^"']{1,80})["']""", re.I)
+_SVG_TAG_RE = re.compile(r"<\s*([A-Za-z][A-Za-z0-9:_-]*)\b")
+_SVG_TEXT_CONTENT_RE = re.compile(r"<\s*(?:text|tspan)\b[^>]*>([\s\S]*?)</\s*(?:text|tspan)\s*>", re.I)
+_XML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_SVG_SHAPE_TAGS = frozenset({"rect", "circle", "ellipse", "polygon", "polyline", "line"})
+
+
+def _managed_platform_template_hashes() -> Dict[str, frozenset]:
+    """Build LF-normalized SHA-256 whitelist for unmodified platform-managed read-only files."""
+    global _MANAGED_PLATFORM_HASH_CACHE
+    if _MANAGED_PLATFORM_HASH_CACHE is not None:
+        return _MANAGED_PLATFORM_HASH_CACHE
+
+    from . import tech_scaffold
+
+    tpl_dir = Path(__file__).resolve().parent / "templates"
+    table: Dict[str, set] = {}
+
+    def _add_hash(rel: str, h: str) -> None:
+        norm = _norm_rel_path(rel)
+        clean = str(h or "").strip().lower()
+        if norm and clean:
+            table.setdefault(norm, set()).add(clean)
+
+    def _add_text(rel: str, text: str) -> None:
+        if text:
+            _add_hash(rel, tech_scaffold.template_text_sha256(text))
+
+    def _add_file(rel: str, path: Path) -> None:
+        try:
+            if path.is_file():
+                _add_text(rel, path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+
+    _add_file("game/tools/rule_runtime.mjs", tpl_dir / "rule_runtime.mjs")
+    _add_file("game/src/platform/rule_runtime.mjs", tpl_dir / "rule_runtime.mjs")
+    _add_file("game/src/platform/html5_media_runtime.mjs", tpl_dir / "html5_media_runtime.mjs")
+    _add_file("game/tools/scenario_replay.mjs", tpl_dir / "scenario_replay.mjs")
+    _add_file("game/tools/run_tests.mjs", tpl_dir / "web_canvas_ts_run_tests.mjs")
+    _add_file("game/tools/run_smoke_tests.mjs", tpl_dir / "run_smoke_tests.mjs")
+    _add_file("game/tools/perf_probe.mjs", tpl_dir / "web_canvas_ts_perf_probe.mjs")
+    _add_file("game/tools/save_load_check.mjs", tpl_dir / "web_canvas_ts_save_load_check.mjs")
+    _add_file("game/tools/render_preview.mjs", tpl_dir / "web_canvas_ts_render_preview.mjs")
+
+    try:
+        _add_text("game/tools/build.mjs", tech_scaffold._render_build_mjs())
+        _add_text("game/tools/build_check.mjs", tech_scaffold._render_html5_build_check_mjs())
+    except Exception:
+        pass
+    for h in getattr(tech_scaffold, "LEGACY_RUN_TESTS_TEMPLATE_SHA256", ()):
+        _add_hash("game/tools/run_tests.mjs", h)
+    for h in getattr(tech_scaffold, "LEGACY_RUN_SMOKE_TESTS_TEMPLATE_SHA256", ()):
+        _add_hash("game/tools/run_smoke_tests.mjs", h)
+    for h in getattr(tech_scaffold, "LEGACY_BUILD_MJS_TEMPLATE_SHA256", ()):
+        _add_hash("game/tools/build.mjs", h)
+    for h in getattr(tech_scaffold, "LEGACY_HTML5_MEDIA_RUNTIME_TEMPLATE_SHA256", ()):
+        _add_hash("game/src/platform/html5_media_runtime.mjs", h)
+
+    # Optional html5-web / godot4-2d plugin templates (best-effort, zero hard coupling).
+    repo_root = Path(__file__).resolve().parent.parent
+    try:
+        html_plugin_path = repo_root / "plugins" / "engines" / "html5-web" / "plugin.py"
+        if html_plugin_path.is_file():
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("_se_qa_html5_tpl", html_plugin_path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)  # type: ignore[union-attr]
+                for rel, content in (getattr(mod, "TOOL_FILES", None) or {}).items():
+                    if isinstance(content, str):
+                        _add_text(str(rel), content)
+    except Exception:
+        pass
+    try:
+        godot_plugin_path = repo_root / "plugins" / "engines" / "godot4-2d" / "plugin.py"
+        if godot_plugin_path.is_file():
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("_se_qa_godot_tpl", godot_plugin_path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)  # type: ignore[union-attr]
+                for rel, attr in (
+                    ("game/tools/rule_runtime.gd", "RULE_RUNTIME_GD_TEMPLATE"),
+                    ("game/tools/scenario_replay.gd", "SCENARIO_REPLAY_TEMPLATE"),
+                    ("game/tools/run_unit_tests.gd", "UNIT_TEST_TEMPLATE"),
+                    ("game/tools/perf_probe.gd", "PERF_PROBE_TEMPLATE"),
+                    ("game/tools/save_load_check.gd", "SAVE_LOAD_CHECK_TEMPLATE"),
+                ):
+                    val = getattr(mod, attr, None)
+                    if isinstance(val, str):
+                        _add_text(rel, val)
+    except Exception:
+        pass
+
+    _MANAGED_PLATFORM_HASH_CACHE = {k: frozenset(v) for k, v in table.items()}
+    return _MANAGED_PLATFORM_HASH_CACHE
+
+
+def _try_managed_platform_excerpt(
+    fpath: Path, norm_rel: str, size_bytes: int
+) -> Optional[Dict[str, Any]]:
+    """Return structured metadata summary ONLY when content SHA-256 matches managed template."""
+    allowed = _managed_platform_template_hashes().get(norm_rel)
+    if not allowed or size_bytes > L2_QA_MANAGED_FILE_MAX_READ_BYTES:
+        return None
+    try:
+        raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    from .tech_scaffold import template_text_sha256
+
+    digest = template_text_sha256(raw_text)
+    if digest not in allowed:
+        # Hash mismatch => modified/tampered file; MUST fall back to full text review.
+        return None
+    return {
+        "path": norm_rel,
+        "kind": "managed_platform_file",
+        "managed_platform_file": True,
+        "verified_sha256": digest,
+        "bytes": size_bytes,
+        "size_bytes": size_bytes,
+        "truncated": False,
+        "excerpt_chars": 0,
+    }
+
+
+def _is_svg_asset_path(norm_rel: str) -> bool:
+    low = _norm_rel_path(norm_rel).lower()
+    return low.endswith(".svg") and ("/assets/" in "/" + low or low.startswith("assets/"))
+
+
+def _summarize_svg_asset(
+    fpath: Path, norm_rel: str, size_bytes: int
+) -> Dict[str, Any]:
+    """Produce a compact structural summary for an SVG art asset instead of raw path XML."""
+    try:
+        raw_bytes = fpath.read_bytes()
+    except OSError:
+        raw_bytes = b""
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes[:L2_QA_SVG_MAX_READ_BYTES].decode("utf-8", errors="replace")
+    root_match = re.search(r"<\s*svg\b([^>]*)>", text, re.I)
+    root_attrs: Dict[str, str] = {}
+    if root_match:
+        for attr_m in _SVG_ATTR_RE.finditer(root_match.group(1)):
+            k = attr_m.group(1).lower()
+            root_attrs["viewBox" if k == "viewbox" else k] = attr_m.group(2).strip()
+    path_count = 0
+    shape_count = 0
+    text_count = 0
+    group_count = 0
+    total_elements = 0
+    for tag_m in _SVG_TAG_RE.finditer(text):
+        tag = tag_m.group(1).split(":")[-1].lower()
+        total_elements += 1
+        if tag == "path":
+            path_count += 1
+        elif tag in _SVG_SHAPE_TAGS:
+            shape_count += 1
+        elif tag == "text":
+            text_count += 1
+        elif tag == "g":
+            group_count += 1
+    labels: List[str] = []
+    for txt_m in _SVG_TEXT_CONTENT_RE.finditer(text):
+        clean = re.sub(r"\s+", " ", _XML_TAG_STRIP_RE.sub("", txt_m.group(1))).strip()
+        if clean and clean not in labels:
+            labels.append(clean)
+            if len(labels) >= L2_QA_SVG_MAX_TEXT_LABELS:
+                break
+    snippet_text = " | ".join(labels)[:L2_QA_SVG_SUMMARY_SNIPPET_CHARS]
+    return {
+        "path": norm_rel,
+        "kind": "svg_summary",
+        "svg_summary": True,
+        "bytes": size_bytes,
+        "size_bytes": size_bytes,
+        "sha256": sha256,
+        "width": root_attrs.get("width", ""),
+        "height": root_attrs.get("height", ""),
+        "viewBox": root_attrs.get("viewBox", ""),
+        "element_counts": {
+            "root": 1 if root_match else 0,
+            "path": path_count,
+            "shape": shape_count,
+            "text": text_count,
+            "group": group_count,
+            "total": total_elements,
+        },
+        "text_labels": labels,
+        "snippet": snippet_text,
+        "truncated": False,
+        "excerpt_chars": len(snippet_text),
+    }
+
+
 def collect_artifact_excerpts(
     workdir: Path,
     changed_files: List[str],
     *,
     include_images: bool = False,
-    max_chars_per_file: int = 12000,
-    max_total_chars: int = 60000,
+    max_chars_per_file: int = _L2_DEFAULT_EXCERPT_MAX_CHARS_PER_FILE,
+    max_total_chars: int = _L2_DEFAULT_EXCERPT_MAX_TOTAL_CHARS,
     max_image_bytes: int = 2 * 1024 * 1024,
     priority_paths: Optional[Any] = None,
     bind_source: bool = False,
+    qa_final_mode: bool = False,
+    tier1_reserve_chars: int = 0,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     从尝试工作区真实读取 Worker 产出的文本/代码/SVG 正文及可选视觉预览图，
@@ -901,8 +2009,10 @@ def collect_artifact_excerpts(
     预算分配（2026-12-22 opt_wave7-15 实证修复）：``priority_paths`` 是关键
     文件（契约必备/运行时入口/声明测试，见 ``_l2_excerpt_budget``），按
     ``priority_paths`` 顺序优先全量摘录，单文件硬上限为
-    ``max_chars_per_file``（契约口径 24K，验收绑定时按既有上限放大）；
-    剩余总预算再均分给非关键文本文件。总预算 ``max_total_chars`` 不变。
+    ``max_chars_per_file``（契约口径 64K）；
+    关键文件之后按「核心源码/入口/SYS 声明/冻结场景/契约 → 普通文件 →
+    文档/生成物/资产索引」分层分配剩余预算，核心模块先于文档与生成物占满
+    预算，预算溢出时不会把核心模块压到几千字符。总预算 ``max_total_chars`` 不变。
     此前 O1b 把总预算按文件数均分，关键入口 game/src/main.gd（9166–9354
     字节）被均分上限截断、L2 QA 连续两波以无法核验拒绝 INTEG。
     关键文件超过硬上限（或总预算先被更靠前的关键文件耗尽）时仍如实标
@@ -966,6 +2076,13 @@ def collect_artifact_excerpts(
                 entry["kind"] = "binary"
         entries.append(entry)
 
+    entry_name_set = {_norm_rel_path(e["norm_rel"]) for e in entries}
+    direct_deps = set(_l2_entry_dependency_paths(root_res, list(entry_name_set)))
+
+    def _core_sort_key(entry: Dict[str, Any]) -> Tuple[int, str]:
+        rel = _norm_rel_path(entry["norm_rel"])
+        return (0 if rel in direct_deps else 1, entry["norm_rel"])
+
     def _read_text(entry: Dict[str, Any], limit: int) -> int:
         """按 limit 读取并写入 excerpt，返回实际占用字符数。
 
@@ -989,6 +2106,29 @@ def collect_artifact_excerpts(
         }
         return len(snippet)
 
+    # QA-FINAL 受管平台只读文件摘要化 + SVG 资产结构化摘要（不占正文预算；
+    # 受管文件若内容哈希不匹配白名单，自动回退普通文本审查绝不跳过）。
+    if qa_final_mode:
+        for entry in entries:
+            if entry["kind"] != "text":
+                continue
+            managed_ex = _try_managed_platform_excerpt(
+                entry["fpath"], entry["norm_rel"], entry["size_bytes"]
+            )
+            if managed_ex is not None:
+                entry["kind"] = "managed_platform_file"
+                entry["excerpt"] = managed_ex
+                continue
+            if entry["norm_rel"] in _managed_platform_template_hashes():
+                # 平台受管文件哈希不匹配（疑似被篡改）：提升至关键文件优先级，确保完整原文入审不被大模块挤占截断。
+                if entry["rank"] is None:
+                    entry["rank"] = -1
+            if _is_svg_asset_path(entry["norm_rel"]):
+                entry["kind"] = "svg_summary"
+                entry["excerpt"] = _summarize_svg_asset(
+                    entry["fpath"], entry["norm_rel"], entry["size_bytes"]
+                )
+
     # 关键文件先行：每个取 min(单文件硬上限, 剩余总预算)，小关键文件
     # 只占实际字符数，省下的预算留给后面的关键/非关键文件。
     used_chars = 0
@@ -997,17 +2137,47 @@ def collect_artifact_excerpts(
             limit = min(per_file_cap, max(0, total_budget - used_chars))
             used_chars += _read_text(entry, limit)
 
-    # 非关键文件均分剩余预算（水位填充，见 _allocate_excerpt_budgets）。
+    # 非关键文本文件按层级分配剩余预算：
+    #   核心模块（含真实入口直接依赖）→ 普通文件（QA-FINAL 含叙事/生成索引）→ 文档/资产。
+    # 每层内部仍用 _allocate_excerpt_budgets 水位填充；当配置 tier1_reserve_chars
+    # 时为 Tier 1 保留保底池，防止 Tier 0 吃光总预算导致叙事与索引饿死成 0 字符。
     non_key_text = [
         entry for entry in entries if entry["kind"] == "text" and entry["rank"] is None
     ]
-    allocations = _allocate_excerpt_budgets(
-        [entry["size_bytes"] for entry in non_key_text],
-        per_file_limit=per_file_cap,
-        total_budget=max(0, total_budget - used_chars),
+    core_text: List[Dict[str, Any]] = []
+    middle_text: List[Dict[str, Any]] = []
+    low_text: List[Dict[str, Any]] = []
+    for entry in non_key_text:
+        tier = _l2_artifact_tier(entry["norm_rel"], qa_final_mode=qa_final_mode)
+        if tier == 0:
+            core_text.append(entry)
+        elif tier == 2:
+            low_text.append(entry)
+        else:
+            middle_text.append(entry)
+    core_text.sort(key=_core_sort_key)
+    tier1_need = sum(min(int(e["size_bytes"]), per_file_cap) for e in middle_text)
+    effective_tier1_reserve = (
+        min(max(0, int(tier1_reserve_chars)), total_budget // 3, tier1_need)
+        if middle_text and tier1_reserve_chars > 0
+        else 0
     )
-    for entry, limit in zip(non_key_text, allocations):
-        used_chars += _read_text(entry, limit)
+    for tier_idx, tier_entries in enumerate((core_text, middle_text, low_text)):
+        if not tier_entries:
+            continue
+        remaining = max(0, total_budget - used_chars)
+        if tier_idx == 0 and effective_tier1_reserve > 0:
+            remaining = max(0, remaining - effective_tier1_reserve)
+        if remaining <= 0:
+            allocations = [0] * len(tier_entries)
+        else:
+            allocations = _allocate_excerpt_budgets(
+                [entry["size_bytes"] for entry in tier_entries],
+                per_file_limit=per_file_cap,
+                total_budget=remaining,
+            )
+        for entry, limit in zip(tier_entries, allocations):
+            used_chars += _read_text(entry, limit)
 
     excerpts: List[Dict[str, Any]] = []
     for entry in entries:
@@ -1171,6 +2341,30 @@ def _extract_paths(text: str) -> List[str]:
         if path and path not in paths:
             paths.append(path)
     return paths
+
+
+_L2_AC_NON_MANDATORY_PREFIX_RE = re.compile(
+    r"(?:兼容|参考|例如|比如|示例|如)\s*[（(]?\s*[`'\"]?\s*$"
+)
+
+
+def _extract_ac_declared_test_paths(text: str) -> List[str]:
+    """验收条款里真正以必交付/点名方式出现的测试文件路径。
+
+    仅作为兼容性说明出现的路径（如「兼容 game/tests/replay.test.mjs」）
+    不是本组交付义务，不得被当成声明测试文件误拒。
+    """
+    out: List[str] = []
+    raw = str(text or "")
+    for match in _PATH_TOKEN_RE.finditer(raw):
+        path = _norm_rel_path(match.group(1))
+        if not path or not _l2_is_test_file(path) or path in out:
+            continue
+        before = raw[max(0, match.start() - 32):match.start()]
+        if _L2_AC_NON_MANDATORY_PREFIX_RE.search(before):
+            continue
+        out.append(path)
+    return out
 
 
 def _path_in_known_files(candidate: str, known_paths: set[str]) -> bool:
@@ -1632,21 +2826,7 @@ def _refute_content_mismatch_claim(
     return f"声称文件内容包含 {refuted_literals!r}，但提供的摘录中未出现该片段"
 
 
-# SYS 契约口径单一事实源：build_l2_review_messages 的 sys_guidance 与下方
-# _refute_sys_contract_claim 程序化复核共用同一文本/数值，提示词口径与
-# 剔除口径不漂移。QA 模型无视提示词、按真实时刻/数值出处/场景覆盖反复
-# 误杀符合约定的 SYS 产物时，复核只剔除与明文约定直接矛盾的 clause；
-# 具体行为错误（未触发/数值不符等）一律保留 FAIL，不降验收标准。
-SYS_QA_GUIDANCE = (
-    "SYS 声明式系统验收口径（与生产者/QA 场景作者共享，2026-12-20）："
-    "system.json 的 transitions 是声明式规则，回放器不提供真实时刻/时长，"
-    "按压时长分支靠 on_input 的 mode 区分（mode=similar 触发惩罚、mode=dissimilar 或无 mode 不惩罚）；"
-    "历史按压序列/跨动作节奏判断同样由场景 mode 编码承载，声明式产物不维护真实历史序列，不得以未维护历史序列判 FAIL；"
-    "数值约定：阻力基线1.0、惩罚+1、推进量0.5/阻力（1->0.5、2->0.25、3->0.125，钳制[0,1]，达1转终局并发完成事件）。"
-    "符合该约定的常量赋值不是硬编码作弊，不得以未用真实时刻计算时长为由判 FAIL；"
-    "按回放行为与契约状态/事件是否正确判定。"
-)
-#: 通用 SYS QA 口径（非遗留题材项目）：数值/阈值一律以编译验收契约与 requirement 为准。
+#: 通用 SYS QA 口径：数值/阈值一律以编译验收契约与 requirement 为准。
 SYS_QA_GUIDANCE_GENERIC = (
     "SYS 声明式系统验收口径（通用，契约驱动）："
     "system.json 的 transitions 是声明式规则，回放器不提供真实时刻/时长，"
@@ -1654,25 +2834,8 @@ SYS_QA_GUIDANCE_GENERIC = (
     "数值、阈值、状态名与事件名一律以本任务 acceptance_items（含 TARGET range）与 requirement/state_event_contract 为准，"
     "验收契约明确约定的常量赋值不是硬编码作弊；"
     "按批准场景回放行为与契约状态/事件是否正确判定，不得以未维护真实时长/历史序列判 FAIL。"
-)
-# 遗留 SYS 反驳子系统（xiyou / door_progress / se_drive 白名单）已隔离至
-# se_contracts/_legacy_sys_rebuttal.py；此处原样 re-export 以保持兼容，并确保
-# _L2_QA_RULE_SOURCE_FUNCS 中的 _refute_sys_contract_claim 仍可被
-# get_l2_rule_implementation_digest() 正常 inspect.getsource() 哈希。
-from ._legacy_sys_rebuttal import (
-    SYS_REBUTTAL_TRANSITIONAL,
-    _SYS_AGREED_INCREMENTS,
-    _SYS_AGREED_NUMBERS,
-    _SYS_CONCRETE_DEFECT_RE,
-    _SYS_COVERAGE_CLAIM_RE,
-    _SYS_DEPENDENT_CONCLUSION_RE,
-    _SYS_DURATION_CLAIM_RE,
-    _SYS_NUMERIC_PROVENANCE_RE,
-    _SYS_REBUTTAL_METRIC,
-    _is_legacy_xiyou_sys_context,
-    _refute_sys_contract_claim,
-    _sys_artifact_facts,
-    get_sys_rebuttal_metrics,
+    "注意：steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
+    "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出。"
 )
 
 
@@ -1703,11 +2866,6 @@ def _apply_grounding_review(
     *,
     excerpts: List[Dict[str, Any]],
     changed_files: List[str],
-    task_kind: Any = None,
-    numeric_grounding_mode: Optional[str] = None,
-    replay_passed: bool = False,
-    scenarios_frozen: bool = False,
-    structured_verdict_acs: Optional[set[str]] = None,
 ) -> Tuple[List[VerifyFinding], List[Dict[str, Any]], List[str]]:
     """程序化复核 L2 QA 确定性指控，剔除无根据的 FAIL 依据，保留有根据的 FAIL。"""
     known_paths = {_norm_rel_path(p) for p in changed_files if _norm_rel_path(p)}
@@ -1738,34 +2896,14 @@ def _apply_grounding_review(
             continue
         evaluated: List[List[Any]] = []
         refuted_package_any = False
-        refuted_sys_any = False
         package_tokens: List[str] = []
-        sys_facts = _sys_artifact_facts(text_excerpts, finding.ac_id)
         for clause in clauses:
             pkg_reason = _refute_package_script_claim(clause, package_entries, known_paths)
-            sys_reason = None if finding.ac_id in (structured_verdict_acs or ()) else _refute_sys_contract_claim(
-                clause,
-                ac_id=finding.ac_id,
-                task_kind=task_kind,
-                facts=sys_facts,
-                numeric_grounding_mode=numeric_grounding_mode,
-                replay_passed=replay_passed,
-                scenarios_frozen=scenarios_frozen,
-            )
-            if sys_reason:
-                _SYS_REBUTTAL_METRIC["triggered_clauses"] += 1
-                bucket = str(sys_reason)[:80]
-                _SYS_REBUTTAL_METRIC["triggered_by_reason"][bucket] = (
-                    _SYS_REBUTTAL_METRIC["triggered_by_reason"].get(bucket, 0) + 1)
             reason = (
                 pkg_reason
                 or _refute_missing_file_claim(clause, package_entries, known_paths)
                 or _refute_content_mismatch_claim(clause, text_excerpts)
-                or sys_reason
             )
-            if sys_reason and reason == sys_reason:
-                refuted_sys_any = True
-                _SYS_REBUTTAL_METRIC["triggered_findings"] += 1
             if pkg_reason:
                 refuted_package_any = True
                 for token in _extract_claimed_script_names(clause) + _extract_claimed_script_targets(clause):
@@ -1781,15 +2919,6 @@ def _apply_grounding_review(
                     token and token in clause for token in package_tokens
                 ):
                     item[1] = "与已被证伪的 package.json scripts 指控存在依赖关系"
-        if refuted_sys_any:
-            for item in evaluated:
-                if item[1]:
-                    continue
-                clause = item[0]
-                if _SYS_DEPENDENT_CONCLUSION_RE.search(clause) and not (
-                    _SYS_CONCRETE_DEFECT_RE.search(clause)
-                ):
-                    item[1] = "与已被 SYS 契约口径反驳的指控存在依赖关系的泛化结论"
         kept: List[str] = []
         dropped: List[Tuple[str, str]] = []
         for clause, reason in evaluated:
@@ -1832,8 +2961,23 @@ def _apply_grounding_review(
             )
     if discarded:
         notes.append("[grounding] discarded_findings=" + json.dumps(discarded, ensure_ascii=False))
-    notes.append("[sys_rebuttal_metric] " + json.dumps(get_sys_rebuttal_metrics(), ensure_ascii=False))
     return reviewed, discarded, notes
+
+
+L2_PLACEHOLDER_SEMANTICS_GUIDANCE = (
+    "占位符语义辨别（通用规则）：严禁将元数据注释/说明字段（note/comment/"
+    "description 等非运行时渲染文本）中用于解释用途或禁止事项的“占位”字眼"
+    "机械误判为未实现占位符；真正的未实现占位符是指 TODO/FIXME/空桩逻辑/"
+    "演示假数据或玩家可见的占位文案。"
+)
+L2_SINGLE_PACKAGE_SCOPE_GUIDANCE = (
+    "单包写域边界约束：当处于单组/单包合流验收（payload 中 "
+    "single_package_scope.review_mode='single_package'，并提供本组 write_scope "
+    "与 changed_paths）时，只应针对本组写域或本次变更文件内的缺陷判本组 FAIL；"
+    "对上游只读已合入文件发现的疑似问题必须准确填写 failing_symbol_or_path 与 "
+    "suspect_upstream_task_id，不得把无权修改的上游文件缺陷算作当前组实现失职。"
+    "全工程终检（QA-FINAL）审阅范围是全库，不适用单包写域分流约束。"
+)
 
 
 def build_l2_review_messages(
@@ -1845,6 +2989,9 @@ def build_l2_review_messages(
     *,
     vision_enabled: bool = False,
     candidate_files: Optional[List[str]] = None,
+    bundle: Any = None,
+    review_scope: Optional[Dict[str, Any]] = None,
+    extra_image_attachments: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """构造带真实产出文件正文（及可选视觉预览图）的 L2 审阅消息体。
 
@@ -1866,8 +3013,24 @@ def build_l2_review_messages(
         include_images=vision_enabled,
         **_l2_excerpt_budget(ctx, workdir, changed_files),
     )
+    runtime_frame_meta: List[Dict[str, Any]] = []
+    if extra_image_attachments:
+        for att in extra_image_attachments:
+            block = normalize_image_attachment_to_block(att)
+            if block is None:
+                continue
+            image_blocks.append(block)
+            runtime_frame_meta.append(
+                {
+                    "label": str(att.get("label") or att.get("state") or f"frame_{len(runtime_frame_meta) + 1}"),
+                    "state": str(att.get("state") or ""),
+                    "width": int(att.get("width") or 0),
+                    "height": int(att.get("height") or 0),
+                    "canvas_stats": att.get("canvas_stats") or {},
+                }
+            )
     contract_grounding = evaluate_l2_contract_grounding(
-        task, ctx, workdir, manifest_files, excerpts=excerpts
+        task, ctx, workdir, manifest_files, excerpts=excerpts, bundle=bundle
     )
     payload_obj: Dict[str, Any] = {
         "task_id": task.task_id,
@@ -1886,7 +3049,19 @@ def build_l2_review_messages(
         "artifact_excerpts": excerpts,
         "deterministic_checks": _build_deterministic_checks(excerpts, changed_files),
         **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE} if is_bootstrap_tech else {}),
+        **({"single_package_scope": review_scope} if review_scope else {}),
+        **({"runtime_visual_frames": runtime_frame_meta} if runtime_frame_meta else {}),
     }
+    qa_final_checklist = ctx.get("qa_final_rework_checklist")
+    qa_final_checklist_guidance = ""
+    if qa_final_checklist:
+        payload_obj["qa_final_rework_checklist"] = qa_final_checklist
+        qa_final_checklist_guidance = (
+            "本包携带 QA-FINAL 打回返工整改清单（payload 字段 qa_final_rework_checklist）："
+            "必须逐条核验清单中的每一项终检问题是否已彻底修复，"
+            "任意一条未彻底修复必须判 decision='FAIL'，并在 findings/notes 中明确指出未修复的清单项及证据；"
+            "严禁放行仍有清单遗留缺陷的候选包。"
+        )
     items = payload_obj.get("acceptance_items")
     if isinstance(items, list) and items:
         evaluation = evaluate_contract_items(items, collect_contract_evidence(ctx, l1_report.details))
@@ -1912,8 +3087,10 @@ def build_l2_review_messages(
     art_aud_guidance = ""
     if task.kind == TaskKind.ART:
         art_aud_guidance = (
-            "ART 只按以下客观项验收：文件存在、格式、尺寸、与 index.yaml 一致、req 覆盖、状态变体齐全。"
-            "即使 AC 或契约提及极简风格统一性、负空间、视觉节奏等主观审美，也只在 notes 写 "
+            "ART 只按以下客观项验收：文件存在、格式、尺寸、与 index.yaml 一致、req 覆盖、状态变体齐全，"
+            "以及同物理对象多状态变体的主体形状/轮廓连续性（例如开关灯 on/off 必须保持相同主体形体，"
+            "若关灯是圆形而开灯变成光束等完全无关物体属于客观状态一致缺陷，必须判 FAIL，严禁按主观审美放过）。"
+            "即使 AC 或契约提及极简风格统一性、负空间、视觉节奏等纯主观审美，也只在 notes 写 "
             "REVIEW_REQUIRED 交人工/终验审阅，不阻塞交付，不得据此否决 contract_checks。"
             "纯审美 AC 的 finding 填 PASS，客观项全部通过则 decision 为 PASS。"
             "每个客观缺陷单列 FAIL，写明文件、预期与实测差异。"
@@ -1961,7 +3138,7 @@ def build_l2_review_messages(
                 "不得仅因 initial_state 或规则引用此类内部键而判契约外状态或接口不合契约。"
             )
     if task.kind == TaskKind.SYS:
-        sys_guidance = SYS_QA_GUIDANCE if _is_legacy_xiyou_sys_context(ctx) else SYS_QA_GUIDANCE_GENERIC
+        sys_guidance = SYS_QA_GUIDANCE_GENERIC
     else:
         sys_guidance = ""
     if payload_obj.get("deterministic_verified_acs"):
@@ -1975,6 +3152,9 @@ def build_l2_review_messages(
         + tech_guidance
         + art_aud_guidance
         + contract_guidance
+        + qa_final_checklist_guidance
+        + L2_PLACEHOLDER_SEMANTICS_GUIDANCE
+        + L2_SINGLE_PACKAGE_SCOPE_GUIDANCE
         + "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
         "若判 REQUIREMENT_DEFECT，必须逐字引用需求原文填入 requirement_quote。"
         "强制证据接地规则：任何关于文件缺失、脚本悬空、字段内容不符的 FAIL 指控，"
@@ -2011,6 +3191,10 @@ _ART_OBJECTIVE_DEFECT = re.compile(
     r"未提供|未交付|未落盘|不存在|漏项|不完整|不齐|未覆盖|不全|少了|"
     r"(?:尺寸|宽度|高度|分辨率|viewBox|格式)(?!正确|符合|一致|无误|合规)|解析失败|路径错误|损坏|空文件|"
     r"(?:index(?:\.yaml)?|索引|req(?:_id)?|状态|变体|路径|文件名|文件|资产|条目|绑定|引用|覆盖)(?:声明|记录|内容|数量|与实物|与实际)?(?:不一致|不符|错误|遗漏|不匹配|缺失|缺少|不足)|"
+    r"(?:主体|两态|多态|状态间|开关态|on/off|开关灯).{0,16}(?:形状|轮廓|形体|几何)(?:不一致|割裂|断裂|突变|完全不同|不符|不连续)|"
+    r"(?:形状|轮廓|形体|几何)(?:不一致|割裂|断裂|突变|完全不同)|"
+    r"(?:圆形|主体).{0,10}(?:变成|变为).{0,10}(?:光束|完全不同|无关物体)|"
+    r"STATE_INCONSISTENT|silhouette\s*(?:drift|mismatch|broken|rupture)|shape\s*(?:mismatch|inconsistent|rupture)|"
     r"缺少(?!负空间|留白|视觉节奏|风格|美感)|缺失(?!负空间|留白|视觉节奏|风格|美感)|missing|mismatch|invalid|wrong size|incomplete", re.I
 )
 
@@ -2107,6 +3291,8 @@ def run_level2_qa(
     raise_on_invalid_checks: bool = False,
     qa_config: Dict[str, Any] | None = None,
     approved_scenarios_frozen: bool = False,
+    review_scope: Optional[Dict[str, Any]] = None,
+    extra_image_attachments: Optional[Sequence[Dict[str, Any]]] = None,
     _shard_depth: int = 0,
 ) -> Level2Report:
     """
@@ -2202,11 +3388,25 @@ def run_level2_qa(
         return Level2Report(decision="FAIL", reviewer_model="mock-qa", findings=norm_findings, notes=extra)
 
     if "req_defect_valid" in faults:
-        real_quote = "女儿国"
-        if task.kind == TaskKind.NAR:
-            real_quote = bundle.narrative_requirements.stage_deliverables[0].deliverable_spec[:24]
-        elif task.kind == TaskKind.SYS:
-            real_quote = bundle.system_requirements.stage_deliverables[0].business_rules[0][:24]
+        real_quote = ""
+        if task.kind == TaskKind.NAR and getattr(bundle.narrative_requirements, "stage_deliverables", None):
+            real_quote = str(bundle.narrative_requirements.stage_deliverables[0].deliverable_spec or "")[:24]
+        elif task.kind == TaskKind.SYS and getattr(bundle.system_requirements, "stage_deliverables", None):
+            rules = bundle.system_requirements.stage_deliverables[0].business_rules or []
+            if rules:
+                real_quote = str(rules[0] or "")[:24]
+        elif task.kind == TaskKind.ART and getattr(bundle.art_requirements, "stage_deliverables", None):
+            real_quote = str(bundle.art_requirements.stage_deliverables[0].deliverable_spec or "")[:24]
+        elif task.kind == TaskKind.AUD and getattr(bundle.audio_requirements, "stage_deliverables", None):
+            real_quote = str(bundle.audio_requirements.stage_deliverables[0].deliverable_spec or "")[:24]
+        if not real_quote:
+            for candidate_txt in getattr(bundle, "raw_searchable_texts", None) or ():
+                cleaned = str(candidate_txt or "").strip()
+                if cleaned:
+                    real_quote = cleaned[:24]
+                    break
+        if not real_quote:
+            real_quote = str(getattr(task, "title", "") or "").strip()[:24] or "需求原文"
         findings = [
             VerifyFinding(
                 ac_id=first_ac,
@@ -2277,6 +3477,22 @@ def run_level2_qa(
     vision_enabled = route["vision_enabled"]
 
     is_cli = route.get("adapter") == "cli"
+    if not is_cli and not str(model_name or "").strip():
+        logger.error("L2 QA 配置错误：provider=%s 未指定 model。", provider)
+        raise OrchestratorError(
+            "ERR_CONFIG_INVALID",
+            (
+                f"L2 QA 配置错误：provider={provider} 未指定 model，"
+                "拒绝兜底使用 gpt-4o-mini / auto/qwen4-max 等默认模型。"
+            ),
+            {
+                "provider": provider,
+                "model": "",
+                "reason": "missing_model",
+                "config_key": "qa_verifier.model",
+                "verdict": "NO_VERDICT",
+            },
+        )
     cli_runtime = str(route.get("runtime") or provider) if is_cli else ""
     key_env = str(cfg.get("api_key_env") or "").strip()
     if is_cli:
@@ -2326,7 +3542,9 @@ def run_level2_qa(
             notes="L2 审阅缺少真实产出文件或存在缺失路径，确定性拒绝通过。",
         )
 
-    gate = evaluate_l2_contract_grounding(task, ctx, workdir, manifest_files, excerpts=api_excerpts)
+    gate = evaluate_l2_contract_grounding(
+        task, ctx, workdir, manifest_files, excerpts=api_excerpts, bundle=bundle
+    )
     if ctx.get("acceptance_contract_sha256") and gate.get("truncated_key_files"):
         incomplete = set(gate["truncated_key_files"])
         if _shard_depth == 0 and len(effective_files) > 1:
@@ -2341,7 +3559,7 @@ def run_level2_qa(
                         **_l2_excerpt_budget(ctx, workdir, shard),
                     )
                     shard_gate = evaluate_l2_contract_grounding(
-                        task, ctx, workdir, manifest_files, excerpts=shard_excerpts
+                        task, ctx, workdir, manifest_files, excerpts=shard_excerpts, bundle=bundle
                     )
                     if shard_gate.get("truncated_key_files"):
                         shards_fit = False
@@ -2366,6 +3584,8 @@ def run_level2_qa(
                             raise_on_invalid_checks=raise_on_invalid_checks,
                             qa_config=qa_config,
                             approved_scenarios_frozen=approved_scenarios_frozen,
+                            review_scope=review_scope,
+                            extra_image_attachments=extra_image_attachments,
                             _shard_depth=_shard_depth + 1,
                         )
                         for shard in shards
@@ -2389,9 +3609,16 @@ def run_level2_qa(
         effective_files,
         vision_enabled=vision_enabled,
         candidate_files=manifest_files,
+        bundle=bundle,
+        review_scope=review_scope,
+        extra_image_attachments=extra_image_attachments,
     )
 
-    stream = cfg.get("stream") is True
+    raw_stream = cfg.get("stream")
+    if raw_stream is None:
+        stream = (not is_cli) and provider not in ("google", "anthropic")
+    else:
+        stream = raw_stream is True
     settings = resolve_l2_qa_call_settings(cfg)
     timeout_sec = float(settings["timeout_sec"])
     attempts = int(settings["attempts"])
@@ -2599,26 +3826,6 @@ def run_level2_qa(
     # （与 level1 同一配置解析；L1 未记录模式时按环境默认 warn），场景是否
     # 批准冻结由调用方显式断言（默认 False，不凭空放行覆盖类指控）。
     l1_details = l1_report.details if isinstance(l1_report.details, dict) else {}
-    numeric_detail = l1_details.get("numeric_grounding")
-    numeric_mode = (
-        str(numeric_detail.get("mode") or "").strip().lower()
-        if isinstance(numeric_detail, dict)
-        else str(ctx.get("numeric_grounding_mode") or "")
-    ) or NumericGroundingConfig.from_env().mode
-    replay_detail = l1_details.get("sys_replay")
-    per_scenario = (
-        replay_detail.get("per_scenario_results")
-        if isinstance(replay_detail, dict)
-        else None
-    )
-    replay_passed = bool(
-        isinstance(replay_detail, dict)
-        and str(replay_detail.get("run_mode") or "") != "NONE"
-        and not replay_detail.get("errors")
-        and isinstance(per_scenario, list)
-        and per_scenario
-        and all(isinstance(item, dict) and item.get("passed") for item in per_scenario)
-    )
     contract_items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
     contract_evidence = collect_contract_evidence(ctx, l1_details) if contract_items else {}
     contract_eval = evaluate_contract_items(contract_items, contract_evidence) if contract_items else None
@@ -2626,11 +3833,6 @@ def run_level2_qa(
         norm_findings,
         excerpts=api_excerpts,
         changed_files=effective_files,
-        task_kind=task.kind,
-        numeric_grounding_mode=numeric_mode,
-        replay_passed=replay_passed,
-        scenarios_frozen=approved_scenarios_frozen,
-        structured_verdict_acs={v["ac_id"] for v in (contract_eval or {}).get("verdicts", [])},
     )
     remaining_fail = any(f.result == "FAIL" for f in norm_findings)
     decision = "FAIL" if remaining_fail else decision_values
@@ -2640,27 +3842,6 @@ def run_level2_qa(
         grounding_override = True
     # L2-4：确定性契约预检 + 结构化 contract_checks 校验（仅真实 API 审阅；无
     # output_contract 的旧手写上下文 gate_active=False，保持旧行为）。
-    _sys_facts = _sys_artifact_facts(
-        {
-            _norm_rel_path(e.get("path")): {
-                "content": str(e.get("content") or ""),
-                "truncated": bool(e.get("truncated")),
-            }
-            for e in api_excerpts
-            if isinstance(e, dict) and e.get("kind") == "text"
-        },
-        f"{task.req_id}-AC1",
-    )
-    _sys_verified = bool(
-        task.kind == TaskKind.SYS
-        and replay_passed
-        and approved_scenarios_frozen
-        and _sys_facts
-        and _sys_facts["mode_similar"]
-        and _sys_facts["increments_agreed"]
-        and _sys_facts["terminal"]
-        and _sys_facts["has_se_drive"]
-    )
     decision, norm_findings, gate_notes, _contract_gate = _apply_l2_contract_gate(
         task=task,
         ctx=ctx,
@@ -2671,8 +3852,8 @@ def run_level2_qa(
         findings=norm_findings,
         decision=decision,
         acs=acs,
-        sys_facts_verified=_sys_verified,
         contract_evaluation=contract_eval,
+        bundle=bundle,
     )
     strength_notes = ""
     if contract_items:
@@ -2793,8 +3974,10 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
 L2_CONTRACT_GATE_VERSION = "l2-contract-gate-v1"
 # 2026-12-21 真跑实证：旧值 10000/30000 名为放大实则小于默认 12000/60000，
 # 联调集成测试 10115 字节被截断，L2 QA 以无法核验连续两版打回 INTEG。
-_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 24000
-_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 90000
+# Item 36：面向任意 2D 游戏，常见 25~60 KB 主入口脚本（main.gd/main.js/main.tscn/
+# index.html）必须完整呈现给 L2 QA 与 QA-FINAL；关键文件超出 64K 仍按既有规则标截断阻断。
+_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 64000
+_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 160000
 # 运行时入口文件名（与 evaluate_l2_contract_grounding 的 runtime_entry_files
 # 推导同口径）：摘录预算与关键文件状态必须认同一批关键文件，否则入口
 # 没被优先摘录却被按截断拒绝（2026-12-22 main.gd 实证）。
@@ -2824,30 +4007,49 @@ def _l2_excerpt_budget(ctx: Dict[str, Any], workdir=None, paths=()) -> Dict[str,
     关键文件（priority_paths，有序）与 contract_grounding 的 key_paths
     同口径：契约必备文件 → 候选清单里的运行时入口 → 声明测试文件 →
     AC 点名路径。所有契约路径都带优先级（此前只有验收绑定分支带，
-    其余契约审阅的关键入口会被均分预算截断）；验收绑定分支另按既有
-    上限放大单文件/总预算（48K/150K）并绑定源文件摘要。
+    其余契约审阅的关键入口会被均分预算截断）；验收绑定分支绑定源文件摘要，
+    并使用同一套 64K 单文件 / 160K 总预算（关键入口按最高优先级先分配完整
+    摘录，不被次要辅助文件挤占）。
     """
     if isinstance(ctx, dict) and isinstance(ctx.get("output_contract"), dict):
         output = ctx["output_contract"]
+        is_qa_final = (
+            str(ctx.get("task_id") or "").strip().upper() == "QA-FINAL"
+            or str(ctx.get("kind") or "").strip().upper() == "QA_FINAL"
+        )
         budget: Dict[str, Any] = {
             "max_chars_per_file": _L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE,
-            "max_total_chars": _L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS,
+            "max_total_chars": (
+                L2_QA_FINAL_EXCERPT_TOTAL_CHARS
+                if is_qa_final
+                else _L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS
+            ),
         }
+        if is_qa_final:
+            budget["qa_final_mode"] = True
+            budget["tier1_reserve_chars"] = L2_QA_FINAL_TIER1_RESERVE_CHARS
         priorities: List[str] = []
+        managed_keys = set(_managed_platform_template_hashes()) if is_qa_final else set()
 
         def _add_priorities(candidates: Any) -> None:
             for rel in _l2_normalize_candidate_files(candidates or []):
+                if is_qa_final and rel in managed_keys:
+                    continue
                 if rel not in priorities:
                     priorities.append(rel)
 
         integ_params = ctx.get("integ_params") if isinstance(ctx.get("integ_params"), dict) else {}
         _add_priorities(output.get("required_files"))
         _add_priorities(integ_params.get("required_files"))
-        _add_priorities([
-            rel for rel in _l2_normalize_candidate_files(list(paths or []))
-            if rel.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES
-            and not _l2_is_test_file(rel)
-        ])
+        _candidate_paths = _l2_normalize_candidate_files(list(paths or []))
+        _runtime_entries = _l2_resolve_html_runtime_entries(workdir, _candidate_paths)
+        if not _runtime_entries:
+            _runtime_entries = [
+                rel for rel in _candidate_paths
+                if rel.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES
+                and not _l2_is_test_file(rel)
+            ]
+        _add_priorities(_runtime_entries)
         _add_priorities(output.get("required_test_files"))
         _add_priorities(output.get("test_files"))
         _add_priorities(integ_params.get("required_test_files"))
@@ -2860,16 +4062,11 @@ def _l2_excerpt_budget(ctx: Dict[str, Any], workdir=None, paths=()) -> Dict[str,
                 _add_priorities(_extract_paths(ac.get("text") or ""))
         budget["priority_paths"] = priorities
         if ctx.get("acceptance_contract_sha256") and workdir is not None:
-            root = workdir.resolve()
-            sizes = []
-            for rel in set(paths):
-                path = (root / _norm_rel_path(rel)).resolve()
-                if (path.is_relative_to(root) and path.suffix.lower() in TEXT_ARTIFACT_SUFFIXES
-                        and path.is_file()):
-                    sizes.append(path.stat().st_size)
-            budget.update(max_chars_per_file=min(48000, max([budget["max_chars_per_file"], *sizes])),
-                          max_total_chars=min(150000, max(budget["max_total_chars"], sum(sizes))),
-                          bind_source=True)
+            budget.update(
+                max_chars_per_file=_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE,
+                max_total_chars=_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS,
+                bind_source=True,
+            )
         return budget
     return {}
 
@@ -2921,6 +4118,59 @@ def _l2_manifest_has(path: str, manifest_set: set[str]) -> bool:
     return any(item.endswith("/" + norm) for item in manifest_set)
 
 
+def _l2_rule_runtime_assembly_violations(
+    static_files: List[Dict[str, Any]],
+    declarations: List[str],
+    *,
+    godot: bool,
+) -> List[str]:
+    """INTEG runtime core must assemble the platform shared rule_runtime when SYS exists."""
+    if not declarations:
+        return []
+    core: List[tuple] = []
+    for entry in static_files:
+        path = str(entry.get("path") or "")
+        text = entry.get("text")
+        if not isinstance(text, str):
+            continue
+        if "/tests/" in f"/{path}":
+            continue
+        if godot:
+            if path == "game/src/main.gd" or (
+                path.startswith("game/scripts/") and path.endswith(".gd")
+            ):
+                core.append((path, text))
+        else:
+            if path == "game/src/main.js" or (
+                path.startswith("game/src/modules/")
+                and path.endswith((".js", ".mjs", ".ts", ".tsx"))
+            ):
+                core.append((path, text))
+    if not core:
+        return []
+    combined = "\n".join(text for _, text in core)
+    if godot:
+        combined = re.sub(r"(?m)#.*$", "", combined)
+        shared_import = r"""\bpreload\s*\(\s*['"]res://tools/rule_runtime\.gd['"]\s*\)"""
+        shared_desc = "res://tools/rule_runtime.gd（preload 后 create_runtime/step）"
+    else:
+        combined = re.sub(r"(?m)//.*$|/\*[\s\S]*?\*/", "", combined)
+        shared_import = (
+            r"""\bimport\s*(?:\(\s*|[^;'"]*?\bfrom\s*)"""
+            r"""['"](?:\.\.?/)+platform/rule_runtime\.mjs['"]"""
+        )
+        shared_desc = "game/src/platform/rule_runtime.mjs（import createRuntime 后 init/step）"
+    if re.search(shared_import, combined):
+        return []
+    return [
+        "联调运行时代码缺少平台共享规则运行时装配 rule_runtime（必需 import/preload "
+        + shared_desc
+        + "；涉及 "
+        + "、".join(path for path, _ in core)
+        + "）"
+    ]
+
+
 def evaluate_l2_contract_grounding(
     task: TaskRecord,
     ctx: Dict[str, Any],
@@ -2928,6 +4178,8 @@ def evaluate_l2_contract_grounding(
     candidate_files: Any,
     *,
     excerpts: Optional[List[Dict[str, Any]]] = None,
+    bundle: Any = None,
+    system_req_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """L2-4 确定性契约落地预检（纯函数，无模型调用）。
 
@@ -2990,17 +4242,8 @@ def evaluate_l2_contract_grounding(
         text = str(ac.get("text") or "")
         if text:
             declared = _l2_merge_paths(
-                declared, [p for p in _extract_paths(text) if _l2_is_test_file(p)]
+                declared, _extract_ac_declared_test_paths(text)
             )
-
-    if is_runtime and runtime_mod is not None:
-        runtime_entry_files = [p for p in required if not _l2_is_test_file(p)]
-    else:
-        runtime_entry_files = [
-            p
-            for p in _l2_merge_paths(required, manifest)
-            if p.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES and not _l2_is_test_file(p)
-        ]
 
     ex = excerpts
     if ex is None:
@@ -3016,6 +4259,28 @@ def evaluate_l2_contract_grounding(
             p = _norm_rel_path(item.get("path"))
             if p:
                 ex_by[p] = item
+
+    if is_runtime and runtime_mod is not None:
+        runtime_entry_files = [p for p in required if not _l2_is_test_file(p)]
+    else:
+        resolved_runtime_entries = _l2_resolve_html_runtime_entries(
+            workdir, manifest, ex_by
+        )
+        required_entry_files = [
+            p for p in required
+            if p.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES
+            and not _l2_is_test_file(p)
+        ]
+        if resolved_runtime_entries:
+            runtime_entry_files = _l2_merge_paths(
+                required_entry_files, resolved_runtime_entries
+            )
+        else:
+            runtime_entry_files = [
+                p
+                for p in _l2_merge_paths(required, manifest)
+                if p.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES and not _l2_is_test_file(p)
+            ]
 
     def _find_excerpt(path: str) -> Optional[Dict[str, Any]]:
         if path in ex_by:
@@ -3109,7 +4374,7 @@ def evaluate_l2_contract_grounding(
         static_files: List[Dict[str, Any]] = []
         for rel in manifest:
             try:
-                in_scope = bool(_l2_path_in_scope(rel, runtime_mod.write_scope_for(_engine))) if _l2_path_in_scope else True
+                in_scope = bool(_l2_path_in_scope(rel, runtime_mod.runtime_write_scope(_engine))) if _l2_path_in_scope else True
             except Exception:
                 in_scope = True
             if not in_scope:
@@ -3121,20 +4386,25 @@ def evaluate_l2_contract_grounding(
             else:
                 static_files.append({"path": rel})
         # 声明加载门只要求真实存在的声明：推导清单取 ctx 注入的
-        # system_req_ids（enrich_context 同口径；缺失时回退静态门旧默认），
+        # system_req_ids（缺失时尝试从 bundle.system_requirements 推导；
+        # 仍缺失时传 []，静态门不再回退任何固定项目默认声明），
         # 存在清单取候选工作区（总工程+候选合流树）实际 *_system.json 与
         # manifest 中声明路径的并集。handoff 有 SYS 需求但声明未生产/合流
         # 时豁免加载并以 warnings 留痕，否则 INTEG 永远无法通过
         # （2026-12-22 batch2 SYS-002 实证）；存在但未加载仍整包拒绝。
-        _sys_req_ids = None
-        for _src in ((ctx.get("integ_params") or {}), (ctx.get("requirement") or {})):
-            if isinstance(_src, dict) and isinstance(_src.get("system_req_ids"), list):
-                _sys_req_ids = [str(x) for x in _src["system_req_ids"] if str(x).strip()]
-                break
-        _declarations = (
-            [f"game/src/systems/{rid.lower()}/{rid.lower()}_system.json"
-             for rid in sorted(set(_sys_req_ids))]
-            if _sys_req_ids is not None else None)
+        _sys_req_ids: Optional[List[str]] = None
+        if system_req_ids is not None:
+            _sys_req_ids = [str(x).strip() for x in system_req_ids if str(x).strip()]
+        if _sys_req_ids is None:
+            _bundle_obj = bundle if bundle is not None else ctx.get("bundle")
+            if _bundle_obj is not None:
+                _sys_req_ids = _integ_contract.system_req_ids_from_bundle(_bundle_obj)
+        if _sys_req_ids is None:
+            for _src in ((ctx.get("integ_params") or {}), (ctx.get("requirement") or {}), ctx):
+                if isinstance(_src, dict) and isinstance(_src.get("system_req_ids"), list):
+                    _sys_req_ids = [str(x) for x in _src["system_req_ids"] if str(x).strip()]
+                    break
+        _declarations = _integ_contract.declaration_paths_for(sorted(set(_sys_req_ids or [])))
         _existing = runtime_mod.existing_system_declarations(workdir)
         if _existing is not None:
             _existing = sorted(set(_existing) | {
@@ -3152,6 +4422,27 @@ def evaluate_l2_contract_grounding(
                 existing_paths=_existing,
                 existing_declaration_texts=_existing_decl_texts,
                 warnings=runtime_static_warnings)]
+            if runtime_static_violations and any(
+                "rule_runtime" in v or "规则运行时" in v for v in runtime_static_violations
+            ):
+                pass
+            else:
+                _kept_decls = list(_declarations)
+                if _existing is not None:
+                    _existing_set = {_norm_rel_path(x) for x in _existing if _norm_rel_path(x)}
+                    _kept_decls = [
+                        d for d in _declarations if _norm_rel_path(d) in _existing_set
+                    ]
+                _godot_engine = False
+                try:
+                    _godot_engine = runtime_mod.engine_family(_engine) == "godot"
+                except Exception:
+                    _godot_engine = "godot" in str(_engine or "").lower()
+                runtime_static_violations.extend(
+                    _l2_rule_runtime_assembly_violations(
+                        static_files, _kept_decls, godot=_godot_engine
+                    )
+                )
         except Exception as exc:  # fail closed：静态门本身故障不能放行
             runtime_static_violations = [
                 f"INTEG-RUNTIME 确定性静态门执行失败（{type(exc).__name__}: {exc}），按未证实拒绝"
@@ -3346,7 +4637,9 @@ def _deterministic_contract_check_facts(
             bool(entry.get("in_candidate_files"))
             and bool(entry.get("in_candidate_files"))
             and not bool(entry.get("truncated"))
-            and str(entry.get("excerpt_kind") or "") in ("text", "binary")
+            and str(entry.get("excerpt_kind") or "") in (
+                "text", "binary", "managed_platform_file", "svg_summary"
+            )
             and int(entry.get("size_bytes") or 0) > 0
             for entry in key_status if isinstance(entry, dict)
         )
@@ -3372,6 +4665,88 @@ def _deterministic_contract_check_facts(
     return facts
 
 
+_GATE_VIOLATION_PATH_RE = re.compile(
+    r"(?:game|contracts)/[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*"
+)
+
+
+def _contract_gate_violation_path(gate: Dict[str, Any]) -> str:
+    """Best-effort extraction of the primary affected path from a deterministic gate."""
+    precheck = gate.get("precheck") if isinstance(gate.get("precheck"), dict) else {}
+    for key in ("missing_required_files", "missing_declared_test_files", "truncated_key_files"):
+        values = precheck.get(key) or []
+        if isinstance(values, (list, tuple)):
+            for value in values:
+                if isinstance(value, str) and value.strip():
+                    return value.strip().replace("\\", "/")
+    for violation in gate.get("violations") or []:
+        match = _GATE_VIOLATION_PATH_RE.search(str(violation or ""))
+        if match:
+            return match.group(0)
+    return ""
+
+
+def _dedupe_token(value: Any) -> str:
+    return str(value or "").strip().replace("\\", "/").lower()
+
+
+def _finding_dedupe_key(finding: VerifyFinding) -> tuple:
+    return (
+        _dedupe_token(finding.ac_id),
+        _dedupe_token(finding.failure_category or finding.defect_type),
+        _dedupe_token(finding.failing_symbol_or_path),
+    )
+
+
+def _merge_or_append_gate_finding(
+    findings: List[VerifyFinding],
+    candidate: VerifyFinding,
+) -> List[VerifyFinding]:
+    """Deduplicate deterministic-gate findings by normalized (ac_id, category, path).
+
+    When the LLM already reported a FAIL finding for the same AC/path, append the
+    deterministic evidence/fix hint to that finding instead of adding a second
+    duplicate ``INTEG-RUNTIME-AC1`` entry.
+    """
+    cand_ac, cand_cat, cand_path = _finding_dedupe_key(candidate)
+    if not cand_ac:
+        findings.append(candidate)
+        return findings
+    for idx, existing in enumerate(findings):
+        if existing.result != "FAIL":
+            continue
+        ex_ac, ex_cat, ex_path = _finding_dedupe_key(existing)
+        if ex_ac != cand_ac:
+            continue
+        same_path = bool(cand_path and ex_path and cand_path == ex_path)
+        same_category = bool(cand_cat and ex_cat and cand_cat == ex_cat)
+        if cand_path and ex_path and not same_path:
+            continue
+        if cand_cat and ex_cat and not same_category and not same_path:
+            continue
+        merged_evidence = existing.evidence
+        if candidate.evidence and candidate.evidence not in merged_evidence:
+            merged_evidence = (
+                f"{merged_evidence}\n{candidate.evidence}".strip()
+                if merged_evidence else candidate.evidence
+            )
+        merged_fix = existing.fix_hint
+        if candidate.fix_hint and candidate.fix_hint not in merged_fix:
+            merged_fix = (
+                f"{merged_fix}\n{candidate.fix_hint}".strip()
+                if merged_fix else candidate.fix_hint
+            )
+        update: Dict[str, Any] = {"evidence": merged_evidence, "fix_hint": merged_fix}
+        if not existing.failing_symbol_or_path and candidate.failing_symbol_or_path:
+            update["failing_symbol_or_path"] = candidate.failing_symbol_or_path
+        if not existing.failure_category and candidate.failure_category:
+            update["failure_category"] = candidate.failure_category
+        findings[idx] = existing.model_copy(update=update)
+        return findings
+    findings.append(candidate)
+    return findings
+
+
 def _apply_l2_contract_gate(
     *,
     task: TaskRecord,
@@ -3383,12 +4758,12 @@ def _apply_l2_contract_gate(
     findings: List[VerifyFinding],
     decision: str,
     acs: List[Dict[str, Any]],
-    sys_facts_verified: bool = False,
     contract_evaluation: Optional[Dict[str, Any]] = None,
+    bundle: Any = None,
 ) -> Tuple[str, List[VerifyFinding], str, Dict[str, Any]]:
     """L2-4：确定性契约预检 + contract_checks 结构化校验；确定性证据优先。"""
     gate = evaluate_l2_contract_grounding(
-        task, ctx, workdir, candidate_files, excerpts=excerpts
+        task, ctx, workdir, candidate_files, excerpts=excerpts, bundle=bundle
     )
     if not gate.get("gate_active"):
         return decision, findings, "", gate
@@ -3407,13 +4782,6 @@ def _apply_l2_contract_gate(
                 "overridden_by": "deterministic_evidence",
             }
             checks[key] = det_value
-    # 波36 实证：确定性回放+产物事实确证落地时，可覆盖 requirement_landed 自述。
-    if sys_facts_verified and checks.get("requirement_landed") is False:
-        checks["requirement_landed"] = True
-        self_report_overrides.setdefault("requirement_landed", {
-            "qa_self_report": False, "deterministic": True,
-            "overridden_by": "sys_artifact_facts_and_replay",
-        })
     false_keys = [k for k, v in checks.items() if v is False]
     if false_keys:
         problems.append("QA 自述 contract_checks 未通过项: " + ", ".join(false_keys))
@@ -3425,7 +4793,9 @@ def _apply_l2_contract_gate(
         evidence = "L2-4 产物契约确定性门拒绝通过：" + "；".join(deterministic)[:1400]
         if evidence_str:
             evidence += f"（QA 自述证据：{evidence_str}）"
-        new_findings.append(
+        det_path = _contract_gate_violation_path(gate)
+        new_findings = _merge_or_append_gate_finding(
+            new_findings,
             VerifyFinding(
                 ac_id=first_ac,
                 result="FAIL",
@@ -3435,6 +4805,7 @@ def _apply_l2_contract_gate(
                     "补交真实落地产物：必备/声明测试文件进入候选清单并真实落盘，运行时入口真实接线、"
                     "状态迁移覆盖本任务负责的输入/状态/事件，关键文件不得被截断；修复后重新提交 L2 审阅。"
                 ),
+                failing_symbol_or_path=det_path or None,
             )
         )
         notes_parts.append(
@@ -3447,7 +4818,9 @@ def _apply_l2_contract_gate(
             evidence = "L2 QA 结构化产物落地核查不完整或未通过，按未证实处理判 FAIL：" + "；".join(problems)
             if evidence_str:
                 evidence += f"（QA 自述证据：{evidence_str}）"
-            new_findings.append(
+            prob_path = _contract_gate_violation_path(gate)
+            new_findings = _merge_or_append_gate_finding(
+                new_findings,
                 VerifyFinding(
                     ac_id=first_ac,
                     result="FAIL",
@@ -3458,6 +4831,7 @@ def _apply_l2_contract_gate(
                         "（requirement_landed/runtime_entry_wired/declared_tests_present/key_code_visible/evidence）；"
                         "任一未通过或无法证实必须判 FAIL。"
                     ),
+                    failing_symbol_or_path=prob_path or None,
                 )
             )
         notes_parts.append(
@@ -3481,3 +4855,288 @@ def _apply_l2_contract_gate(
         )[:1200]
     )
     return decision_out, new_findings, " ".join(notes_parts), gate
+
+
+def _resolve_visual_candidate_api_key(cand: Dict[str, Any], *, primary_api_key: str = "") -> str:
+    prov = normalize_http_provider(cand.get("provider") or "openai")
+    api_base = str(cand.get("api_base") or "").strip().rstrip("/")
+    key_env = str(cand.get("api_key_env") or "").strip()
+    explicit = str(cand.get("api_key") or "").strip()
+    if explicit:
+        return explicit
+    if key_env:
+        env_val = os.environ.get(key_env, "").strip()
+        if env_val:
+            return env_val
+    resolved = resolve_provider_api_key(prov, api_key="", api_key_env="", api_base=api_base)
+    if resolved:
+        return resolved
+    if cand.get("_inherit_primary_key") and primary_api_key:
+        return primary_api_key
+    return ""
+
+
+def _build_visual_vlm_candidates(
+    qa_config: Optional[Dict[str, Any]],
+    fallback_candidates: Optional[Sequence[Dict[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], str]:
+    cfg = qa_config if isinstance(qa_config, dict) else {}
+    route = resolve_l2_qa_route(cfg, is_mock_mode=False)
+    candidates: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, str, str]] = set()
+
+    primary_key = ""
+    if route.get("adapter") != "cli" and route.get("provider") != "mock":
+        prov = normalize_http_provider(route.get("provider") or "openai")
+        api_base = str(route.get("api_base") or "").strip().rstrip("/")
+        key_env = str(cfg.get("api_key_env") or "").strip()
+        primary_key = (
+            str(cfg.get("api_key") or "").strip()
+            or (os.environ.get(key_env, "").strip() if key_env else "")
+            or os.environ.get("QA_API_KEY", "").strip()
+            or resolve_provider_api_key(prov, api_key="", api_key_env="", api_base=api_base)
+        )
+        for model_name in (route.get("model"), route.get("fallback_model")):
+            m = str(model_name or "").strip()
+            if not m:
+                continue
+            key = (prov, api_base.lower(), m.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(
+                {
+                    "provider": prov,
+                    "api_base": api_base,
+                    "model": m,
+                    "api_key": primary_key,
+                    "api_key_env": key_env,
+                    "_inherit_primary_key": True,
+                }
+            )
+
+    for raw in fallback_candidates or ():
+        if not isinstance(raw, dict):
+            continue
+        adapter = str(raw.get("adapter") or "api").strip().lower()
+        if adapter in ("cli", "mock"):
+            continue
+        prov = normalize_http_provider(raw.get("provider") or "openai")
+        model_name = str(raw.get("model") or "").strip()
+        if not model_name:
+            continue
+        api_base = str(raw.get("api_base") or "").strip().rstrip("/") or (
+            default_api_base_for_provider(prov) or ""
+        )
+        key = (prov, api_base.lower(), model_name.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(
+            {
+                "provider": prov,
+                "api_base": api_base,
+                "model": model_name,
+                "api_key": str(raw.get("api_key") or "").strip(),
+                "api_key_env": str(raw.get("api_key_env") or "").strip(),
+                "_inherit_primary_key": False,
+            }
+        )
+    return candidates, primary_key
+
+
+def run_visual_vlm_review(
+    capture_bundle: Any,
+    *,
+    visual_style_contract: Optional[Dict[str, Any]] = None,
+    l1_report: Optional[Any] = None,
+    qa_config: Optional[Dict[str, Any]] = None,
+    fallback_candidates: Optional[Sequence[Dict[str, Any]]] = None,
+    is_mock_mode: bool = False,
+    game_context: Optional[Dict[str, Any]] = None,
+    model_caller: Optional[Any] = None,
+) -> VisualReviewResult:
+    """Run multimodal VLM visual review over captured runtime keyframe PNGs.
+
+    Guardrail 5 (no-vision / transport resilience):
+    - Skips endpoints already cached as ``no_vision=True`` in ``_ENDPOINT_PARAM_CAPS``;
+    - On HTTP 400 image/vision rejection, immediately caches ``no_vision=True`` and falls
+      back to the next candidate in ``qa_config.fallback_model`` / ``fallback_candidates``;
+    - When no vision-capable model is available, honestly returns
+      ``visual_vlm_status="NO_VERDICT_UNAVAILABLE"`` with ``human_spot_check_recommended=True``
+      (never fake-PASS, never infinite loop).
+    """
+    if is_mock_mode:
+        return VisualReviewResult(
+            visual_vlm_status="SKIPPED_MOCK",
+            verdict="NO_VERDICT",
+            summary="mock 模式跳过多模态视觉评审。",
+        )
+
+    attachments = prepare_visual_frame_attachments(capture_bundle)
+    if not attachments:
+        return VisualReviewResult(
+            visual_vlm_status="NO_VERDICT_UNAVAILABLE",
+            verdict="NO_VERDICT",
+            summary="未获取到可供多模态评审的关键帧截图，保留 L1 视觉检查结论并建议人工目视抽检。",
+            human_spot_check_recommended=True,
+        )
+
+    screenshot_refs = [
+        {
+            "label": str(att.get("label") or ""),
+            "state": str(att.get("state") or ""),
+            "path": str(att.get("path") or ""),
+            "width": int(att.get("width") or 0),
+            "height": int(att.get("height") or 0),
+        }
+        for att in attachments
+    ]
+    valid_frames = [
+        tok
+        for att in attachments
+        for tok in (str(att.get("label") or ""), str(att.get("state") or ""))
+        if tok
+    ]
+    messages = build_visual_review_messages(
+        attachments,
+        visual_style_contract=visual_style_contract,
+        l1_report=l1_report,
+        game_context=game_context,
+    )
+
+    cfg = qa_config if isinstance(qa_config, dict) else {}
+    settings = resolve_l2_qa_call_settings(cfg)
+    timeout_sec = min(float(settings["timeout_sec"]), float(_limits.VISUAL_VLM_TIMEOUT_SEC))
+    max_tokens = min(int(settings["max_tokens"]), int(_limits.VISUAL_VLM_MAX_TOKENS))
+    temperature = float(_limits.VISUAL_VLM_TEMPERATURE_MILLIS) / 1000.0
+    base_sec = float(settings["base_sec"])
+
+    candidates, primary_key = _build_visual_vlm_candidates(cfg, fallback_candidates)
+    tried: List[str] = []
+    saw_transport_error = False
+    last_error_text = ""
+
+    for cand in candidates:
+        prov = str(cand["provider"])
+        api_base = str(cand["api_base"])
+        model_name = str(cand["model"])
+        if is_vision_marked_unsupported(prov, api_base, model_name):
+            tried.append(f"{model_name}:cached_no_vision")
+            continue
+        api_key = _resolve_visual_candidate_api_key(cand, primary_api_key=primary_key)
+        if not api_key and model_caller is None:
+            tried.append(f"{model_name}:missing_api_key")
+            continue
+        try:
+            if model_caller is not None:
+                raw_resp, _reqs = model_caller(
+                    model_name,
+                    provider=prov,
+                    api_base=api_base,
+                    api_key=api_key,
+                    messages=messages,
+                    timeout_sec=timeout_sec,
+                    attempts=1,
+                    base_sec=base_sec,
+                    stream=False,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+            else:
+                raw_resp, _reqs = _call_l2_qa_model(
+                    model_name,
+                    api_base=api_base,
+                    api_key=api_key,
+                    messages=messages,
+                    timeout_sec=timeout_sec,
+                    attempts=1,
+                    base_sec=base_sec,
+                    stream=False,
+                    max_tokens=max_tokens,
+                    provider=prov,
+                    temperature=temperature,
+                )
+            choice = (raw_resp.get("choices") or [{}])[0] if isinstance(raw_resp, dict) else {}
+            msg = choice.get("message") if isinstance(choice, dict) else {}
+            content = msg.get("content") if isinstance(msg, dict) else ""
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("VLM 返回空内容")
+            parsed = extract_json_object(content)
+            if not isinstance(parsed, dict):
+                raise ValueError("VLM 返回非 JSON 对象")
+            mark_vision_capability(prov, api_base, model_name, supported=True)
+            tried.append(f"{model_name}:ok")
+            return parse_visual_review_response(
+                parsed,
+                valid_frames=valid_frames,
+                reviewer_model=model_name,
+                screenshots=attachments,
+                fallback_models_tried=tried,
+            )
+        except OrchestratorError as exc:
+            details = exc.details if isinstance(exc.details, dict) else {}
+            err_reason = str(details.get("reason") or "").strip().lower()
+            upstream_status = details.get("upstream_status")
+            upstream_detail = str(details.get("upstream_detail") or exc.message or "")
+            if (
+                exc.code == "ERR_L2_QA_VISION_UNSUPPORTED"
+                or err_reason == "vision_unsupported"
+                or is_vision_unsupported_error(upstream_status, upstream_detail)
+            ):
+                mark_vision_capability(prov, api_base, model_name, supported=False)
+                tried.append(f"{model_name}:vision_unsupported")
+                last_error_text = _clip_error_detail(
+                    exc.message,
+                    int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+                )
+                continue
+            saw_transport_error = True
+            tried.append(f"{model_name}:{err_reason or 'error'}")
+            last_error_text = _clip_error_detail(
+                exc.message,
+                int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+            )
+            continue
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            if is_vision_unsupported_error(exc.code, detail or str(exc.reason)):
+                mark_vision_capability(prov, api_base, model_name, supported=False)
+                tried.append(f"{model_name}:vision_unsupported")
+            else:
+                saw_transport_error = True
+                tried.append(f"{model_name}:http_{exc.code}")
+            last_error_text = _clip_error_detail(
+                detail or str(exc),
+                int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+            )
+            continue
+        except Exception as exc:
+            saw_transport_error = True
+            tried.append(f"{model_name}:{type(exc).__name__}")
+            last_error_text = _clip_error_detail(
+                str(exc),
+                int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+            )
+            continue
+
+    status = "NO_VERDICT_TRANSPORT" if saw_transport_error else "NO_VERDICT_UNAVAILABLE"
+    if status == "NO_VERDICT_UNAVAILABLE":
+        summary = "模型池无可用多模态视觉模型（均已标记不支持图像或不可用），已保留 L1 视觉硬门结论并建议人工目视抽检。"
+    else:
+        summary = _limits.clip_head_tail(
+            f"多模态视觉评审传输/解析失败（{last_error_text or 'unknown'}），已保留 L1 视觉硬门结论并建议人工目视抽检。",
+            int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+        )
+    return VisualReviewResult(
+        visual_vlm_status=status,
+        verdict="NO_VERDICT",
+        summary=summary,
+        screenshots=screenshot_refs,
+        human_spot_check_recommended=True,
+        fallback_models_tried=tried,
+    )

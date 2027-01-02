@@ -18,7 +18,7 @@ qa_verifier:
   vision: true
   timeout_sec: 180                    # 单次 L2 QA 请求超时上限（硬上限 180s）
   max_attempts: 2                     # 单次 QA 调用的总请求上限（含重试/格式降级，硬上限 4）
-  fallback_model: "auto/deepseek-v4.1-flash"        # 备用模型（同 provider/api_base/api_key）
+  fallback_model: ""                                # 留空：避免非 Magpie 端点报 HTTP 400，由 ModelPoolStore 动态容灾切模
 
 policy:
   max_attempts: 3                     # 首次 + 2 次重试（默认兜底）
@@ -30,7 +30,7 @@ policy:
     AUD: 2
     INTEG: 5
     QA_FINAL: 3
-  human_spot_check: [AUD]             # 未配置视觉模型时自动加入 ART
+  human_spot_check: []                # 美术/音频人工审核已统一由第三层执行层 PENDING_GOD（可看图/试听）负责，第二层不再重复二次抽检拦截
   oversized_task_hours: 16
 
 budget:
@@ -101,7 +101,7 @@ dag_architect:
   temperature: 0.2
   max_attempts: 1
   max_repair_rounds: 2
-  fallback: deterministic
+  fallback: error
   record_plan: true
   # R-02 垂直切片扩面闸门：auto（默认）= 架构计划携带 pilot_profile 时，切片验收通过前
   # 阻断扩面组派发；off = 仅保留切片计划数据、不阻断派发（LLM/计划不能自行关闭）。

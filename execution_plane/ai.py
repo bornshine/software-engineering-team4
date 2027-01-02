@@ -7,12 +7,18 @@ and orchestrator/execution_ai.py, importing exclusively from se_contracts and se
 from __future__ import annotations
 
 from base64 import b64decode
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from graphlib import TopologicalSorter
 from http.client import HTTPException
-from se_llm.http_limits import read_body
+from se_llm.http_limits import (
+    gateway_slot,
+    read_body,
+    stream_effective_max_bytes,
+    stream_wire_max_bytes,
+)
 import hashlib
 import json
 import logging
@@ -21,9 +27,9 @@ import os
 import re
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from tempfile import TemporaryDirectory
-from threading import Lock
-from typing import Literal
+from subprocess import TimeoutExpired
+from threading import Event, Lock, Thread
+from typing import Literal, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -32,6 +38,7 @@ from pydantic import ConfigDict, Field, ValidationError, field_validator, model_
 
 from se_contracts.budget import BudgetGuard
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
+from se_contracts.state_owner import safe_temp_dir as _safe_temp_dir
 from se_contracts.model_pool import (
     BANNED_MODELS,
     ERR_MOCK_NOT_EXPLICIT,
@@ -57,17 +64,31 @@ from se_llm.cli_client import (
 )
 from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
+    DEFAULT_REASONING_GUARD_CHARS,
     HttpLlmClient,
+    _reasoning_guard_chars_env_override,
+    build_messages_http_request,
     default_api_base_for_provider,
     default_api_key_env_for_provider,
+    default_reasoning_guard_chars,
     extract_llm_content,
     extract_llm_finish_reason,
     extract_llm_reasoning_length,
     extract_usage_and_cost,
+    get_endpoint_param_caps,
+    get_local_gateway_semaphore,
     is_loopback_url,
     is_retryable_http_error,
     is_truncated_finish_reason,
+    is_vision_unsupported_error,
+    mark_stream_options_unsupported,
+    mark_vision_capability,
     normalize_http_provider,
+    parse_max_tokens_limit_from_error,
+    parse_retry_after,
+    read_openai_stream,
+    stream_options_supported,
+    update_endpoint_param_caps,
 )
 
 try:
@@ -94,6 +115,17 @@ from .escalation import (
     resolve_escalation,
 )
 
+
+def _lean_coord_enabled() -> bool:
+    """Return True when lean mode replaces dispatch/merge pseudo-AI with 0-token determinism."""
+    lean = str(os.environ.get("SE_EXEC_LEAN_VERIFY") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    require_merge_ai = str(os.environ.get("SE_EXEC_REQUIRE_MERGE_AI") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    return lean and not require_merge_ai
+
 DISCIPLINES = ("system", "narrative", "art", "audio")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 CALL_TIMEOUT = 240
@@ -106,17 +138,18 @@ MAX_RETRY_AFTER_SECONDS = 120.0
 def _parse_retry_after(exc: BaseException) -> float | None:
     """Return ``Retry-After`` delay seconds from an HTTP error, if present.
 
-    RFC 9110 allows both delta-seconds (``Retry-After: 120``) and an HTTP-date
-    (``Retry-After: Wed, 21 Oct 2015 07:28:00 GMT``).  Delta-seconds are used
-    as-is; an HTTP-date is converted to the remaining wait relative to now
-    (a date in the past means "retry now", i.e. 0 seconds).  Anything else
-    (negative/NaN/inf numbers, malformed dates, missing header) returns
-    ``None`` so the caller falls back to its local exponential backoff.
+    Delegates parsing to :func:`se_llm.http_client.parse_retry_after` and preserves
+    RFC 9110 ``0.0`` semantics for explicit ``"0"`` and valid past HTTP-dates
+    (``retry now``) expected by L3 fault-contract tests.
     """
     if not isinstance(exc, HTTPError):
         return None
+    parsed = parse_retry_after(exc)
+    if parsed is not None:
+        return parsed
     try:
-        raw = str(exc.headers.get("Retry-After") or "").strip() if exc.headers else ""
+        headers = exc.headers
+        raw = str((headers.get("Retry-After") or headers.get("retry-after") or "")).strip() if headers else ""
     except Exception:
         return None
     if not raw:
@@ -126,9 +159,7 @@ def _parse_retry_after(exc: BaseException) -> float | None:
     except (TypeError, ValueError):
         seconds = None
     if seconds is not None:
-        if not math.isfinite(seconds) or seconds < 0:
-            return None
-        return seconds
+        return 0.0 if (math.isfinite(seconds) and seconds == 0.0) else None
     try:
         target = parsedate_to_datetime(raw)
     except (TypeError, ValueError, IndexError, OverflowError):
@@ -142,9 +173,9 @@ def _parse_retry_after(exc: BaseException) -> float | None:
         delta = target.timestamp() - time.time()
     except (OverflowError, OSError, ValueError):
         return None
-    if not math.isfinite(delta):
-        return None
-    return max(0.0, delta)
+    if math.isfinite(delta) and delta <= 0.0:
+        return 0.0
+    return None
 
 
 def _retry_delay_seconds(spec: Model, attempt: int, exc: BaseException | None = None) -> float:
@@ -179,6 +210,31 @@ DEFAULT_REASONING_GUARD_SECONDS = 240
 #: 停滞窗口：这么久内「没有任何 chunk」才判定卡死/空转。
 #: 取 45s：慢但正常的推理会持续吐 chunk，20s 会把「稍慢」误判成停滞。
 DEFAULT_REASONING_STALL_SECONDS = 45
+#: 推理字符失控硬上限（仅当 content_chars == 0 时生效）：正常强模型长推理约 15k~26k 字符，
+#: 忽略 reasoning_effort=none 的模型（如 kimi-k3/minimax-m4）会在 240s 内狂吐 56k~103k 字符
+#: reasoning 且 content=0；设 36000 字符上限可在 ~50s 提前中止并切健康模型，避免 3×240s 白烧 12 分钟。
+#: 环境变量 SE_EXEC_AI_REASONING_GUARD_CHARS=0 可显式关闭。
+#: 说明：``DEFAULT_REASONING_GUARD_CHARS`` 已统一收口至 ``se_llm.http_client``（旧 36k 基准口径，
+#: 兼容既有调用方/测试）；``Calls._call_api`` 默认使用下方 ``effective_reasoning_guard_chars``
+#: （按输出预算缩放、默认不低于 120000），避免高速思考模型（如 deepseek-flash）在 30~90 秒
+#: 正常深度推理时被 36k 一刀切误杀。
+#: 实际生效的默认推理字符上限下限（覆盖高速思考模型正常 30k~45k 字符深度推理，
+#: 又避免纯思考吃光 32K max_tokens 输出预算导致 finish_reason=length 零正文）。
+DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS = 48000
+MIN_EFFECTIVE_REASONING_GUARD_CHARS = 48000
+#: 生效字符上限随 ``max_tokens`` 输出预算按通用比例缩放（每 token 约 2 字符）并封顶，
+#: 防止真正失控的推理无限消耗连接；显式环境变量覆盖始终优先。
+REASONING_GUARD_CHARS_PER_TOKEN = 2
+MAX_EFFECTIVE_REASONING_GUARD_CHARS = 80000
+#: 复杂多文件 JSON 产出（如 INTEG-RUNTIME 联调包）的默认输出 token 安全预算。
+DEFAULT_COMPLEX_OUTPUT_MAX_TOKENS = 32768
+#: 推理触发的重试不再原样重发：在用户载荷追加通用精简推理约束（仅注入一次）。
+REASONING_RETRY_HINT_MARKER = "【推理精简重试指令】"
+REASONING_RETRY_HINT = (
+    "\n\n【推理精简重试指令】你上一轮只产出内部推理、未返回正文，或推理过长被提前中止。"
+    "本轮必须严格压缩内部思考：只保留关键判断与结论，不要展开长篇推演、逐条复述需求或反复自检；"
+    "尽快结束思考并直接输出完整、合法的 JSON 对象（所有引号与括号成对闭合，不要输出任何额外解释）。"
+)
 #: 非法模型 JSON 诊断时保留的 content 头部字符数。
 CONTENT_HEAD_CHARS = 500
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -273,6 +329,328 @@ def default_reasoning_stall_seconds() -> int:
     return min(value, default_reasoning_guard_seconds())
 
 
+def effective_reasoning_guard_chars(max_tokens: int = 0) -> int:
+    """Effective per-call reasoning char guard.
+
+    An explicit ``SE_EXEC_AI_REASONING_GUARD_CHARS`` value (including ``0`` to
+    disable) always wins.  Otherwise the default scales with the output token
+    budget using the generic ratio ``min(80000, max(48000, max_tokens * 2))``:
+    high enough not to falsely kill healthy long reasoning, low enough to stop
+    pure reasoning from burning the whole output token budget before any JSON.
+    """
+    override = _reasoning_guard_chars_env_override()
+    if override is not None:
+        return override
+    try:
+        budget = max(0, int(max_tokens or 0))
+    except (TypeError, ValueError):
+        budget = 0
+    if budget <= 0:
+        return DEFAULT_EFFECTIVE_REASONING_GUARD_CHARS
+    scaled = int(budget * REASONING_GUARD_CHARS_PER_TOKEN)
+    return min(
+        MAX_EFFECTIVE_REASONING_GUARD_CHARS,
+        max(MIN_EFFECTIVE_REASONING_GUARD_CHARS, scaled),
+    )
+
+
+def effective_reasoning_guard_seconds(
+    timeout: float,
+    explicit_guard_sec: float = 0.0,
+    *,
+    default_guard_sec: float | None = None,
+) -> float:
+    """Resolve the pure-reasoning time guard so it trips before the total timeout.
+
+    An explicit ``spec.reasoning_guard_sec`` always wins.  Otherwise, when
+    ``timeout >= 60`` the guard is capped at ``max(45, timeout * 0.6)`` so a
+    240s call aborts runaway reasoning at 144s and leaves room to retry instead
+    of coinciding with the 240s total timeout.
+    """
+    explicit = float(explicit_guard_sec or 0.0)
+    if explicit > 0:
+        return explicit
+    guard = (
+        float(default_guard_sec)
+        if default_guard_sec is not None
+        else float(default_reasoning_guard_seconds())
+    )
+    try:
+        total_timeout = float(timeout or 0.0)
+    except (TypeError, ValueError):
+        total_timeout = 0.0
+    if total_timeout >= 60.0:
+        guard = min(guard, max(45.0, total_timeout * 0.6))
+    return max(1.0, guard)
+
+
+def _default_reasoning_effort_for_spec(spec: "Model") -> str:
+    """Pick a safe default ``reasoning_effort`` for OpenAI-compat models.
+
+    Magpie's local gateway accepts ``reasoning_effort: "none"`` (or ``"low"``
+    for GLM families) to curb runaway reasoning. Non-magpie providers must NOT
+    receive Magpie's private default unless the caller explicitly sets
+    ``spec.reasoning_effort``.
+    """
+    if spec.provider != "magpie":
+        return ""
+    bare = normalize_model_bare_name(spec.model)
+    if bare.startswith("glm") or re.search(r"(?:^|[-_/:])glm", bare):
+        return "low"
+    return default_reasoning_effort()
+
+
+def _default_max_tokens_for_spec(spec: "Model") -> int:
+    """Provider-aware default output token budget (overridable & auto-clamped on 400)."""
+    provider = normalize_http_provider(spec.provider)
+    if provider == "magpie":
+        return default_max_tokens()
+    if provider == "anthropic":
+        return 16384
+    if provider == "deepseek":
+        bare = normalize_model_bare_name(spec.model)
+        if any(tok in bare for tok in ("v4", "flash", "reasoner", "r1")):
+            return 16384
+        return 8192
+    if provider in ("openai", "google", "compatible", "ollama", "lmstudio"):
+        return 16384
+    return 0
+
+
+def _is_thinking_model_name(model: str) -> bool:
+    """Whether a model name belongs to a reasoning/thinking family (generic)."""
+    bare = normalize_model_bare_name(model)
+    if not bare:
+        return False
+    if any(
+        tok in bare
+        for tok in (
+            "deepseek-flash",
+            "deepseek-v4",
+            "deepseek-reasoner",
+            "reasoner",
+            "reasoning",
+            "thinking",
+            "qwq",
+        )
+    ):
+        return True
+    if re.search(r"(?:^|[-_])r1(?:$|[-_.])", bare):
+        return True
+    return bool(re.match(r"^(?:o[134](?:[-_]|$)|gpt-5)", bare))
+
+
+def _safe_complex_output_max_tokens(spec: "Model") -> int:
+    """Provider-safe output budget for complex/multi-file JSON production."""
+    provider = normalize_http_provider(spec.provider)
+    if provider == "magpie":
+        return default_max_tokens()
+    if provider == "deepseek":
+        bare = normalize_model_bare_name(spec.model)
+        if any(tok in bare for tok in ("v4", "flash", "reasoner", "r1")):
+            return DEFAULT_COMPLEX_OUTPUT_MAX_TOKENS
+        if _is_thinking_model_name(spec.model):
+            return DEFAULT_COMPLEX_OUTPUT_MAX_TOKENS
+        # DeepSeek non-thinking chat models cap max_tokens at 8192; never exceed it.
+        return 8192
+    return DEFAULT_COMPLEX_OUTPUT_MAX_TOKENS
+
+
+def _is_complex_output_context(context, instructions: str = "", prompt_user: str = "") -> bool:
+    """Whether this call produces multi-file/large JSON that needs extra output budget."""
+    if _is_integ_runtime_cli_context(context):
+        return True
+    if isinstance(context, dict):
+        if isinstance(context.get("integ_params"), dict):
+            return True
+        out_contract = context.get("output_contract")
+        if isinstance(out_contract, dict):
+            required = out_contract.get("required_files")
+            if isinstance(required, list) and len(required) >= 2:
+                return True
+            try:
+                if int(out_contract.get("max_files") or 0) >= 4:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return (len(instructions or "") + len(prompt_user or "")) >= 16000
+
+
+def _effective_max_tokens_for_spec(
+    spec: "Model",
+    context=None,
+    *,
+    instructions: str = "",
+    prompt_user: str = "",
+) -> int:
+    base = _default_max_tokens_for_spec(spec)
+    if base <= 0 or not _is_complex_output_context(context, instructions, prompt_user):
+        return base
+    safe_cap = _safe_complex_output_max_tokens(spec)
+    if safe_cap <= 0:
+        return base
+    return max(base, safe_cap)
+
+
+def _is_openai_reasoning_model(bare_model: str) -> bool:
+    return bool(re.match(r"^(?:o[134](?:[-_]|$)|gpt-5)", bare_model or ""))
+
+
+def _lowered_reasoning_effort(
+    provider: str,
+    model: str,
+    current_effort: str,
+    include_effort: bool,
+    caps: dict,
+) -> str:
+    """Pick a safe lower reasoning_effort for retries, or "" when unsupported.
+
+    Never adds ``reasoning_effort`` to providers that do not natively support
+    it: only providers already sending the field, Magpie (accepts none/low),
+    and known OpenAI reasoning families are downgraded.
+    """
+    if caps.get("no_reasoning_effort"):
+        return ""
+    prov = normalize_http_provider(provider)
+    bare = normalize_model_bare_name(model)
+    is_glm = bare.startswith("glm") or bool(re.search(r"(?:^|[-_/:])glm", bare))
+    current = (current_effort or "").strip().lower()
+    if not include_effort:
+        if prov == "magpie":
+            return "low" if is_glm else "none"
+        if prov == "openai" and _is_openai_reasoning_model(bare):
+            return "low"
+        return ""
+    if prov == "magpie":
+        if is_glm:
+            return "low" if current in ("medium", "high", "xhigh", "max", "minimal") else ""
+        return "none" if current != "none" else ""
+    if prov == "openai":
+        return "low" if current in ("medium", "high", "xhigh", "max") else ""
+    if current in ("medium", "high", "xhigh", "max"):
+        return "low"
+    return ""
+
+
+#: 经步骤 0 实测验证原生支持思考关闭参数的端点（DeepSeek 官方 API：
+#: ``thinking: {"type": "disabled"}`` 返回 HTTP 200、reasoning_content=0、
+#: 正常输出 JSON；``reasoning_effort: "none"`` 同样可用）。只对已验证端点
+#: 在未显式配置槽位 ``reasoning_effort`` 时首轮默认注入（并在推理重试轮次兜底），
+#: 绝不向未验证提供商盲注未知字段。
+_VERIFIED_THINKING_DISABLE_PROVIDERS = frozenset({"deepseek"})
+_VERIFIED_THINKING_DISABLE_HOSTS = frozenset({"api.deepseek.com"})
+
+
+def _verified_thinking_disable_param(
+    provider: str,
+    api_base: str,
+    model: str = "",
+    caps: dict | None = None,
+) -> dict | None:
+    """Return a verified thinking-disable payload for verified endpoints, else None."""
+    caps = caps if isinstance(caps, dict) else {}
+    if caps.get("no_thinking_param") or caps.get("no_thinking"):
+        return None
+    prov = normalize_http_provider(provider)
+    host = ""
+    try:
+        host = (urlsplit(str(api_base or "")).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    if host in _VERIFIED_THINKING_DISABLE_HOSTS or host.endswith(".deepseek.com"):
+        return {"thinking": {"type": "disabled"}}
+    if not host and prov in _VERIFIED_THINKING_DISABLE_PROVIDERS:
+        return {"thinking": {"type": "disabled"}}
+    return None
+
+
+def _start_nonstream_heartbeat(callback, interval: float = 15.0):
+    """Run ``callback`` periodically while a blocking non-stream HTTP call is in flight."""
+    if callback is None:
+        return None
+    stop_event = Event()
+
+    def _loop() -> None:
+        while not stop_event.wait(interval):
+            try:
+                callback()
+            except Exception:  # pragma: no cover - 心跳失败不得中断模型调用
+                pass
+
+    thread = Thread(target=_loop, name="exec-ai-heartbeat", daemon=True)
+    thread.start()
+    return (stop_event, thread)
+
+
+def _stop_nonstream_heartbeat(handle) -> None:
+    if handle is None:
+        return
+    stop_event, thread = handle
+    stop_event.set()
+    thread.join(timeout=1.0)
+
+
+def _is_integ_runtime_cli_context(context: dict) -> bool:
+    """Whether ``context`` belongs to the multi-file INTEG-RUNTIME task."""
+    if not isinstance(context, dict):
+        return False
+    return (
+        str(context.get("task_id") or "") == "INTEG-RUNTIME"
+        or isinstance(context.get("integ_params"), dict)
+    )
+
+
+def _cli_failure_is_timeout(message: str, reason: str = "") -> bool:
+    text = str(message or "")
+    lowered = text.lower()
+    return (
+        str(reason or "").lower() == "timeout"
+        or "超时" in text
+        or "timeout" in lowered
+        or "timed out" in lowered
+    )
+
+
+def _dedupe_integ_acceptance_instructions(instructions: str, context: dict) -> str:
+    """Drop duplicated full INTEG acceptance criteria from the system prompt.
+
+    The complete criteria already travel in the user payload
+    (``context["acceptance_criteria"]``); keeping a short reference in the
+    system prompt avoids ~4KB of duplicate prompt text.
+    """
+    if not isinstance(instructions, str) or not isinstance(context, dict):
+        return instructions
+    if not _is_integ_runtime_cli_context(context):
+        return instructions
+    acs = context.get("acceptance_criteria")
+    if not isinstance(acs, list) or not acs:
+        return instructions
+    texts = []
+    for item in acs:
+        if isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if len(text) >= 80:
+                texts.append(text)
+    if not texts or not any(text in instructions for text in texts):
+        return instructions
+    kept_lines = []
+    removed = 0
+    for line in instructions.splitlines():
+        if any(text in line for text in texts):
+            removed += 1
+            continue
+        kept_lines.append(line)
+    if not removed:
+        return instructions
+    brief = (
+        "【验收契约】以用户载荷 context.acceptance_criteria 中的 "
+        f"{len(acs)} 条验收条款为准（系统提示不重复粘贴条款原文）。"
+    )
+    if brief not in "\n".join(kept_lines):
+        kept_lines.append(brief)
+    return "\n".join(kept_lines)
+
+
 def default_call_timeout() -> int:
     return min(_env_positive_int("SE_EXEC_AI_TIMEOUT_SEC", CALL_TIMEOUT), MAX_CALL_TIMEOUT)
 
@@ -281,6 +659,39 @@ def _is_reserved_windows_name(part: str) -> bool:
     if hasattr(os.path, "isreserved"):
         return bool(os.path.isreserved(part))
     return PureWindowsPath(part).is_reserved()
+
+
+_NON_OPENAI_MODEL_HINTS = (
+    "qwen",
+    "glm",
+    "kimi",
+    "deepseek",
+    "minimax",
+    "doubao",
+    "claude",
+    "gemini",
+)
+
+
+def _is_official_openai_endpoint(api_base: str) -> bool:
+    raw = str(api_base or "").strip()
+    if not raw:
+        return True
+    host = (urlsplit(raw).hostname or "").strip().lower()
+    return host == "api.openai.com" or host.endswith(".openai.com")
+
+
+def _check_openai_model_endpoint_match(spec: "Model") -> None:
+    if spec.adapter != "api" or spec.provider != "openai":
+        return
+    if not _is_official_openai_endpoint(spec.api_base):
+        return
+    bare = normalize_model_bare_name(spec.model)
+    if bare and any(tok in bare for tok in _NON_OPENAI_MODEL_HINTS):
+        raise OrchestratorError(
+            "ERR_EXEC_AI_CONFIG",
+            f"模型 {spec.model} 与默认 OpenAI 官方端点不匹配，请配置正确的 provider/api_base。",
+        )
 
 
 class Model(Policy):
@@ -317,8 +728,9 @@ class Model(Policy):
     reasoning_effort: str = Field(default="", max_length=16)
     #: 单次响应 token 上限（含 reasoning）。0 表示按 provider 默认：magpie 默认 32768。
     max_tokens: int = Field(default=0, ge=0, le=1_000_000)
-    #: 是否使用 SSE 流式请求（首包后按 idle timeout 判定）。默认 false，magpie 默认启用。
-    stream: bool = False
+    #: 是否使用 SSE 流式请求（首包后按 idle timeout 判定）。None 表示按协议默认
+    #: （openai_compat 在 SE_EXEC_AI_STREAM 开启时默认启用流式，400 自动降级非流式）。
+    stream: bool | None = None
     #: 流式请求空闲超时（秒）；0 表示使用默认 120s。
     stream_idle_timeout: int = Field(default=0, ge=0, le=600)
     #: 推理失控中止阈值（秒）：只有 reasoning 没有 content 超过该时长才中止重试；0 表示用默认 240s。
@@ -392,7 +804,10 @@ class Model(Policy):
             if not resolve_cli_executable(self.provider):
                 raise OrchestratorError("ERR_EXEC_AI_CONFIG", f"本机未找到 {self.provider}。")
             return
-        if not self.model or not self.access_key():
+        if not self.model:
+            raise OrchestratorError("ERR_EXEC_AI_CONFIG", f"请填写模型并在服务端设置 {self.api_key_env}。")
+        _check_openai_model_endpoint_match(self)
+        if not self.access_key():
             raise OrchestratorError("ERR_EXEC_AI_CONFIG", f"请填写模型并在服务端设置 {self.api_key_env}。")
         if self.provider == "compatible" and not self.api_base:
             raise OrchestratorError("ERR_EXEC_AI_CONFIG", "兼容服务需要填写 API Base URL。")
@@ -415,7 +830,7 @@ class Model(Policy):
         if self.provider in ("ollama", "lmstudio") and (not self.api_base or is_loopback_url(self.api_base)):
             return "local"
         if is_loopback_url(self.api_base):
-            return "magpie"
+            return "local"
         return ""
 
     def credential_target(self):
@@ -482,6 +897,10 @@ class Roster(Policy):
     escalation: dict[EscalationDiscipline, EscalationPolicy] = Field(
         default_factory=default_escalation_policies
     )
+    #: Optional advanced VISUAL-POLISH override slot (Phase 3A). Absent = auto-route to
+    #: high-aesthetic model library slot (architect/creative); never part of the required
+    #: 5-slot / 11-role production roster (``models()`` remains 11 roles).
+    visual_craft: Optional[Model] = None
 
     @field_validator("escalation", mode="after")
     @classmethod
@@ -529,6 +948,15 @@ class Roster(Policy):
             raise ValueError("执行 AI 的 ID 必须唯一")
         if not set(DISCIPLINES).issubset(set(self.reviewers)):
             raise ValueError("每个工种恰需一个验收 AI")
+        if self.visual_craft is not None:
+            if self.visual_craft.adapter == "mock":
+                raise ValueError(
+                    "visual_craft 不允许使用 mock adapter；请配置真实高审美模型或留空自动路由。"
+                )
+            if not str(self.visual_craft.model or "").strip():
+                raise ValueError("visual_craft 必须提供非空 model。")
+            if is_banned_model(self.visual_craft.model):
+                raise ValueError(f"visual_craft 使用了被禁用的模型: {self.visual_craft.model}")
         # 独立性硬拦截（保存时）：总合流独立 QA 不得与合流 AI 同 provider+model，
         # 否则独立验收名存实亡（方案 §11.2，仿验收 AI 独立性口径）。
         if (
@@ -664,6 +1092,11 @@ class Roster(Policy):
             "dispatch": self.dispatch.public_settings(),
             "merge": self.merge.public_settings(),
             "total_qa": self.total_qa.public_settings(),
+            "visual_craft": (
+                self.visual_craft.public_settings()
+                if self.visual_craft is not None
+                else None
+            ),
             "escalation": {
                 kind: policy.model_dump(mode="json")
                 for kind, policy in self.escalation.items()
@@ -707,8 +1140,24 @@ class Roster(Policy):
             "api_base": agent.api_base,
             "api_key_env": agent.api_key_env,
             "vision": True,
-            "stream": agent.stream,
-            "max_tokens": agent.max_tokens or 24576,
+            "stream": (
+                bool(agent.stream)
+                if agent.stream is not None
+                else (
+                    agent.provider in ("magpie", "deepseek", "openai", "compatible", "ollama", "lmstudio")
+                    and default_stream_enabled()
+                )
+            ),
+            # Live providers must never receive an explicit max_tokens=0 (the
+            # L2 QA consumer treats 0 as a tiny budget / clamp-to-1 trap).
+            # Explicit positive roster values win; otherwise fall back to the
+            # safe L2 QA default. Only the explicit mock placeholder keeps the
+            # legacy 0 sentinel (unit tests assert this historical contract).
+            "max_tokens": (
+                int(agent.max_tokens)
+                if int(agent.max_tokens or 0) > 0
+                else (0 if agent.adapter == "mock" else 24576)
+            ),
             # 与共享 L2 QA 的 180 秒硬上限一致，显式截断 roster 超时。
             "timeout_sec": min(int(agent.timeout_sec), 180),
             "max_attempts": max(1, min(int(agent.max_attempts), 4)),
@@ -722,6 +1171,14 @@ class Roster(Policy):
             old = previous_models.get(role)
             if agent.api_key is None and old and old.credential_target() == agent.credential_target():
                 agent.api_key = old.api_key
+        old_vc = getattr(previous, "visual_craft", None)
+        if (
+            self.visual_craft is not None
+            and self.visual_craft.api_key is None
+            and old_vc is not None
+            and old_vc.credential_target() == self.visual_craft.credential_target()
+        ):
+            self.visual_craft.api_key = old_vc.api_key
 
     def ensure_ready(self):
         # total_qa readiness is checked at merge/QA time (machine-failure
@@ -758,15 +1215,22 @@ class _StreamOutcome:
     reasoning_chars: int = 0
     first_chunk_seconds: float | None = None
     chunks: int = 0
+    events: int = 0
+    wire_bytes: int = 0
+    effective_bytes: int = 0
     timed_out: bool = False
     too_large: bool = False
+    limit_reason: str = ""
     #: 流里最后一个 ``finish_reason``（``stop`` / ``length`` / ...），用于区分截断与正常结束。
     finish_reason: str | None = None
     #: 推理失控：已持续产出 reasoning 却迟迟没有 content（``auto`` 路由组命中
     #: 不支持 ``reasoning_effort=none`` 的成员时就会这样，idle timeout 不会触发）。
     reasoning_runaway: bool = False
+    reasoning_loop_detected: bool = False
     reasoning_only_seconds: float | None = None
     reasoning_stalled: bool = False
+    #: 上游在 SSE chunk 中返回的 ``error`` 摘要（用于可诊断报错）。
+    error_message: str = ""
 
 
 def _monotonic() -> float:
@@ -784,199 +1248,59 @@ def _read_stream_response(
     reasoning_stall_seconds: float = 0.0,
     on_heartbeat=None,
 ) -> _StreamOutcome:
-    """读取 SSE 流式响应；``reasoning_content`` 只累计、绝不并入 content。
-
-    - 首包前受 ``deadline``（总超时）约束；首包后每次 readline 受 ``idle_timeout`` 约束，
-      避免 reasoning 长流把整个请求拖过总超时。
-    - 「推理失控中止」只在两种情况下触发（都要求 ``content_chars == 0``）：
-      1. ``reasoning_stall_seconds`` 秒内**没有任何 chunk**（模型真卡死/空转）；
-      2. ``reasoning_guard_seconds`` 秒内始终没有 content（强模型长推理的硬上限）。
-      命中即标记 ``reasoning_runaway``，让调用方快速换成员/重试，而不是白等总超时。
-      **仍在正常增长的 reasoning 不会被中止**：强模型 150s+ 的长推理属正常，
-      只要 chunk 还在来就继续等（上限由 guard 秒数兜住）。
-    - 若网关忽略 ``stream`` 直接返回普通 JSON，自动退化为整包解析。
-    """
+    """读取 SSE 流式响应；委托共享底座 ``se_llm.http_client.read_openai_stream``。"""
     started = _monotonic()
-    outcome = _StreamOutcome()
-    reasoning_started: float | None = None
-    #: 最后一个 chunk（含 reasoning/content）到达时间：真正的卡死检测基准。
-    last_chunk_at: float | None = None
-    reasoning_chars_seen = 0
-    last_heartbeat = 0.0
-    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
-    applied_socket_timeout: float | None = None
+    res = read_openai_stream(
+        response,
+        idle_timeout_sec=idle_timeout,
+        deadline=deadline,
+        content_deadline=started + max((deadline - started) * 2.5, 600.0),
+        wire_max_bytes=stream_wire_max_bytes(),
+        effective_max_bytes=stream_effective_max_bytes(),
+        reasoning_guard_seconds=reasoning_guard_seconds,
+        reasoning_guard_chars=reasoning_guard_chars,
+        reasoning_stall_seconds=reasoning_stall_seconds,
+        on_heartbeat=on_heartbeat,
+        clock=_monotonic,
+    )
+    return _StreamOutcome(
+        raw=res.raw,
+        content_chars=res.content_chars,
+        reasoning_chars=res.reasoning_chars,
+        first_chunk_seconds=res.first_chunk_seconds,
+        chunks=res.chunks,
+        events=res.events,
+        wire_bytes=res.wire_bytes,
+        effective_bytes=res.effective_bytes,
+        timed_out=res.timed_out,
+        too_large=res.too_large,
+        limit_reason=res.limit_reason,
+        finish_reason=res.finish_reason,
+        reasoning_runaway=res.reasoning_runaway,
+        reasoning_loop_detected=res.reasoning_loop_detected,
+        reasoning_only_seconds=res.reasoning_only_seconds,
+        reasoning_stalled=res.reasoning_stalled,
+        error_message=res.error_message,
+    )
 
-    def _arm_socket(timeout_value: float) -> None:
-        """按当前窗口设置 socket 读超时（避免每次 readline 都重复 settimeout）。"""
-        nonlocal applied_socket_timeout
-        if sock is None or timeout_value <= 0 or applied_socket_timeout == timeout_value:
-            return
-        try:
-            sock.settimeout(float(timeout_value))
-        except OSError:
-            return
-        applied_socket_timeout = timeout_value
 
-    # 推理窗口内让 socket 超时同时受 stall 窗口约束：真卡死时能在 stall 秒内醒来判定，
-    # 而不是白等满 idle_timeout；已开始产出 content 后恢复 idle_timeout。
-    def _window_timeout(has_reasoning: bool, has_content: bool) -> float:
-        idle = float(idle_timeout or 0)
-        stall = float(reasoning_stall_seconds or 0)
-        if stall > 0 and has_reasoning and not has_content:
-            return min(idle, stall) if idle > 0 else stall
-        return idle
-
-    _arm_socket(_window_timeout(False, False))
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    plain_parts: list[bytes] = []
-    finish_reason = None
-    usage = None
-    model_name = ""
-    is_plain: bool | None = None
-    total_bytes = 0
-    while True:
-        now = _monotonic()
-        if now >= deadline:
-            outcome.timed_out = True
-            break
-        _arm_socket(_window_timeout(bool(reasoning_parts), bool(content_parts)))
-        # 推理窗口内的「真卡死」判定：这么久一个 chunk 都没有才中止。
-        # 正常增长的长推理不会命中（每来一个 chunk 都会刷新 last_chunk_at）。
-        if (
-            reasoning_parts
-            and not content_parts
-            and reasoning_stall_seconds > 0
-            and last_chunk_at is not None
-            and now - last_chunk_at >= reasoning_stall_seconds
-        ):
-            outcome.reasoning_runaway = True
-            outcome.reasoning_stalled = True
-            outcome.reasoning_chars = reasoning_chars_seen
-            outcome.reasoning_only_seconds = round(now - (reasoning_started or started), 3)
-            break
-        try:
-            line = response.readline(MAX_RESPONSE_BYTES + 1)
-        except TimeoutError:
-            # 有 reasoning 无 content 时，超时基本等于「卡死」；仍按 stall 归因，
-            # 便于调用方区分「模型卡住」与「网关没响应」。
-            timed_out_at = _monotonic()
-            if (
-                reasoning_parts
-                and not content_parts
-                and reasoning_stall_seconds > 0
-                and last_chunk_at is not None
-                and timed_out_at - last_chunk_at >= reasoning_stall_seconds
-            ):
-                outcome.reasoning_runaway = True
-                outcome.reasoning_stalled = True
-                outcome.reasoning_chars = reasoning_chars_seen
-                outcome.reasoning_only_seconds = round(timed_out_at - (reasoning_started or started), 3)
-            else:
-                outcome.timed_out = True
-            break
-        except (OSError, HTTPException):
-            break
-        if not line:
-            break
-        total_bytes += len(line)
-        if total_bytes > MAX_RESPONSE_BYTES:
-            outcome.too_large = True
-            break
-        text = line.decode("utf-8", "replace").strip()
-        if not text:
-            continue
-        if is_plain is None:
-            is_plain = not text.startswith(("data:", "event:", "id:", ":"))
-        if is_plain:
-            plain_parts.append(line)
-            continue
-        if not text.startswith("data:"):
-            continue
-        data = text[5:].strip()
-        if not data:
-            continue
-        if data == "[DONE]":
-            break
-        try:
-            chunk = json.loads(data)
-        except ValueError:
-            continue
-        if not isinstance(chunk, dict):
-            continue
-        outcome.chunks += 1
-        if outcome.first_chunk_seconds is None:
-            outcome.first_chunk_seconds = round(_monotonic() - started, 3)
-        # 只有真正解析出 chunk 才刷新卡死基准：keepalive/空行不算模型在产出。
-        last_chunk_at = _monotonic()
-        if reasoning_started is None:
-            reasoning_started = _monotonic()
-        if chunk.get("model"):
-            model_name = str(chunk["model"])
-        if isinstance(chunk.get("usage"), dict):
-            usage = chunk["usage"]
-        choices = chunk.get("choices") or []
-        if choices and isinstance(choices[0], dict):
-            choice = choices[0]
-            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message")
-            if isinstance(delta, dict):
-                content = delta.get("content")
-                reasoning = delta.get("reasoning_content")
-                if isinstance(content, str) and content:
-                    content_parts.append(content)
-                if isinstance(reasoning, str) and reasoning:
-                    reasoning_parts.append(reasoning)
-                    reasoning_chars_seen += len(reasoning)
-            if choice.get("finish_reason"):
-                finish_reason = choice["finish_reason"]
-        if content_parts:
-            # 已开始产出正式内容：退出失控判定窗口。
-            reasoning_started = None
-        elif reasoning_parts and (reasoning_guard_seconds > 0 or reasoning_stall_seconds > 0):
-            elapsed = _monotonic() - (reasoning_started or started)
-            reasoning_chars = reasoning_chars_seen
-            outcome.reasoning_only_seconds = round(elapsed, 3)
-            too_long = reasoning_guard_seconds > 0 and elapsed >= reasoning_guard_seconds
-            too_many = reasoning_guard_chars > 0 and reasoning_chars >= reasoning_guard_chars
-            if too_long or too_many:
-                outcome.reasoning_runaway = True
-                outcome.content_chars = 0
-                outcome.reasoning_chars = reasoning_chars
-                outcome.reasoning_stalled = False
-                break
-        if on_heartbeat is not None:
-            beat = _monotonic()
-            if beat - last_heartbeat >= 15.0:
-                last_heartbeat = beat
-                try:
-                    on_heartbeat()
-                except Exception:  # pragma: no cover - 心跳失败不得中断模型调用
-                    pass
-    if is_plain:
-        if outcome.timed_out or outcome.too_large:
-            return outcome
-        try:
-            parsed = json.loads(b"".join(plain_parts).decode("utf-8", "replace"))
-        except ValueError:
-            parsed = None
-        outcome.raw = parsed if isinstance(parsed, dict) else None
-        return outcome
-    content = "".join(content_parts)
-    reasoning = "".join(reasoning_parts)
-    outcome.content_chars = len(content)
-    outcome.reasoning_chars = len(reasoning)
-    outcome.finish_reason = finish_reason
-    outcome.raw = {
-        "model": model_name,
-        "choices": [
-            {
-                "finish_reason": finish_reason or "stop",
-                "message": {"content": content, "reasoning_content": reasoning},
-            }
-        ],
-        "usage": usage or {},
+def _stream_trace_details(outcome: _StreamOutcome | None) -> dict:
+    """Standard stream diagnostics persisted in every stream failure detail."""
+    if outcome is None:
+        return {
+            "wire_bytes": 0,
+            "effective_bytes": 0,
+            "events": 0,
+            "finish_reason": None,
+            "reasoning_loop_detected": False,
+        }
+    return {
+        "wire_bytes": int(outcome.wire_bytes or 0),
+        "effective_bytes": int(outcome.effective_bytes or 0),
+        "events": int(outcome.events or 0),
+        "finish_reason": outcome.finish_reason,
+        "reasoning_loop_detected": bool(outcome.reasoning_loop_detected),
     }
-    return outcome
 
 
 def _message_diagnostics(raw: dict, protocol: str) -> dict:
@@ -1004,6 +1328,47 @@ def _message_diagnostics(raw: dict, protocol: str) -> dict:
     return {}
 
 
+def _summarize_upstream_error(detail: str, limit: int = 240) -> str:
+    """Extract a concise, single-line upstream error summary from a gateway body."""
+    text = str(detail or "").strip()
+    if not text:
+        return ""
+    summary = ""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict):
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            for key in ("message", "detail", "msg", "type", "code"):
+                value = err_obj.get(key)
+                if isinstance(value, str) and value.strip():
+                    summary = value.strip()
+                    break
+            if not summary:
+                try:
+                    summary = json.dumps(err_obj, ensure_ascii=False)
+                except Exception:
+                    summary = str(err_obj)
+        elif isinstance(err_obj, str) and err_obj.strip():
+            summary = err_obj.strip()
+        else:
+            for key in ("message", "detail", "msg", "error_description"):
+                value = parsed.get(key)
+                if isinstance(value, str) and value.strip():
+                    summary = value.strip()
+                    break
+    if not summary:
+        summary = text
+    summary = " ".join(summary.split())
+    if len(summary) > limit:
+        head = limit // 3
+        tail = limit - head - 1
+        summary = summary[:head] + "…" + summary[-tail:]
+    return summary
+
+
 def _env_positive_float(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
     try:
@@ -1026,6 +1391,32 @@ CIRCUIT_PEER_MODELS = {
     "qwen4-max": "qwen3.8-max",
     "glm-5.4": "qwen3.8-max",
 }
+#: 模型输出质量/格式类失败（非服务可用性故障）不计入任务级熔断，
+#: 由同任务重试、切模或审校链路处理，避免单一任务内容错误污染共享熔断状态。
+_CIRCUIT_NON_TRIPPING_REASONS = frozenset({
+    "invalid_model_json",
+    "invalid_gateway_json",
+    "output_truncated",
+    "reasoning_only",
+    "empty_content",
+    "reasoning_runaway",
+})
+#: 传输层体积超限属于模型/端点可用性问题（不是生产者语义质量错误），
+#: 即使以 ERR_EXEC_AI_RESPONSE 上报也必须计入熔断以支持切模。
+_CIRCUIT_TRANSPORT_FAILURE_REASONS = frozenset({
+    "body_too_large",
+    "wire_limit_exceeded",
+    "effective_body_too_large",
+})
+
+
+def _circuit_failure_counts(exc: "OrchestratorError") -> bool:
+    reason = str((exc.details or {}).get("reason") or "")
+    if reason in _CIRCUIT_TRANSPORT_FAILURE_REASONS:
+        return True
+    if exc.code == "ERR_EXEC_AI_RESPONSE":
+        return False
+    return reason not in _CIRCUIT_NON_TRIPPING_REASONS
 
 
 def normalize_model_identity(value) -> str:
@@ -1116,6 +1507,21 @@ class ModelCircuitBreaker:
         with self._lock:
             self._states.clear()
 
+    def discard_task_keys(self, tags) -> int:
+        """清理指定任务/组键对应的熔断状态（项目删除时使用）。"""
+        wanted = {str(tag) for tag in (tags or []) if str(tag or "").strip()}
+        if not wanted:
+            return 0
+        with self._lock:
+            keys = [
+                key
+                for key in self._states
+                if isinstance(key, tuple) and key and str(key[0]) in wanted
+            ]
+            for key in keys:
+                self._states.pop(key, None)
+            return len(keys)
+
 
 #: 进程内共享的默认熔断器；Calls 可用 circuit_breaker 字段注入独立实例（测试隔离）。
 _SHARED_CIRCUIT_BREAKER = ModelCircuitBreaker()
@@ -1203,8 +1609,19 @@ class Calls:
             return build_opener(ProxyHandler({}), NoRedirect())
         return build_opener(NoRedirect())
 
-    def call(self, spec: Model, instructions: str, context: dict) -> dict:
+    def call(
+        self,
+        spec: Model,
+        instructions: str,
+        context: dict,
+        *,
+        call_role: str = "",
+        discipline: str = "",
+        image_attachments: list[dict] | None = None,
+    ) -> dict:
         spec.check_ready()
+        requested_model = spec.model or spec.provider
+        instructions = _dedupe_integ_acceptance_instructions(instructions, context)
         if isinstance(context, dict):
             # pack_task_context 写入 tech_profile_excerpt；兼容旧键 tech_profile。
             tp_raw = context.get("tech_profile") or context.get("tech_profile_excerpt")
@@ -1227,17 +1644,20 @@ class Calls:
         self.last_error = None
         self.last_used_fallback = False
         self.last_circuit_fallback = ""
-        self.last_model_used = spec.model or spec.provider
-        self.last_requested_model = spec.model or spec.provider
+        self.last_model_used = requested_model
+        self.last_requested_model = requested_model
         self.last_served_model = ""
         self.last_upstream_status = None
         # ---- §8.6 任务级模型熔断：同一任务/角色连续失败达阈值后切同档替代 ----
         breaker = self.circuit_breaker if self.circuit_breaker is not None else _SHARED_CIRCUIT_BREAKER
         circuit_key = _circuit_key_for(spec, context)
+        orig_spec = spec
+        orig_circuit_key = circuit_key
+        used_circuit_alternate = False
         if breaker is not None and circuit_key is not None:
             circuit_mode = breaker.before_call(circuit_key)
             if circuit_mode == "open":
-                alternate = self._circuit_alternate(spec)
+                alternate = self._circuit_alternate(spec, breaker=breaker, context=context)
                 if alternate is not None:
                     self._record_circuit_event(
                         "circuit_open_fallback", circuit_key, spec, alternate_model=alternate.model)
@@ -1247,6 +1667,7 @@ class Calls:
                         circuit_key[0], spec.model, alternate.model,
                     )
                     spec = alternate
+                    used_circuit_alternate = True
                     self.last_circuit_fallback = alternate.model
                     self.last_model_used = alternate.model or alternate.provider
                     self.last_requested_model = alternate.model or alternate.provider
@@ -1255,16 +1676,45 @@ class Calls:
                     circuit_key = _circuit_key_for(alternate, context)
                 else:
                     self._record_circuit_event("circuit_open_no_alternate", circuit_key, spec)
-                    logger.warning(
-                        "任务级熔断生效但无可用同档替代 [task=%s model=%s]，仍用原模型。",
+                    logger.error(
+                        "任务级熔断生效但无可用同档替代 [task=%s model=%s]，快速停机等待人工处置。",
                         circuit_key[0], spec.model,
+                    )
+                    raise OrchestratorError(
+                        "ERR_EXEC_AI_PROVIDER",
+                        f"模型 {spec.model} 连续失败已触发任务级熔断，且当前无可用异构替代模型，"
+                        "已停止自动重试等待人工处置。",
+                        {
+                            "reason": "circuit_open_no_alternate",
+                            "model": spec.model,
+                            "retryable": False,
+                            "circuit_open": True,
+                        },
                     )
             elif circuit_mode == "half_open":
                 self._record_circuit_event("circuit_half_open_probe", circuit_key, spec)
         try:
-            result = self._call_with_configured_fallback(spec, instructions, context)
+            result = self._call_with_configured_fallback(
+                spec,
+                instructions,
+                context,
+                image_attachments=image_attachments,
+            )
         except OrchestratorError as exc:
-            if breaker is not None and circuit_key is not None:
+            self._annotate_call_failure(
+                exc,
+                spec,
+                requested_model=requested_model,
+                call_role=call_role,
+                discipline=discipline,
+            )
+            # 响应格式/截断类错误属于模型输出质量问题，由同任务重试与审校处理；
+            # 不计入服务可用性熔断，避免把单个任务的内容错误污染共享熔断状态。
+            if (
+                breaker is not None
+                and circuit_key is not None
+                and _circuit_failure_counts(exc)
+            ):
                 reason = str((exc.details or {}).get("reason") or exc.code or "")
                 event = breaker.record_failure(circuit_key, reason=reason)
                 if event:
@@ -1273,6 +1723,50 @@ class Calls:
                         "模型熔断事件 %s [task=%s model=%s reason=%s]",
                         event, circuit_key[0], spec.model, reason,
                     )
+            if used_circuit_alternate and orig_circuit_key is not None:
+                self._record_circuit_event(
+                    "circuit_alternate_failed_fallback_original",
+                    circuit_key or orig_circuit_key,
+                    spec,
+                    alternate_model=orig_spec.model,
+                )
+                logger.warning(
+                    "熔断替代模型 %s 调用失败（%s）[task=%s]，本轮回退尝试原模型 %s 一次。",
+                    spec.model, exc.message, orig_circuit_key[0], orig_spec.model,
+                )
+                self.last_circuit_fallback = ""
+                self.last_model_used = orig_spec.model or orig_spec.provider
+                self.last_requested_model = orig_spec.model or orig_spec.provider
+                self.last_served_model = ""
+                try:
+                    result = self._call_with_configured_fallback(orig_spec, instructions, context)
+                except OrchestratorError as orig_exc:
+                    self._annotate_call_failure(
+                        orig_exc,
+                        orig_spec,
+                        requested_model=requested_model,
+                        call_role=call_role,
+                        discipline=discipline,
+                    )
+                    if breaker is not None and _circuit_failure_counts(orig_exc):
+                        orig_reason = str((orig_exc.details or {}).get("reason") or orig_exc.code or "")
+                        orig_event = breaker.record_failure(orig_circuit_key, reason=orig_reason)
+                        if orig_event:
+                            self._record_circuit_event(orig_event, orig_circuit_key, orig_spec)
+                            logger.warning(
+                                "模型熔断事件 %s [task=%s model=%s reason=%s]",
+                                orig_event, orig_circuit_key[0], orig_spec.model, orig_reason,
+                            )
+                    raise
+                if breaker is not None:
+                    orig_event = breaker.record_success(orig_circuit_key)
+                    if orig_event:
+                        self._record_circuit_event(orig_event, orig_circuit_key, orig_spec)
+                        logger.warning(
+                            "模型熔断事件 %s [task=%s model=%s]：回退试探成功，熔断关闭。",
+                            orig_event, orig_circuit_key[0], orig_spec.model,
+                        )
+                return result
             raise
         if breaker is not None and circuit_key is not None:
             event = breaker.record_success(circuit_key)
@@ -1283,6 +1777,66 @@ class Calls:
                     event, circuit_key[0], spec.model,
                 )
         return result
+
+    def _annotate_call_failure(
+        self,
+        exc: OrchestratorError,
+        spec: Model,
+        *,
+        requested_model: str,
+        call_role: str,
+        discipline: str,
+    ) -> None:
+        """Record actual failing model/role/provider on the exception and ``last_error``.
+
+        生产/审校/分派共用 ``Calls``：失败事件必须能区分「哪个槽位、实际请求/失败模型、
+        上游 provider」，否则审校失败会被误读成已切换后的生产者失败。
+        """
+        if not isinstance(exc, OrchestratorError):
+            return
+        if not isinstance(exc.details, dict):
+            exc.details = {}
+        details = exc.details
+        actual_model = str(details.get("model") or getattr(spec, "model", "") or "").strip()
+        provider = str(details.get("provider") or getattr(spec, "provider", "") or "").strip()
+        role = str(call_role or "").strip()
+        disc = str(discipline or "").strip()
+        req_model = str(requested_model or "").strip()
+        if role:
+            details.setdefault("call_role", role)
+        if disc:
+            details.setdefault("discipline", disc)
+        if actual_model:
+            details.setdefault("model", actual_model)
+        if req_model:
+            details.setdefault("requested_model", req_model)
+        if provider:
+            details.setdefault("provider", provider)
+        last = self.last_error if isinstance(self.last_error, dict) else None
+        if last is None:
+            return
+        if role:
+            last.setdefault("call_role", role)
+        if disc:
+            last.setdefault("discipline", disc)
+        if actual_model:
+            last["model"] = actual_model
+        if req_model:
+            last.setdefault("requested_model", req_model)
+        if provider:
+            last.setdefault("provider", provider)
+        last_details = last.get("details")
+        if isinstance(last_details, dict):
+            if role:
+                last_details.setdefault("call_role", role)
+            if disc:
+                last_details.setdefault("discipline", disc)
+            if actual_model:
+                last_details.setdefault("model", actual_model)
+            if req_model:
+                last_details.setdefault("requested_model", req_model)
+            if provider:
+                last_details.setdefault("provider", provider)
 
     def _record_circuit_event(self, event: str, key: tuple, spec: Model, *, alternate_model: str = "") -> None:
         self.circuit_events.append({
@@ -1295,15 +1849,25 @@ class Calls:
             "at": time.time(),
         })
 
-    def _circuit_alternate(self, spec: Model) -> "Model | None":
+    def _circuit_alternate(self, spec: Model, *, breaker=None, context: dict | None = None) -> "Model | None":
         """同档替代选型：fallback_model → roster 同工种 reviewer → 预置同档映射。
 
         替代不得是熔断禁令模型（CIRCUIT_BANNED_MODELS），也不得是当前模型；
-        reviewer 候选只接受同 provider（替代沿用 spec 的网关与密钥环境变量）。
+        reviewer 候选只接受同 provider（替代沿用 spec 的网关与密钥环境变量）；
+        传入 ``breaker`` 与 ``context`` 时，若候选自身熔断状态为 ``open`` 则跳过。
         """
         current = normalize_model_identity(spec.model)
         if not current:
             return None
+
+        def _is_candidate_open(alt: Model) -> bool:
+            if breaker is None or context is None:
+                return False
+            alt_key = _circuit_key_for(alt, context)
+            if alt_key is None:
+                return False
+            return breaker.before_call(alt_key) == "open"
+
         prefixed = str(spec.model or "").strip().lower().startswith("auto/")
         candidates: list[str] = []
         fallback_name = (spec.fallback_model or "").strip()
@@ -1326,9 +1890,10 @@ class Calls:
                     reviewer = None
                 if reviewer is not None and getattr(reviewer, "provider", None) == spec.provider:
                     candidates.append(str(getattr(reviewer, "model", "") or "").strip())
-        peer = CIRCUIT_PEER_MODELS.get(current)
-        if peer:
-            candidates.append(peer)
+        if spec.provider == "magpie":
+            peer = CIRCUIT_PEER_MODELS.get(current)
+            if peer:
+                candidates.append(peer)
         for name in candidates:
             normalized = normalize_model_identity(name)
             if not normalized or normalized == current or is_banned_model(name) or normalized in CIRCUIT_BANNED_MODELS:
@@ -1339,9 +1904,18 @@ class Calls:
             if prefixed and not model_name.lower().startswith("auto/"):
                 model_name = f"auto/{model_name}"
             try:
-                return spec.model_copy(update={"model": model_name})
+                candidate_spec = spec.model_copy(update={"model": model_name})
             except Exception:
                 continue
+            if _is_candidate_open(candidate_spec):
+                logger.warning(
+                    "跳过已熔断的替代模型 [task=%s model=%s alternate=%s]。",
+                    (context or {}).get("task_id") or (context or {}).get("group_id") or "role",
+                    spec.model,
+                    candidate_spec.model,
+                )
+                continue
+            return candidate_spec
         if spec.adapter == "cli" and roster is not None:
             # CLI 连续熔断且无同 provider 替代时，从同 Roster 内健康的 live API 槽位接管，
             # 仍严守禁令与「执行 vs 验收」不碰撞。
@@ -1390,7 +1964,7 @@ class Calls:
                 if (str(peer.provider), peer_norm) in avoid:
                     continue
                 try:
-                    return spec.model_copy(
+                    candidate_spec = spec.model_copy(
                         update={
                             "adapter": peer.adapter,
                             "provider": peer.provider,
@@ -1411,9 +1985,25 @@ class Calls:
                     )
                 except Exception:
                     continue
+                if _is_candidate_open(candidate_spec):
+                    logger.warning(
+                        "跳过已熔断的跨槽位替代模型 [task=%s model=%s alternate=%s]。",
+                        (context or {}).get("task_id") or (context or {}).get("group_id") or "role",
+                        spec.model,
+                        candidate_spec.model,
+                    )
+                    continue
+                return candidate_spec
         return None
 
-    def _call_with_configured_fallback(self, spec: Model, instructions: str, context: dict) -> dict:
+    def _call_with_configured_fallback(
+        self,
+        spec: Model,
+        instructions: str,
+        context: dict,
+        *,
+        image_attachments: list[dict] | None = None,
+    ) -> dict:
         fallback = None
         fallback_name = (spec.fallback_model or "").strip()
         if fallback_name and fallback_name != spec.model:
@@ -1432,16 +2022,23 @@ class Calls:
                 except Exception:
                     fallback = None
         try:
-            return self._call_primary(spec, instructions, context, attempts=spec.max_attempts)
+            return self._call_primary(
+                spec,
+                instructions,
+                context,
+                attempts=spec.max_attempts,
+                image_attachments=image_attachments,
+            )
         except OrchestratorError as primary_exc:
+            actual_attempts = self._actual_attempts(primary_exc, spec.max_attempts)
             if fallback is None:
                 self.last_error = self._error_entry(
-                    primary_exc, spec, attempts=spec.max_attempts, fallback_attempted=False
+                    primary_exc, spec, attempts=actual_attempts, fallback_attempted=False
                 )
                 logger.warning(
                     "模型调用失败 [model=%s attempts=%s timeout=%ss]: %s",
                     spec.model,
-                    spec.max_attempts,
+                    actual_attempts,
                     spec.timeout_sec,
                     primary_exc.message,
                 )
@@ -1457,7 +2054,13 @@ class Calls:
             self.last_requested_model = fallback_name
             self.last_served_model = ""
             try:
-                return self._call_primary(fallback, instructions, context, attempts=1)
+                return self._call_primary(
+                    fallback,
+                    instructions,
+                    context,
+                    attempts=1,
+                    image_attachments=image_attachments,
+                )
             except OrchestratorError as fallback_exc:
                 self.last_used_fallback = False
                 details = dict(fallback_exc.details or {})
@@ -1473,7 +2076,10 @@ class Calls:
                     details,
                 )
                 self.last_error = self._error_entry(
-                    merged, fallback, attempts=1, fallback_attempted=True
+                    merged,
+                    fallback,
+                    attempts=self._actual_attempts(merged, 1),
+                    fallback_attempted=True,
                 )
                 logger.error(
                     "模型 %s 与备用模型 %s 均调用失败: %s",
@@ -1483,24 +2089,110 @@ class Calls:
                 )
                 raise merged from None
 
-    def _call_primary(self, spec: Model, instructions: str, context: dict, *, attempts: int) -> dict:
+    def _call_primary(
+        self,
+        spec: Model,
+        instructions: str,
+        context: dict,
+        *,
+        attempts: int,
+        image_attachments: list[dict] | None = None,
+    ) -> dict:
         if spec.adapter == "cli":
             return self._call_cli(spec, instructions, context, attempts=attempts)
         if spec.adapter != "api":
             raise ValueError("Mock roles use the execution workflow's deterministic results")
-        return self._call_api(spec, instructions, context, attempts=attempts)
+        return self._call_api(
+            spec,
+            instructions,
+            context,
+            attempts=attempts,
+            image_attachments=image_attachments,
+        )
 
     def _error_entry(self, exc: BaseException, spec: Model, *, attempts: int, fallback_attempted: bool) -> dict:
         message = exc.message if isinstance(exc, OrchestratorError) else str(exc)
+        details = exc.details if isinstance(exc, OrchestratorError) else {}
+        actual = self._actual_attempts(exc, attempts)
         return {
             "error_code": exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__,
             "message": self.guard.redact_text(message)[:500],
-            "details": self.guard.redact_obj(exc.details) if isinstance(exc, OrchestratorError) else {},
+            "details": self.guard.redact_obj(details) if isinstance(exc, OrchestratorError) else {},
             "model": spec.model,
-            "attempts": attempts,
+            "attempts": actual,
             "timeout_seconds": getattr(spec, "timeout_sec", CALL_TIMEOUT),
             "fallback_attempted": fallback_attempted,
         }
+
+    @staticmethod
+    def _actual_attempts(exc: BaseException, default: int) -> int:
+        """Prefer the exception's recorded real attempt count over spec.max_attempts."""
+        if isinstance(exc, OrchestratorError):
+            details = exc.details if isinstance(exc.details, dict) else {}
+            try:
+                value = int(details.get("attempts") or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                return value
+        try:
+            fallback_value = int(default)
+        except (TypeError, ValueError):
+            fallback_value = 1
+        return max(1, fallback_value)
+
+    def _build_api_request(
+        self,
+        client: HttpLlmClient,
+        secret: str,
+        instructions: str,
+        prompt_user: str,
+        *,
+        include_response_format: bool,
+        include_temperature: bool,
+        max_tokens: int | None,
+        image_attachments: list[dict] | None = None,
+    ):
+        """Build pure-text or multimodal HTTP request (100% backwards-compatible without images)."""
+        image_blocks: list[dict] = []
+        for item in image_attachments or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "image_url":
+                img_obj = item.get("image_url")
+                url = img_obj.get("url") if isinstance(img_obj, dict) else img_obj
+                if isinstance(url, str) and url.strip():
+                    image_blocks.append({"type": "image_url", "image_url": {"url": url.strip()}})
+                continue
+            url = str(item.get("data_url") or item.get("url") or "").strip()
+            if not url and item.get("base64"):
+                mime = str(item.get("mime_type") or "image/png").strip() or "image/png"
+                url = f"data:{mime};base64,{str(item['base64']).strip()}"
+            if url:
+                image_blocks.append({"type": "image_url", "image_url": {"url": url}})
+        if not image_blocks:
+            return client.build_request(
+                secret,
+                instructions,
+                prompt_user,
+                include_response_format=include_response_format,
+                include_temperature=include_temperature,
+                max_tokens=max_tokens,
+            )
+        api_base = client.raw_api_base or (client.api_base if client.provider == "magpie" else "")
+        return build_messages_http_request(
+            provider=client.provider,
+            model=client.model,
+            api_key=secret,
+            messages=[
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": [{"type": "text", "text": prompt_user}, *image_blocks]},
+            ],
+            api_base=api_base,
+            include_response_format=include_response_format,
+            include_temperature=include_temperature,
+            max_tokens=max_tokens,
+        )
 
     def _api_once(
         self,
@@ -1516,29 +2208,51 @@ class Calls:
         include_temp: bool,
         include_rf: bool,
         stream: bool,
+        thinking_disable_param: dict | None = None,
+        image_attachments: list[dict] | None = None,
     ) -> dict | None:
         """单次整包（非流式）请求，仅用于流式响应 JSON 损坏时的回退。失败返回 None。"""
         native_provider = spec.provider in ("google", "anthropic")
         try:
-            request, protocol = client.build_request(
+            request, protocol = self._build_api_request(
+                client,
                 secret,
                 instructions,
                 prompt_user,
                 include_response_format=include_rf,
                 include_temperature=include_temp,
                 max_tokens=(max_tokens if max_tokens > 0 and native_provider else None),
+                image_attachments=image_attachments,
             )
-            if protocol == "openai_compat" and (effort or max_tokens > 0 or stream):
+            if protocol == "openai_compat" and (
+                effort or max_tokens > 0 or stream or thinking_disable_param
+            ):
                 payload = json.loads(request.data)
                 if effort:
                     payload["reasoning_effort"] = effort
+                if thinking_disable_param:
+                    payload.update(thinking_disable_param)
                 if max_tokens > 0:
                     payload["max_tokens"] = max_tokens
                 if stream:
                     payload["stream"] = True
+                    probe_provider = normalize_http_provider(spec.provider)
+                    probe_base = (
+                        spec.api_base
+                        or default_api_base_for_provider(probe_provider)
+                        or ""
+                    ).strip().rstrip("/")
+                    if stream_options_supported(probe_provider, probe_base, spec.model):
+                        payload["stream_options"] = {"include_usage": True}
                 request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
-                body = read_body(response, timeout, MAX_RESPONSE_BYTES)
+            guard = (
+                gateway_slot(lambda: get_local_gateway_semaphore(request.full_url), timeout)
+                if is_loopback_url(request.full_url)
+                else nullcontext()
+            )
+            with guard:
+                with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
+                    body = read_body(response, timeout, MAX_RESPONSE_BYTES)
             if len(body) > MAX_RESPONSE_BYTES:
                 return None
             raw = json.loads(body)
@@ -1546,7 +2260,16 @@ class Calls:
         except Exception:  # pragma: no cover - 回退路径失败时保留原始诊断
             return None
 
-    def _call_api(self, spec: Model, instructions: str, context: dict, *, attempts: int) -> dict:
+    def _call_api(
+        self,
+        spec: Model,
+        instructions: str,
+        context: dict,
+        *,
+        attempts: int,
+        image_attachments: list[dict] | None = None,
+    ) -> dict:
+        _check_openai_model_endpoint_match(spec)
         secret = spec.access_key()
         provider = normalize_http_provider(spec.provider)
         base = spec.api_base or (
@@ -1555,25 +2278,60 @@ class Calls:
             else None
         )
         client = HttpLlmClient(provider=provider, model=spec.model, api_base=base)
-        include_temp = True
-        include_rf = True
-        # 请求侧收敛推理长度：magpie 便宜推理模型默认关闭推理并给足输出上限，
-        # 避免 10k tokens 大 context 触发超长 reasoning 把请求拖到超时。
-        effort = (spec.reasoning_effort or "").strip().lower()
-        if not effort and spec.provider == "magpie":
-            effort = default_reasoning_effort()
-        max_tokens = int(spec.max_tokens or 0)
-        if max_tokens <= 0 and spec.provider == "magpie":
-            max_tokens = default_max_tokens()
-        include_effort = bool(effort)
-        include_max_tokens = max_tokens > 0
-        use_stream = bool(spec.stream) or (spec.provider == "magpie" and default_stream_enabled())
-        idle_timeout = float(spec.stream_idle_timeout or 0) or float(default_stream_idle_timeout())
-        guard_seconds = float(spec.reasoning_guard_sec or 0) or float(default_reasoning_guard_seconds())
-        guard_chars = _env_positive_int("SE_EXEC_AI_REASONING_GUARD_CHARS", 0)
-        stall_seconds = float(spec.reasoning_stall_sec or 0) or float(default_reasoning_stall_seconds())
+        stream_options_base = (
+            spec.api_base
+            or base
+            or default_api_base_for_provider(provider)
+            or ""
+        ).strip().rstrip("/")
+        caps = get_endpoint_param_caps(provider, stream_options_base, spec.model)
+        include_temp = not bool(caps.get("no_temperature"))
+        include_rf = not bool(caps.get("no_response_format"))
+        include_thinking = True
+        use_max_completion_tokens = bool(caps.get("use_max_completion_tokens"))
         native_provider = spec.provider in ("google", "anthropic")
+        # 请求侧收敛推理长度与输出预算：所有 openai_compat 发送合理 max_tokens / stream，
+        # 仅 magpie 默认发送 reasoning_effort（其他 provider 仅在显式指定时发送；400 无损自适应）。
+        explicit_effort = (spec.reasoning_effort or "").strip().lower()
+        effort = explicit_effort
+        if not effort and not native_provider:
+            effort = _default_reasoning_effort_for_spec(spec)
         prompt_user = json.dumps(context, ensure_ascii=False)
+        max_tokens = int(spec.max_tokens or 0)
+        if max_tokens <= 0:
+            max_tokens = _effective_max_tokens_for_spec(
+                spec,
+                context,
+                instructions=instructions,
+                prompt_user=prompt_user,
+            )
+        include_effort = bool(effort) and (bool(explicit_effort) or not bool(caps.get("no_reasoning_effort")))
+        include_max_tokens = max_tokens > 0 and not bool(caps.get("no_max_tokens"))
+        if include_max_tokens and caps.get("max_tokens_cap") is not None:
+            try:
+                cached_cap = int(caps["max_tokens_cap"])
+            except (TypeError, ValueError):
+                cached_cap = 0
+            if cached_cap > 0 and cached_cap < max_tokens:
+                max_tokens = cached_cap
+        if spec.stream is None:
+            use_stream = bool(
+                not native_provider
+                and spec.provider in ("magpie", "deepseek", "openai", "compatible", "ollama", "lmstudio")
+                and default_stream_enabled()
+                and not bool(caps.get("no_stream"))
+            )
+        else:
+            use_stream = bool(spec.stream)
+        idle_timeout = float(spec.stream_idle_timeout or 0) or float(default_stream_idle_timeout())
+        guard_seconds = effective_reasoning_guard_seconds(
+            clamp_http_timeout(
+                spec.timeout_sec, default=CALL_TIMEOUT, minimum=1.0, maximum=MAX_CALL_TIMEOUT
+            ),
+            float(spec.reasoning_guard_sec or 0),
+        )
+        guard_chars = effective_reasoning_guard_chars(max_tokens)
+        stall_seconds = float(spec.reasoning_stall_sec or 0) or float(default_reasoning_stall_seconds())
         raw_bytes = b""
         raw = None
         protocol = "openai_compat"
@@ -1584,246 +2342,473 @@ class Calls:
         attempt = 0
         rebuilds = 0
         stream_fallback_done = False
-        #: ``reasoning_only``（流正常结束但只有 reasoning）只额外重试一次。
+        #: ``reasoning_only`` / ``reasoning_runaway`` / 纯 reasoning 超时最多额外重试一次，
+        #: 避免把 3 次重试全烧在忽略 reasoning_effort=none 的同一模型上。
         reasoning_only_retried = False
+        reasoning_runaway_retried = False
+        reasoning_timeout_retried = False
+        truncated_retried = False
         used_stream = False
+        cached_max_tokens_cap: int | None = None
+        #: 已验证端点（DeepSeek 官方）的思考关闭参数：槽位未显式配置 reasoning_effort 时
+        #: 首轮即注入（修复首轮仅推理触发 reasoning_runaway）；显式槽位配置由配置接管；
+        #: 400 拒绝时剥离并缓存负能力；重试轮仍可在缺失时补注以打破推理失控。
+        thinking_disable_param: dict | None = None
+        thinking_param_rejected = False
+        attempt_thinking_applied = False
+        if not explicit_effort:
+            thinking_disable_param = _verified_thinking_disable_param(
+                provider, stream_options_base or base or "", spec.model, caps
+            )
+
+        def _apply_reasoning_retry_mitigation(reason: str) -> None:
+            """Break identical reasoning-only/runaway retries (prompt + safe effort/budget)."""
+            nonlocal prompt_user, effort, include_effort, max_tokens, guard_chars
+            nonlocal thinking_disable_param
+            if REASONING_RETRY_HINT_MARKER not in prompt_user:
+                prompt_user = prompt_user + REASONING_RETRY_HINT
+            lowered = _lowered_reasoning_effort(
+                provider, spec.model, effort, include_effort, caps
+            )
+            if lowered:
+                effort = lowered
+                include_effort = True
+            if (
+                thinking_disable_param is None
+                and not thinking_param_rejected
+                and not bool(caps.get("no_thinking_param"))
+                and not bool(caps.get("no_thinking"))
+            ):
+                verified_thinking = _verified_thinking_disable_param(
+                    provider, stream_options_base or base or "", spec.model, caps
+                )
+                if verified_thinking:
+                    thinking_disable_param = verified_thinking
+            if include_max_tokens:
+                target = _safe_complex_output_max_tokens(spec)
+                if cached_max_tokens_cap is not None:
+                    target = min(target, cached_max_tokens_cap)
+                if target > max_tokens:
+                    max_tokens = target
+            guard_chars = effective_reasoning_guard_chars(max_tokens)
+            logger.warning(
+                "执行 AI 推理重试采取精简约束 [model=%s reason=%s effort=%s max_tokens=%s chars_guard=%s thinking_disable=%s]。",
+                spec.model,
+                reason,
+                effort or "-",
+                max_tokens,
+                guard_chars,
+                bool(thinking_disable_param),
+            )
+
+        if caps.get("max_tokens_cap") is not None:
+            try:
+                _parsed_cap = int(caps["max_tokens_cap"])
+                if _parsed_cap > 0:
+                    cached_max_tokens_cap = _parsed_cap
+            except (TypeError, ValueError):
+                cached_max_tokens_cap = None
         while attempt < total_attempts:
             attempt += 1
-            request, protocol = client.build_request(
+            raw_bytes = b""
+            raw = None
+            request, protocol = self._build_api_request(
+                client,
                 secret,
                 instructions,
                 prompt_user,
                 include_response_format=include_rf,
                 include_temperature=include_temp,
                 max_tokens=(max_tokens if include_max_tokens and native_provider else None),
+                image_attachments=image_attachments,
             )
             target = urlsplit(request.full_url)
+            aliyun_qwen = (
+                spec.model == "qwen3.8-flash"
+                and (target.hostname or "").endswith(".maas.aliyuncs.com")
+                and target.path == "/compatible-mode/v1/chat/completions"
+            )
             if protocol == "openai_compat":
-                aliyun_qwen = (
-                    spec.model == "qwen3.8-flash"
-                    and (target.hostname or "").endswith(".maas.aliyuncs.com")
-                    and target.path == "/compatible-mode/v1/chat/completions"
-                )
-                if include_effort or include_max_tokens or use_stream or aliyun_qwen:
+                if (
+                    include_effort
+                    or include_max_tokens
+                    or use_stream
+                    or thinking_disable_param is not None
+                    or (aliyun_qwen and include_thinking)
+                ):
                     payload = json.loads(request.data)
                     if include_effort:
                         payload["reasoning_effort"] = effort
+                    if thinking_disable_param:
+                        payload.update(thinking_disable_param)
                     if include_max_tokens:
-                        payload["max_tokens"] = max_tokens
+                        if use_max_completion_tokens:
+                            payload["max_completion_tokens"] = max_tokens
+                        else:
+                            payload["max_tokens"] = max_tokens
                     if use_stream:
                         payload["stream"] = True
-                    if aliyun_qwen:
+                        if stream_options_supported(provider, stream_options_base, spec.model):
+                            payload["stream_options"] = {"include_usage": True}
+                    if aliyun_qwen and include_thinking:
                         payload["enable_thinking"] = False
                     request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            attempt_thinking_applied = bool(
+                protocol == "openai_compat" and thinking_disable_param is not None
+            )
             self.count += 1
             deadline = _monotonic() + timeout
             used_stream = bool(use_stream and protocol == "openai_compat")
+            hb_handle = None
             try:
-                with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
-                    if used_stream:
-                        outcome = _read_stream_response(
-                            response,
-                            deadline=deadline,
-                            idle_timeout=idle_timeout,
-                            reasoning_guard_seconds=guard_seconds,
-                            reasoning_guard_chars=guard_chars,
-                            reasoning_stall_seconds=stall_seconds,
-                            on_heartbeat=self.heartbeat,
-                        )
-                        if outcome.reasoning_runaway:
-                            detail = {
-                                "reason": "reasoning_runaway",
-                                "timeout_seconds": timeout,
-                                "attempts": attempt,
-                                "model": spec.model,
-                                "received_chars": outcome.reasoning_chars,
-                                "content_chars": 0,
-                                "reasoning_chars": outcome.reasoning_chars,
-                                "reasoning_only_seconds": outcome.reasoning_only_seconds,
-                                "reasoning_guard_seconds": guard_seconds,
-                                "reasoning_stall_seconds": stall_seconds,
-                                "reasoning_stalled": outcome.reasoning_stalled,
-                                "finish_reason": outcome.finish_reason,
-                                "reasoning_effort": effort or None,
-                                "max_tokens": max_tokens or None,
-                            }
-                            if attempt < total_attempts:
-                                if outcome.reasoning_stalled:
-                                    logger.warning(
-                                        "执行 AI 推理停滞中止 [model=%s attempt=%s/%s]: %ss 内没有任何 chunk"
-                                        "（已收 reasoning %s 字符、content=0），判定卡死并重试。",
-                                        spec.model,
-                                        attempt,
-                                        total_attempts,
-                                        f"{stall_seconds:g}",
-                                        outcome.reasoning_chars,
+                if not used_stream and self.heartbeat is not None:
+                    hb_handle = _start_nonstream_heartbeat(self.heartbeat)
+                guard = (
+                    gateway_slot(lambda: get_local_gateway_semaphore(request.full_url), timeout)
+                    if is_loopback_url(request.full_url)
+                    else nullcontext()
+                )
+                with guard:
+                    with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
+                        if used_stream:
+                            outcome = _read_stream_response(
+                                response,
+                                deadline=deadline,
+                                idle_timeout=idle_timeout,
+                                reasoning_guard_seconds=guard_seconds,
+                                reasoning_guard_chars=guard_chars,
+                                reasoning_stall_seconds=stall_seconds,
+                                on_heartbeat=self.heartbeat,
+                            )
+                            if outcome.error_message:
+                                safe_err = self.guard.redact_text(outcome.error_message)[:500]
+                                raise OrchestratorError(
+                                    "ERR_EXEC_AI_PROVIDER",
+                                    f"模型 {spec.model} 的流式响应返回错误：{safe_err[:200]}",
+                                    {
+                                        "reason": "upstream_stream_error",
+                                        "upstream_message": safe_err,
+                                        "attempts": attempt,
+                                        "timeout_seconds": timeout,
+                                        "model": spec.model,
+                                        "billable_calls": self.billable_calls,
+                                        "non_billable_calls": self.non_billable_count,
+                                        "failed_attempts_by_reason": dict(self.failed_attempts_by_reason),
+                                        **_stream_trace_details(outcome),
+                                    },
+                                ) from None
+                            if outcome.reasoning_runaway:
+                                detail = {
+                                    "reason": "reasoning_runaway",
+                                    "timeout_seconds": timeout,
+                                    "attempts": attempt,
+                                    "model": spec.model,
+                                    "received_chars": outcome.reasoning_chars,
+                                    "content_chars": 0,
+                                    "reasoning_chars": outcome.reasoning_chars,
+                                    "reasoning_only_seconds": outcome.reasoning_only_seconds,
+                                    "reasoning_guard_seconds": guard_seconds,
+                                    "reasoning_guard_chars": guard_chars,
+                                    "reasoning_stall_seconds": stall_seconds,
+                                    "reasoning_stalled": outcome.reasoning_stalled,
+                                    "reasoning_loop_detected": outcome.reasoning_loop_detected,
+                                    "reasoning_effort": effort or None,
+                                    "thinking_disable_applied": bool(attempt_thinking_applied),
+                                    "max_tokens": max_tokens or None,
+                                    **_stream_trace_details(outcome),
+                                }
+                                if attempt < total_attempts and not reasoning_runaway_retried:
+                                    reasoning_runaway_retried = True
+                                    _apply_reasoning_retry_mitigation(
+                                        "reasoning_loop_detected"
+                                        if outcome.reasoning_loop_detected
+                                        else "reasoning_runaway"
                                     )
-                                else:
-                                    logger.warning(
-                                        "执行 AI 推理失控中止 [model=%s attempt=%s/%s]: %.1fs 内只有 reasoning"
-                                        "（%s 字符）无 content，超过 guard %.0fs，重试。",
-                                        spec.model,
-                                        attempt,
-                                        total_attempts,
-                                        outcome.reasoning_only_seconds or 0.0,
-                                        outcome.reasoning_chars,
-                                        guard_seconds,
-                                    )
-                                continue
-                            raise OrchestratorError(
-                                "ERR_EXEC_AI_PROVIDER",
-                                f"模型 {spec.model} 只输出推理、未在 "
-                                f"{outcome.reasoning_only_seconds or guard_seconds:g} 秒内产出内容。",
-                                detail,
-                            ) from None
-                        if outcome.timed_out:
-                            if outcome.content_chars == 0 and outcome.reasoning_chars == 0:
-                                self._record_non_billable("timeout")
-                            if attempt < total_attempts:
-                                logger.warning(
-                                    "执行 AI 流式请求第 %s/%s 次超时 [model=%s]: 已收 content=%s reasoning=%s 字符，将重试。",
-                                    attempt,
-                                    total_attempts,
-                                    spec.model,
-                                    outcome.content_chars,
-                                    outcome.reasoning_chars,
+                                    if outcome.reasoning_stalled:
+                                        logger.warning(
+                                            "执行 AI 推理停滞中止 [model=%s attempt=%s/%s]: %ss 内没有任何 chunk"
+                                            "（已收 reasoning %s 字符、content=0），判定卡死并重试一次。",
+                                            spec.model,
+                                            attempt,
+                                            total_attempts,
+                                            f"{stall_seconds:g}",
+                                            outcome.reasoning_chars,
+                                        )
+                                    else:
+                                        logger.warning(
+                                            "执行 AI 推理失控中止 [model=%s attempt=%s/%s]: %.1fs 内只有 reasoning"
+                                            "（%s 字符）无 content，超过阈值（%.0fs / %s 字符），重试一次。",
+                                            spec.model,
+                                            attempt,
+                                            total_attempts,
+                                            outcome.reasoning_only_seconds or 0.0,
+                                            outcome.reasoning_chars,
+                                            guard_seconds,
+                                            guard_chars,
+                                        )
+                                    continue
+                                raise OrchestratorError(
+                                    "ERR_EXEC_AI_PROVIDER",
+                                    f"模型 {spec.model} 只输出推理、未在 "
+                                    f"{outcome.reasoning_only_seconds or guard_seconds:g} 秒内产出内容。",
+                                    detail,
+                                ) from None
+                            if outcome.timed_out:
+                                if outcome.content_chars == 0 and outcome.reasoning_chars == 0:
+                                    self._record_non_billable("timeout")
+                                is_pure_reasoning_timeout = (
+                                    outcome.content_chars == 0 and outcome.reasoning_chars > 0
                                 )
-                                continue
-                            raise OrchestratorError(
-                                "ERR_EXEC_AI_PROVIDER",
-                                f"模型 {spec.model} 在 {timeout:g} 秒内未响应。",
-                                {
-                                    "reason": "timeout",
-                                    "timeout_seconds": timeout,
-                                    "attempts": attempt,
-                                    "model": spec.model,
-                                    "received_chars": outcome.content_chars + outcome.reasoning_chars,
-                                    "content_chars": outcome.content_chars,
-                                    "reasoning_chars": outcome.reasoning_chars,
-                                    "first_chunk_seconds": outcome.first_chunk_seconds,
-                                    "stream_idle_timeout": idle_timeout,
-                                },
-                            ) from None
-                        if outcome.too_large:
-                            raise OrchestratorError(
-                                "ERR_EXEC_AI_RESPONSE",
-                                f"模型 {spec.model} 的响应超过读取上限。",
-                                {
-                                    "reason": "body_too_large",
-                                    "max_bytes": MAX_RESPONSE_BYTES,
-                                    "attempts": attempt,
-                                    "timeout_seconds": timeout,
-                                    "model": spec.model,
-                                    "content_chars": outcome.content_chars,
-                                    "reasoning_chars": outcome.reasoning_chars,
-                                },
-                            ) from None
-                        if outcome.content_chars == 0 and outcome.reasoning_chars > 0:
-                            # 流正常结束却只有 reasoning：先看 finish_reason 再决定，
-                            # 不把「被 max_tokens 截断」误报成推理失控。
-                            # 流未显式给 finish_reason 时按 ``stop``（正常结束）处理。
-                            finish = (outcome.finish_reason or "stop").strip().lower()
-                            base_detail = {
-                                "timeout_seconds": timeout,
-                                "attempts": attempt,
-                                "model": spec.model,
-                                "received_chars": outcome.reasoning_chars,
-                                "content_chars": 0,
-                                "reasoning_chars": outcome.reasoning_chars,
-                                "reasoning_guard_seconds": guard_seconds,
-                                "reasoning_stall_seconds": stall_seconds,
-                                "reasoning_only_seconds": outcome.reasoning_only_seconds,
-                                "finish_reason": finish or None,
-                                "reasoning_effort": effort or None,
-                                "max_tokens": max_tokens or None,
-                            }
-                            if finish == "length":
-                                # 输出被 max_tokens 截断：继续加预算意义有限，
-                                # 统一按 output_truncated 处理并重试。
-                                detail = {**base_detail, "reason": "output_truncated"}
-                                if attempt < total_attempts:
+                                can_retry_timeout = attempt < total_attempts and (
+                                    not is_pure_reasoning_timeout or not reasoning_timeout_retried
+                                )
+                                if can_retry_timeout:
+                                    if is_pure_reasoning_timeout:
+                                        reasoning_timeout_retried = True
                                     logger.warning(
-                                        "执行 AI 输出被长度截断 [model=%s attempt=%s/%s]: finish_reason=length、"
-                                        "content=0、reasoning=%s 字符，重试。",
-                                        spec.model,
+                                        "执行 AI 流式请求第 %s/%s 次超时 [model=%s]: 已收 content=%s reasoning=%s 字符，将重试。",
                                         attempt,
                                         total_attempts,
+                                        spec.model,
+                                        outcome.content_chars,
                                         outcome.reasoning_chars,
                                     )
                                     continue
                                 raise OrchestratorError(
-                                    "ERR_EXEC_AI_RESPONSE",
-                                    f"模型 {spec.model} 的输出达到长度上限，结果不完整。",
-                                    detail,
+                                    "ERR_EXEC_AI_PROVIDER",
+                                    f"模型 {spec.model} 在 {timeout:g} 秒内未响应。",
+                                    {
+                                        "reason": "timeout",
+                                        "timeout_seconds": timeout,
+                                        "attempts": attempt,
+                                        "model": spec.model,
+                                        "received_chars": outcome.content_chars + outcome.reasoning_chars,
+                                        "content_chars": outcome.content_chars,
+                                        "reasoning_chars": outcome.reasoning_chars,
+                                        "first_chunk_seconds": outcome.first_chunk_seconds,
+                                        "stream_idle_timeout": idle_timeout,
+                                        **_stream_trace_details(outcome),
+                                    },
                                 ) from None
-                            detail = {**base_detail, "reason": "reasoning_only"}
-                            if attempt < total_attempts and not reasoning_only_retried:
-                                # reasoning_only 只额外重试一次，避免无意义地烧满 attempts。
-                                reasoning_only_retried = True
-                                logger.warning(
-                                    "执行 AI 只有推理无内容 [model=%s attempt=%s/%s]: 流已结束仍只有 "
-                                    "reasoning（%s 字符）、finish_reason=%s，重试一次。",
-                                    spec.model,
-                                    attempt,
-                                    total_attempts,
-                                    outcome.reasoning_chars,
-                                    finish or "stop",
-                                )
-                                continue
-                            raise OrchestratorError(
-                                "ERR_EXEC_AI_PROVIDER",
-                                f"模型 {spec.model} 只输出推理、未返回任何内容。",
-                                detail,
-                            ) from None
-                        raw = outcome.raw
-                        if raw is None:
-                            raise OrchestratorError(
-                                "ERR_EXEC_AI_RESPONSE",
-                                f"模型 {spec.model} 的网关响应 JSON 结构无效。",
-                                {
-                                    "reason": "invalid_gateway_json",
-                                    "attempts": attempt,
-                                    "timeout_seconds": timeout,
-                                    "model": spec.model,
-                                    "content_chars": outcome.content_chars,
-                                    "reasoning_chars": outcome.reasoning_chars,
-                                    "chunks": outcome.chunks,
-                                },
-                            ) from None
-                    else:
-                        raw_bytes = read_body(response, timeout, MAX_RESPONSE_BYTES)
-                        # 非流式响应同样不把「只有 reasoning」直接判死：先看 finish_reason，
-                        # 只有 reasoning 时允许补一次重试（截断交给后面的 output_truncated）。
-                        if not reasoning_only_retried and attempt < total_attempts:
-                            try:
-                                probe = json.loads(raw_bytes)
-                            except (ValueError, TypeError, AttributeError, OverflowError):
-                                probe = None
-                            if isinstance(probe, dict):
-                                probe_diag = _message_diagnostics(probe, protocol)
+                            if outcome.too_large:
+                                limit_reason = outcome.limit_reason or "body_too_large"
                                 if (
-                                    probe_diag.get("content_chars") == 0
-                                    and probe_diag.get("reasoning_chars")
-                                    # 被 max_tokens 截断交给 output_truncated，不当作 reasoning_only。
-                                    and str(probe_diag.get("finish_reason") or "").lower() != "length"
+                                    outcome.reasoning_chars > 0
+                                    and outcome.content_chars == 0
+                                    and attempt < total_attempts
+                                    and not reasoning_runaway_retried
                                 ):
-                                    reasoning_only_retried = True
+                                    reasoning_runaway_retried = True
+                                    _apply_reasoning_retry_mitigation(
+                                        "body_too_large"
+                                        if limit_reason == "body_too_large"
+                                        else limit_reason
+                                    )
                                     logger.warning(
-                                        "执行 AI 只有推理无内容 [model=%s attempt=%s/%s]: 整包响应 content 为空、"
-                                        "reasoning=%s 字符、finish_reason=%s，重试一次。",
+                                        "执行 AI 流式响应超限中止 [model=%s attempt=%s/%s]: limit=%s "
+                                        "wire=%sB effective=%sB events=%s reasoning=%s 字符 content=0，"
+                                        "按推理精简/关闭思考重试一次。",
                                         spec.model,
                                         attempt,
                                         total_attempts,
-                                        probe_diag.get("reasoning_chars"),
-                                        probe_diag.get("finish_reason") or "stop",
+                                        limit_reason,
+                                        outcome.wire_bytes,
+                                        outcome.effective_bytes,
+                                        outcome.events,
+                                        outcome.reasoning_chars,
                                     )
                                     continue
+                                reason = (
+                                    "wire_limit_exceeded"
+                                    if limit_reason == "wire_limit_exceeded"
+                                    else "body_too_large"
+                                )
+                                raise OrchestratorError(
+                                    "ERR_EXEC_AI_PROVIDER",
+                                    f"模型 {spec.model} 的响应超过读取上限。",
+                                    {
+                                        "reason": reason,
+                                        "limit_reason": limit_reason,
+                                        "max_bytes": MAX_RESPONSE_BYTES,
+                                        "wire_max_bytes": stream_wire_max_bytes(),
+                                        "effective_max_bytes": stream_effective_max_bytes(),
+                                        "attempts": attempt,
+                                        "timeout_seconds": timeout,
+                                        "model": spec.model,
+                                        "content_chars": outcome.content_chars,
+                                        "reasoning_chars": outcome.reasoning_chars,
+                                        **_stream_trace_details(outcome),
+                                    },
+                                ) from None
+                            if outcome.chunks > 0 and outcome.content_chars == 0 and outcome.reasoning_chars > 0:
+                                # 流正常结束却只有 reasoning：先看 finish_reason 再决定，
+                                # 不把「被 max_tokens 截断」误报成推理失控。
+                                # 流未显式给 finish_reason 时按 ``stop``（正常结束）处理。
+                                finish = (outcome.finish_reason or "stop").strip().lower()
+                                base_detail = {
+                                    "timeout_seconds": timeout,
+                                    "attempts": attempt,
+                                    "model": spec.model,
+                                    "received_chars": outcome.reasoning_chars,
+                                    "content_chars": 0,
+                                    "reasoning_chars": outcome.reasoning_chars,
+                                    "reasoning_guard_seconds": guard_seconds,
+                                    "reasoning_guard_chars": guard_chars,
+                                    "reasoning_stall_seconds": stall_seconds,
+                                    "reasoning_only_seconds": outcome.reasoning_only_seconds,
+                                    **_stream_trace_details(outcome),
+                                    "finish_reason": finish or None,
+                                    "reasoning_effort": effort or None,
+                                    "thinking_disable_applied": bool(attempt_thinking_applied),
+                                    "max_tokens": max_tokens or None,
+                                }
+                                if finish == "length":
+                                    # 输出被 max_tokens 截断：同参数原地重试会重复撞上限，
+                                    # 与非流式路径一致立即按 output_truncated 抛出以便上层换模型/缩包。
+                                    detail = {**base_detail, "reason": "output_truncated"}
+                                    logger.warning(
+                                        "执行 AI 输出被长度截断 [model=%s attempt=%s/%s]: finish_reason=length、"
+                                        "content=0、reasoning=%s 字符，立即结束以便降级换模型。",
+                                        spec.model,
+                                        attempt,
+                                        total_attempts,
+                                        outcome.reasoning_chars,
+                                    )
+                                    raise OrchestratorError(
+                                        "ERR_EXEC_AI_RESPONSE",
+                                        f"模型 {spec.model} 的输出达到长度上限，结果不完整。",
+                                        detail,
+                                    ) from None
+                                detail = {**base_detail, "reason": "reasoning_only"}
+                                if attempt < total_attempts and not reasoning_only_retried:
+                                    # reasoning_only 只额外重试一次，避免无意义地烧满 attempts。
+                                    reasoning_only_retried = True
+                                    _apply_reasoning_retry_mitigation("reasoning_only")
+                                    logger.warning(
+                                        "执行 AI 只有推理无内容 [model=%s attempt=%s/%s]: 流已结束仍只有 "
+                                        "reasoning（%s 字符）、finish_reason=%s，重试一次。",
+                                        spec.model,
+                                        attempt,
+                                        total_attempts,
+                                        outcome.reasoning_chars,
+                                        finish or "stop",
+                                    )
+                                    continue
+                                raise OrchestratorError(
+                                    "ERR_EXEC_AI_PROVIDER",
+                                    f"模型 {spec.model} 只输出推理、未返回任何内容。",
+                                    detail,
+                                ) from None
+                            raw = outcome.raw
+                            if raw is None:
+                                raise OrchestratorError(
+                                    "ERR_EXEC_AI_RESPONSE",
+                                    f"模型 {spec.model} 的网关响应 JSON 结构无效。",
+                                    {
+                                        "reason": "invalid_gateway_json",
+                                        "attempts": attempt,
+                                        "timeout_seconds": timeout,
+                                        "model": spec.model,
+                                        "content_chars": outcome.content_chars,
+                                        "reasoning_chars": outcome.reasoning_chars,
+                                        "chunks": outcome.chunks,
+                                        **_stream_trace_details(outcome),
+                                    },
+                                ) from None
+                        else:
+                            raw_bytes = read_body(response, timeout, MAX_RESPONSE_BYTES)
+                            # 非流式响应同样不把「只有 reasoning」直接判死：先看 finish_reason，
+                            # 只有 reasoning 时允许补一次重试（截断交给后面的 output_truncated）。
+                            if not reasoning_only_retried and attempt < total_attempts:
+                                try:
+                                    probe = json.loads(raw_bytes)
+                                except (ValueError, TypeError, AttributeError, OverflowError):
+                                    probe = None
+                                if isinstance(probe, dict):
+                                    probe_diag = _message_diagnostics(probe, protocol)
+                                    if (
+                                        probe_diag.get("content_chars") == 0
+                                        and probe_diag.get("reasoning_chars")
+                                        # 被 max_tokens 截断交给 output_truncated，不当作 reasoning_only。
+                                        and str(probe_diag.get("finish_reason") or "").lower() != "length"
+                                    ):
+                                        reasoning_only_retried = True
+                                        _apply_reasoning_retry_mitigation("reasoning_only")
+                                        logger.warning(
+                                            "执行 AI 只有推理无内容 [model=%s attempt=%s/%s]: 整包响应 content 为空、"
+                                            "reasoning=%s 字符、finish_reason=%s，重试一次。",
+                                            spec.model,
+                                            attempt,
+                                            total_attempts,
+                                            probe_diag.get("reasoning_chars"),
+                                            probe_diag.get("finish_reason") or "stop",
+                                        )
+                                        continue
+                # 检查带正文的 length/max_tokens 截断：首次在循环内按需阶梯升预算至 32768
+                # 并追加紧凑恢复指令重试 1 次；纯 reasoning（content=0）与二次仍截断立即外抛走切模。
+                trunc_probe = raw
+                if trunc_probe is None and raw_bytes and len(raw_bytes) <= MAX_RESPONSE_BYTES:
+                    try:
+                        _parsed_probe = json.loads(raw_bytes)
+                        if isinstance(_parsed_probe, dict):
+                            trunc_probe = _parsed_probe
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        trunc_probe = None
+                if isinstance(trunc_probe, dict) and is_truncated_finish_reason(
+                    extract_llm_finish_reason(trunc_probe, protocol)
+                ):
+                    trunc_diag = _message_diagnostics(trunc_probe, protocol)
+                    if (
+                        not truncated_retried
+                        and attempt < total_attempts
+                        and int(trunc_diag.get("content_chars") or 0) > 0
+                    ):
+                        truncated_retried = True
+                        target_tokens = min(32768, cached_max_tokens_cap or 32768)
+                        if include_max_tokens and max_tokens < target_tokens:
+                            max_tokens = target_tokens
+                        elif not include_max_tokens and not bool(caps.get("no_max_tokens")):
+                            max_tokens = target_tokens
+                            include_max_tokens = True
+                        compact_recovery_hint = (
+                            "\n\n【输出截断紧凑恢复指令】你上一次输出在 "
+                            f"{trunc_diag.get('content_chars')} 字符处因 finish_reason="
+                            f"{trunc_diag.get('finish_reason') or 'length'} 被截断导致 JSON 未闭合。"
+                            "请立即精简输出并确保完整闭合 JSON："
+                            "1) 精简代码注释与空白，禁止输出冗长说明文字或重复测试样板；"
+                            "2) *_system.json 使用通用 when_state 条件算子与增量表达式（'+1'/'-1'），"
+                            "严禁穷举状态阶梯或膨胀内联大数据；"
+                            "3) 仅交付必要文件并确保全部引号与括号严格闭合。"
+                        )
+                        if "【输出截断紧凑恢复指令】" not in prompt_user:
+                            prompt_user = prompt_user + compact_recovery_hint
+                        try:
+                            _, _, trunc_cost = extract_usage_and_cost(
+                                trunc_probe,
+                                protocol,
+                                spec.model,
+                                provider=spec.provider,
+                                api_base=base or "",
+                                request_text=f"{instructions}\n{prompt_user}",
+                            )
+                            self.cost += trunc_cost
+                        except (ValueError, TypeError, AttributeError, OverflowError):
+                            pass
+                        logger.warning(
+                            "执行 AI 输出截断触发单次升预算紧凑恢复 [model=%s attempt=%s/%s content=%s chars max_tokens=%s]。",
+                            spec.model,
+                            attempt,
+                            total_attempts,
+                            trunc_diag.get("content_chars"),
+                            max_tokens,
+                        )
+                        continue
                 break
             except HTTPError as exc:
                 self.last_upstream_status = int(exc.code)
                 detail = ""
                 try:
-                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
+                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")
                 except Exception:
                     pass
                 try:
@@ -1831,50 +2816,143 @@ class Calls:
                 except Exception:
                     pass
                 low = detail.lower()
+                if image_attachments and is_vision_unsupported_error(exc.code, detail):
+                    mark_vision_capability(provider, stream_options_base, spec.model, supported=False)
+                    raise OrchestratorError(
+                        "ERR_EXEC_AI_PROVIDER",
+                        f"模型 {spec.model} 不支持图像/多模态输入（HTTP {exc.code}）。",
+                        {
+                            "reason": "vision_unsupported",
+                            "upstream_status": int(exc.code),
+                            "attempts": attempt,
+                            "model": spec.model,
+                            "provider": provider,
+                            "retryable": False,
+                            "upstream_message": self.guard.redact_text(detail)[:240],
+                        },
+                    ) from None
                 rebuilt = False
+                cap_updates: dict = {}
                 if exc.code == 400 and protocol == "openai_compat":
                     mentions_temp = "temperature" in low
-                    mentions_effort = "reasoning" in low or "effort" in low
-                    mentions_max = any(
-                        k in low for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                    mentions_effort = "reasoning_effort" in low or ("reasoning" in low and "effort" in low)
+                    mentions_max_completion = "max_completion_tokens" in low
+                    mentions_max = "max_tokens" in low or mentions_max_completion or "max_output_tokens" in low
+                    mentions_rf = any(k in low for k in ("response_format", "json_object", "structured"))
+                    mentions_stream_options = (
+                        any(
+                            k in low
+                            for k in (
+                                "stream_options",
+                                "streamoptions",
+                                "stream options",
+                                "include_usage",
+                                "include usage",
+                            )
+                        )
                     )
-                    mentions_rf = any(k in low for k in ("response_format", "json_object"))
+                    mentions_stream = "stream" in low
+                    mentions_thinking = "enable_thinking" in low or (
+                        "thinking" in low and not mentions_effort
+                    )
+                    specific_hit = (
+                        mentions_temp
+                        or mentions_effort
+                        or mentions_max
+                        or mentions_rf
+                        or mentions_stream_options
+                        or mentions_stream
+                        or mentions_thinking
+                    )
                     generic = any(k in low for k in ("unsupported", "invalid", "unknown", "unrecognized"))
+                    if include_max_tokens and mentions_max_completion and not use_max_completion_tokens and max_tokens > 0:
+                        use_max_completion_tokens = True
+                        cap_updates["use_max_completion_tokens"] = True
+                        rebuilt = True
+                    elif include_max_tokens and mentions_max:
+                        parsed_limit = parse_max_tokens_limit_from_error(detail)
+                        if parsed_limit is not None and parsed_limit < max_tokens:
+                            max_tokens = parsed_limit
+                            cap_updates["max_tokens_cap"] = parsed_limit
+                            rebuilt = True
+                        else:
+                            include_max_tokens = False
+                            cap_updates["no_max_tokens"] = True
+                            rebuilt = True
                     if include_temp and mentions_temp:
                         include_temp = False
+                        cap_updates["no_temperature"] = True
                         rebuilt = True
-                    if include_effort and (mentions_effort or generic) and not mentions_temp:
+                    if include_effort and mentions_effort:
                         include_effort = False
+                        cap_updates["no_reasoning_effort"] = True
                         rebuilt = True
-                    if (
-                        include_max_tokens
-                        and (mentions_max or generic)
-                        and not mentions_temp
-                        and not mentions_effort
-                    ):
-                        include_max_tokens = False
+                    if thinking_disable_param is not None and "thinking" in low:
+                        # 重试轮次注入的思考关闭参数被 400 拒绝：立即剥离并缓存端点不支持。
+                        thinking_disable_param = None
+                        thinking_param_rejected = True
+                        cap_updates["no_thinking_param"] = True
                         rebuilt = True
-                    if include_rf and (
-                        mentions_rf
-                        or (generic and not (mentions_temp or mentions_effort or mentions_max))
-                    ):
+                    if include_rf and mentions_rf:
                         include_rf = False
+                        cap_updates["no_response_format"] = True
                         rebuilt = True
-                    if use_stream and "stream" in low and not (mentions_temp or mentions_effort or mentions_max):
+                    if use_stream and mentions_stream_options and stream_options_supported(
+                        provider, stream_options_base, spec.model
+                    ):
+                        mark_stream_options_unsupported(provider, stream_options_base, spec.model)
+                        rebuilt = True
+                    if use_stream and mentions_stream and not mentions_stream_options:
                         use_stream = False
+                        cap_updates["no_stream"] = True
                         rebuilt = True
+                    if include_thinking and mentions_thinking and aliyun_qwen:
+                        include_thinking = False
+                        rebuilt = True
+                    if not rebuilt and not specific_hit and generic:
+                        if include_effort:
+                            include_effort = False
+                            rebuilt = True
+                        elif include_rf:
+                            include_rf = False
+                            rebuilt = True
+                        elif include_temp:
+                            include_temp = False
+                            rebuilt = True
                 elif exc.code == 400 and protocol == "google_native":
                     if include_temp and "temperature" in low:
                         include_temp = False
+                        cap_updates["no_temperature"] = True
                         rebuilt = True
                     if include_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
                         include_rf = False
+                        cap_updates["no_response_format"] = True
+                        rebuilt = True
+                    if include_max_tokens and any(
+                        k in low for k in ("maxoutputtokens", "max_output_tokens", "max_tokens")
+                    ):
+                        parsed_limit = parse_max_tokens_limit_from_error(detail)
+                        if parsed_limit is not None and parsed_limit < max_tokens:
+                            max_tokens = parsed_limit
+                            cap_updates["max_tokens_cap"] = parsed_limit
+                        else:
+                            include_max_tokens = False
+                            cap_updates["no_max_tokens"] = True
                         rebuilt = True
                 elif exc.code == 400 and protocol == "anthropic_native":
                     if include_temp and "temperature" in low:
                         include_temp = False
+                        cap_updates["no_temperature"] = True
                         rebuilt = True
-                if rebuilt and rebuilds < 4:
+                    if include_max_tokens and "max_tokens" in low:
+                        parsed_limit = parse_max_tokens_limit_from_error(detail)
+                        if parsed_limit is not None and parsed_limit < max_tokens:
+                            max_tokens = parsed_limit
+                            cap_updates["max_tokens_cap"] = parsed_limit
+                            rebuilt = True
+                if cap_updates:
+                    update_endpoint_param_caps(provider, stream_options_base, spec.model, **cap_updates)
+                if rebuilt and rebuilds < 5:
                     self._record_non_billable("param_rebuild")
                     rebuilds += 1
                     attempt -= 1
@@ -1894,12 +2972,19 @@ class Calls:
                     if delay > 0:
                         time.sleep(delay)
                     continue
+                safe_detail = self.guard.redact_text(detail.strip())
+                upstream_message = safe_detail[:500]
+                summary = _summarize_upstream_error(safe_detail)
+                message = f"模型 {spec.model} 的网关返回 HTTP {exc.code}。"
+                if summary:
+                    message = f"模型 {spec.model} 的网关返回 HTTP {exc.code}：{summary}"
                 raise OrchestratorError(
                     "ERR_EXEC_AI_PROVIDER",
-                    f"模型 {spec.model} 的网关返回 HTTP {exc.code}。",
+                    message,
                     {
                         "reason": "http_error",
                         "upstream_status": exc.code,
+                        "upstream_message": upstream_message,
                         "attempts": attempt,
                         "timeout_seconds": timeout,
                         "model": spec.model,
@@ -1948,13 +3033,21 @@ class Calls:
                         "model": spec.model,
                     },
                 ) from None
+            finally:
+                _stop_nonstream_heartbeat(hb_handle)
         if raw is None and len(raw_bytes) > MAX_RESPONSE_BYTES:
             raise OrchestratorError(
-                "ERR_EXEC_AI_RESPONSE",
+                "ERR_EXEC_AI_PROVIDER",
                 f"模型 {spec.model} 的响应超过读取上限。",
                 {
                     "reason": "body_too_large",
+                    "limit_reason": "wire_limit_exceeded",
                     "max_bytes": MAX_RESPONSE_BYTES,
+                    "wire_bytes": len(raw_bytes),
+                    "effective_bytes": 0,
+                    "events": 0,
+                    "finish_reason": None,
+                    "reasoning_loop_detected": False,
                     "attempts": attempt,
                     "timeout_seconds": timeout,
                     "model": spec.model,
@@ -1981,8 +3074,43 @@ class Calls:
             served = str(raw.get("model") or raw.get("modelVersion") or "").strip()
             if served:
                 self.last_served_model = served
+        if (
+            isinstance(raw, dict)
+            and raw.get("error")
+            and not raw.get("choices")
+            and not raw.get("candidates")
+            and not raw.get("content")
+            and not raw.get("stop_reason")
+        ):
+            err_raw = raw.get("error")
+            err_text = err_raw if isinstance(err_raw, str) else json.dumps(err_raw, ensure_ascii=False)
+            safe_err = self.guard.redact_text(err_text)[:500]
+            summary = _summarize_upstream_error(safe_err)
+            raise OrchestratorError(
+                "ERR_EXEC_AI_PROVIDER",
+                f"模型 {spec.model} 的网关返回错误：{summary}",
+                {
+                    "reason": "upstream_error_payload",
+                    "upstream_status": 200,
+                    "upstream_message": safe_err,
+                    "attempts": attempt,
+                    "timeout_seconds": timeout,
+                    "model": spec.model,
+                    "billable_calls": self.billable_calls,
+                    "non_billable_calls": self.non_billable_count,
+                    "failed_attempts_by_reason": dict(self.failed_attempts_by_reason),
+                },
+            ) from None
         try:
-            _, _, cost = extract_usage_and_cost(raw, protocol, spec.model)
+            request_text = f"{instructions}\n{prompt_user}"
+            _, _, cost = extract_usage_and_cost(
+                raw,
+                protocol,
+                spec.model,
+                provider=spec.provider,
+                api_base=base or "",
+                request_text=request_text,
+            )
         except (ValueError, TypeError, AttributeError, OverflowError):
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
@@ -2020,6 +3148,10 @@ class Calls:
             result = parse_model_json(content_text)
             if not isinstance(result, dict):
                 raise ValueError("expected object")
+            if attempt_thinking_applied:
+                update_endpoint_param_caps(
+                    provider, stream_options_base, spec.model, thinking_disable_supported=True
+                )
             return result
         except (ValueError, KeyError, IndexError, AttributeError, TypeError):
             if used_stream and content_text.strip() and not stream_fallback_done:
@@ -2043,6 +3175,7 @@ class Calls:
                     include_temp=include_temp,
                     include_rf=include_rf,
                     stream=False,
+                    thinking_disable_param=thinking_disable_param,
                 )
                 if fallback is not None:
                     self.count += 1
@@ -2051,7 +3184,14 @@ class Calls:
                         if fb_served:
                             self.last_served_model = fb_served
                     try:
-                        _, _, retry_cost = extract_usage_and_cost(fallback, protocol, spec.model)
+                        _, _, retry_cost = extract_usage_and_cost(
+                            fallback,
+                            protocol,
+                            spec.model,
+                            provider=spec.provider,
+                            api_base=base or "",
+                            request_text=request_text,
+                        )
                         self.cost += retry_cost
                     except (ValueError, TypeError, AttributeError, OverflowError):
                         pass
@@ -2060,6 +3200,13 @@ class Calls:
                         retry_text = client.extract_content(fallback, protocol) or ""
                         retry_result = parse_model_json(retry_text)
                         if isinstance(retry_result, dict):
+                            if thinking_disable_param is not None:
+                                update_endpoint_param_caps(
+                                    provider,
+                                    stream_options_base,
+                                    spec.model,
+                                    thinking_disable_supported=True,
+                                )
                             return retry_result
                     except (ValueError, KeyError, IndexError, AttributeError, TypeError):
                         pass
@@ -2105,22 +3252,69 @@ class Calls:
         timeout = clamp_http_timeout(
             spec.timeout_sec, default=CALL_TIMEOUT, minimum=1.0, maximum=MAX_CALL_TIMEOUT
         )
+        # 多文件大联调任务允许一次充分的 CLI 超时窗口（仅当原配置已是长超时门槛，
+        # 避免影响显式小超时测试/调用）；超时不再连重试，总时长受控。
+        if (
+            timeout >= 180
+            and timeout < MAX_CALL_TIMEOUT
+            and _is_integ_runtime_cli_context(context)
+        ):
+            timeout = float(MAX_CALL_TIMEOUT)
         total_attempts = max(1, min(int(attempts), MAX_CALL_ATTEMPTS))
         last_message = ""
         for attempt in range(1, total_attempts + 1):
-            with TemporaryDirectory(prefix="se-exec-cli-") as folder:
-                result = worker.invoke(
-                    "execution",
-                    f"{instructions}\n仅返回结果数据，不执行命令，除读取提示文件外不修改工作区文件。",
-                    context,
-                    timeout_sec=int(timeout),
-                    cwd=folder,
+            hb_handle = None
+            result = None
+            timed_out_exc = False
+            try:
+                hb_handle = _start_nonstream_heartbeat(self.heartbeat)
+                with _safe_temp_dir(prefix="se-exec-cli-") as folder:
+                    try:
+                        result = worker.invoke(
+                            "execution",
+                            f"{instructions}\n仅返回结果数据，不执行命令，除读取提示文件外不修改工作区文件。",
+                            context,
+                            timeout_sec=int(timeout),
+                            cwd=folder,
+                        )
+                    except TimeoutExpired:
+                        timed_out_exc = True
+            finally:
+                _stop_nonstream_heartbeat(hb_handle)
+            if timed_out_exc or result is None:
+                self.count += 1
+                self.cost += 0.1
+                last_message = f"CLI ({spec.provider}) 调用超时 ({int(timeout)}s)。"
+                timeout_reason = True
+            else:
+                self.count += result.calls_used
+                self.cost += 0.1 * result.calls_used
+                if result.ok and isinstance(result.payload, dict):
+                    return result.payload
+                last_message = result.error_message or f"{spec.provider} 调用失败或未返回 JSON 对象。"
+                timeout_reason = _cli_failure_is_timeout(last_message)
+            if timeout_reason:
+                logger.warning(
+                    "CLI 模型请求超时 [%s attempt=%s/%s timeout=%ss]: %s，"
+                    "按快速停机策略不再盲目重试。",
+                    spec.provider,
+                    attempt,
+                    total_attempts,
+                    timeout,
+                    last_message[:200],
                 )
-            self.count += result.calls_used
-            self.cost += 0.1 * result.calls_used
-            if result.ok and isinstance(result.payload, dict):
-                return result.payload
-            last_message = result.error_message or f"{spec.provider} 调用失败或未返回 JSON 对象。"
+                raise OrchestratorError(
+                    "ERR_EXEC_AI_PROVIDER",
+                    f"{spec.provider} 调用超时（{timeout:g}s）："
+                    f"{self.guard.redact_text(last_message)[:200]}",
+                    {
+                        "reason": "timeout",
+                        "attempts": attempt,
+                        "timeout_seconds": timeout,
+                        "model": spec.model,
+                        "retry_suppressed": True,
+                    },
+                )
             if attempt < total_attempts:
                 logger.warning(
                     "CLI 模型请求第 %s/%s 次失败 [%s]: %s，将重试。",
@@ -2130,7 +3324,7 @@ class Calls:
                     last_message[:200],
                 )
                 continue
-            reason = "timeout" if "超时" in last_message else "cli_error"
+            reason = "cli_error"
             raise OrchestratorError(
                 "ERR_EXEC_AI_PROVIDER",
                 f"{spec.provider} 调用失败或未返回 JSON 对象：{self.guard.redact_text(last_message)[:200]}",
@@ -2149,35 +3343,84 @@ class Calls:
         return self.guard.redact_text(value.strip()[:NOTE_MAX_CHARS])
 
 
+def _resolve_discipline_wait_sec(wait_timeout: float | None = None) -> float:
+    if wait_timeout is not None:
+        try:
+            return max(0.0, float(wait_timeout))
+        except (TypeError, ValueError):
+            return 180.0
+    raw = os.environ.get("SE_EXEC_DISCIPLINE_WAIT_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return 180.0
+
+
 class ProjectWorkers:
-    def __init__(self):
+    def __init__(self, default_wait_sec: float | None = None):
         self._producer_locks = {}
         self._role_locks = {}
         self._last_producer = {}
         self._lock = Lock()
+        self._default_wait_sec = default_wait_sec
 
-    def reserve(self, project, roster, discipline, preferred=None):
-        with self._lock:
-            target_discipline = discipline
-            options = [spec for spec in roster.producers if spec.discipline == target_discipline]
-            if not options and target_discipline == "tech":
-                # TECH-001 bootstrap group routes to a system producer when no dedicated tech producer is listed
-                target_discipline = "system"
+    def reserve(self, project, roster, discipline, preferred=None, wait_timeout: float | None = None):
+        timeout_sec = _resolve_discipline_wait_sec(
+            self._default_wait_sec if wait_timeout is None else wait_timeout
+        )
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            single_lock = None
+            single_spec = None
+            key = None
+            with self._lock:
+                target_discipline = discipline
                 options = [spec for spec in roster.producers if spec.discipline == target_discipline]
-            key = (project, target_discipline)
-            start = next((index + 1 for index, spec in enumerate(options) if spec.id == self._last_producer.get(key)), 0)
-            choices = options[start:] + options[:start]
-            choices.sort(key=lambda spec: spec.id != preferred)
-            for spec in choices:
-                lock = self._producer_locks.setdefault((project, spec.id), Lock())
-                if lock.acquire(blocking=False):
-                    self._last_producer[key] = spec.id
-                    return spec, lock
+                if not options and target_discipline == "tech":
+                    # TECH-001 bootstrap group routes to a system producer when no dedicated tech producer is listed
+                    target_discipline = "system"
+                    options = [spec for spec in roster.producers if spec.discipline == target_discipline]
+                if not options:
+                    break
+                key = (project, target_discipline)
+                start = next((index + 1 for index, spec in enumerate(options) if spec.id == self._last_producer.get(key)), 0)
+                choices = options[start:] + options[:start]
+                choices.sort(key=lambda spec: spec.id != preferred)
+                for spec in choices:
+                    lock = self._producer_locks.setdefault((project, spec.id), Lock())
+                    if lock.acquire(blocking=False):
+                        self._last_producer[key] = spec.id
+                        return spec, lock
+                if len(choices) == 1:
+                    single_spec = choices[0]
+                    single_lock = self._producer_locks[(project, single_spec.id)]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if single_lock is not None and single_spec is not None and key is not None:
+                if single_lock.acquire(timeout=remaining):
+                    with self._lock:
+                        self._last_producer[key] = single_spec.id
+                    return single_spec, single_lock
+                break
+            time.sleep(min(0.1, remaining))
         raise OrchestratorError("ERR_EXEC_CONFLICT", "此工种的执行 AI 正忙，请稍后重试。")
 
     def role(self, project, role):
         with self._lock:
             return self._role_locks.setdefault((project, role), Lock())
+
+    def drop_project(self, project) -> None:
+        """清理项目级 AI 并发锁与轮转缓存（项目删除时使用）。"""
+        with self._lock:
+            for key in [k for k in self._producer_locks if isinstance(k, tuple) and k and k[0] == project]:
+                self._producer_locks.pop(key, None)
+            for key in [k for k in self._role_locks if isinstance(k, tuple) and k and k[0] == project]:
+                self._role_locks.pop(key, None)
+            for key in [k for k in self._last_producer if isinstance(k, tuple) and k and k[0] == project]:
+                self._last_producer.pop(key, None)
 
 
 _BINARY_ARTIFACT_SUFFIXES = frozenset(
@@ -2718,11 +3961,37 @@ def apply_repair_patch(
     ``artifact_sha256`` 为按路径排序后的声明摘要，可直接与版本管理/``claim`` 对账。
     """
     if not isinstance(result, dict):
-        raise RepairPatchRejected("invalid_patch", "修复模型必须返回 JSON 对象。")
-    patches = result.get("patches")
-    if not isinstance(patches, list) or not patches:
         raise RepairPatchRejected(
-            "invalid_patch", "patches 必须是非空数组，只包含被修改文件的完整新内容。"
+            "invalid_patch",
+            "修复模型必须返回 JSON 对象。",
+            violations=[{"path": None, "reason": "non_object_response"}],
+        )
+    if "patches" not in result:
+        returned_keys = sorted(str(k) for k in result.keys())[:20]
+        if "files" in result:
+            raise RepairPatchRejected(
+                "invalid_patch",
+                f"修复响应误用了 files 键而非 patches 数组（实际顶层键：{returned_keys}）；"
+                "必须返回含 base_artifact_sha256 与非空 patches 数组的 JSON 对象。",
+                violations=[{"path": None, "reason": "returned_files_instead_of_patches", "returned_keys": returned_keys}],
+            )
+        raise RepairPatchRejected(
+            "invalid_patch",
+            f"修复响应缺少 patches 数组键（实际顶层键：{returned_keys}）。",
+            violations=[{"path": None, "reason": "missing_patches_key", "returned_keys": returned_keys}],
+        )
+    patches = result.get("patches")
+    if not isinstance(patches, list):
+        raise RepairPatchRejected(
+            "invalid_patch",
+            f"patches 必须是数组，实际类型为 {type(patches).__name__}。",
+            violations=[{"path": None, "reason": "patches_not_list"}],
+        )
+    if not patches:
+        raise RepairPatchRejected(
+            "invalid_patch",
+            "patches 为空数组，必须包含至少一个被修改文件的完整新内容。",
+            violations=[{"path": None, "reason": "empty_patches"}],
         )
     if len(patches) > max_files:
         raise RepairPatchRejected(
@@ -2735,10 +4004,18 @@ def apply_repair_patch(
             or not isinstance(entry.get("path"), str)
             or not isinstance(entry.get("sha256"), str)
         ):
-            raise RepairPatchRejected("invalid_patch", "基版本文件条目缺少 path/sha256，无法校验补丁。")
+            raise RepairPatchRejected(
+                "invalid_patch",
+                "基版本文件条目缺少 path/sha256，无法校验补丁。",
+                violations=[{"path": None, "reason": "invalid_base_files"}],
+            )
         base_by_path[entry["path"]] = entry
     if not base_by_path:
-        raise RepairPatchRejected("invalid_patch", "基版本无文件，无法应用局部修复。")
+        raise RepairPatchRejected(
+            "invalid_patch",
+            "基版本无文件，无法应用局部修复。",
+            violations=[{"path": None, "reason": "invalid_base_files"}],
+        )
     echoed = result.get("base_artifact_sha256")
     expected_art_sha = str(base_artifact_sha256).strip().lower()
     if not isinstance(echoed, str) or echoed.strip().lower() != expected_art_sha:
@@ -2858,7 +4135,16 @@ class ExecutionAiRunner:
         self._lock = Lock()
 
     def test_connection(self, body: dict, *, force_mock: bool = False) -> dict:
-        spec = validate_model_settings(Model, body)
+        payload = body
+        if isinstance(body, dict):
+            nested = body.get("model_spec")
+            merged: dict = dict(nested) if isinstance(nested, dict) else {}
+            for key, value in body.items():
+                if key in ("role", "model_spec"):
+                    continue
+                merged[key] = value
+            payload = merged
+        spec = validate_model_settings(Model, payload)
         if spec.adapter == "mock":
             return {"ok": True, "message": "Mock 模式可用。"}
         if force_mock:
@@ -2881,7 +4167,10 @@ class ExecutionAiRunner:
             )
             needed = int(has_prod) + int(roster.reviewer_for(discipline).adapter != "mock")
         else:
-            needed = int((roster.dispatch if action == "dispatch" else roster.merge).adapter != "mock")
+            if _lean_coord_enabled():
+                needed = 0
+            else:
+                needed = int((roster.dispatch if action == "dispatch" else roster.merge).adapter != "mock")
         with self._lock:
             if key in self._inflight:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", "此执行操作正在调用模型，请稍后刷新。")
@@ -2913,6 +4202,15 @@ class ExecutionAiRunner:
         with self._lock:
             self._inflight.pop(key, None)
 
+    def forget_project(self, project_id: str) -> None:
+        """清理项目维度的在途预留与并发锁缓存（项目删除时使用）。"""
+        with self._lock:
+            for key in [k for k in self._inflight if isinstance(k, tuple) and k and k[0] == project_id]:
+                self._inflight.pop(key, None)
+        workers = getattr(self, "workers", None)
+        if workers is not None and hasattr(workers, "drop_project"):
+            workers.drop_project(project_id)
+
     def run_prepared(self, produce_fn, session, bundle, action: str, prepared: dict, calls: Calls) -> dict:
         roster: Roster = prepared["roster"]
         if getattr(calls, "roster", None) is None:
@@ -2925,41 +4223,131 @@ class ExecutionAiRunner:
             preferred = prepared["group"].get("dispatch_ai", {}).get("assignments", {}).get(item["task_id"])
             agent, slot = self.workers.reserve(project, roster, kind, preferred)
             reviewer = roster.reviewer_for(kind)
-            # 升级档：同一子项返工达阈值后，本次生产自动换强模型（通用
-            # 机制，默认 system/art 工种开启；与同工种验收同 provider+model
-            # 时拒绝升级并记录原因，见 escalation.resolve_escalation）。
-            # 锁仍按原 producer 持有，roster 配置本身不被改写。
-            effective_agent, escalation_event = resolve_escalation(
-                agent, reviewer, discipline=kind, item=item,
-                policies=getattr(roster, "escalation", None),
-            )
-            try:
-                artifact = produce_fn(
-                    session,
-                    bundle,
-                    prepared["group"],
-                    item,
-                    prepared["budget"],
-                    agent=effective_agent,
-                    reviewer=reviewer,
-                    calls=calls,
-                    review_lock=self.workers.role(project, f"review:{kind}"),
+            override_id = item.get("next_round_model_override")
+            if isinstance(override_id, dict):
+                override_id = override_id.get("model_id")
+            override_id = str(override_id or "").strip()
+            override_used = None
+            if override_id:
+                from ._service_review import (
+                    load_local_model_pool_entries,
+                    validate_override_model_for_item,
                 )
+                from model_library import _to_execution_model_spec
+
+                override_entry = next(
+                    (
+                        entry
+                        for entry in load_local_model_pool_entries(
+                            state_root=prepared.get("state_root") or None,
+                            base_dir=prepared.get("base_dir") or None,
+                        )
+                        if str(entry.get("id") or "").strip() == override_id
+                    ),
+                    None,
+                )
+                validate_override_model_for_item(roster, kind, override_id, override_entry)
+                override_spec = _to_execution_model_spec(dict(override_entry))
+                override_payload = {
+                    **{
+                        k: v for k, v in agent.model_dump(mode="json").items()
+                        if k not in {"api_key", "fallback_model"}
+                    },
+                    **{k: v for k, v in override_spec.items() if k != "api_key"},
+                    "id": agent.id,
+                    "discipline": agent.discipline,
+                    "fallback_model": "",
+                }
+                if override_spec.get("api_key"):
+                    override_payload["api_key"] = override_spec["api_key"]
+                effective_agent = validate_model_settings(Producer, override_payload)
+                escalation_event = None
+                override_used = {
+                    "model_id": override_id,
+                    "provider": effective_agent.provider,
+                    "model": effective_agent.model,
+                    "label": str((override_entry or {}).get("label") or effective_agent.model or override_id),
+                    "discipline": kind,
+                    "original_provider": agent.provider,
+                    "original_model": agent.model,
+                }
+            else:
+                # 升级档：同一子项返工达阈值后，本次生产自动换强模型（通用
+                # 机制，默认 system/art 工种开启；与同工种验收同 provider+model
+                # 时拒绝升级并记录原因，见 escalation.resolve_escalation）。
+                # 锁仍按原 producer 持有，roster 配置本身不被改写。
+                effective_agent, escalation_event = resolve_escalation(
+                    agent, reviewer, discipline=kind, item=item,
+                    policies=getattr(roster, "escalation", None),
+                )
+            try:
+                try:
+                    artifact = produce_fn(
+                        session,
+                        bundle,
+                        prepared["group"],
+                        item,
+                        prepared["budget"],
+                        agent=effective_agent,
+                        reviewer=reviewer,
+                        calls=calls,
+                        review_lock=self.workers.role(project, f"review:{kind}"),
+                    )
+                except OrchestratorError as exc:
+                    if (
+                        override_used is None
+                        and effective_agent is not agent
+                        and getattr(effective_agent, "model", "") != getattr(agent, "model", "")
+                    ):
+                        if escalation_event is None:
+                            escalation_event = {}
+                        escalation_event["fallback_to_original"] = True
+                        escalation_event["escalation_error"] = str(exc)[:300]
+                        logger.warning(
+                            "升级模型 %s 调用失败 [task=%s discipline=%s]：%s；"
+                            "同一次 submit 自动回退原模型 %s 重试一次。",
+                            getattr(effective_agent, "model", ""),
+                            item.get("task_id", ""),
+                            kind,
+                            str(exc)[:300],
+                            getattr(agent, "model", ""),
+                        )
+                        artifact = produce_fn(
+                            session,
+                            bundle,
+                            prepared["group"],
+                            item,
+                            prepared["budget"],
+                            agent=agent,
+                            reviewer=reviewer,
+                            calls=calls,
+                            review_lock=self.workers.role(project, f"review:{kind}"),
+                        )
+                    else:
+                        raise
             finally:
                 slot.release()
             if escalation_event is not None and isinstance(artifact, dict):
                 # Attempt evidence: persisted with the artifact version and
                 # re-emitted into the event stream by the service on submit.
                 artifact["model_escalation"] = escalation_event
+            if override_used is not None and isinstance(artifact, dict):
+                artifact["model_override"] = dict(override_used)
             return {"artifact": artifact, "input_sha256": prepared["input_sha256"],
-                    "model_escalation": escalation_event}
+                    "model_escalation": escalation_event,
+                    **({"model_override": override_used} if override_used is not None else {})}
 
         if action == "dispatch":
-            if roster.dispatch.adapter == "mock":
+            lean_dispatch = roster.dispatch.adapter != "mock" and _lean_coord_enabled()
+            if roster.dispatch.adapter == "mock" or lean_dispatch:
                 first = prepared["groups"][0]
                 result = {
                     "group_id": first["group_id"],
-                    "reason": "Mock 分派选择首个就绪组。",
+                    "reason": (
+                        "确定性分派（遵循 L2 就绪顺序，0-Token）"
+                        if lean_dispatch
+                        else "Mock 分派选择首个就绪组。"
+                    ),
                     "assignments": {
                         task["task_id"]: next(
                             agent.id
@@ -2972,17 +4360,39 @@ class ExecutionAiRunner:
                 }
             else:
                 with self.workers.role(project, "dispatch"):
-                    result = calls.call(
-                        roster.dispatch,
+                    _dispatch_payload = {
+                        "project_id": project,
+                        "spec_version": session.spec_version,
+                        "groups": prepared["groups"],
+                        "producers": [{"id": agent.id, "discipline": agent.discipline} for agent in roster.producers],
+                    }
+                    _dispatch_prompt = (
                         "从符合规则的候选执行组中选一个，将该组每项任务分配给同工种执行 AI。"
-                        '返回 {"group_id":"...","reason":"...","assignments":{"任务 ID":"执行 AI ID"}}。',
-                        {
-                            "project_id": project,
-                            "spec_version": session.spec_version,
-                            "groups": prepared["groups"],
-                            "producers": [{"id": agent.id, "discipline": agent.discipline} for agent in roster.producers],
-                        },
+                        '返回 {"group_id":"...","reason":"...","assignments":{"任务 ID":"执行 AI ID"}}。'
                     )
+                    import inspect as _inspect
+
+                    try:
+                        _call_params = _inspect.signature(calls.call).parameters
+                    except (TypeError, ValueError):
+                        _call_params = {}
+                    _accepts_role = "call_role" in _call_params or any(
+                        getattr(param, "kind", None) == _inspect.Parameter.VAR_KEYWORD
+                        for param in _call_params.values()
+                    )
+                    if _accepts_role:
+                        result = calls.call(
+                            roster.dispatch,
+                            _dispatch_prompt,
+                            _dispatch_payload,
+                            call_role="dispatch",
+                            discipline="dispatch",
+                        )
+                    else:
+                        # Legacy test doubles keep the 3-argument call shape.
+                        result = calls.call(
+                            roster.dispatch, _dispatch_prompt, _dispatch_payload
+                        )
             group_id = result.get("group_id")
             chosen = next((group for group in prepared["groups"] if group_id == group["group_id"]), None)
             if not chosen:
@@ -3006,7 +4416,7 @@ class ExecutionAiRunner:
                 "group_id": group_id,
                 "plan_pin": prepared["plan_pin"],
                 "decision": {
-                    "model": roster.dispatch.model or roster.dispatch.provider,
+                    "model": "deterministic-lean" if lean_dispatch else (roster.dispatch.model or roster.dispatch.provider),
                     "reason": calls.note(result.get("reason")),
                     "assignments": assignments,
                 },
@@ -3017,9 +4427,17 @@ class ExecutionAiRunner:
             tid: {"depends_on": item["depends_on"], "files": prepared["package"]["items"][tid]["files"]}
             for tid, item in group["items"].items()
         }
-        if roster.merge.adapter == "mock":
+        lean_merge = roster.merge.adapter != "mock" and _lean_coord_enabled()
+        if roster.merge.adapter == "mock" or lean_merge:
             graph = {tid: item["depends_on"] for tid, item in inputs.items()}
-            result = {"order": list(TopologicalSorter(graph).static_order()), "summary": "Mock 合流按子项依赖排列。"}
+            result = {
+                "order": list(TopologicalSorter(graph).static_order()),
+                "summary": (
+                    "确定性 Kahn 拓扑合流（0-Token）"
+                    if lean_merge
+                    else "Mock 合流按子项依赖排列。"
+                ),
+            }
         else:
             with self.workers.role(project, "merge"):
                 result = calls.call(
@@ -3042,7 +4460,7 @@ class ExecutionAiRunner:
         return {
             "package_sha256": prepared["package_sha256"],
             "merge_ai": {
-                "model": roster.merge.model or roster.merge.provider,
+                "model": "deterministic-lean" if lean_merge else (roster.merge.model or roster.merge.provider),
                 "order": order,
                 "summary": calls.note(result.get("summary")),
             },

@@ -25,10 +25,127 @@ Design rules
 
 from __future__ import annotations
 
+import json
+import os
+import uuid
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Tuple
 
 PoolMode = Literal["live", "mock"]
+
+# ---------------------------------------------------------------------------
+# Machine-local model-pool configuration path
+# ---------------------------------------------------------------------------
+#: Environment override pointing at an explicit model-pool JSON file.
+MODEL_POOL_PATH_ENV = "SE_MODEL_POOL_PATH"
+
+
+def local_model_pool_path() -> Path:
+    """Return the per-user local model-pool config path (never inside the repo).
+
+    The model pool belongs to the operator's machine, not to a checkout/runtime
+    state root: wiping ``.deliberation`` or switching worktrees must not lose
+    the configured models/endpoints.  ``SE_MODEL_POOL_PATH`` is honoured for
+    explicit overrides (CI, isolated tests, alternate profiles).
+    """
+    override = str(os.environ.get(MODEL_POOL_PATH_ENV) or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or ""
+        root = Path(base) if base else Path.home()
+        return root / "se-game-studio" / "model_pool.json"
+    xdg = str(os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    root = Path(xdg) if xdg else (Path.home() / ".config")
+    return root / "se-game-studio" / "model_pool.json"
+
+
+def atomic_write_json(path: Path | str, payload: Any, *, indent: int = 2) -> None:
+    """Atomically write a JSON config file using a unique sibling temp file.
+
+    A fixed ``.tmp`` suffix races when two processes/threads save the same
+    model-library/pool file; the pid+random suffix guarantees each writer
+    atomically replaces the destination without clobbering another's temp file.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(
+        f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=indent) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, target)
+
+
+def resolve_model_pool_store_path(
+    state_root: Any,
+    base_dir: Any,
+    configured: Any = None,
+) -> Path:
+    """Resolve where this process persists/loads the model-pool JSON.
+
+    Priority:
+      1. explicit ``configured`` path from runtime config (relative to base_dir),
+      2. ``SE_MODEL_POOL_PATH`` environment override,
+      3. default repo run (``state_root == base_dir/.deliberation``) ->
+         :func:`local_model_pool_path` so config is machine-local,
+      4. isolated/custom state roots (tests, ``--runtime-root``) -> keep the
+         file inside that isolated state root.
+    """
+    base = Path(base_dir).resolve()
+    if configured is not None and str(configured).strip():
+        cand = Path(str(configured).strip()).expanduser()
+        return cand if cand.is_absolute() else (base / cand)
+    if str(os.environ.get(MODEL_POOL_PATH_ENV) or "").strip():
+        return local_model_pool_path()
+    sr = Path(state_root)
+    if not sr.is_absolute():
+        sr = base / sr
+    try:
+        sr_resolved = sr.resolve()
+    except OSError:
+        sr_resolved = sr
+    try:
+        default_state = (base / ".deliberation").resolve()
+    except OSError:
+        default_state = base / ".deliberation"
+    if sr_resolved == default_state:
+        return local_model_pool_path()
+    return sr_resolved / "_model_pool.json"
+
+
+def find_model_pool_path(*base_dirs: Any) -> Optional[Path]:
+    """Locate the active model-pool config file, preferring the machine-local path."""
+    override = str(os.environ.get(MODEL_POOL_PATH_ENV) or "").strip()
+    if override:
+        cand = Path(override).expanduser()
+        if cand.is_file():
+            return cand
+    local = local_model_pool_path()
+    if local.is_file():
+        return local
+    candidates: List[Path] = []
+    for item in base_dirs:
+        if not item:
+            continue
+        try:
+            candidates.append(Path(item))
+        except TypeError:
+            continue
+    candidates.extend([Path.cwd(), Path(__file__).resolve().parents[1]])
+    seen: set[str] = set()
+    for base in candidates:
+        key = str(base)
+        if key in seen:
+            continue
+        seen.add(key)
+        legacy = base / ".deliberation" / "_model_pool.json"
+        if legacy.is_file():
+            return legacy
+    return None
 
 #: Persisted/derived display states.  ``mixed`` never round-trips to disk.
 DisplayMode = Literal["live", "mock", "mixed"]
@@ -758,6 +875,7 @@ __all__ = [
     "L3_DEFAULT_TOTAL_QA_MODEL",
     "L3_DISCIPLINES",
     "L3_MODEL_FIELDS",
+    "MODEL_POOL_PATH_ENV",
     "ModelPool",
     "ModelSlot",
     "PoolMode",
@@ -767,10 +885,13 @@ __all__ = [
     "from_l1_specs",
     "from_l2_qa_spec",
     "from_l3_roster",
+    "find_model_pool_path",
     "inspect_pool_mode",
     "is_banned_model",
+    "local_model_pool_path",
     "normalize_mode",
     "normalize_model_bare_name",
+    "resolve_model_pool_store_path",
     "resolve_pool_mode",
     "to_l1_specs",
     "to_l2_qa_spec",

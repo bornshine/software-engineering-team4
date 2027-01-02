@@ -197,7 +197,7 @@ class TestReviewExcerptBudget(unittest.TestCase):
 
     def test_over_limit_file_has_explicit_truncation_marker_and_total_length(self) -> None:
         filler = "x" * 79 + "\n"
-        main_js = "// HEAD_MARKER\n" + filler * 500 + "// TAIL_MARKER\n"
+        main_js = "// HEAD_MARKER\n" + filler * 900 + "// TAIL_MARKER\n"
         self.assertGreater(len(main_js), REVIEW_FILE_TEXT_LIMIT)
         files = {**BASE_FILES, "game/src/main.js": main_js}
         calls = _RecordingCalls(files=files)

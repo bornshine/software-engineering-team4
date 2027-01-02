@@ -22,6 +22,11 @@ from .acceptance_contract import (
 )
 from .schemas import OrchestratorError, TaskKind, TaskRecord
 from .write_scope import get_scenario_dir
+from .integ_runtime_contract import (
+    GODOT_WRITE_SCOPE as _SHARED_GODOT_WRITE_SCOPE,
+    WRITE_SCOPE as _SHARED_WRITE_SCOPE,
+    runtime_write_scope,
+)
 
 ACCEPTANCE_BASIS_SCHEMA_VERSION = "acceptance-basis/v1"
 FROZEN_BASIS_SCHEMA_VERSION = "acceptance-basis/v2"
@@ -49,33 +54,22 @@ def l3_task_edges(edges):
     """
     return {tid: [dep for dep in deps if not is_xintegr_task(dep)]
             for tid, deps in (edges or {}).items() if not is_xintegr_task(tid)}
-#: HTML 联调写域（原样，向后兼容）。
-RUNTIME_SCOPE = (
-    "game/src/main.js", "game/index.html", "game/src/modules/input_handler.js",
-    "game/src/modules/contract_registry.js", "game/src/modules/game_state.js",
-    "game/src/modules/renderer.js", "game/src/modules/gdd-m01/", "game/tests/integration/",
-)
-#: Godot 联调写域：工程文件 + 场景/脚本目录 + 入口脚本 + 集成测试目录。
-#: 与 execution_plane.integ_runtime.GODOT_WRITE_SCOPE 同形（se_contracts
-#: 不反向依赖 execution_plane，故在此独立声明，测试断言两处一致）。
-GODOT_RUNTIME_SCOPE = (
-    "game/project.godot", "game/scenes/", "game/scripts/",
-    "game/src/main.gd", "game/tests/integration/",
-)
+#: HTML/Godot 联调写域统一来自 se_contracts.integ_runtime_contract 单一真源。
+#: 保留 tuple 导出与既有函数签名，供既有测试/L2 计划构造向后兼容。
+RUNTIME_SCOPE = tuple(_SHARED_WRITE_SCOPE)
+GODOT_RUNTIME_SCOPE = tuple(_SHARED_GODOT_WRITE_SCOPE)
 
 
-def runtime_scope_for(engine=None):
-    """按引擎选联调写域：id 含 godot 给 Godot 写域，其余保持 HTML 原样。"""
-    if "godot" in str(engine or "").lower():
-        return GODOT_RUNTIME_SCOPE
-    return RUNTIME_SCOPE
+def runtime_scope_for(engine=None, *, bundle=None, session=None):
+    """按引擎选联调写域：复用共享真源，返回 tuple 保持既有调用兼容。"""
+    return tuple(runtime_write_scope(engine, bundle=bundle, session=session))
 
 
-def runtime_task(production_ids, engine=None):
+def runtime_task(production_ids, engine=None, *, bundle=None, session=None):
     return TaskRecord(task_id=RUNTIME_TASK_ID, title="运行时联调：接入真实入口",
                       kind=TaskKind.SYS, dev_stage="DEV_STAGE_3", role="ROLE_TECH_LEAD",
                       priority="P0", depends_on=sorted(set(production_ids)),
-                      writable_paths=list(runtime_scope_for(engine)))
+                      writable_paths=list(runtime_write_scope(engine, bundle=bundle, session=session)))
 
 
 def _deliverables_by_req(bundle):
@@ -529,7 +523,10 @@ def _task_graph_compatible(session, edges, local_edges):
             return False
         extra = deps - base
         if tid == "QA-FINAL":
-            if not extra <= extra_keys:
+            allowed_qa_extra = set(extra_keys)
+            if RUNTIME_TASK_ID in graph:
+                allowed_qa_extra.add(RUNTIME_TASK_ID)
+            if not extra <= allowed_qa_extra:
                 return False
         elif tid in production:
             if not extra <= (production | {"TECH-001"}) - {tid}:

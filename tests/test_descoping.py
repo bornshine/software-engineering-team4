@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 from orchestrator import cpm
 from orchestrator import descoping as ds
-from orchestrator.schemas import SessionState, TaskKind, TaskRecord, TaskStatus
+from se_contracts.schemas import SessionState, TaskKind, TaskRecord, TaskStatus
 
 NOW = "2026-12-17T07:00:00Z"
 NOW2 = "2026-12-17T08:00:00Z"

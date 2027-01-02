@@ -335,8 +335,8 @@ class TestAutorunRetryLimit(unittest.TestCase):
                 s for s in first["steps"] if s.get("action") == "submit" and s.get("task_id") == "NAR-001"
             ]
             self.assertEqual(len(nar_submits), 2, first["steps"])
-            # 每轮 submit = 生产 + R-03 受限修复各 1 次（repair 默认开启）。
-            self.assertEqual(producer_calls["NAR-001"], 4)
+            # 每轮 submit = 生产 + R-03 受限修复 + 1 次纠错重投 = 3 次，2 轮共 6 次（L1 早失败未消耗评审预算，max_calls=4 内生效）。
+            self.assertEqual(producer_calls["NAR-001"], 6)
             self.assertTrue(first.get("stopped_reason"), first)
             self.assertIn("NAR-001", first["stopped_reason"])
             item = first["snapshot"]["groups"][FIRST_PILOT]["items"]["NAR-001"]
@@ -349,7 +349,7 @@ class TestAutorunRetryLimit(unittest.TestCase):
 
             second = rt.autorun_group(PROJECT, group_id=FIRST_PILOT, approve_pending=True, allow_live=True)
             self.assertTrue(second.get("stopped_reason"), second)
-            self.assertEqual(producer_calls["NAR-001"], 4)
+            self.assertEqual(producer_calls["NAR-001"], 6)
             self.assertFalse(
                 [s for s in second["steps"] if s.get("action") == "submit" and s.get("task_id") == "NAR-001"],
                 second["steps"],

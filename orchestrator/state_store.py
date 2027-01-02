@@ -6,17 +6,35 @@ import os
 import shutil
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from .budget_guard import BudgetGuard
-from .schemas import OrchestratorError, SAFE_IDENTIFIER_RE, SessionState
+from se_contracts.budget import BudgetGuard
+from se_contracts.schemas import OrchestratorError, SAFE_IDENTIFIER_RE, SessionState
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+_REPLACE_RETRY_ATTEMPTS = 8
+_REPLACE_RETRY_BASE_SEC = 0.01
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """os.replace with exponential backoff for transient Windows PermissionError / WinError 5, 32."""
+    for attempt in range(_REPLACE_RETRY_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            is_retryable = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not is_retryable or attempt == _REPLACE_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_RETRY_BASE_SEC * (2 ** min(attempt, 5)))
 
 
 def atomic_write_text(path: Path, content: str) -> None:
@@ -28,7 +46,7 @@ def atomic_write_text(path: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        _replace_with_retry(tmp, path)
     finally:
         if tmp.exists():
             try:
@@ -181,6 +199,22 @@ class StateStore:
                 if isinstance(item, dict) and int(item.get("seq", 0) or 0) > since_seq:
                     events.append(item)
             return events
+
+    def delete_project(self, project_id: str) -> Dict[str, Any]:
+        """安全删除整个项目状态目录（幂等；不存在返回 deleted=False）。"""
+        target = self.project_dir(project_id)
+        existed = target.exists()
+        warnings: List[str] = []
+        if existed:
+            try:
+                force_rmtree(target)
+            except Exception as exc:
+                warnings.append(f"清理目录失败 {target.as_posix()}: {exc}")
+            if target.exists():
+                warnings.append(f"目录仍残留，可能被占用: {target.as_posix()}")
+        with self._lock:
+            self._seq_cache.pop(project_id, None)
+        return {"deleted": existed, "warnings": warnings}
 
     def reset_project(self, project_id: str) -> None:
         """清理项目持久化状态（force_new_project 重载时使用）。

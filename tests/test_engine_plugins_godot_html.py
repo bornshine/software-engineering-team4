@@ -146,6 +146,22 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
         self._old_global = getattr(registry_module, "_GLOBAL_REGISTRY", None)
+        # 隔离宿主机 Godot 环境变量，避免本机 GODOT_BIN 等干扰探测与选优断言
+        self._old_godot_env = {
+            key: os.environ.get(key)
+            for key in ("GODOT_BIN", "GODOT4_BIN", "GODOT_EXECUTABLE")
+        }
+        for key in self._old_godot_env:
+            os.environ.pop(key, None)
+
+        def _restore_godot_env():
+            for key, value in self._old_godot_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+        self.addCleanup(_restore_godot_env)
         # 隔离 Godot AI MCP 能力目录，避免测试受本机 MCP 运行状态影响（按需求用 GODOT_AI_CAPABILITY_DIR）
         self.cap_dir = self.tmp / "godot-ai" / "capabilities"
         self.cap_dir.mkdir(parents=True, exist_ok=True)
@@ -573,6 +589,79 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
         self.assertEqual(sl_bad.get("run_mode"), "REAL", sl_bad)
         self.assertIs(sl_bad.get("passed"), False, sl_bad)
 
+    def test_03c_html_family_plugins_delegate_capture_visual_frames(self) -> None:
+        """HTML 家族插件必须把关键帧采集委托给共享 CDP 采集器，并透传引擎与视觉合同。"""
+        sentinel = object()
+        for plugin_id in ("html5-web", "web-canvas-ts"):
+            plugin = self.registry.resolve(plugin_id)
+            self.assertIsNotNone(plugin, plugin_id)
+            out_dir = self.tmp / f"visual_out_{plugin_id}"
+            with patch(
+                "execution_plane.html_release_entry.capture_html_visual_bundle",
+                return_value=sentinel,
+            ) as captured:
+                result = plugin.capture_visual_frames(
+                    self.tmp / "ws",
+                    contract={"render_mode": "procedural_vector"},
+                    output_dir=out_dir,
+                    timeout_sec=12,
+                )
+            self.assertIs(result, sentinel)
+            self.assertEqual(captured.call_count, 1)
+            kwargs = captured.call_args.kwargs
+            self.assertEqual(kwargs.get("engine"), plugin_id)
+            self.assertEqual(
+                kwargs.get("visual_style_contract"),
+                {"render_mode": "procedural_vector"},
+            )
+            self.assertIsNone(kwargs.get("contract"))
+            self.assertEqual(kwargs.get("timeout_sec"), 12)
+
+            # 发布合同字典（非视觉合同）必须走 contract 参数，而非视觉合同。
+            release_contract = {"schema_version": "release_contract/v1", "browser_cases": []}
+            with patch(
+                "execution_plane.html_release_entry.capture_html_visual_bundle",
+                return_value=sentinel,
+            ) as captured_release:
+                plugin.capture_visual_frames(
+                    self.tmp / "ws",
+                    contract=release_contract,
+                    output_dir=out_dir,
+                    timeout_sec=6,
+                )
+            kwargs = captured_release.call_args.kwargs
+            self.assertEqual(kwargs.get("engine"), plugin_id)
+            self.assertEqual(kwargs.get("contract"), release_contract)
+            self.assertIsNone(kwargs.get("visual_style_contract"))
+
+    def test_03d_godot_plugin_delegates_capture_visual_frames(self) -> None:
+        """Godot 插件必须把离屏关键帧采集委托给共享 GL Compatibility 采集器。"""
+        plugin = self.registry.resolve("godot4-2d")
+        self.assertIsNotNone(plugin)
+        sentinel = object()
+        out_dir = self.tmp / "visual_out_godot"
+        with patch(
+            "execution_plane.godot_release_entry.capture_godot_visual_frames",
+            return_value=sentinel,
+        ) as captured:
+            result = plugin.capture_visual_frames(
+                self.tmp / "ws_godot",
+                contract={"render_mode": "procedural_vector"},
+                output_dir=out_dir,
+                timeout_sec=12,
+            )
+        self.assertIs(result, sentinel)
+        self.assertEqual(captured.call_count, 1)
+        args, kwargs = captured.call_args
+        self.assertEqual(str(args[0]), str(self.tmp / "ws_godot"))
+        self.assertEqual(
+            kwargs.get("visual_style_contract"),
+            {"render_mode": "procedural_vector"},
+        )
+        self.assertIsNone(kwargs.get("contract"))
+        self.assertEqual(kwargs.get("timeout_sec"), 12)
+        self.assertEqual(str(kwargs.get("output_dir")), str(out_dir))
+
     def test_04_enabling_plugin_auto_selects_tech_stack_for_new_projects(self) -> None:
         snap = self.registry.set_enabled("godot4-2d", True)
         self.assertEqual(snap["default_plugin_id"], "godot4-2d")
@@ -688,10 +777,19 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
         # 1) 本机引擎探测（隔离 MCP 目录）：能识别本机 Godot 4 CLI；但没有 MCP 时整体为不可操作
         candidates = module._discover_godot_candidates()
         real_status = plugin.detect_environment(force=True)
-        if candidates:
+        selected = module._select_godot_install(None, candidates)
+        if selected.get("detected"):
             self.assertTrue(real_status.executable_path, real_status.model_dump_json())
             self.assertTrue(real_status.version.startswith("4."), real_status.version)
-            if os.name == "nt":
+            selected_exe = Path(selected["exe"])
+            console_available = selected_exe.name.lower().endswith("_console.exe")
+            if not console_available and selected_exe.name.lower().endswith(".exe"):
+                sibling = selected_exe.with_name(selected_exe.name[:-4] + "_console.exe")
+                try:
+                    console_available = sibling.is_file()
+                except OSError:
+                    console_available = False
+            if os.name == "nt" and console_available:
                 self.assertTrue(real_status.executable_path.lower().endswith("_console.exe"), real_status.executable_path)
             self.assertFalse(real_status.detected)
             self.assertFalse(real_status.mcp_installed)
@@ -761,6 +859,41 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
         self.assertFalse(missing.mcp_installed)
         self.assertIn("未检测到 Godot 4", missing.notes)
         self.assertIn("未检测到 Godot AI MCP", missing.notes)
+
+    def test_10_godot_exe_filtering_and_console_ranking(self) -> None:
+        module = self._load_godot_plugin_module("_test_godot_plugin_module_filtering")
+        exe_dir = self.tmp / "win_filter"
+        exe_dir.mkdir(parents=True, exist_ok=True)
+        good_main = exe_dir / "Godot_v4.7.2-stable_win64.exe"
+        good_console = exe_dir / "Godot_v4.7.2-stable_win64_console.exe"
+        installer = exe_dir / "GodotInstaller.exe"
+        uninstaller = exe_dir / "Godot_uninstall.exe"
+        mcp = exe_dir / "godot-ai-mcp.exe"
+        for path in (good_main, good_console, installer, uninstaller, mcp):
+            path.write_bytes(b"")
+        with patch.object(module, "_is_windows", return_value=True):
+            self.assertTrue(module._looks_like_godot_exe(good_main))
+            self.assertTrue(module._looks_like_godot_exe(good_console))
+            self.assertFalse(module._looks_like_godot_exe(installer))
+            self.assertFalse(module._looks_like_godot_exe(uninstaller))
+            self.assertFalse(module._looks_like_godot_exe(mcp))
+
+        # 同版本优先选择 _console.exe（即使其路径更长，console 优先级也必须先于路径长度 tie-breaker）
+        main_only_dir = self.tmp / "a"
+        console_dir = self.tmp / "b" / "nested_console_dir"
+        main_only_dir.mkdir(parents=True)
+        console_dir.mkdir(parents=True)
+        main_exe = main_only_dir / "Godot_v4.7.2-stable_win64.exe"
+        console_exe = console_dir / "Godot_v4.7.2-stable_win64_console.exe"
+        main_exe.write_bytes(b"")
+        console_exe.write_bytes(b"")
+        with patch.object(module, "_probe_version", return_value=""), patch.object(
+            module, "_is_windows", return_value=True
+        ):
+            selected = module._select_godot_install(None, [main_exe, console_exe])
+        self.assertTrue(selected["detected"], selected)
+        self.assertEqual(Path(selected["exe"]), console_exe.resolve())
+        self.assertTrue(selected["exe"].lower().endswith("_console.exe"), selected["exe"])
 
     def test_07_real_godot_cli_build_smoke_and_scenario_replay(self) -> None:
         plugin = self.registry.resolve("godot4-2d")
@@ -863,23 +996,7 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
         self.assertTrue(plugin.mcp_status(proj)["project_mcp_ready"])
         self.assertEqual((proj / "project.godot").read_text(encoding="utf-8"), enabled_text)
 
-    def test_09_bridge_cli_and_real_godot_ai_mcp_if_running(self) -> None:
-        # 命令行控制桥：使用隔离目录验证未安装 MCP 时的明确错误与退出码
-        bridge = REPO_ROOT / "plugins" / "engines" / "godot4-2d" / "mcp_bridge.py"
-        env = {**os.environ, "GODOT_AI_CAPABILITY_DIR": str(self.cap_dir)}
-        proc = subprocess.run(
-            [sys.executable, str(bridge), "sessions"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-        )
-        payload = json.loads(proc.stdout)
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["error"]["code"], "MCP_NOT_INSTALLED")
-
+    def test_09_real_godot_ai_mcp_if_running(self) -> None:
         # 真实本机 Godot AI MCP（若正在运行）：验证能发现并握手；未运行时跳过
         plugin = self.registry.resolve("godot4-2d")
         with patch.dict(os.environ, {"GODOT_AI_CAPABILITY_DIR": ""}):

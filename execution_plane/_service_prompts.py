@@ -55,6 +55,9 @@ GODOT_SYS_PRODUCE_RULES = (
     "（注意规则顺序：推进规则在前、终局规则在后）；示例字段名按本任务契约替换，数值以验收条款为准。"
     "输入 ID 必须与契约逐字一致，禁止双前缀（如 IN_IN_X）；契约给什么写什么，"
     "推进规则 on_input 必须是场景实际发送的输入，否则回放进度恒为 0 被 QA 打回。"
+    "【输出紧凑度硬约束】*_system.json 必须使用通用 when_state 算子与增量字符串（'+1'/'-1'）表达规则，"
+    "严禁按每个状态值穷举几十条重复规则阶梯；测试代码只写精炼的核心契约与边界断言，"
+    "严禁堆砌冗长注释、重复样板或大段无关数据导致输出撞长度上限截断。"
 )
 #: 向后兼容别名：保留旧导入名 GODOT_SYS_RULES 指向生产规则。
 GODOT_SYS_RULES = GODOT_SYS_PRODUCE_RULES
@@ -73,6 +76,8 @@ SYS_DECLARATIVE_REVIEW_BOUNDARY = (
     "3. 保留真缺陷严审：审校仍须严格拦截 inputs/states/events 与本任务 state_event_contract 不符、"
     "漏处理输入或分支、条件写反、违反禁止项、死规则（如引用未声明键或 staged 链式双 post 规则导致后置规则永远不命中）"
     "或测试造假/按场景编号硬编码。"
+    "4. inject_event 语义边界：steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
+    "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出（判断 events_include 只认本系统实际发射的事件）。"
 )
 
 #: Godot SYS 独立审校规则（与生产规则拆分，避免拿生产长文或实时游戏标准误杀声明式状态机）。
@@ -121,6 +126,8 @@ SYS_PRODUCE_RULES = (
     "评估，避免同动作分档级联穿透与规则顺序写反（缺省仍为 sequential 完全向后兼容）。"
     "注意阶段 2 所有 \"phase\": \"post\" 规则共享同一份阶段 1 结束后的 post_snapshot，彼此看不到对方写入，"
     "严禁编写「A(post) 写中间字段 → B(post) 读该字段」的链式双 post 规则（前置写入放阶段 1，或合并为单条 post 规则）。"
+    "11. 输出紧凑度硬约束：*_system.json 必须用通用 when_state 条件算子与增量字符串（'+1'/'-1'）表达状态迁移，"
+    "严禁穷举状态阶梯或堆砌上百条重复规则；代码与测试文件保持精简直接，禁止冗长注释、重复大块 fixture 或样板代码导致输出超长截断。"
     "最终红线（任一不满足即不合格）：返回 JSON 的 files[].path 必须全部是相对 POSIX 路径（正斜杠）、"
     "全部位于授权写域内、路径不得重复；禁止绝对路径、盘符、反斜杠；"
     "所有文件禁止出现 placeholder、占位、TODO、未实现、暂假设、可能失败、for now、we assume 或空桩函数；"
@@ -171,6 +178,8 @@ def contract_acceptance_prompt(ctx):
         lines.append(
             "本任务契约 ID（必须逐字使用，禁止自造/双前缀）："
             f"states={names['states']}；events={names['events']}；inputs={names['inputs']}。")
+    if str(ctx.get("kind") or "").upper() == "NAR":
+        lines.append(NAR_PRODUCTION_PROMPT)
     return "\n".join(lines) + "\n"
 
 def _sys_input_ids(ctx):
@@ -181,7 +190,7 @@ def _sys_input_ids(ctx):
         is_requirement_input_id(value) for value in inputs
     ):
         return list(dict.fromkeys(inputs))
-    # 当 requirement.inputs 含自然语言动作描述（如 "对外验收开门调用 se_drive(action)..."）
+    # 当 requirement.inputs 含自然语言动作描述（如 "对外验收入口调用 se_drive(action)..."）
     # 时，回退从 state_event_contract.inputs 提取规范化 ID 列表（保序去重，兼容 dict 与 str）。
     contract = ctx.get("state_event_contract") if isinstance(ctx.get("state_event_contract"), dict) else {}
     contract_inputs = contract.get("inputs")
@@ -233,12 +242,26 @@ def _normalize_sys_inputs(entries, req_id, inputs, round_no, session=None, *, bu
             if bundle is not None and contract:
                 from se_contracts.contracts_builder import _derive_input_id
                 used = set()
+                used_legacy_in = set()
                 current = {a.id for a in contract.inputs}
                 for req in bundle.system_requirements.stage_deliverables:
                     for idx, text in enumerate(req.inputs, 1):
                         old = _derive_input_id(req.req_id, text, used, idx)
-                        if req.req_id == req_id and text in inputs and old not in current and old not in inputs:
-                            aliases.setdefault(old, text)
+                        legacy_candidates = [old]
+                        # 兼容历史版本 _derive_input_id 未剥除前导 IN_ 时生成的 IN_IN_* / IN_IN_*_2
+                        if isinstance(text, str) and text.upper().startswith("IN_"):
+                            base_in = f"IN_{text.upper()}"
+                            cand = base_in
+                            suf = 2
+                            while cand in used_legacy_in:
+                                cand = f"{base_in}_{suf}"
+                                suf += 1
+                            used_legacy_in.add(cand)
+                            legacy_candidates.append(cand)
+                        if req.req_id == req_id and text in inputs:
+                            for cand in legacy_candidates:
+                                if cand not in current and cand not in inputs:
+                                    aliases.setdefault(cand, text)
                     if req.req_id == req_id:
                         break
             transitions = doc.get("transitions")
@@ -329,12 +352,64 @@ def _sys_input_prompt(ctx):
 
 
 
+NAR_PRODUCTION_PROMPT = (
+    "叙事产物 index.yaml 顶层必须包含非空 items 列表，"
+    "每项必须包含非空必填键 line_id、req_id、speaker、text、when（避免触发 FILE.SCHEMA）。"
+    "最小合法 YAML 样例：\n"
+    "items:\n"
+    "  - line_id: L01\n"
+    "    req_id: <本任务REQ_ID>\n"
+    "    speaker: 旁白\n"
+    "    text: 简短可用的中文文案\n"
+    "    when: {event_trigger: {event_id: <契约EVT_ID>}}\n"
+    "（仅当全局叙事约束显式声明 zero_player_text: true 时，才可交付 zero_text_confirmed: true 与 items: []）。"
+)
+
+
 ART_PRODUCTION_PROMPT = (
-    "美术采用极简几何 SVG，以少量基础形状、统一线宽和契约色板构成清晰轮廓，"
+    "美术交付遵守上下文 visual_style_contract（render_mode/palette_tokens/layout_spec）："
+    "几何/程序化题材可采用极简几何 SVG，以少量基础形状、统一线宽和契约色板构成清晰轮廓，"
     "保留负空间，用形状或明暗变化区分状态，保持系列视觉节奏一致。"
     "按 output_contract 交付，逐项核对 index.yaml 中的路径、格式、尺寸、req 覆盖及全部状态变体。"
+    "【同物体多态主体轮廓守恒硬约束】同一物理对象的多状态变体（如开关灯 on/off、门 open/closed、按钮 idle/pressed）"
+    "必须保持相同的主体几何形状、中心锚点与核心比例，仅通过在主体上增减发光环、放射短线、高光、拨杆位移或局部标记来区分状态，"
+    "严禁在不同状态间切换成完全无关的物体轮廓（例如关灯是圆形、开灯变成横向光束）。"
     "每件 SVG 必须有可区分的状态语义（轮廓/明暗/色板差异写进 intent），禁止三件同构仅改尺寸；index.yaml 每项写明 state/intent 对应需求状态。"
+    "index.yaml 每项必须明确 role（background/prop_sprite/fx_transient/ui_badge 或契约角色）、"
+    "layer（background/playfield_underlay/core_entities/motion_vfx/hud/modal_settlement）"
+    "与 lifecycle（permanent/state_bound/event_transient），并写清 binds/when 触发条件；"
+    "瞬态特效（flash_overlay/stamp_miss/burst 等）严禁遗漏 binds 与 lifecycle=event_transient，"
+    "否则会被下游误判为常驻资产。"
 )
+
+_ART_RENDER_MODE_GUIDANCE = {
+    "procedural_vector": (
+        "【render_mode=procedural_vector】本作采用程序化矢量渲染为主线：美术只交付少量高完成度"
+        "装饰纹理/图标 SVG（0–6 件，每件交代 role/layer/lifecycle 与 binds），不要硬凑几十个"
+        "“1–4 个原语极简简笔画 SVG”；动态主体、光效、HUD 细化由 INTEG-RUNTIME 按 visual_style_contract 程序化渲染。"
+    ),
+    "raster_sprite": (
+        "【render_mode=raster_sprite】本作以具象透明底 PNG/WebP 精灵与背景图为主：按 visual_style_contract "
+        "的 palette_tokens 与角色规范交付完整轮廓和细节，不得用 1–4 个几何原语简笔画敷衍；"
+        "每件仍需在 index.yaml 写明 role/layer/lifecycle 与 binds。"
+    ),
+    "hybrid": (
+        "【render_mode=hybrid】混合模式：Hero 角色/场景/卡面走具象精灵图，HUD/网格/动效走程序化矢量；"
+        "逐件在 index.yaml 标明 role/layer/lifecycle 与 binds，禁止跨角色重复产出同功能资产。"
+    ),
+}
+
+
+def art_production_prompt(ctx=None):
+    """ART 生产提示：保持公共口径并按 visual_style_contract.render_mode 分流指导。"""
+    contract = ctx.get("visual_style_contract") if isinstance(ctx, dict) else None
+    mode = ""
+    if isinstance(contract, dict):
+        mode = str(contract.get("render_mode") or "").strip().lower()
+    branch = _ART_RENDER_MODE_GUIDANCE.get(
+        mode, _ART_RENDER_MODE_GUIDANCE["procedural_vector"]
+    )
+    return ART_PRODUCTION_PROMPT + branch
 
 
 def _audio_prompt(ctx, *, review=False):
@@ -359,6 +434,8 @@ REVIEW_INSTRUCTIONS = (
     "不得仅因无法执行命令、无法实跑 build/test/replay、或摘录被截断而判 FAIL。"
     "只有发现具体的契约/实现缺陷（如缺少必备文件、路径越界、状态/事件契约未实现、前置校验缺失、"
     "断言逻辑错误、违反禁用项）时才判 FAIL，并在 reason 中先给出失败原因与可执行的修改建议（指明文件与位置）。"
+    "注意：验收场景 steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
+    "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出。"
     '返回 JSON：{"passed": true 或 false, "reason": "FAIL 时为失败原因/缺陷与修改建议；PASS 时为可核对依据"}。'
 )
 #: bootstrap/TECH-001 专用审校提示：通用静态审阅 + 骨架口径。仅 tech 工种使用，
@@ -374,8 +451,8 @@ BOOTSTRAP_REVIEW_INSTRUCTIONS = REVIEW_INSTRUCTIONS + BOOTSTRAP_SKELETON_REVIEW_
 #: 一字不变，只改下发条件：TECH 走本常量，SYS 走原全量文本。
 _TECH_COMMON_RULES = (
     "硬性要求（bootstrap/TECH-001 骨架口径，必须全部满足）：本任务只搭工程骨架，不实现 SYS 业务。"
-    "上下文 requirement.system_deliverables 中的 business_rules/edge_cases/acceptance_criteria、"
-    "frame_priority_semantics 与 contract_action_event_mapping 仅供核对契约面（契约 ID 与归属），"
+    "上下文 requirement.system_deliverables 中的 business_rules/edge_cases/acceptance_criteria "
+    "仅供核对契约面（契约 ID 与归属），"
     "不是本任务的实现清单；本骨架口径优先于上下文中与 SYS 业务实现相关的表述。"
     "具体玩法事件处理、同帧并发优先级、业务日志、数值结算/钳位、阶段前置校验、胜负/终局判定等 "
     "SYS 业务实现明确不在 TECH-001 范围内，由后续 SYS 任务完成；不要为凑 SYS 规则堆代码、"
@@ -407,7 +484,10 @@ BOOTSTRAP_TECH_PRODUCE_RULES = (
     + "2. 工程入口有实质逻辑：output_contract.required_files 全部交付；入口（按所选引擎的 "
     "index.html/main.tscn 与 main.js/main.ts/main.gd）非空壳/非占位，含真实初始化、渲染或场景装配、"
     "输入监听与主循环/帧推进骨架，能独立启动到初始画面/初始状态；不要求可玩玩法。"
-    "html5-web 选型时 game/index.html 必须以 script 标签引用 ./src/main.js（入口接线，冒烟硬查）。"
+    "html5-web 选型时 game/index.html 必须以 script 标签引用 ./src/main.js（入口接线，冒烟硬查）；"
+    "页面样式使用响应式安全布局（min-height: 100vh; overflow-y: auto，避免 HUD/按钮被裁出视口），"
+    "main.js 暴露可插拔宿主挂载点（便于后续联调接入 ./platform/html5_media_runtime.mjs），"
+    "不要在骨架里写死与运行时冲突的灰盒 RuntimeKernel。"
     "3. 构建/冒烟可跑：game/package.json 的 scripts.build/scripts.test（及 runtime_harness 声明的"
     "骨架脚本）目标文件必须真实存在、非 echo/占位命令、离线可直接执行成功"
     "（仅用 Node 内置能力或引擎无头能力，不依赖未安装的第三方包或网络下载）；"
@@ -418,7 +498,13 @@ BOOTSTRAP_TECH_PRODUCE_RULES = (
     "回放测试桩，能读取 scenario/v1 形状（initial_state/steps/actions/expect）、按 frame 收集 "
     "input/inject_event 并驱动占位接线、输出状态与事件形状；只要求通道与形状正确、"
     "在占位接线下可运行，不要求 SYS 场景断言通过、不实现事件业务语义；"
-    "不得伪造回放结果或硬编码命中 expect。骨架代码与脚本保持确定性：禁止出现 Date.now、new Date、"
+    "不得伪造回放结果或硬编码命中 expect。"
+    "平台权威受管文件与真实导出接口：`game/tools/scenario_replay.mjs`、`game/tools/rule_runtime.*`、`game/src/platform/*` "
+    "为平台权威受管文件（合入主线后由编排器统一覆盖注入）；`scenario_replay.mjs` 真实导出为 "
+    "`evaluateScenario`/`runScenario`/`replayScenario`，返回对象字段为 "
+    "`{ passed, scenario_id, req_id, final_state, emitted_events, errors }`（没有 `scenario_result/v1` 字段），"
+    "严禁自测脚本断言不存在的私有字段，也不要覆盖 `game/tools/rule_runtime.*` 或 `game/src/platform/*`。"
+    "骨架代码与脚本保持确定性：禁止出现 Date.now、new Date、"
     "Math.random、performance.now、crypto.randomUUID 字面量，序号/ID 由输入或固定种子推导；"
     "排序用数值型 seq/timestamp 并带稳定并列规则，禁止 localeCompare。"
     "5. 写域/格式合规：返回 JSON 的 files[].path 必须全部是相对 POSIX 路径（正斜杠）、"
@@ -445,5 +531,3 @@ def _add_godot_metadata(result, ctx, project_id):
     metadata = {"name": project_id, "private": True,
                 "godot": {"main_scene": "res://scenes/main.tscn", "language": "gdscript"}}
     files.append({"path": path, "content": json.dumps(metadata)})
-
-

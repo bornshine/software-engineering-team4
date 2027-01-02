@@ -55,10 +55,12 @@ CASE = {
     "steps": [{"id": "click-finish", "click": "#go", "selector": "#state",
                "before": "playing", "after": "won", "outcome": "win"}],
 }
-INDEX = ('<button id="go">Finish</button><output id="state">playing</output>'
+INDEX = ('<button id="go" data-testid="game-start">Finish</button>'
+         '<output id="state" data-testid="game-state" data-game-state="playing">playing</output>'
          '<script type="module" src="./src/main.js"></script>')
 ENTRY = ('document.querySelector("#go").addEventListener("click", (e) => {'
-         'if (e.isTrusted) document.querySelector("#state").textContent = "won"; });')
+         'if (e.isTrusted) { const el = document.querySelector("#state");'
+         ' el.textContent = "won"; el.dataset.gameState = "won"; } });')
 
 
 class ReleaseHistoryTest(unittest.TestCase):

@@ -18,6 +18,8 @@ working; bundle-level callers use :func:`assert_scenario_coverage` or
 
 from __future__ import annotations
 
+import math
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -60,6 +62,15 @@ def _as_dict(value: Any) -> Dict[str, Any]:
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
     return dict(value or {})
+
+
+def _literal_state_equal(a: Any, b: Any) -> bool:
+    """状态初值/终值字面比较：严格区分 bool 与数值，数值容差 1e-9。"""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isfinite(a) and math.isfinite(b) and abs(a - b) < 1e-9
+    return a == b
 
 
 def _cn_number(text: str) -> Optional[int]:
@@ -165,6 +176,11 @@ def _monotonic_increasing_states(sys_item: SystemDeliverable) -> Set[str]:
     return mono
 
 
+def is_scenario_lean_mode() -> bool:
+    """Return True when SE_SCENARIO_LEAN_MODE relaxes verbose boundary/phase/settlement checks."""
+    return os.environ.get("SE_SCENARIO_LEAN_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
 def derive_coverage_requirements(sys_item: SystemDeliverable, contract: StateEventsContract) -> Dict[str, Any]:
     text = _req_text(sys_item, contract)
     days_seen: List[int] = []
@@ -173,23 +189,26 @@ def derive_coverage_requirements(sys_item: SystemDeliverable, contract: StateEve
         if num is not None:
             days_seen.append(num)
     phase_ids = _phase_input_ids(sys_item, contract)
+    bounds = state_bounds(sys_item)
+    lean = is_scenario_lean_mode()
     # 只有契约真的暴露了“推进阶段/日”的输入，才能由场景驱动跨日推进；
     # 仅有“进入次日”等结果性措辞（如 SYS-001 的触发条件）不能凭空要求
     # 场景执行一个不存在的输入，否则是策略误报而不是实现缺陷。
-    phase_required = bool(phase_ids)
+    phase_required = (not lean) and bool(phase_ids)
     settlement_required = phase_required and any(h in text for h in _SETTLEMENT_HINTS)
     return {
         "policy_version": SCENARIO_POLICY_VERSION,
+        "lean_mode": lean,
         "ac_ids": [f"{sys_item.req_id}-AC{i}" for i in range(1, len(sys_item.acceptance_criteria) + 1)],
         "positive_required": True,
         "negative_required": any(h in text for h in _NEGATIVE_HINTS),
-        "boundary_required": bool(state_bounds(sys_item)),
-        "state_bounds": {k: list(v) for k, v in state_bounds(sys_item).items()},
+        "boundary_required": (not lean) and bool(bounds),
+        "state_bounds": {k: list(v) for k, v in bounds.items()},
         "phase_required": phase_required,
         "phase_input_ids": sorted(phase_ids),
-        "required_days": max(days_seen) if days_seen else (1 if phase_required else 0),
+        "required_days": max(days_seen) if days_seen else (1 if phase_ids else 0),
         "settlement_required": settlement_required,
-        "save_load_required": _requires_save_load(text),
+        "save_load_required": (not lean) and _requires_save_load(text),
     }
 
 
@@ -200,7 +219,7 @@ def _iter_actions(sc: ScenarioSpec) -> Iterable[Dict[str, Any]]:
 
 
 def _has_input(sc: ScenarioSpec) -> bool:
-    return any("input" in act for act in _iter_actions(sc))
+    return any(bool(str(act.get("input") or "").strip()) for act in _iter_actions(sc))
 
 
 def _expected_positive(sc: ScenarioSpec) -> bool:
@@ -210,7 +229,9 @@ def _expected_positive(sc: ScenarioSpec) -> bool:
 def _is_negative(sc: ScenarioSpec) -> bool:
     # A negative path must both drive the implementation with an input and ban
     # an event/outcome; a bare ban with no action proves nothing.
-    return bool(sc.expect.events_exclude) and _has_input(sc)
+    return any(
+        bool(str(e or "").strip()) for e in (sc.expect.events_exclude or [])
+    ) and _has_input(sc)
 
 
 def _save_load_ok(sc: ScenarioSpec) -> bool:
@@ -233,11 +254,31 @@ def _tautology_risk(sc: ScenarioSpec) -> bool:
     actions = list(_iter_actions(sc))
     if not actions:
         return True
-    injected = {str(a["inject_event"]) for a in actions if a.get("inject_event")}
-    if sc.expect.events_include and all(ev in injected for ev in sc.expect.events_include):
+    injected = {
+        str(a.get("inject_event") or "").strip()
+        for a in actions
+        if str(a.get("inject_event") or "").strip()
+    }
+    expected_events = [
+        str(ev or "").strip()
+        for ev in (sc.expect.events_include or [])
+        if str(ev or "").strip()
+    ]
+    excluded_events = [
+        str(ev or "").strip()
+        for ev in (sc.expect.events_exclude or [])
+        if str(ev or "").strip()
+    ]
+    if expected_events and all(ev in injected for ev in expected_events):
         return True
-    changed = [k for k, v in (sc.expect.final_state or {}).items() if sc.initial_state.get(k) != v]
-    if not sc.expect.events_include and not changed:
+    changed = [
+        k
+        for k, v in (sc.expect.final_state or {}).items()
+        if k not in (sc.initial_state or {})
+        or not _literal_state_equal((sc.initial_state or {}).get(k), v)
+    ]
+    is_input_negative = bool(excluded_events) and _has_input(sc)
+    if not expected_events and not changed and not is_input_negative:
         return True
     if changed and injected and not _has_input(sc):
         return True
@@ -315,11 +356,25 @@ def build_coverage(scenarios: Sequence[ScenarioSpec], sys_item: SystemDeliverabl
         gap("positive", "缺少由 input 驱动且带正向断言的场景（禁止 inject 回显/空跑）。", applicable=True)
     if reqs["negative_required"] and not negative:
         gap("negative", "需求声明了禁止/抑制/边界不触发规则，但没有带 input 驱动且断言 events_exclude 的反向场景。", applicable=True)
+    lean_mode = bool(reqs.get("lean_mode"))
+    boundary_applicable = not lean_mode
     for st_id, (lo, hi) in bounds.items():
         if lo not in [None] and st_id not in low_hit and lo != hi:
-            gap("boundary_low", f"状态 {st_id} 缺少终值到达下界 {lo} 的边界场景。", state_id=st_id, bound=lo, applicable=True)
+            gap(
+                "boundary_low",
+                f"状态 {st_id} 缺少终值到达下界 {lo} 的边界场景。" if boundary_applicable else f"精简模式豁免：状态 {st_id} 下界 {lo}",
+                state_id=st_id,
+                bound=lo,
+                applicable=boundary_applicable,
+            )
         if st_id not in high_hit and lo != hi:
-            gap("boundary_high", f"状态 {st_id} 缺少终值到达上界 {hi} 的边界场景。", state_id=st_id, bound=hi, applicable=True)
+            gap(
+                "boundary_high",
+                f"状态 {st_id} 缺少终值到达上界 {hi} 的边界场景。" if boundary_applicable else f"精简模式豁免：状态 {st_id} 上界 {hi}",
+                state_id=st_id,
+                bound=hi,
+                applicable=boundary_applicable,
+            )
     if reqs["phase_required"] and max_phase_actions < max(days, 1):
         gap("phase_day", f"缺少跨 {max(days, 1)} 个日切/阶段切换动作的推进场景（当前最大 {max_phase_actions} 次）。",
             required_days=max(days, 1), max_phase_actions=max_phase_actions, applicable=True)
@@ -332,7 +387,8 @@ def build_coverage(scenarios: Sequence[ScenarioSpec], sys_item: SystemDeliverabl
             {"negative": "negative_required", "phase_day": "phase_required",
              "settlement": "settlement_required", "save_load": "save_load_required"}[cat]
         ):
-            gaps.append({"category": cat, "message": "不适用（需求未声明）", "applicable": False})
+            msg = "精简模式豁免（SE_SCENARIO_LEAN_MODE）" if lean_mode and cat in ("phase_day", "settlement", "save_load") else "不适用（需求未声明）"
+            gaps.append({"category": cat, "message": msg, "applicable": False})
 
     blocking_gaps = [g for g in gaps if g.get("applicable", True)]
     report = {

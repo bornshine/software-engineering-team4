@@ -145,6 +145,50 @@ HUMAN_DIRECTIVES_PROMPT_RULE = (
     "以人类最新意见为准并做自洽调整，不得忽略、不得只在口头说明里提一句而正文不改。"
 )
 
+# ---------------------------------------------------------------------------
+# 极简模式（micro_2d）专属提示词：只在该档位生效，常规项目提示词保持原样。
+# ---------------------------------------------------------------------------
+
+MICRO_2D_SCOPE_GUARD_RULE = (
+    "【极简模式 micro_2d 边界硬约束】本项目是极简单屏/单键最小可玩原型："
+    "严禁擅自扩写节奏窗口、复杂连击系统、多关卡（关卡序列）、多余音效或角色对白；"
+    "只保留一条核心单点交互闭环与最小界面、即时反馈。"
+)
+
+MICRO_2D_IDEATION_EXEMPTION_RULE = (
+    "【极简模式 micro_2d 评审豁免】豁免强制「博弈代价曲线 / 节奏惩罚 / 复杂连击系统」要求："
+    "纯直觉的单点交互闭环可直接评为 GREEN 并可落地；"
+    "严禁以缺少博弈代价、节奏惩罚或复杂连击为由打回，也严禁倒逼扩写额外系统、关卡、节奏窗口、连击、音效或对白。"
+    "tension_tradeoff 只需写最小即时反馈或失败约束，不得留空。"
+)
+
+MICRO_2D_SKELETON_RULE = (
+    "【极简模式 micro_2d 骨架豁免】允许 needs_common_sfx=false（不强制要求 BGM，region_bgm_summary 可留空或写“无”），"
+    "允许 leaves.needs.audio=false、leaves.needs.narrative=false；"
+    "只保留最小闭环模块数（建议 1 个核心系统、1 个最小可玩场景，不堆叠多余系统/美术/音频模块）；"
+    "严禁扩写节奏窗口、复杂连击系统、多关卡或多余音效/对白。"
+)
+
+MICRO_2D_COPYWRITING_RULE = (
+    "【极简模式 micro_2d 文案豁免】允许 characters 为空（无角色名册）、允许 dialogue 为空数组 []（无剧情对白），"
+    "无需长旁白；常规极简原型只需产出极简标题、按钮文案与状态提示等 HUD 文案（短小直白）。"
+    "若需求明确声明零玩家可见文字（zero_player_text=true，即无标题、无按钮标签、无提示、无 HUD、无弹层），"
+    "则不得生成任何 ui_copy、场景文案或玩家可见文案任务（严格与仅无对白但有按钮/标题的轻叙事区分）。"
+    "严禁擅自扩写角色关系、剧情分支、多关卡对白或额外音效说明。"
+)
+
+ZERO_PLAYER_TEXT_RULE = (
+    "【零玩家可见文字硬约束（zero_player_text=true）】本项目明确要求玩家可见文字严格为零"
+    "（无标题、无按钮标签、无提示、无 HUD、无弹层）："
+    "narrative_global_constraints 必须显式设置 zero_player_text=true，各场景 leaves.needs.narrative 必须为 false，"
+    "严禁生成任何需要玩家可见中文/界面文字的叙事需求或 HUD 文案条款（走 explicit_na_refs 显式声明无需叙事交付）。"
+)
+
+
+def micro_2d_rule(scope_tier: Any, rule: str) -> str:
+    """仅在极简档位返回对应提示词规则，其他档位返回空串以保持原提示词 100% 不变。"""
+    return rule if str(scope_tier or "").strip() == "micro_2d" else ""
+
 # 常见骨架字段 / 规则键 → 策划术语。
 FIELD_TERMS: Dict[str, str] = {
     # 根节点与全局规则
@@ -284,7 +328,7 @@ _PAREN_IDS_RE = re.compile(
 )
 _DOTTED_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+(?![A-Za-z0-9_])")
 _SNAKE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])")
-_LEFTOVER_SYMBOL_RE = re.compile(r"(?<![A-Za-z0-9_])(ST|EVT|IN)_[A-Z0-9_]+(?![A-Za-z0-9_])")
+_LEFTOVER_SYMBOL_RE = re.compile(r"(?<![A-Za-z0-9_])(ST|EVT|IN)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])")
 _LEGACY_MERGE_NOTE_RE = re.compile(r"（已合稿修订：[\s\S]*）\s*$")
 
 

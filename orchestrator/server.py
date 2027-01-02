@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -80,6 +81,58 @@ def request_is_authorized(handler: BaseHTTPRequestHandler, engine: Any) -> bool:
     else:
         presented = handler.headers.get("X-API-Token", "").strip()
     return bool(presented) and hmac.compare_digest(presented, token)
+
+
+def _read_pending_scenario_files(engine: OrchestratorEngine, project_id: str) -> Dict[str, Any]:
+    """Read-only preview of pending G2 scenario files under game/tests/scenarios/."""
+    engine.get_session(project_id)
+    workspace = engine.workspace_mgr.main_workspace(project_id).resolve()
+    raw_root = workspace / "game" / "tests" / "scenarios"
+    if raw_root.is_symlink():
+        return {"project_id": project_id, "files": []}
+    scenarios_root = raw_root.resolve()
+    if not scenarios_root.is_relative_to(workspace) or not scenarios_root.exists() or not scenarios_root.is_dir():
+        return {"project_id": project_id, "files": []}
+
+    allowed_exts = {".yaml", ".yml", ".json"}
+    max_files = 30
+    max_chars = 32768
+    entries: List[Tuple[str, Path]] = []
+    for candidate in scenarios_root.rglob("*"):
+        if candidate.is_symlink():
+            continue
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if not resolved.is_file() or not resolved.is_relative_to(scenarios_root):
+            continue
+        if resolved.suffix.lower() not in allowed_exts:
+            continue
+        rel_posix = resolved.relative_to(workspace).as_posix()
+        entries.append((rel_posix, resolved))
+
+    entries.sort(key=lambda item: item[0])
+    files: List[Dict[str, Any]] = []
+    for rel_posix, resolved in entries[:max_files]:
+        try:
+            raw = resolved.read_bytes()
+        except OSError:
+            continue
+        sha256 = hashlib.sha256(raw).hexdigest()
+        text = raw.decode("utf-8", errors="replace")
+        truncated = len(text) > max_chars
+        if truncated:
+            text = text[:max_chars]
+        files.append(
+            {
+                "path": rel_posix,
+                "content": text,
+                "sha256": sha256,
+                "truncated": truncated,
+            }
+        )
+    return {"project_id": project_id, "files": files}
 
 
 def _decode_validated_path(raw_path: str) -> str:
@@ -175,7 +228,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_error_json(self, code: int, err_code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
-        self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+        from se_contracts.error_catalog import error_payload_fields
+
+        payload = {"error_code": err_code, "message": message, "details": details or {}}
+        payload.update(error_payload_fields(err_code, message, details or {}))
+        self._send_json(code, payload)
 
     def _read_json_body(self) -> Dict[str, Any]:
         raw_length = self.headers.get("Content-Length", "0") or 0
@@ -250,11 +307,22 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-        q: queue.Queue[Dict[str, Any]] = queue.Queue()
+        q: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=256)
 
         def _on_ev(ev: Dict[str, Any]) -> None:
-            if ev.get("project_id") == project_id:
-                q.put(ev)
+            if ev.get("project_id") != project_id:
+                return
+            try:
+                q.put_nowait(ev)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(ev)
+                except queue.Full:
+                    pass
 
         last_sent_seq = int(since_seq or 0)
         engine.subscribe_sse(_on_ev)
@@ -296,6 +364,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "layer": "orchestrator_control_plane", "channel_mode": engine.channel.mode})
                 return
             if self._handle_static(path):
+                return
+            if path == "/api/error-catalog":
+                from se_contracts.error_catalog import list_error_catalog
+
+                self._send_json(200, list_error_catalog())
                 return
 
             if not request_is_authorized(self, engine):
@@ -421,6 +494,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.get_seam_receipts(m.group(1)))
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/scenarios/pending", path)
+            if m:
+                self._send_json(200, _read_pending_scenario_files(engine, m.group(1)))
+                return
+
             m = re.fullmatch(r"/api/projects/([^/]+)/handoff-contract", path)
             requests = re.fullmatch(r"/api/projects/([^/]+)/execution/criteria-change-requests", path)
             if requests:
@@ -488,6 +566,35 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到编排器接口: {path}")
+        except OrchestratorError as exc:
+            if exc.code == "ERR_REQUEST_TOO_LARGE":
+                status = 413
+            elif exc.code == "ERR_PATH_NOT_ALLOWED":
+                status = 403
+            else:
+                status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 409 if exc.code in ("ERR_EXEC_CONFLICT", "ERR_JOB_CONFLICT") else 400
+            self._send_error_json(status, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
+        try:
+            if not is_local_operator(self):
+                self.close_connection = True
+                self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源请求删除项目。")
+                return
+            path = unquote(parsed.path)
+            m = re.fullmatch(r"/api/projects/(.+)", path)
+            if not m:
+                self._send_error_json(404, "ERR_NOT_FOUND", f"未找到编排器接口: {path}")
+                return
+            project_id = m.group(1)
+            if "\\" in project_id or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", project_id) or ".." in project_id:
+                self._send_error_json(400, "ERR_SCHEMA_INVALID", f"非法 project_id: {project_id!r}")
+                return
+            self._send_json(200, engine.delete_project(project_id))
         except OrchestratorError as exc:
             if exc.code == "ERR_REQUEST_TOO_LARGE":
                 status = 413

@@ -421,7 +421,7 @@ class TestArchitectureDagCpmDescopingPilotFixes(unittest.TestCase):
         with patch("orchestrator.architect_registry.CliArchitectClient") as mock_cli_arch:
             mock_cli_arch.return_value.call_json.side_effect = RuntimeError("cli invoked")
             res_cli = plan_architecture(
-                bundle, tasks, config={"dag_architect": {"enabled": True, "mode": "cli", "model": "m-cli"}}, client=None
+                bundle, tasks, config={"dag_architect": {"enabled": True, "mode": "cli", "model": "m-cli", "fallback": "deterministic"}}, client=None
             )
             mock_cli_arch.assert_called_once()
             self.assertNotIn("MAGPIE_API_KEY", str(res_cli.meta.get("fallback_reason") or ""))
@@ -679,7 +679,7 @@ class TestServerChannelStoreRunnerPlannerFixes(unittest.TestCase):
     def test_e8_receiver_rejects_unnormalized_paths(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            from orchestrator.workspace_manager import WorkspaceManager
+            from se_contracts.integration_workspace import WorkspaceManager
             ws = WorkspaceManager(root / "ws", root / "state")
             session = _mini_session()
             bundle = _mini_bundle()

@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import logging
 import os
 import re
+import secrets
+import shutil
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from model_library import ModelLibraryStore, ModelPoolStore
 from pydantic import ValidationError
+from se_contracts.model_pool import local_model_pool_path, resolve_model_pool_store_path
 
 from .adapters.base import AdapterRegistry, build_adapter_registry
 from .delta_rfc import apply_tier_a_local_delta, bump_spec_version, compute_deterministic_diff_summary
@@ -53,35 +59,43 @@ from .step4_auditor import run_step4_audit
 from .step5_handoff import build_director_review_summary, freeze_handoff_bundle
 
 
-def _default_canon_for_project(project_id: str, seed_idea: str) -> List[CanonFactEntry]:
-    blob = f"{project_id} {seed_idea}".lower()
-    if any(k in blob for k in ("女儿国", "子母河", "西游", "nverguo", "xiyou")):
-        return [
-            CanonFactEntry(
-                canon_id="CANON-CHAR-01",
-                category="character",
-                name="女儿国主",
-                immutable_facts=["深知外来取经人身份异常，但选择以朝堂礼法博弈试探而非直接羁押。"],
-            ),
-            CanonFactEntry(
-                canon_id="CANON-CHAR-02",
-                category="character",
-                name="太师",
-                immutable_facts=["旧礼法秩序维护者，对一切外来变量持高度审慎与排斥态度。"],
-            ),
-            CanonFactEntry(
-                canon_id="CANON-LOC-01",
-                category="location",
-                name="子母河",
-                immutable_facts=["河水在本作中兼具生理异变与心证显相双重象征，唯有真品落胎泉可逆转。"],
-            ),
-            CanonFactEntry(
-                canon_id="CANON-RULE-01",
-                category="world_rule",
-                name="因果印记不可隐藏原则",
-                immutable_facts=["因果印记阶段升至 3 阶满溢时必然触发朝堂显相，不存在永久白嫖隐瞒解法。"],
-            ),
-        ]
+def _load_demo_canon_fixture(project_id: str) -> List[CanonFactEntry]:
+    """Load optional demo canon from an external static fixture (never runtime data)."""
+    path = Path(__file__).resolve().parents[1] / "fixtures" / "canon" / "demo_canon.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = data.get(str(project_id or "").strip().lower()) if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return []
+    out: List[CanonFactEntry] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        try:
+            out.append(CanonFactEntry(**item))
+        except ValidationError:
+            continue
+    return out
+
+
+def _default_canon_for_project(
+    project_id: str,
+    seed_idea: str,
+    *,
+    fixture_demo: bool = True,
+) -> List[CanonFactEntry]:
+    """Build initial canon; optional demo fixture canon requires explicit fixture/demo mode.
+
+    ``create_project`` passes ``fixture_demo`` only for mock/demo runs or when
+    config explicitly enables ``fixture_demo_canon``. Production projects only
+    get the generic seed-derived canon.
+    """
+    if fixture_demo:
+        demo = _load_demo_canon_fixture(project_id)
+        if demo:
+            return demo
     clean_seed = " ".join(seed_idea.split()).strip().rstrip("。.;；")
     if len(clean_seed) > 240:
         clean_seed = clean_seed[:240].rstrip("，,、；;：:") + "…"
@@ -111,6 +125,7 @@ class DeliberationEngine:
         force_mock: bool = False,
     ) -> None:
         self.config = config
+        self.fixture_demo_canon = bool(config.get("fixture_demo_canon", False))
         self.base_dir = base_dir.resolve()
         state_root = self._resolve_path(config.get("state_root", ".deliberation/"))
         memory_root = self._resolve_path(config.get("memory_root", ".deliberation/memory/"))
@@ -125,8 +140,24 @@ class DeliberationEngine:
         self.model_library = ModelLibraryStore(state_root / "_model_library.json")
         # 默认无白名单截断：实时扫描本机全部可用网关（Magpie / Ollama / LM Studio）与本地 CLI。
         mp_cfg = config.get("model_pool") if isinstance(config.get("model_pool"), dict) else {}
+        pool_path = resolve_model_pool_store_path(
+            state_root,
+            self.base_dir,
+            mp_cfg.get("settings_path") or mp_cfg.get("path"),
+        )
+        if pool_path == local_model_pool_path() and not pool_path.is_file():
+            legacy_pool = state_root / "_model_pool.json"
+            if legacy_pool.is_file():
+                try:
+                    pool_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(legacy_pool, pool_path)
+                except OSError as exc:
+                    logging.getLogger(__name__).warning(
+                        "Failed to migrate legacy model pool %s -> %s: %s",
+                        legacy_pool, pool_path, exc,
+                    )
         self.model_pool = ModelPoolStore(
-            state_root / "_model_pool.json",
+            pool_path,
             auto_discover=bool(mp_cfg.get("auto_discover", not force_mock)),
             allow_cli=bool(mp_cfg.get("auto_discover_allow_cli", True)),
             exclude_expensive=bool(mp_cfg.get("exclude_expensive", False)),
@@ -140,8 +171,16 @@ class DeliberationEngine:
         self._prefetch_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="step1-prefetch")
         self._prefetch_cache: Dict[str, Tuple[Tuple[Any, ...], Future[PillarIdeationState]]] = {}
         self._pending_delta_reasons: Dict[str, Dict[str, str]] = {}
+        self._failover_lock = threading.Lock()
+        self._failover_observers_lock = threading.Lock()
+        self._active_failover_observers: List[Callable[[Dict[str, Any]], None]] = []
+        self._step3_progress_lock = threading.Lock()
+        self._step3_progress: Dict[str, Dict[str, Any]] = {}
+        self._step3_threads: Dict[str, threading.Thread] = {}
         # Decoupled: L1 never imports L2 orchestrator internals; Studio may inject L2's QA-only registry.
         self._orch_registry: Any = None
+        self.registry.set_failover_handler(self._handle_runtime_model_failover)
+        self.registry.add_failover_listener(self._on_registry_failover)
 
     def _resolve_path(self, raw: str) -> Path:
         p = Path(raw)
@@ -315,8 +354,9 @@ class DeliberationEngine:
             self._clear_step1_prefetch()
             has_live = self.model_pool.has_enabled_live_models()
             req_force_mock = payload.get("force_mock")
+            explicit_force_mock = bool(req_force_mock) if req_force_mock is not None else None
             effective_force_mock = (
-                bool(req_force_mock) if req_force_mock is not None else (not has_live)
+                explicit_force_mock if explicit_force_mock is not None else (not has_live)
             )
             if not has_live and effective_force_mock is False:
                 effective_force_mock = True
@@ -334,6 +374,9 @@ class DeliberationEngine:
                 delib_payload: Dict[str, Any] = {
                     "agents": delib_agents,
                     "force_mock": effective_force_mock,
+                    # Only an explicit caller request persists the mode preference;
+                    # derived mock (empty pool / hard lock) stays in-memory.
+                    "persist_mode": explicit_force_mock is not None,
                 }
                 self.registry.apply_settings(delib_payload)
                 applied["deliberation"] = len(delib_agents)
@@ -343,6 +386,7 @@ class DeliberationEngine:
                 orch_payload: Dict[str, Any] = {
                     "agents": orch_agents,
                     "force_mock": effective_force_mock,
+                    "persist_mode": explicit_force_mock is not None,
                 }
                 self._orch_registry.apply_settings(orch_payload)
                 applied["orchestrator"] = len(orch_agents)
@@ -353,10 +397,115 @@ class DeliberationEngine:
     def sync_model_pool_gateway(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self.refresh_model_pool(payload)
 
+    def probe_model_pool(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """批量实测模型池内模型连通性，并将结果持久化到 _model_pool.json。"""
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import datetime, timezone
+
+        body = payload or {}
+        req_ids = body.get("model_ids") if isinstance(body.get("model_ids"), list) else None
+        only_enabled = bool(body.get("only_enabled", True))
+        disable_failed = bool(body.get("disable_failed", False))
+        try:
+            api_timeout = max(5, min(60, int(body.get("api_timeout_sec") or 20)))
+        except (TypeError, ValueError):
+            api_timeout = 20
+        try:
+            cli_timeout = max(10, min(90, int(body.get("cli_timeout_sec") or 45)))
+        except (TypeError, ValueError):
+            cli_timeout = 45
+
+        with self._lock:
+            id_filter = {str(x).strip() for x in req_ids if str(x).strip()} if req_ids else None
+            targets = []
+            for m in self.model_pool.models:
+                if (m.get("modality") or "chat") != "chat" or m.get("adapter") == "mock":
+                    continue
+                if id_filter is not None:
+                    if m.get("id") not in id_filter:
+                        continue
+                elif only_enabled and not m.get("enabled"):
+                    continue
+                targets.append(dict(m))
+
+        def _probe_one(m: Dict[str, Any]) -> Dict[str, Any]:
+            is_cli = m.get("adapter") == "cli"
+            res = self.test_agent_connection({
+                "adapter": m.get("adapter"),
+                "provider": m.get("provider"),
+                "runtime": m.get("runtime"),
+                "model": m.get("model") or ("default" if is_cli else ""),
+                "api_base": m.get("api_base") or "",
+                "api_key_env": m.get("api_key_env") or "",
+                **({"api_key": m["api_key"]} if m.get("api_key") else {}),
+                "timeout_sec": cli_timeout if is_cli else api_timeout,
+            })
+            return {
+                "id": m["id"],
+                "ok": bool(res.get("ok")),
+                "latency_sec": round(float(res.get("latency_sec") or 0.0), 3),
+                "error_message": str(res.get("error_message") or "").strip()[:240],
+            }
+
+        results: List[Dict[str, Any]] = []
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(6, len(targets))) as ex:
+                results = list(ex.map(_probe_one, targets))
+
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        by_id = {r["id"]: r for r in results}
+        ok_cnt = 0
+        fail_cnt = 0
+        disabled_cnt = 0
+        with self._lock:
+            for m in self.model_pool.models:
+                r = by_id.get(m.get("id"))
+                if r is None:
+                    continue
+                if r["ok"]:
+                    m["probe_status"] = "ok"
+                    m["probe_error"] = ""
+                    ok_cnt += 1
+                else:
+                    m["probe_status"] = "fail"
+                    m["probe_error"] = r["error_message"]
+                    fail_cnt += 1
+                    if disable_failed and m.get("enabled"):
+                        m["enabled"] = False
+                        disabled_cnt += 1
+                m["probe_latency_sec"] = r["latency_sec"]
+                m["probed_at"] = now_iso
+            self.model_pool._save()
+            snap = self.model_pool.get_snapshot(refresh=False)
+        snap["probe_summary"] = {
+            "probed": len(results),
+            "ok": ok_cnt,
+            "fail": fail_cnt,
+            "disabled": disabled_cnt,
+            "probed_at": now_iso,
+            "results": results,
+        }
+        return snap
+
     def get_model_library(self) -> Dict[str, Any]:
         from .adapters.cli_adapter import detect_local_runtimes
+        from model_library import resolve_visual_polish_model
+        from se_contracts.model_pool import PoolModeError
 
         snap = self.model_library.get_snapshot()
+        resolved_vc = None
+        for source in (self.model_library, self.model_pool):
+            if source is None:
+                continue
+            try:
+                cand = resolve_visual_polish_model(source, allow_cli=False)
+                if isinstance(cand, dict):
+                    resolved_vc = {k: v for k, v in cand.items() if k != "api_key"}
+                    break
+            except PoolModeError:
+                continue
+        if resolved_vc is not None:
+            snap["visual_craft_resolved"] = resolved_vc
         snap["local_env"] = detect_local_runtimes()
         return snap
 
@@ -382,15 +531,24 @@ class DeliberationEngine:
         with self._lock:
             if "deliberation" in target_layers:
                 self._clear_step1_prefetch()
-                delib_payload: Dict[str, Any] = {"agents": self.model_library.expand_deliberation_agents()}
+                delib_agents = self.model_library.expand_deliberation_agents()
+                delib_payload: Dict[str, Any] = {"agents": delib_agents}
                 if force_mock is not None:
                     delib_payload["force_mock"] = bool(force_mock)
+                elif any(str(a.get("adapter") or "").lower() == "mock" for a in delib_agents):
+                    # Mock slots require mock mode; keep it in-memory only.
+                    delib_payload["force_mock"] = True
+                    delib_payload["persist_mode"] = False
                 self.registry.apply_settings(delib_payload)
                 applied["deliberation"] = len(delib_payload["agents"])
             if "orchestrator" in target_layers and self._orch_registry is not None:
-                orch_payload: Dict[str, Any] = {"agents": self.model_library.expand_orchestrator_workers()}
+                orch_agents = self.model_library.expand_orchestrator_workers()
+                orch_payload: Dict[str, Any] = {"agents": orch_agents}
                 if force_mock is not None:
                     orch_payload["force_mock"] = bool(force_mock)
+                elif any(str(a.get("adapter") or "").lower() == "mock" for a in orch_agents):
+                    orch_payload["force_mock"] = True
+                    orch_payload["persist_mode"] = False
                 self._orch_registry.apply_settings(orch_payload)
                 applied["orchestrator"] = len(orch_payload["agents"])
         return applied
@@ -443,6 +601,39 @@ class DeliberationEngine:
             raise DeliberationError("ERR_PROJECT_NOT_FOUND", f"未找到讨论层项目 '{project_id}'。")
         return sess
 
+    def delete_project(self, project_id: str) -> Dict[str, Any]:
+        """安全删除单层项目状态（幂等；不存在返回 deleted=False）。"""
+        pid = str(project_id or "")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", pid) or ".." in pid:
+            raise DeliberationError(
+                "ERR_SCHEMA_INVALID",
+                f"非法 project_id: {project_id!r}",
+                {"project_id": pid, "http_status": 400},
+            )
+        cache_existed = False
+        with self._lock:
+            with self._prefetch_lock:
+                entry = self._prefetch_cache.pop(pid, None)
+                if entry is not None:
+                    cache_existed = True
+                    try:
+                        entry[1].cancel()
+                    except Exception:
+                        pass
+            if self._pending_delta_reasons.pop(pid, None) is not None:
+                cache_existed = True
+            with self._step3_progress_lock:
+                if self._step3_progress.pop(pid, None) is not None:
+                    cache_existed = True
+                self._step3_threads.pop(pid, None)
+        result = self.store.delete_project(pid)
+        return {
+            "ok": True,
+            "project_id": pid,
+            "deleted": bool(result.get("deleted") or cache_existed),
+            "warnings": list(result.get("warnings") or []),
+        }
+
     def _make_live_emitter(
         self,
         *,
@@ -491,6 +682,28 @@ class DeliberationEngine:
             # SUP-12：Step0 模型调用与首柱抽牌在锁外执行，锁内仅做状态落盘与 CAS 合并。
             boundary = run_step0_boundary(form, self.registry, emit=emit)
             with self._lock:
+                # 防止纯中文同名项目或重复 ID 静默覆写旧 session.json 与串写 events.jsonl
+                orig_pid = boundary.project_id
+                if self.store.session_path(orig_pid).exists() or self.store.events_path(orig_pid).exists():
+                    base_pid = orig_pid[:43].rstrip("-_") or "proj"
+                    for _ in range(32):
+                        candidate = f"{base_pid}-{secrets.token_hex(2)}"
+                        if (
+                            not self.store.session_path(candidate).exists()
+                            and not self.store.events_path(candidate).exists()
+                        ):
+                            boundary = boundary.model_copy(update={"project_id": candidate})
+                            logging.getLogger(__name__).warning(
+                                "检测到已存在项目标识 %r，新项目自动避让为 %r 以免覆写旧会话。",
+                                orig_pid,
+                                candidate,
+                            )
+                            break
+                    else:
+                        raise DeliberationError(
+                            "ERR_PROJECT_ID_CONFLICT",
+                            f"项目标识 '{orig_pid}' 已存在且自动生成唯一后缀失败。",
+                        )
                 now = utc_now_iso()
                 session = DeliberationSession(
                     project_id=boundary.project_id,
@@ -500,7 +713,11 @@ class DeliberationEngine:
                     created_at=now,
                     updated_at=now,
                     boundary=boundary,
-                    canon_entries=_default_canon_for_project(boundary.project_id, boundary.seed_idea),
+                    canon_entries=_default_canon_for_project(
+                        boundary.project_id,
+                        boundary.seed_idea,
+                        fixture_demo=self.is_mock_mode() or self.fixture_demo_canon,
+                    ),
                 )
                 for pre_msg in pending_msgs:
                     self.store.broadcast_live([], pre_msg, persist_project_id=boundary.project_id)
@@ -514,6 +731,7 @@ class DeliberationEngine:
                         "scope_tier": boundary.scope_tier,
                         "lead_pillars": boundary.lead_pillars,
                         "ideation_mode": boundary.ideation_mode,
+                        "target_dev_hours": boundary.target_dev_hours,
                     },
                 )
                 first_pillar = boundary.lead_pillars[0]
@@ -1032,6 +1250,7 @@ class DeliberationEngine:
                 tray_copy = [c.model_copy(deep=True) for c in cur.tray_cards]
                 pillar_label = cur.pillar
                 human_directives = self._open_human_note_texts(session)
+                scope_tier = session.boundary.scope_tier if session.boundary is not None else ""
             # 锁外执行融合检验模型调用
             res = run_step1_tray_fusion_check(
                 tray_copy,
@@ -1041,6 +1260,7 @@ class DeliberationEngine:
                 upstream_locked_pillars=upstream_list,
                 primary_card_id=primary_card_id,
                 human_directives=human_directives,
+                scope_tier=scope_tier,
                 emit=emit,
             )
             with self._lock:
@@ -1089,6 +1309,7 @@ class DeliberationEngine:
             chosen_copy: List[Any] = []
             fusion_pillar_label = ""
             fusion_primary = primary_card_id
+            fusion_scope_tier = ""
             next_state: Optional[PillarIdeationState] = None
             with self._lock:
                 session = self.get_session(project_id)
@@ -1118,6 +1339,7 @@ class DeliberationEngine:
                 if needs_fusion:
                     chosen_copy = [c.model_copy(deep=True) for c in chosen_cards]
                     fusion_pillar_label = cur.pillar
+                    fusion_scope_tier = session.boundary.scope_tier if session.boundary is not None else ""
 
             if needs_fusion:
                 # 锁外执行融合检验模型调用
@@ -1129,6 +1351,7 @@ class DeliberationEngine:
                     upstream_locked_pillars=upstream_list,
                     primary_card_id=fusion_primary,
                     human_directives=human_directives,
+                    scope_tier=fusion_scope_tier,
                     emit=emit,
                 )
 
@@ -1362,6 +1585,7 @@ class DeliberationEngine:
             base_token = self._session_token(session)
             cur_copy = cur.model_copy(deep=True)
             human_directives = self._open_human_note_texts(session)
+            scope_tier = session.boundary.scope_tier if session.boundary is not None else ""
         # 锁外执行融合检验模型调用
         result = run_step1_fusion_check(
             cur_copy,
@@ -1369,6 +1593,7 @@ class DeliberationEngine:
             sub_card_ids=sub_card_ids,
             registry=self.registry,
             human_directives=human_directives,
+            scope_tier=scope_tier,
         )
         with self._lock:
             session = self.get_session(project_id)
@@ -1783,6 +2008,8 @@ class DeliberationEngine:
         conflict_id: str,
         preferred_exit: str = "COMPROMISE_THIRD_WAY",
         human_choice: Optional[str] = None,
+        direct_side: Optional[str] = None,
+        custom_decision: Optional[str] = None,
         stream_id: Optional[str] = None,
     ) -> DeliberationSession:
         emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
@@ -1804,6 +2031,8 @@ class DeliberationEngine:
                 conflict_id=conflict_id,
                 preferred_exit=preferred_exit,
                 human_choice=human_choice,
+                direct_side=direct_side,
+                custom_decision=custom_decision,
                 emit=emit,
             )
             with self._lock:
@@ -1828,8 +2057,112 @@ class DeliberationEngine:
         finally:
             safe_emit(emit, "lead_designer", "", kind="done", step="step2", text="")
 
+    def _add_failover_observer(self, observer: Callable[[Dict[str, Any]], None]) -> None:
+        with self._failover_observers_lock:
+            if observer not in self._active_failover_observers:
+                self._active_failover_observers.append(observer)
+
+    def _remove_failover_observer(self, observer: Callable[[Dict[str, Any]], None]) -> None:
+        with self._failover_observers_lock:
+            self._active_failover_observers = [fn for fn in self._active_failover_observers if fn is not observer]
+
+    def _on_registry_failover(self, event: Dict[str, Any]) -> None:
+        with self._failover_observers_lock:
+            observers = list(self._active_failover_observers)
+        for fn in observers:
+            try:
+                fn(dict(event))
+            except Exception:
+                pass
+
+    def _handle_runtime_model_failover(
+        self,
+        *,
+        agent_key: str,
+        failed_provider: str,
+        failed_model: str,
+        error_message: str,
+        tried: set[Tuple[str, str]],
+    ) -> Any:
+        """运行期自动切模处理器：锁内去重 + 先探活后切换，避免并发线程重复探活/切模。"""
+        if self.registry.force_mock:
+            return None
+        with self._failover_lock:
+            # 并发去重：若另一工作线程已将该槽位切离 failed_model，直接复用新适配器，不重复探活
+            cur_adp: Any = None
+            if agent_key.startswith("card_pool:"):
+                try:
+                    idx = int(agent_key.split(":", 1)[1])
+                    if 0 <= idx < len(self.registry._card_pool):
+                        cur_adp = self.registry._card_pool[idx]
+                except ValueError:
+                    cur_adp = None
+            else:
+                cur_adp = self.registry._adapters.get(agent_key)
+            if cur_adp is not None:
+                cur_mode = str(getattr(cur_adp, "mode", "mock") or "mock")
+                cur_model = str(getattr(cur_adp, "model", "") or "")
+                cur_pair = (str(getattr(cur_adp, "provider", "") or ""), cur_model)
+                if cur_mode != "mock" and cur_model != failed_model and cur_pair not in tried:
+                    return cur_adp
+
+            # note: model_pool deliberation rows use raw agent_key as `key` (not `delib::...`)
+            result = self.model_pool.failover_failed_model(
+                failed_model=failed_model,
+                role_key=agent_key,
+                error_message=error_message,
+                verify_probe=True,
+                max_probe_tries=4,
+            )
+            new_spec: Optional[Dict[str, Any]] = None
+            if isinstance(result.get("replacement"), dict):
+                new_spec = dict(result["replacement"])
+            elif result.get("switched"):
+                new_model_id = str(result.get("new_model_id") or "").strip()
+                src = None
+                if new_model_id:
+                    src = next((m for m in self.model_pool.models if m.get("id") == new_model_id), None)
+                if src is not None:
+                    new_spec = {
+                        "adapter": src.get("adapter"),
+                        "provider": src.get("provider"),
+                        "runtime": src.get("runtime"),
+                        "model": src.get("model"),
+                        "api_base": src.get("api_base", ""),
+                        "api_key_env": src.get("api_key_env", ""),
+                        "api_key": src.get("api_key", ""),
+                    }
+                else:
+                    expanded = self.model_pool.expand_deliberation_agents()
+                    hit = next((x for x in expanded if x.get("key") == agent_key), None)
+                    if hit is not None:
+                        new_spec = dict(hit)
+            if not new_spec:
+                return None
+            new_adapter = str(new_spec.get("adapter") or "mock").strip().lower()
+            new_model = str(new_spec.get("model") or "").strip()
+            new_provider = str(new_spec.get("provider") or "").strip()
+            if new_adapter == "mock" or not new_model:
+                return None
+            if (new_provider, new_model) in tried:
+                return None
+            return self.registry.replace_agent_spec(agent_key, new_spec)
+
     def step2_merge_and_verify(self, project_id: str, *, stream_id: Optional[str] = None) -> DeliberationSession:
         emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
+
+        def _on_failover(ev: Dict[str, Any]) -> None:
+            safe_emit(
+                emit,
+                str(ev.get("agent_key") or "lead_designer"),
+                str(ev.get("to_model") or ""),
+                kind="message",
+                step="step2",
+                text=f"模型 {ev.get('from_model', '')} 调用失败，已自动探活切换至 {ev.get('to_model', '')} 并重试",
+                tag="自动切模",
+            )
+
+        self._add_failover_observer(_on_failover)
         try:
             with self._lock:
                 session = self.get_session(project_id)
@@ -1920,13 +2253,283 @@ class DeliberationEngine:
                 self._save_session(session)
                 return session
         finally:
+            self._remove_failover_observer(_on_failover)
             safe_emit(emit, "lead_designer", "", kind="done", step="step2", text="")
 
     # ------------------------------------------------------------------
     # Step 3 · 沿同一棵树单遍填充（3A + 3B 两拍 + 3C Reduce + 3D 整表复述）
     # ------------------------------------------------------------------
+    @staticmethod
+    def _apply_target_dev_hours_to_step3(session: DeliberationSession) -> None:
+        """若项目设定了规定开发工期，将其幂等地写入 MASTER_GDD、gdd_index 与 system_requirements 元数据，不破坏严格 manifest schema。"""
+        if session.boundary is None or session.boundary.target_dev_hours is None:
+            return
+        hours = float(session.boundary.target_dev_hours)
+        hours_label = f"{hours:g}"
+
+        md = session.step3.reduced_master_gdd_md or ""
+        if md and "**规定工期**：" not in md:
+            lines = md.splitlines()
+            inserted = False
+            for idx, ln in enumerate(lines[:10]):
+                if ln.startswith("> **体量档位**："):
+                    lines[idx] = f"{ln} · **规定工期**：`{hours_label} 小时`"
+                    inserted = True
+                    break
+            if not inserted:
+                insert_at = 1 if lines and lines[0].startswith("# ") else 0
+                lines.insert(insert_at, f"> **规定工期**：`{hours_label} 小时`")
+            session.step3.reduced_master_gdd_md = "\n".join(lines).rstrip() + "\n"
+
+        if isinstance(session.step3.reduced_gdd_index, dict) and session.step3.reduced_gdd_index:
+            pacing = session.step3.reduced_gdd_index.get("pacing_summary")
+            if not isinstance(pacing, dict):
+                pacing = {}
+                session.step3.reduced_gdd_index["pacing_summary"] = pacing
+            pacing["target_dev_hours"] = hours
+
+        sys_tbl = session.step3.reduced_requirements.get("system")
+        if isinstance(sys_tbl, dict):
+            gc = sys_tbl.get("global_constraints")
+            if not isinstance(gc, dict):
+                gc = {}
+                sys_tbl["global_constraints"] = gc
+            gc["target_dev_hours"] = hours
+
+    @staticmethod
+    def _sanitize_step3_progress(raw: Dict[str, Any]) -> Dict[str, Any]:
+        out = {k: v for k, v in raw.items() if k != "started_mono"}
+        out["active_workers"] = list(raw.get("active_workers") or [])
+        out["failovers"] = [dict(x) for x in (raw.get("failovers") or [])]
+        if raw.get("status") == "running" and raw.get("started_mono") is not None:
+            out["elapsed_sec"] = round(max(0.0, time.monotonic() - float(raw["started_mono"])), 1)
+        return out
+
+    @staticmethod
+    def _build_default_step3_progress(session: Optional[DeliberationSession], project_id: str) -> Dict[str, Any]:
+        skel = session.step2.frozen_skeleton if session is not None else None
+        systems_total = len(skel.systems) if skel is not None else 0
+        scenes_total = sum(len(r.leaves) for r in skel.world_regions) if skel is not None else 0
+        echoes_total = 4
+        if session is not None and session.step3.system_fills:
+            sys_done = len(session.step3.system_fills)
+            scn_done = len(session.step3.world_fills)
+            sys_tot = max(systems_total, sys_done)
+            scn_tot = max(scenes_total, scn_done)
+            total_units = sys_tot + scn_tot + 2 + echoes_total
+            return {
+                "project_id": project_id,
+                "status": "done",
+                "phase": "done",
+                "phase_label": "全部完成",
+                "systems_done": sys_done,
+                "systems_total": sys_tot,
+                "scenes_done": scn_done,
+                "scenes_total": scn_tot,
+                "matrix_done": True,
+                "copywriting_done": True,
+                "echoes_done": len(session.step3.understanding_echoes),
+                "echoes_total": echoes_total,
+                "completed_units": total_units,
+                "total_units": total_units,
+                "percent": 100,
+                "current_label": "详细设计已全部生成",
+                "active_workers": [],
+                "elapsed_sec": 0.0,
+                "started_at": "",
+                "failovers": [],
+                "error": "",
+                "error_code": "",
+            }
+        total_units = systems_total + scenes_total + 2 + echoes_total
+        return {
+            "project_id": project_id,
+            "status": "idle",
+            "phase": "idle",
+            "phase_label": "等待生成",
+            "systems_done": 0,
+            "systems_total": systems_total,
+            "scenes_done": 0,
+            "scenes_total": scenes_total,
+            "matrix_done": False,
+            "copywriting_done": False,
+            "echoes_done": 0,
+            "echoes_total": echoes_total,
+            "completed_units": 0,
+            "total_units": total_units,
+            "percent": 0,
+            "current_label": "",
+            "active_workers": [],
+            "elapsed_sec": 0.0,
+            "started_at": "",
+            "failovers": [],
+            "error": "",
+            "error_code": "",
+        }
+
+    def get_step3_progress(self, project_id: str) -> Dict[str, Any]:
+        with self._step3_progress_lock:
+            cur = self._step3_progress.get(project_id)
+            if cur is not None:
+                return self._sanitize_step3_progress(cur)
+        session = self.get_session(project_id)
+        return self._build_default_step3_progress(session, project_id)
+
+    def _init_step3_progress_locked(
+        self,
+        project_id: str,
+        *,
+        systems_total: int,
+        scenes_total: int,
+        preserve_if_running: bool = False,
+    ) -> Dict[str, Any]:
+        existing = self._step3_progress.get(project_id)
+        if preserve_if_running and existing is not None and existing.get("status") == "running":
+            return existing
+        now_iso = utc_now_iso()
+        now_mono = time.monotonic()
+        total_units = systems_total + scenes_total + 2 + 4
+        state: Dict[str, Any] = {
+            "project_id": project_id,
+            "status": "running",
+            "phase": "init",
+            "phase_label": "正在准备并行撰写",
+            "systems_done": 0,
+            "systems_total": systems_total,
+            "scenes_done": 0,
+            "scenes_total": scenes_total,
+            "matrix_done": False,
+            "copywriting_done": False,
+            "echoes_done": 0,
+            "echoes_total": 4,
+            "completed_units": 0,
+            "total_units": total_units,
+            "percent": 0,
+            "current_label": "正在召集各工种专家并行展开…",
+            "active_workers": [],
+            "elapsed_sec": 0.0,
+            "started_at": now_iso,
+            "started_mono": now_mono,
+            "failovers": [],
+            "error": "",
+            "error_code": "",
+        }
+        self._step3_progress[project_id] = state
+        return state
+
+    def start_step3_tree_fill_async(
+        self,
+        project_id: str,
+        *,
+        stream_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            session = self.get_session(project_id)
+            if session.boundary is None or session.step2.frozen_skeleton is None:
+                raise DeliberationError("ERR_STEP3_SKELETON_NOT_FROZEN", "骨架尚未在 Step 2E 冻结，无法执行 Step 3 填肉。")
+            skel = session.step2.frozen_skeleton
+            systems_total = len(skel.systems)
+            scenes_total = sum(len(r.leaves) for r in skel.world_regions)
+
+        with self._step3_progress_lock:
+            t = self._step3_threads.get(project_id)
+            cur = self._step3_progress.get(project_id)
+            if t is not None and t.is_alive() and cur is not None and cur.get("status") == "running":
+                return self._sanitize_step3_progress(cur)
+            init_state = self._init_step3_progress_locked(
+                project_id,
+                systems_total=systems_total,
+                scenes_total=scenes_total,
+                preserve_if_running=False,
+            )
+            snapshot = self._sanitize_step3_progress(init_state)
+
+            def _worker() -> None:
+                try:
+                    self.step3_run_tree_fill(project_id, stream_id=stream_id)
+                except Exception:
+                    pass
+                finally:
+                    with self._step3_progress_lock:
+                        if self._step3_threads.get(project_id) is threading.current_thread():
+                            self._step3_threads.pop(project_id, None)
+
+            thread = threading.Thread(
+                target=_worker,
+                name=f"step3-fill-{project_id[:16]}",
+                daemon=True,
+            )
+            self._step3_threads[project_id] = thread
+            thread.start()
+            return snapshot
+
     def step3_run_tree_fill(self, project_id: str, *, stream_id: Optional[str] = None) -> DeliberationSession:
         emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
+
+        def _on_failover(ev: Dict[str, Any]) -> None:
+            record = {
+                "agent_key": str(ev.get("agent_key") or ""),
+                "from_model": str(ev.get("from_model") or ""),
+                "to_model": str(ev.get("to_model") or ""),
+                "reason": str(ev.get("reason") or "")[:240],
+                "at": str(ev.get("at") or utc_now_iso()),
+            }
+            with self._step3_progress_lock:
+                prog = self._step3_progress.get(project_id)
+                if prog is not None and prog.get("status") == "running":
+                    fos = list(prog.get("failovers") or [])
+                    fos.append(record)
+                    prog["failovers"] = fos[-30:]
+                    prog["current_label"] = f"模型 {record['from_model']} 调用失败，已自动切换至 {record['to_model']}"
+            safe_emit(
+                emit,
+                record["agent_key"] or "lead_designer",
+                record["to_model"],
+                kind="message",
+                step="step3",
+                text=f"模型 {record['from_model']} 调用失败，已自动探活切换至 {record['to_model']} 并重试",
+                tag="自动切模",
+            )
+
+        def _on_progress(snap: Dict[str, Any]) -> None:
+            if not isinstance(snap, dict):
+                return
+            with self._step3_progress_lock:
+                cur = self._step3_progress.get(project_id)
+                if cur is None:
+                    return
+                started_at = cur.get("started_at", "")
+                started_mono = cur.get("started_mono")
+                failovers = list(cur.get("failovers") or [])
+                for k in (
+                    "phase",
+                    "phase_label",
+                    "systems_done",
+                    "systems_total",
+                    "scenes_done",
+                    "scenes_total",
+                    "matrix_done",
+                    "copywriting_done",
+                    "echoes_done",
+                    "echoes_total",
+                    "completed_units",
+                    "total_units",
+                    "percent",
+                    "current_label",
+                    "active_workers",
+                ):
+                    if k in snap:
+                        cur[k] = list(snap[k]) if k == "active_workers" and isinstance(snap[k], list) else snap[k]
+                cur["project_id"] = project_id
+                cur["status"] = "running"
+                cur["started_at"] = started_at
+                cur["started_mono"] = started_mono
+                cur["failovers"] = failovers
+                if started_mono is not None:
+                    cur["elapsed_sec"] = round(max(0.0, time.monotonic() - float(started_mono)), 1)
+
+        progress_initialized = False
+        self._add_failover_observer(_on_failover)
         try:
             with self._lock:
                 session = self.get_session(project_id)
@@ -1937,19 +2540,36 @@ class DeliberationEngine:
                 skeleton_copy = session.step2.frozen_skeleton.model_copy(deep=True)
                 canon_copy = [c.model_copy(deep=True) for c in session.canon_entries]
                 human_directives = self._open_human_note_texts(session)
+            systems_total = len(skeleton_copy.systems)
+            scenes_total = sum(len(r.leaves) for r in skeleton_copy.world_regions)
+            with self._step3_progress_lock:
+                self._init_step3_progress_locked(
+                    project_id,
+                    systems_total=systems_total,
+                    scenes_total=scenes_total,
+                    preserve_if_running=True,
+                )
+                progress_initialized = True
+
             # 锁外执行 Step 3 全部 LLM 填充（历史最长 500s+）
+            fill_kwargs: Dict[str, Any] = {
+                "human_directives": human_directives,
+                "emit": emit,
+            }
+            if "on_progress" in inspect.signature(run_step3_tree_fill).parameters:
+                fill_kwargs["on_progress"] = _on_progress
             new_step3 = run_step3_tree_fill(
                 boundary_copy,
                 skeleton_copy,
                 canon_copy,
                 self.registry,
-                human_directives=human_directives,
-                emit=emit,
+                **fill_kwargs,
             )
             with self._lock:
                 session = self.get_session(project_id)
                 self._require_unchanged(session, base_token, project_id)
                 session.step3 = new_step3
+                self._apply_target_dev_hours_to_step3(session)
                 self._mark_human_notes_applied(session, "展开详细设计")
                 session.stage = DeliberationStage.STEP3_FILLED
                 self._append_event(
@@ -1962,8 +2582,64 @@ class DeliberationEngine:
                     },
                 )
                 self._save_session(session)
-                return session
+            with self._step3_progress_lock:
+                prog = self._step3_progress.get(project_id)
+                if prog is not None:
+                    sys_done = len(session.step3.system_fills)
+                    scn_done = len(session.step3.world_fills)
+                    total_units = max(sys_done, systems_total) + max(scn_done, scenes_total) + 2 + 4
+                    started_mono = prog.get("started_mono")
+                    prog.update(
+                        {
+                            "status": "done",
+                            "phase": "done",
+                            "phase_label": "全部完成",
+                            "systems_done": sys_done,
+                            "systems_total": max(sys_done, systems_total),
+                            "scenes_done": scn_done,
+                            "scenes_total": max(scn_done, scenes_total),
+                            "matrix_done": True,
+                            "copywriting_done": True,
+                            "echoes_done": len(session.step3.understanding_echoes),
+                            "echoes_total": 4,
+                            "completed_units": total_units,
+                            "total_units": total_units,
+                            "percent": 100,
+                            "current_label": "详细设计已全部生成",
+                            "active_workers": [],
+                            "error": "",
+                            "error_code": "",
+                            "elapsed_sec": round(max(0.0, time.monotonic() - float(started_mono)), 1)
+                            if started_mono is not None
+                            else float(prog.get("elapsed_sec") or 0.0),
+                        }
+                    )
+            return session
+        except Exception as exc:
+            if progress_initialized:
+                err_msg = str(getattr(exc, "message", "") or exc)
+                err_code = str(getattr(exc, "code", "ERR_STEP3_FAILED") or "ERR_STEP3_FAILED")
+                with self._step3_progress_lock:
+                    prog = self._step3_progress.get(project_id)
+                    if prog is not None:
+                        started_mono = prog.get("started_mono")
+                        prog.update(
+                            {
+                                "status": "error",
+                                "phase": "error",
+                                "phase_label": "生成中断",
+                                "active_workers": [],
+                                "current_label": err_msg[:120],
+                                "error": err_msg,
+                                "error_code": err_code,
+                                "elapsed_sec": round(max(0.0, time.monotonic() - float(started_mono)), 1)
+                                if started_mono is not None
+                                else float(prog.get("elapsed_sec") or 0.0),
+                            }
+                        )
+            raise
         finally:
+            self._remove_failover_observer(_on_failover)
             safe_emit(emit, "lead_designer", "", kind="done", step="step3", text="")
 
     # ------------------------------------------------------------------
@@ -2178,7 +2854,7 @@ class DeliberationEngine:
         ):
             declared = {x["id"] for sys in systems for x in getattr(sys, field)}
             for symbol in sorted({i.symbol for i in issues if i.code == code} - declared):
-                if not re.fullmatch(prefix + r"[A-Z0-9_]+", symbol):
+                if not re.fullmatch(prefix + r"[A-Z0-9][A-Za-z0-9_]*", symbol):
                     continue
                 ref_field = "linked_state_ids" if prefix == "ST_" else "trigger_event_ids"
                 refs = [item for disc in ("narrative", "art", "audio")
@@ -2229,8 +2905,15 @@ class DeliberationEngine:
                     self._save_session(session)
                     return session, session.step4_reports[-1]
             _semantic_issues = [i for i in _last.issues if self._step4_semantic_fixable(i)] if _last else []
+            _prev_substantive_blocking = [
+                i for i in (_last.issues if _last else [])
+                if i.severity == "BLOCKING"
+                and i.layer == "4B_EXPERIENCE"
+                and not self._is_step4_echo_or_canon_issue(i)
+            ]
             base_token = self._session_token(session)
             candidate = session.model_copy(deep=True)
+            content_fingerprint_before = self._step4_source_content_fingerprint(candidate)
 
         def _clean_text(val: str) -> str:
             s = PLACEHOLDER_RE.sub("按当前体验方案执行", val or "")
@@ -2408,14 +3091,19 @@ class DeliberationEngine:
             if d in candidate.step3.reduced_requirements:
                 candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
 
-        # 4. 语义修复：lead_designer 针对体验类 issue（ECHO_CANON_DRIFT 等）产出 echo/canon 补丁。
-        # 顺序说明：必须放在 generate_whole_table_echoes 之后——该函数会让四工种 specialist
-        # 重新生成全部 understanding_echoes，若语义补丁在此之前应用会被整表复述整盘覆盖；
-        # 在此之后应用，并在补丁内部把改过的 echo 同步回 reduced_requirements[d]["understanding_echo"]，
-        # 保证落盘两处一致、复检看到的是修复后的文本。任何失败都不抛错，仅保留机械修复结果。
+        # 4. 语义修复：lead_designer 针对体验类 issue 产出真实正文（deliverable_patches /
+        # system_slot_patches）或 echo/canon 补丁。若改动了源交付物/系统槽位，立即重跑
+        # tree_reduce 同步更新 MASTER_GDD.md 与 *_requirements.yaml；再同步改写过的 echoes。
         if _semantic_issues:
-            fixes_applied += self._apply_step4_semantic_fix(candidate, _semantic_issues, emit)
+            sem_applied, content_patched = self._apply_step4_semantic_fix(candidate, _semantic_issues, emit)
+            fixes_applied += sem_applied
+            if content_patched:
+                tree_reduce(candidate.boundary, candidate.step2.frozen_skeleton, candidate.step3)
+                for d, echo in candidate.step3.understanding_echoes.items():
+                    if d in candidate.step3.reduced_requirements:
+                        candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
         self._validate_session(candidate)
+        content_fingerprint_after = self._step4_source_content_fingerprint(candidate)
 
         with self._lock:
             fresh = self.get_session(project_id)
@@ -2423,44 +3111,143 @@ class DeliberationEngine:
             self._append_event(
                 candidate,
                 "STEP4_AUTO_FIXED",
-                payload={"patch_round": candidate.step4_patch_rounds, "fixes_applied": fixes_applied},
+                payload={
+                    "patch_round": candidate.step4_patch_rounds,
+                    "fixes_applied": fixes_applied,
+                    "source_content_changed": content_fingerprint_after != content_fingerprint_before,
+                },
             )
             self._save_session(candidate)
         safe_emit(emit, "lead_designer", "", kind="message", step="step4", text=f"已完成 {fixes_applied} 处自动化完善，交由体检员复检！", tag="修补完成")
-        return self.step4_run_audit(project_id, stream_id=stream_id)
+        session_after, new_report = self.step4_run_audit(project_id, stream_id=stream_id)
+
+        # Anti-fake-green guard (F3): if previous report had substantive content BLOCKING
+        # issues (e.g. core setting / deliverable scope drift), auto-fix made ZERO real change
+        # to MASTER_GDD.md / stage_deliverables / gdd_index, and re-audit falsely flipped to
+        # passed=True, refuse the silent pass and retain the unresolved BLOCKING issues.
+        if (
+            _prev_substantive_blocking
+            and content_fingerprint_after == content_fingerprint_before
+            and new_report.passed
+        ):
+            retained_issues: List[AuditIssue] = []
+            for idx_r, prev_iss in enumerate(_prev_substantive_blocking, start=1):
+                note = "（自动修复未实际改动对应需求正文，保留该阻断问题；请人工修订或回退调整 Step 1/2 设定）"
+                msg = prev_iss.message if note in prev_iss.message else f"{prev_iss.message}{note}"
+                retained_issues.append(
+                    prev_iss.model_copy(
+                        update={
+                            "issue_id": f"AUD-R{new_report.round_index}-RET-{idx_r:02d}",
+                            "severity": "BLOCKING",
+                            "message": msg,
+                        }
+                    )
+                )
+            with self._lock:
+                sess_fix = self.get_session(project_id)
+                latest_rep = sess_fix.step4_reports[-1]
+                latest_rep.issues = list(latest_rep.issues) + retained_issues
+                latest_rep.passed = False
+                latest_rep.mechanical_checks["feasibility_cold_reader_audit"] = False
+                latest_rep.auditor_notes = (
+                    f"{latest_rep.auditor_notes} " if latest_rep.auditor_notes else ""
+                ) + "自动修复未改动实际需求正文，已拦下假通过并保留未解决的阻断问题。"
+                if sess_fix.step4_patch_rounds >= max_rounds:
+                    latest_rep.fuse_tripped_for_human = True
+                sess_fix.stage = DeliberationStage.STEP4_AUDITED
+                self._append_event(
+                    sess_fix,
+                    "STEP4_AUTO_FIX_UNRESOLVED_BLOCKING_RETAINED",
+                    payload={
+                        "patch_round": sess_fix.step4_patch_rounds,
+                        "retained_codes": [i.code for i in retained_issues],
+                    },
+                )
+                self._save_session(sess_fix)
+                return sess_fix, latest_rep
+        return session_after, new_report
+
+    @staticmethod
+    def _is_step4_echo_or_canon_issue(issue: AuditIssue) -> bool:
+        """True when a 4B issue exclusively targets understanding_echoes or canon_entries."""
+        code = str(getattr(issue, "code", "") or "").upper()
+        tpath = str(getattr(issue, "target_tree_path", "") or "").strip()
+        tpath_low = tpath.lower()
+        if code.startswith("ECHO_") or code.startswith("CANON_"):
+            return True
+        if (
+            tpath_low.startswith("step3d")
+            or "understanding_echo" in tpath_low
+            or tpath_low.startswith("canon")
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _step4_source_content_fingerprint(sess: DeliberationSession) -> str:
+        """Deterministic hash of substantive GDD/requirements content (excluding echoes)."""
+        req_core: Dict[str, Any] = {}
+        for disc, tbl in sorted((sess.step3.reduced_requirements or {}).items()):
+            if not isinstance(tbl, dict):
+                continue
+            req_core[disc] = {
+                k: v for k, v in tbl.items() if k != "understanding_echo"
+            }
+        payload = {
+            "master_gdd": sess.step3.reduced_master_gdd_md,
+            "gdd_index": sess.step3.reduced_gdd_index,
+            "requirements": req_core,
+        }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
     def _apply_step4_semantic_fix(
         self,
         candidate: DeliberationSession,
         semantic_issues: List[AuditIssue],
         emit: Optional[LiveEmitter],
-    ) -> int:
+    ) -> Tuple[int, bool]:
         """调用 lead_designer 对语义类 issue 产出 JSON 补丁并应用。
 
-        只改 issue 指向的对象（understanding_echoes 的 summary / canon_entries 的 immutable_facts），
-        严格按 suggested_fix 方向、与边界种子对齐。模型失败或补丁解析失败时不抛错，
-        返回已应用补丁数（0 表示仅保留机械修复结果）。
+        支持改写：
+        - ``echo_summaries`` / ``canon_facts``（理解复述与 Canon）；
+        - ``deliverable_patches`` / ``system_slot_patches``（真实需求条目与系统核心规则槽位）。
+        严禁只粉饰理解复述而放任正文越界：返回 ``(applied_count, source_content_changed)``。
         """
         try:
             adp = self.registry.get("lead_designer")
-            safe_emit(emit, "lead_designer", adp, kind="typing", step="step4", text="正在按体检意见改写理解复述与 Canon 表述…")
+            safe_emit(emit, "lead_designer", adp, kind="typing", step="step4", text="正在按体检意见改写需求正文、理解复述与 Canon…")
+            deliverable_index: Dict[str, Any] = {}
+            for sf in candidate.step3.system_fills.values():
+                deliverable_index[sf.system_deliverable.req_id] = sf.system_deliverable
+                for cd in sf.common_deliverables:
+                    deliverable_index[cd.req_id] = cd
+            for wf in candidate.step3.world_fills.values():
+                for item in wf.deliverables:
+                    deliverable_index[item.req_id] = item
+
             resp = adp.invoke(
                 "step4_semantic_fix",
                 (
                     "你是主策划，负责按体检员意见做最小化语义修复。"
-                    "逐条对照 issues 的 suggested_fix 改写方向，只修改 issue 指向的对象："
-                    "understanding_echoes 中对应工种的 summary，或 canon_entries 中对应 canon 的 immutable_facts。"
+                    "逐条对照 issues 的 suggested_fix 改写方向，修改 issue 指向的真实对象："
+                    "若问题出在核心规则/需求正文（如越界设定、多余系统），必须在 system_slot_patches 或 deliverable_patches 中真实修改对应条目，"
+                    "绝不可只改 understanding_echoes 掩盖正文冲突！"
+                    "若问题仅出在复述或 Canon，修改 echo_summaries 或 canon_facts。"
                     "所有改写必须与 seed_idea 严格对齐，不得派生种子中不存在的功能、系统或情绪误导。"
                     "payload.frozen_skeleton 是冻结的设定原文：复述或改写里出现的专名、门禁句、评语、候选词、按钮短词与规则事实，"
                     "必须逐字引用其中已定稿的原句，不得另造同义句、换字或引入冻结骨架中不存在的新说法；"
-                    "若某工种表内文字与冻结骨架冲突，以冻结骨架为准改写该复述。"
-                    "未提及的工种与 canon 一律不要出现在补丁里。"
+                    "若某工种表内文字与冻结骨架冲突，以冻结骨架为准改写。"
+                    "未提及的对象一律不要出现在补丁里；若越界设定涉及核心骨架无法仅靠文字补丁消除，请输出空对象交人工裁决。"
                     '严格只输出一个合法 JSON 对象：{"echo_summaries": {discipline: 新summary}, '
-                    '"canon_facts": {canon_id: [facts]}}；无需修改的键省略，全部无需修改时输出空对象。'
+                    '"canon_facts": {canon_id: [facts]}, '
+                    '"system_slot_patches": {sys_id_or_gdd_id: {"entry_trigger"|"core_rules"|"win_exit"|"fail_exit"|"acceptance_oracle": str}}, '
+                    '"deliverable_patches": {req_id: {"title"?: str, "deliverable_spec"?: str, "business_rules"?: [str], "edge_cases"?: [str], "acceptance_criteria"?: [str]}}}；'
+                    "无需修改的键省略，全部无需修改时输出空对象。"
                 ),
                 {
                     "project_id": candidate.boundary.project_id if candidate.boundary else "",
                     "seed_idea": candidate.boundary.seed_idea if candidate.boundary else "",
+                    "boundary_negatives": list(getattr(candidate.boundary, "negatives", None) or []) if candidate.boundary else [],
                     "issues": [
                         {
                             "code": i.code,
@@ -2475,6 +3262,27 @@ class DeliberationEngine:
                         str(k): v.model_dump(mode="json") for k, v in candidate.step3.understanding_echoes.items()
                     },
                     "canon_entries": [c.model_dump(mode="json") for c in candidate.canon_entries],
+                    "system_slots": {
+                        sf.sys_id: {
+                            "gdd_id": sf.gdd_id,
+                            "entry_trigger": sf.entry_trigger,
+                            "core_rules": sf.core_rules,
+                            "win_exit": sf.win_exit,
+                            "fail_exit": sf.fail_exit,
+                            "acceptance_oracle": sf.acceptance_oracle,
+                        }
+                        for sf in candidate.step3.system_fills.values()
+                    },
+                    "deliverables": {
+                        rid: {
+                            "title": getattr(item, "title", ""),
+                            "tree_path": getattr(item, "tree_path", ""),
+                            "deliverable_spec": getattr(item, "deliverable_spec", ""),
+                            "business_rules": list(getattr(item, "business_rules", []) or []),
+                            "acceptance_criteria": list(getattr(item, "acceptance_criteria", []) or []),
+                        }
+                        for rid, item in deliverable_index.items()
+                    },
                     "frozen_skeleton": (
                         candidate.step2.frozen_skeleton.model_dump(mode="json")
                         if candidate.step2.frozen_skeleton is not None else None
@@ -2482,9 +3290,43 @@ class DeliberationEngine:
                 },
             )
             if not resp.ok:
-                return 0
+                return 0, False
             patch = resp.payload if isinstance(resp.payload, dict) else {}
             applied = 0
+            source_changed = False
+            sys_slot_patches = patch.get("system_slot_patches")
+            if isinstance(sys_slot_patches, dict):
+                by_gdd = {sf.gdd_id: sf for sf in candidate.step3.system_fills.values() if getattr(sf, "gdd_id", None)}
+                for target_key, slots in sys_slot_patches.items():
+                    sf = candidate.step3.system_fills.get(target_key) or by_gdd.get(target_key)
+                    if sf is None or not isinstance(slots, dict):
+                        continue
+                    for slot_name in ("entry_trigger", "core_rules", "win_exit", "fail_exit", "acceptance_oracle"):
+                        new_val = slots.get(slot_name)
+                        if isinstance(new_val, str) and new_val.strip() and new_val.strip() != str(getattr(sf, slot_name, "") or "").strip():
+                            setattr(sf, slot_name, new_val.strip())
+                            applied += 1
+                            source_changed = True
+            deliv_patches = patch.get("deliverable_patches")
+            if isinstance(deliv_patches, dict):
+                for rid, fields in deliv_patches.items():
+                    target_item = deliverable_index.get(rid)
+                    if target_item is None or not isinstance(fields, dict):
+                        continue
+                    for str_field in ("title", "deliverable_spec"):
+                        if hasattr(target_item, str_field) and isinstance(fields.get(str_field), str):
+                            nv = fields[str_field].strip()
+                            if nv and nv != str(getattr(target_item, str_field, "") or "").strip():
+                                setattr(target_item, str_field, nv)
+                                applied += 1
+                                source_changed = True
+                    for list_field in ("business_rules", "edge_cases", "acceptance_criteria"):
+                        if hasattr(target_item, list_field) and isinstance(fields.get(list_field), list):
+                            cleaned_list = [str(x).strip() for x in fields[list_field] if str(x).strip()]
+                            if cleaned_list and cleaned_list != list(getattr(target_item, list_field, []) or []):
+                                setattr(target_item, list_field, cleaned_list)
+                                applied += 1
+                                source_changed = True
             echo_summaries = patch.get("echo_summaries")
             if isinstance(echo_summaries, dict):
                 for disc, new_summary in echo_summaries.items():
@@ -2515,20 +3357,22 @@ class DeliberationEngine:
                     adp,
                     kind="message",
                     step="step4",
-                    text=f"已按体检意见完成 {applied} 处语义改写（理解复述 / Canon 对齐种子）。",
+                    text=f"已按体检意见完成 {applied} 处语义改写（{'含需求正文/' if source_changed else ''}理解复述 / Canon 对齐种子）。",
                     tag="语义修复",
                 )
-            return applied
+            return applied, source_changed
         except Exception:
             # 语义修复是增强手段：任何异常都不阻断主流程，保留机械修复结果
-            return 0
+            return 0, False
 
     # ------------------------------------------------------------------
     # Step 5 · 导演终审首屏 / 采纳 GOLDEN_SPARK / 冻结签发交接包
     # ------------------------------------------------------------------
     def step5_get_review(self, project_id: str) -> Dict[str, Any]:
         session = self.get_session(project_id)
-        return build_director_review_summary(session)
+        summary = build_director_review_summary(session)
+        summary["target_dev_hours"] = session.boundary.target_dev_hours if session.boundary else None
+        return summary
 
     def step5_toggle_spark(self, project_id: str, *, idea_id: str, adopted: bool) -> DeliberationSession:
         with self._lock:
@@ -2565,6 +3409,7 @@ class DeliberationEngine:
                     reason_overrides=self._pending_delta_reasons.get(project_id),
                 )
 
+            self._apply_target_dev_hours_to_step3(session)
             out_dir, canonical_sha = freeze_handoff_bundle(
                 session,
                 handoff_root=self.handoff_root,

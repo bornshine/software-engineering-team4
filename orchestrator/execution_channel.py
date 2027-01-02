@@ -24,8 +24,10 @@ from tempfile import NamedTemporaryFile
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from uuid import uuid4
+
+from se_llm.http_client import open_http_request as _open_http_request
 
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.protocol import (
@@ -47,6 +49,11 @@ from se_contracts.protocol import (
 )
 from se_contracts.schemas import OrchestratorError
 from se_contracts.state_owner import utc_now_iso
+
+
+def urlopen(req, timeout=30.0):
+    """Wrapper delegating to se_llm.open_http_request so loopback bypasses system proxy."""
+    return _open_http_request(req, timeout=timeout)
 
 
 def _parse_retry_after(value: Any, *, now: Optional[datetime] = None) -> Optional[float]:
@@ -269,6 +276,7 @@ class SpoolExecutionChannel(ExecutionChannel):
         self.spec_version = str(config["spec_version"])
         self.channel_id = str(config["channel_id"])
         self.protocol = str(config.get("protocol", PROTOCOL_V2))
+        self.allow_spec_upgrade = bool(config.get("allow_spec_upgrade", False))
         self.send_key = bytes.fromhex(os.environ.get(config["send_key_env"], ""))
         self.receive_key = bytes.fromhex(os.environ.get(config["receive_key_env"], ""))
         if len(self.send_key) != 32 or len(self.receive_key) != 32:
@@ -353,7 +361,13 @@ class SpoolExecutionChannel(ExecutionChannel):
         event_id: Optional[str] = None,
         emitted_at: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if (project_id, spec_version) != (self.project_id, self.spec_version):
+        if self.allow_spec_upgrade:
+            if project_id != self.project_id:
+                raise OrchestratorError(
+                    "ERR_EXEC_CHANNEL",
+                    f"执行通道绑定 {self.project_id}@{self.spec_version}，当前项目 {project_id}@{spec_version} 不匹配。",
+                )
+        elif (project_id, spec_version) != (self.project_id, self.spec_version):
             raise OrchestratorError(
                 "ERR_EXEC_CHANNEL",
                 f"执行通道绑定 {self.project_id}@{self.spec_version}，当前项目 {project_id}@{spec_version} 不匹配。",
@@ -555,9 +569,18 @@ class HttpExecutionChannel(ExecutionChannel):
                 return obj
             except HTTPError as exc:
                 retry_after = exc.headers.get("Retry-After") if getattr(exc, "headers", None) is not None else None
+                upstream_error_code = None
                 try:
                     detail = json.loads(read_body(exc, 5, 65536).decode("utf-8"))
-                    message = detail.get("message") if isinstance(detail, dict) else None
+                    if isinstance(detail, dict):
+                        message = detail.get("message")
+                        raw_code = detail.get("error_code")
+                        if not raw_code and isinstance(detail.get("error"), dict):
+                            raw_code = detail["error"].get("error_code")
+                        if isinstance(raw_code, str) and raw_code.strip():
+                            upstream_error_code = raw_code.strip()
+                    else:
+                        message = None
                 except Exception:
                     message = None
                 finally:
@@ -576,9 +599,12 @@ class HttpExecutionChannel(ExecutionChannel):
                     if delay > 0:
                         time.sleep(delay)
                     continue
+                details: Dict[str, Any] = {"http_status": exc.code}
+                if upstream_error_code:
+                    details["upstream_error_code"] = upstream_error_code
                 if isinstance(message, str) and message:
-                    raise OrchestratorError("ERR_EXEC_CONFLICT", message, {"http_status": exc.code}) from exc
-                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行层 HTTP 请求失败: {exc.code}", {"http_status": exc.code}) from exc
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", message, details) from exc
+                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行层 HTTP 请求失败: {exc.code}", details) from exc
             except (URLError, TimeoutError, ConnectionError) as exc:
                 last_exc = exc
                 if attempt < self.request_attempts - 1:

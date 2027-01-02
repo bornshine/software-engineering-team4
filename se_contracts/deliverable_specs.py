@@ -16,14 +16,21 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 PLACEHOLDER_SCRIPT_RE = re.compile(r"^\s*(?:echo|rem|true|exit\s+0)\b", re.IGNORECASE)
+_MOCK_ARTIFACT_MARKER_RE = re.compile(
+    r"MOCK\s+PRODUCED|verification_mode\s*[=:]\s*[\"']?mock\b", re.IGNORECASE
+)
+_TS_SCRIPT_SRC_RE = re.compile(
+    r"<script\b[^>]*\bsrc\s*=\s*[\"']([^\"']+?\.tsx?(?:[?#][^\"']*)?)[\"']",
+    re.IGNORECASE,
+)
 
 HTML5_TEMPLATE_MARKERS: Tuple[str, ...] = (
     "该文件仅在缺失时生成",
-    "编辑 src/main.js 开始实现玩法",
     "HTML5 Web (Canvas 2D / Vanilla JS) entry — injected by the html5-web engine plugin.",
+    "HTML5 Canvas 2D 运行入口",
 )
 HTML5_SKELETON_MARKERS: Tuple[str, ...] = (
-    "零构建原生 HTML5 工程",
+    "HTML5 Canvas 2D 运行入口",
 )
 
 
@@ -69,8 +76,10 @@ ENGINE_DELIVERABLE_SPECS: Dict[str, EngineDeliverableSpec] = {
             "建立精炼可运行的最小工程骨架：1) game/package.json（scripts.build 与 scripts.test 必须为真实可执行命令，严禁 echo/true 等占位空壳，且声明的每个脚本目标必须真实存在）；"
             "2) game/index.html（实质可玩网页入口页面，包含游戏画布/界面容器与入口脚本引用）；"
             "3) game/tsconfig.json（合法 JSON）与 game/src/main.ts（实质入口逻辑 ≥500 字节，严禁仅导出 ENGINE_READY 等空壳常量，使 npm run build 可通过）；"
-            "4) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 dist/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
+            "4) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 src/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
             "严禁依赖自写 game/tools/scenario_replay.mjs 的私有导出，因该文件在合入主线后会由编排器统一覆盖为权威回放器，仅导出 evaluateScenario/runScenario/replayScenario）。"
+            "5) 浏览器 game/index.html 的 <script> 标签必须引用构建产物 ./src/main.js，严禁直接引用 .ts；"
+            "TypeScript 仅用于 Node 构建/测试链路（tools/、tests/），浏览器不可执行 .ts。"
         ),
     ),
     "html5-web": EngineDeliverableSpec(
@@ -96,6 +105,12 @@ ENGINE_DELIVERABLE_SPECS: Dict[str, EngineDeliverableSpec] = {
             "2) game/src/main.js（ES Module 实质入口 ≥800 字节，可直接由 Node 语法检查通过，使用 Canvas 2D 渲染，不得残留空壳模板注释）；"
             "3) game/styles.css（页面样式）；4) game/package.json（type=module，scripts.build/test/replay 等目标必须真实存在且非占位命令）；"
             "5) game/tools/ 下的 Node 工具脚本（构建校验、冒烟、权威场景回放），不得删除或伪造其输出。"
+            "平台权威受管文件声明：game/tools/scenario_replay.mjs、game/tools/rule_runtime.mjs、"
+            "game/src/platform/rule_runtime.mjs 与 game/src/platform/html5_media_runtime.mjs "
+            "为平台权威受管文件（合入主线后由编排器统一覆盖注入）；scenario_replay.mjs 真实导出为 "
+            "evaluateScenario/runScenario/replayScenario，返回对象字段为 "
+            "{ passed, scenario_id, req_id, final_state, emitted_events, errors }（没有 scenario_result/v1 字段），"
+            "严禁自测脚本断言不存在的私有字段。"
             "严禁产出 TypeScript/打包器依赖；游戏必须能由静态服务器直接打开试玩。"
         ),
     ),
@@ -156,6 +171,22 @@ def engine_requires_package_json(engine_plugin_id: Optional[str]) -> bool:
     """
     spec, _known = get_engine_deliverable_spec(engine_plugin_id)
     return "game/package.json" in spec.required_files
+
+
+def _is_mock_marked_workdir(workdir: Path, index_text: str = "") -> bool:
+    if _MOCK_ARTIFACT_MARKER_RE.search(index_text or ""):
+        return True
+    for rel in ("game/package.json", "game/src/main.ts", "game/src/main.js", "game/index.html"):
+        fp = workdir / rel
+        if not fp.is_file():
+            continue
+        try:
+            head = fp.read_text(encoding="utf-8", errors="replace")[:512]
+        except OSError:
+            continue
+        if _MOCK_ARTIFACT_MARKER_RE.search(head):
+            return True
+    return False
 
 
 def get_mock_tech_paths(engine_plugin_id: Optional[str]) -> Tuple[str, ...]:
@@ -299,6 +330,23 @@ def validate_tech_substantive_outputs(
                 errors.append(
                     f"{main_file.relative_to(workdir / 'game').as_posix()} 仅含占位空壳内容（{size} 字节），未实现可玩游戏逻辑。"
                 )
+
+        if spec.engine_id == "web-canvas-ts":
+            index_path = workdir / "game" / "index.html"
+            if index_path.is_file():
+                html = index_path.read_text(encoding="utf-8", errors="replace")
+                ts_refs = [m.group(1) for m in _TS_SCRIPT_SRC_RE.finditer(html)]
+                if ts_refs and not _is_mock_marked_workdir(workdir, html):
+                    errors.append(
+                        "web-canvas-ts game/index.html 的 <script> 不得直接引用 TypeScript（"
+                        + "、".join(ts_refs)
+                        + "）：浏览器无法执行 .ts，请改为引用构建产物 ./src/main.js"
+                    )
+                checks["web_canvas_ts_entry"] = {
+                    "index_html": True,
+                    "index_ts_script_refs": ts_refs,
+                    "mock_marked": _is_mock_marked_workdir(workdir, html),
+                }
 
         # Mock stub signature guard
         stub_main = workdir / "game" / "src" / "main.ts"

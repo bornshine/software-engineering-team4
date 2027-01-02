@@ -517,10 +517,12 @@ class PilotProfilePlanTests(unittest.TestCase):
         self.assertEqual(len(client.calls), 2)
         self.assertEqual(result.plan["pilot_profile"]["modules"], ["M01", "M02"])
 
-        # transport failure falls back to the deterministic plan *with* a profile
+        # transport failure falls back to the deterministic plan *with* a profile when explicit fallback requested
         client = FakeClient([RuntimeError("network down")])
+        fb_cfg = copy.deepcopy(self.llm_cfg)
+        fb_cfg["dag_architect"]["fallback"] = "deterministic"
         result = ap.plan_architecture(
-            self.bundle, self.baseline, config=self.llm_cfg, client=client, is_mock=False
+            self.bundle, self.baseline, config=fb_cfg, client=client, is_mock=False
         )
         self.assertEqual(result.source, "deterministic_fallback")
         self.assertEqual(result.plan["pilot_profile"]["modules"], ["M01", "M02"])

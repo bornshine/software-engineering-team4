@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1550,11 +1551,17 @@ class TestArchitectureTopology(_EngineCase):
             "archPlanAfterRefresh(reqPid)",
         ):
             self.assertIn(needle, app_js, f"frontend/app.js missing {needle!r}")
-        for needle in (
-            "archPlanActivateProject(reqPid)",
-            "if (reqPid !== currentProjectId) return;",
-        ):
-            self.assertIn(needle, app_js, f"frontend/app.js missing {needle!r}")
+        self.assertIn("archPlanActivateProject(reqPid)", app_js)
+        # Item 43 将切项目防竞态守卫升级为项目 + 会话序号联合早退；
+        # 结构/正则校验（不再锁死旧单条件字面子串），零改动前端业务行为。
+        self.assertRegex(
+            app_js,
+            re.compile(
+                r"if\s*\(\s*reqPid\s*!==\s*currentProjectId\s*\|\|\s*"
+                r"mySessionSeq\s*<\s*sessionAppliedSeq\s*\)\s*return;"
+            ),
+            "frontend/app.js missing joint project/session-sequence race guard",
+        )
 
         # 占位/横幅/禁用提示样式（追加在旧样式之后，不影响旧规则）。
         for needle in (

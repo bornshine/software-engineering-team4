@@ -10,11 +10,11 @@
 - SE_RUN_DIR：运行现场目录，缺省为仓库根下 run_state/。
 --dry-config 不读密钥、不调 API、不 import 产品代码。
 
-模型口径（2026-12-24 对齐本机网关实际可用模型）：生产 qwen3.8-max；QA（L2
-qa_verifier / 总合流 total_qa）用 glm-5.4，fallback/升级档 qwen4-max；其他工种使用
-网关已存在的 deepseek-v4.1-flash / kimi-k3.1-pro / qwen3.8-flash。真实运行启动时
-先核对 `{SE_API_BASE}/models`，过期或不存在的模型在消耗任何调用前即失败。
-禁令模型见 FORBIDDEN（qwen3.7-plus 券互斥现金应付；deepseek-v4-pro 停用）。
+模型口径：优先读取 `--model-claims` / SE_MODEL_CLAIMS_FILE 导出的统一模型认领；
+未认领角色依次从 SE_MODEL_<ROLE>、SE_MODEL_DEFAULTS_FILE / SE_MODEL_DEFAULTS_JSON
+覆盖与内置默认模型池（MODEL_ROLE_DEFAULTS）读取；任一角色缺配置即明确报错，绝不盲发
+未配置模型。真实运行启动时先核对 `{SE_API_BASE}/models`，过期或不存在的模型在消耗
+任何调用前即失败。禁令模型见 FORBIDDEN。
 
 人工关口：全部显式自动审批并留痕（approved_by/actor/note/audit_id 写明
 operator_auto_approval），不冒充人工逐项审过。Step4 熔断豁免默认不自动，
@@ -71,7 +71,7 @@ def inject_keys():
 def refresh_model_catalog(api_base, env="SE_REAL_API_KEY"):
     """核对 `{api_base}/models` 并启用启动期模型存在性校验。
 
-    网关同时返回渠道全名（如 opencode-go/qwen3.8-max）和可被兼容接口直接
+    网关同时返回渠道全名（如 渠道名/模型名）和可被兼容接口直接
     调用的裸名；这里收录两种形式。只用于阻止过期模型进入真实调用，不改路由。
     """
     global MODEL_CATALOG
@@ -127,13 +127,138 @@ _CLI_DEFAULT_KEY_ENV = {
     "claude-cli": "ANTHROPIC_API_KEY",
     "codex-cli": "OPENAI_API_KEY",
 }
-_FALLBACK_CANDIDATES = (
-    "kimi-k3.1-pro",
-    "deepseek-v4.1-flash",
-    "qwen4-max",
-    "glm-5.4",
-    "qwen3.8-max",
-    "qwen3.8-flash",
+#: 默认模型池：所有角色的后备模型集中在此，可被 --model-claims / 环境变量覆盖。
+#: 新部署优先用 --model-claims 注入实际可用模型；默认池仅用于本地 dry-config
+#: 与未认领角色的明确回退，缺失角色会在 _default_model 处显式报错。
+MODEL_ROLE_DEFAULTS = {
+    # L1 讨论层
+    "l1.lead_designer": "qwen4-max",
+    "l1.card_pool:0": "qwen3.8-flash",
+    "l1.card_pool:1": "qwen4-max",
+    "l1.card_pool:2": "glm-5.4",
+    "l1.feasibility_and_fusion_judge": "glm-5.4",
+    "l1.reviewer:commercial_player": "qwen4-max",
+    "l1.reviewer:narrative": "glm-5.4",
+    "l1.reviewer:tech": "deepseek-v4.1-flash",
+    "l1.reviewer:art": "kimi-k3.1-pro",
+    "l1.conflict_triage": "deepseek-v4.1-flash",
+    "l1.specialist:system": "qwen4-max",
+    "l1.specialist:narrative": "glm-5.4",
+    "l1.specialist:art": "kimi-k3.1-pro",
+    "l1.specialist:audio": "deepseek-v4.1-flash",
+    "l1.post_write_auditor": "glm-5.4",
+    # L2 编排层
+    "l2.dag_architect": "deepseek-v4.1-flash",
+    "l2.dag_architect_fallback": "kimi-k3.1-pro",
+    "l2.qa_verifier": "glm-5.4",
+    "l2.qa_verifier_fallback": "qwen4-max",
+    # L3 执行层
+    "l3.reviewer:system": "deepseek-v4.1-flash",
+    "l3.reviewer:narrative": "glm-5.4",
+    "l3.reviewer:art": "kimi-k3.1-pro",
+    "l3.reviewer:audio": "glm-5.4",
+    "l3.total_qa": "glm-5.4",
+    "l3.total_qa_fallback": "qwen4-max",
+    "l3.producer": "qwen3.8-max",
+    "l3.producer:system": "qwen3.8-max",
+    "l3.producer:narrative": "qwen3.8-max",
+    "l3.producer:art": "qwen3.8-max",
+    "l3.producer:audio": "qwen3.8-max",
+    "l3.producer_fallback:system": "kimi-k3.1-pro",
+    "l3.producer_fallback:narrative": "kimi-k3.1-pro",
+    "l3.producer_fallback:art": "deepseek-v4.1-flash",
+    "l3.producer_fallback:audio": "kimi-k3.1-pro",
+    "l3.dispatch": "qwen3.8-flash",
+    "l3.merge": "kimi-k3.1-pro",
+    "l3.escalation": "qwen4-max",
+}
+#: 兜底候选顺序：按默认池中跨家族角色的顺序去重（可用环境变量覆盖）。
+_FALLBACK_ROLE_ORDER = (
+    "l3.merge",
+    "l3.reviewer:system",
+    "l1.lead_designer",
+    "l2.qa_verifier",
+    "l3.producer:system",
+    "l3.dispatch",
+)
+
+
+def _role_env_suffix(role):
+    return re.sub(r"[^A-Za-z0-9]+", "_", str(role)).strip("_").upper()
+
+
+def _model_default_overrides():
+    """Read env/JSON overrides for MODEL_ROLE_DEFAULTS (role key -> model name)."""
+    merged = {}
+    raw_json = str(os.environ.get("SE_MODEL_DEFAULTS_JSON") or "").strip()
+    if raw_json:
+        try:
+            data = json.loads(raw_json)
+        except Exception as exc:
+            raise SystemExit(
+                f"SE_MODEL_DEFAULTS_JSON 不是合法 JSON: {type(exc).__name__}: {exc}")
+        if not isinstance(data, dict):
+            raise SystemExit("SE_MODEL_DEFAULTS_JSON 必须是 JSON 对象（角色键 -> 模型名）")
+        merged.update({str(k): str(v) for k, v in data.items()})
+    path = str(os.environ.get("SE_MODEL_DEFAULTS_FILE") or "").strip()
+    if path:
+        p = pathlib.Path(path).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"SE_MODEL_DEFAULTS_FILE 指向的文件不存在: {p}")
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise SystemExit(
+                f"无法解析模型默认池覆盖文件 {p}: {type(exc).__name__}: {exc}")
+        if not isinstance(data, dict):
+            raise SystemExit(
+                f"模型默认池覆盖文件必须是 JSON 对象（角色键 -> 模型名）: {p}")
+        merged.update({str(k): str(v) for k, v in data.items()})
+    return merged
+
+
+def _resolve_default_model_name(role):
+    """Look up a role's fallback model: env override -> defaults JSON -> pool."""
+    env_key = "SE_MODEL_" + _role_env_suffix(role)
+    raw = str(os.environ.get(env_key) or "").strip()
+    if not raw:
+        overrides = _model_default_overrides()
+        if role in overrides:
+            raw = str(overrides[role] or "").strip()
+        else:
+            short = role.rsplit(".", 1)[-1]
+            if short in overrides:
+                raw = str(overrides[short] or "").strip()
+    if not raw:
+        raw = str(MODEL_ROLE_DEFAULTS.get(role) or "").strip()
+    if not raw:
+        raise SystemExit(
+            f"模型角色 '{role}' 缺少默认配置：请通过 --model-claims / "
+            f"SE_MODEL_CLAIMS_FILE 提供认领，或设置环境变量 {env_key} / "
+            "SE_MODEL_DEFAULTS_FILE / SE_MODEL_DEFAULTS_JSON 指定模型。")
+    return _normalize_claim_model(raw)
+
+
+def _default_model(role):
+    """Resolve and validate a role default; raises clearly when missing/invalid."""
+    return _check_model(_resolve_default_model_name(role))
+
+
+def _fallback_candidates():
+    out = []
+    for role in _FALLBACK_ROLE_ORDER:
+        try:
+            name = _resolve_default_model_name(role)
+        except SystemExit:
+            continue
+        if name and name not in out:
+            out.append(name)
+    return tuple(out)
+
+
+# Backwards-compatible snapshot of built-in fallback candidates (before env overrides).
+_FALLBACK_CANDIDATES = tuple(
+    dict.fromkeys(MODEL_ROLE_DEFAULTS[r] for r in _FALLBACK_ROLE_ORDER if r in MODEL_ROLE_DEFAULTS)
 )
 
 
@@ -155,7 +280,7 @@ def _bare_model_for_forbidden(name):
 
 
 def _normalize_claim_model(name):
-    """剥离 magpie auto/ 前缀；保留显式渠道名（如 doubao-work/glm-5.4）。"""
+    """剥离 magpie auto/ 前缀；保留显式渠道名（如 渠道名/模型名）。"""
     raw = str(name or "").strip()
     while raw.lower().startswith("auto/"):
         raw = raw[len("auto/"):].strip()
@@ -186,7 +311,7 @@ def _pick_fallback_model(preferred, *, exclude=()):
     if pref and pref.lower() not in blocked and _bare_model_for_forbidden(pref) not in FORBIDDEN:
         if MODEL_CATALOG is None or pref in MODEL_CATALOG:
             return _check_model(pref)
-    for cand in _FALLBACK_CANDIDATES:
+    for cand in _fallback_candidates():
         if cand.lower() in blocked:
             continue
         if _bare_model_for_forbidden(cand) in FORBIDDEN:
@@ -271,7 +396,8 @@ def _check_model(name, *, is_cli=False):
         raise SystemExit(f"magpie 模型名未换百炼名: {raw}")
     if not is_cli and MODEL_CATALOG is not None and raw not in MODEL_CATALOG:
         raise SystemExit(
-            f"模型 {raw} 不在网关 /models 清单中；请更新 run_fullchain_godot.py 的有效模型映射，"
+            f"模型 {raw} 不在网关 /models 清单中；请用 --model-claims / "
+            "SE_MODEL_CLAIMS_FILE / 默认模型池指定网关实际可用的模型，"
             "或在真实网关恢复该模型后再运行。")
     return raw
 
@@ -286,7 +412,8 @@ def l3_model(api_base, name, env="SE_REAL_API_KEY", strong=False):
             "reasoning_stall_sec": 120}
 
 
-def _l3_spec_from_claim(api_base, claim, default_model, *, env="SE_REAL_API_KEY", strong=False):
+def _l3_spec_from_claim(api_base, claim, default_model=None, *,
+                        default_role="", env="SE_REAL_API_KEY", strong=False):
     if claim and claim.get("adapter") == "cli":
         rt = _resolve_cli_runtime(claim)
         key_env = claim.get("api_key_env") or _CLI_DEFAULT_KEY_ENV.get(rt, "GEMINI_API_KEY")
@@ -299,7 +426,14 @@ def _l3_spec_from_claim(api_base, claim, default_model, *, env="SE_REAL_API_KEY"
             "timeout_sec": 300,
             "max_attempts": 2,
         }
-    name = claim["model"] if claim else default_model
+    if claim:
+        name = claim["model"]
+    elif default_model:
+        name = default_model
+    elif default_role:
+        name = _default_model(default_role)
+    else:
+        raise SystemExit("模型角色缺少配置：既无认领也无默认模型池角色键。")
     resolved_base = (claim.get("api_base") if claim else "") or api_base
     provider = _resolve_api_provider(claim)
     spec = l3_model(resolved_base, name, env=env, strong=strong)
@@ -342,28 +476,29 @@ def build_roster(api_base, *, model_claims=None):
     ec = lambda role_id: _claim_entry(  # noqa: E731
         model_claims, "execution", f"exec::{role_id}", role_id)
     reviewers = {  # 与同工种执行跨家族（模型表硬规则，ai_settings 保存时拦截同模型同提供商）
-        "system": _l3_spec_from_claim(api_base, ec("reviewer:system"), "deepseek-v4.1-flash", strong=True),
-        "narrative": _l3_spec_from_claim(api_base, ec("reviewer:narrative"), "glm-5.4", strong=True),
-        "art": _l3_spec_from_claim(api_base, ec("reviewer:art"), "kimi-k3.1-pro", strong=True),
-        "audio": _l3_spec_from_claim(api_base, ec("reviewer:audio"), "glm-5.4", strong=True),
+        "system": _l3_spec_from_claim(api_base, ec("reviewer:system"), default_role="l3.reviewer:system", strong=True),
+        "narrative": _l3_spec_from_claim(api_base, ec("reviewer:narrative"), default_role="l3.reviewer:narrative", strong=True),
+        "art": _l3_spec_from_claim(api_base, ec("reviewer:art"), default_role="l3.reviewer:art", strong=True),
+        "audio": _l3_spec_from_claim(api_base, ec("reviewer:audio"), default_role="l3.reviewer:audio", strong=True),
     }
     total_qa_claim = ec("total_qa")
-    total_qa_spec = _l3_spec_from_claim(api_base, total_qa_claim, "glm-5.4", env="QA_API_KEY", strong=True)
+    total_qa_spec = _l3_spec_from_claim(
+        api_base, total_qa_claim, default_role="l3.total_qa", env="QA_API_KEY", strong=True)
     if total_qa_spec["adapter"] != "cli":
         total_qa_spec["max_tokens"] = 16384
-        total_qa_fb = _pick_pool_fallback(model_claims, "qwen4-max", exclude=(total_qa_spec["model"],))
+        total_qa_fb = _pick_pool_fallback(
+            model_claims,
+            "" if model_claims is not None else _default_model("l3.total_qa_fallback"),
+            exclude=(total_qa_spec["model"],),
+        )
         if total_qa_fb:
             total_qa_spec["fallback_model"] = total_qa_fb
 
     producers = []
     producer_specs = {}
-    for disc, default_fb in (
-        ("system", "kimi-k3.1-pro"),
-        ("narrative", "kimi-k3.1-pro"),
-        ("art", "deepseek-v4.1-flash"),
-        ("audio", "kimi-k3.1-pro"),
-    ):
-        spec = _l3_spec_from_claim(api_base, ec(f"producer:{disc}"), "qwen3.8-max", strong=True)
+    for disc in ("system", "narrative", "art", "audio"):
+        spec = _l3_spec_from_claim(
+            api_base, ec(f"producer:{disc}"), default_role=f"l3.producer:{disc}", strong=True)
         producer_specs[disc] = spec
         entry = {"id": disc, "discipline": disc, **spec}
         # CLI 槽位绝不附加不兼容的 API fallback_model；API 槽位避免与主模型/reviewer/total_qa 冲突。
@@ -374,7 +509,13 @@ def build_roster(api_base, *, model_claims=None):
                 excludes.append(rev_spec["model"])
             if total_qa_spec["adapter"] != "cli":
                 excludes.append(total_qa_spec["model"])
-            fb = _pick_pool_fallback(model_claims, default_fb, exclude=excludes)
+            fb = _pick_pool_fallback(
+                model_claims,
+                "" if model_claims is not None else _default_model(
+                    f"l3.producer_fallback:{disc}"
+                ),
+                exclude=excludes,
+            )
             if fb:
                 entry["fallback_model"] = fb
         producers.append(entry)
@@ -398,16 +539,18 @@ def build_roster(api_base, *, model_claims=None):
             escalation[disc] = {
                 "enabled": True,
                 "rework_threshold": 2,
-                "model": _check_model("qwen4-max"),
+                "model": _default_model("l3.escalation"),
             }
 
     return {
         "mode": "live",
         "producers": producers,
         "reviewers": reviewers,
-        "dispatch": _l3_spec_from_claim(api_base, ec("dispatch"), "qwen3.8-flash"),
-        "merge": _l3_spec_from_claim(api_base, ec("merge"), "kimi-k3.1-pro", strong=True),
-        # glm-5.4 与生产 qwen3.8-max 异构；fallback 与主模型异构。
+        "dispatch": _l3_spec_from_claim(
+            api_base, ec("dispatch"), default_role="l3.dispatch"),
+        "merge": _l3_spec_from_claim(
+            api_base, ec("merge"), default_role="l3.merge", strong=True),
+        # QA 与生产/验收模型跨家族异构；fallback 与主模型异构。
         # fallback 只在传输失败时降级，判卷标准不变。
         "total_qa": total_qa_spec,
         "escalation": escalation,
@@ -448,37 +591,38 @@ def build_l1_config(api_base, *, model_claims=None):
     （provider=compatible, api_base=SE_API_BASE, 裸模型名），CLI 角色保持 cli。
     state/handoff/memory 全指向 run_state/l1，避免持久化 settings 覆盖
     （_runtime_settings.json / _model_pool.json 在 state_root 下）。"""
-    s = lambda role_key, default: l1_spec(  # noqa: E731
-        api_base, default, claim=_claim_entry(model_claims, "deliberation", role_key))
+    def s(role_key):
+        claim = _claim_entry(model_claims, "deliberation", role_key)
+        default = "" if claim else _default_model(f"l1.{role_key}")
+        return l1_spec(api_base, default, claim=claim)
+
     return {
         "state_root": str(RUN / "l1" / ".deliberation"),
         "handoff_root": str(RUN / "l1" / "handoff"),
         "memory_root": str(RUN / "l1" / ".deliberation" / "memory"),
         "angle_deck_path": str(ROOT / "data" / "angle_cards.yaml"),
         "runtime_adapters": {
-            # qwen3.8-max 在 Step2 大 JSON 起草上实测数分钟不出正文/空响应；
-            # L1 主策与评审改用 qwen4-max（同网关稳定快速），L3 仍保留强档生产。
-            "lead_designer": s("lead_designer", "qwen4-max"),
+            "lead_designer": s("lead_designer"),
             "card_draw_pool": [
-                s("card_pool:0", "qwen3.8-flash"),
-                s("card_pool:1", "qwen4-max"),
-                s("card_pool:2", "glm-5.4"),
+                s("card_pool:0"),
+                s("card_pool:1"),
+                s("card_pool:2"),
             ],
-            "feasibility_and_fusion_judge": s("feasibility_and_fusion_judge", "glm-5.4"),
+            "feasibility_and_fusion_judge": s("feasibility_and_fusion_judge"),
             "roundtable_reviewers": {
-                "commercial_player": s("reviewer:commercial_player", "qwen4-max"),
-                "narrative": s("reviewer:narrative", "glm-5.4"),
-                "tech": s("reviewer:tech", "deepseek-v4.1-flash"),
-                "art": s("reviewer:art", "kimi-k3.1-pro"),
+                "commercial_player": s("reviewer:commercial_player"),
+                "narrative": s("reviewer:narrative"),
+                "tech": s("reviewer:tech"),
+                "art": s("reviewer:art"),
             },
-            "conflict_triage": s("conflict_triage", "deepseek-v4.1-flash"),
+            "conflict_triage": s("conflict_triage"),
             "tree_fill_specialists": {
-                "system": s("specialist:system", "qwen4-max"),
-                "narrative": s("specialist:narrative", "glm-5.4"),
-                "art": s("specialist:art", "kimi-k3.1-pro"),
-                "audio": s("specialist:audio", "deepseek-v4.1-flash"),
+                "system": s("specialist:system"),
+                "narrative": s("specialist:narrative"),
+                "art": s("specialist:art"),
+                "audio": s("specialist:audio"),
             },
-            "post_write_auditor": s("post_write_auditor", "glm-5.4"),
+            "post_write_auditor": s("post_write_auditor"),
         },
         "policy": {"max_skeleton_revisions": 2, "max_pile_b_rounds": 2,
                    "max_step4_patch_rounds": 2, "max_first_5min_concepts": 3,
@@ -521,16 +665,19 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
             "pilot_gate": "auto",
         }
     else:
-        arch_model = _check_model(arch_claim["model"] if arch_claim else "deepseek-v4.1-flash")
+        arch_model = _check_model(
+            arch_claim["model"] if arch_claim else _default_model("l2.dag_architect"))
         arch_base = (arch_claim.get("api_base") if arch_claim else "") or api_base
         arch_provider = _resolve_api_provider(arch_claim)
-        arch_fallback = _pick_pool_fallback(model_claims, "kimi-k3.1-pro", exclude=(arch_model,))
+        arch_fallback = _pick_pool_fallback(
+            model_claims,
+            "" if model_claims is not None else _default_model("l2.dag_architect_fallback"),
+            exclude=(arch_model,),
+        )
         dag_architect = {
             "mode": dag_mode, "enabled": dag_mode == "api",
-            # glm-5.4 对完整 L1 handoff 建图 300s 超时；qwen4-max 曾被网关 502 中断；
-            # opencode-go/deepseek-v4.1-flash 容易触 429 且 16K 易截断。改用本机网关
-            # deepseek-v4.1-flash（reasoning_effort=none）+ 跨家族 fallback kimi-k3.1-pro，
-            # 并将 max_tokens 给足 32768（ARCHITECT_MAX_TOKENS_LIMIT），L2 QA 仍保持 glm-5.4 异构。
+            # 建图模型由 claims/默认池提供；max_tokens 给足 32768
+            # （ARCHITECT_MAX_TOKENS_LIMIT），fallback 与 L2 QA 保持异构。
             "provider": arch_provider, "model": arch_model,
             "fallback_model": arch_fallback,
             "api_base": arch_base, "api_key_env": "SE_REAL_API_KEY",
@@ -561,11 +708,16 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
             "max_attempts": 3,
         }
     else:
-        qa_model = _check_model(qa_claim["model"] if qa_claim else "glm-5.4")
+        qa_model = _check_model(
+            qa_claim["model"] if qa_claim else _default_model("l2.qa_verifier"))
         qa_base = (qa_claim.get("api_base") if qa_claim else "") or api_base
         qa_provider = _resolve_api_provider(qa_claim)
-        qa_fallback = _pick_pool_fallback(model_claims, "qwen4-max", exclude=(qa_model,))
-        # L2 QA（终检/合流复验）同总合流用 glm-5.4（流式，QA 超时上限 180 秒）；fallback 只在传输失败时降级。
+        qa_fallback = _pick_pool_fallback(
+            model_claims,
+            "" if model_claims is not None else _default_model("l2.qa_verifier_fallback"),
+            exclude=(qa_model,),
+        )
+        # L2 QA（终检/合流复验）与主模型异构（流式，QA 超时上限 180 秒）；fallback 只在传输失败时降级。
         qa_verifier = {"mode": "api", "provider": qa_provider,
                        "model": qa_model, "fallback_model": qa_fallback,
                        "api_base": qa_base, "api_key_env": "QA_API_KEY", "stream": True,
@@ -1905,6 +2057,9 @@ def build_arg_parser():
     ap.add_argument("--handoff", type=pathlib.Path, help="l2l3 阶段的 handoff 目录")
     ap.add_argument("--model-claims", type=str, default="",
                     help="统一模型池导出的 model-claims/v1 JSON 路径（也可用环境变量 SE_MODEL_CLAIMS_FILE）")
+    ap.add_argument("--model-defaults", type=str, default="",
+                    help="默认模型池覆盖 JSON（角色键 -> 模型名；也可用 SE_MODEL_DEFAULTS_FILE；"
+                         "单角色可用 SE_MODEL_<ROLE>，如 SE_MODEL_L1_LEAD_DESIGNER）")
     ap.add_argument("--dag-mode", choices=["api", "off"], default="api")
     ap.add_argument("--allow-arch-fallback", action="store_true",
                     help="LLM 建图回退确定性基线时仍继续")
@@ -1927,6 +2082,8 @@ def build_arg_parser():
 def main(argv=None):
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    if args.model_defaults:
+        os.environ["SE_MODEL_DEFAULTS_FILE"] = str(args.model_defaults)
     claims_path = (args.model_claims or os.environ.get("SE_MODEL_CLAIMS_FILE") or "").strip()
     model_claims = load_model_claims(claims_path) if claims_path else None
     if args.phase == "dry-config":

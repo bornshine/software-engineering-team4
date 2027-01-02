@@ -25,7 +25,7 @@ from orchestrator.engine import (
     _qa_report_non_real_checks,
 )
 from orchestrator.execution_channel import InMemoryExecutionChannel
-from orchestrator.verifier.level2_qa import run_level2_qa
+from se_contracts.level2_qa import run_level2_qa
 from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.handoff import load_handoff_bundle
 from se_contracts.hashing import stable_json_sha256
@@ -89,13 +89,28 @@ def _make_mock_qa_engine(tmp: Path) -> tuple[OrchestratorEngine, str]:
         assert sc_specs, f"deterministic scenarios missing for {task.req_id}"
         sys_dir = game / "src" / "systems" / task.req_id.lower()
         sys_dir.mkdir(parents=True, exist_ok=True)
+        from se_contracts.context import task_owned_contract_symbols
+
+        owned = task_owned_contract_symbols(sys_item, sess.state_events)
+        owned_inputs = [str(x) for x in (owned.get("inputs") or [])]
+        owned_events = [str(x) for x in (owned.get("events") or [])]
+        owned_states = [str(x) for x in (owned.get("states") or [])]
+        generic_transitions = (
+            [
+                {"on_input": inp, "mode": "normal", "emit_events": [owned_events[0]]}
+                for inp in owned_inputs
+            ]
+            if owned_inputs and owned_events
+            else []
+        )
         (sys_dir / f"{task.req_id.lower()}_system.json").write_text(
             json.dumps(
                 {
                     "req_id": task.req_id,
-                    "inputs": [],
-                    "states": [s.id for s in sess.state_events.states],
-                    "events": [e.id for e in sess.state_events.events],
+                    "inputs": owned_inputs,
+                    "states": owned_states,
+                    "events": owned_events,
+                    "transitions": generic_transitions,
                 }
             ),
             encoding="utf-8",

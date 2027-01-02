@@ -19,22 +19,30 @@ import hashlib
 import logging
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
 
 from se_contracts.context import pack_task_context
+from se_contracts.integ_runtime_contract import (
+    enrich_context as enrich_integ_context,
+    is_integ_task as is_runtime_integ_task,
+)
 from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256, stable_json_sha256
+from se_contracts.integration_workspace import (
+    group_smoke_req_ids as _group_smoke_req_ids,
+    WorkspaceManager,
+    _snapshot_tree,
+)
 from se_contracts import level2_qa as l2_qa
+from se_contracts.harness_bootstrap import inject_authoritative_replay_harness
 from se_contracts.level1 import run_level1_checks
+from se_contracts.level2_qa import run_level2_qa
 from se_contracts.protocol import ArtifactBlobStore, IntegrationError, decode_artifact_entry
 from se_contracts.scenario_runner import load_scenarios_from_dir, refresh_authoritative_replay_harness
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, HandoffBundle, OrchestratorError, SessionState, TaskKind
 from se_contracts.write_scope import is_path_allowed
-
-from .harness_bootstrap import inject_authoritative_replay_harness
-from .verifier.level2_qa import run_level2_qa
-from .workspace_manager import WorkspaceManager, _snapshot_tree
 
 CONTRACT_PATHS = ("contracts/tech_profile.yaml", "contracts/state_events.json", "contracts/asset_schemas.json")
 GENERATED_PATHS = tuple(
@@ -43,9 +51,86 @@ GENERATED_PATHS = tuple(
 TREE_CHECK_VERSION = "orchestrator-e8/v4"
 logger = logging.getLogger("orchestrator.e8_receiver")
 
-# E8 冒烟作用域：执行组只负责本组 SYS 任务的场景，其余模块场景属于尚未生产的组。
-SYS_TASK_ID_RE = re.compile(r"^SYS-\d{3}$")
+# E8 冒烟作用域：单一事实源在 se_contracts.integration_workspace.group_smoke_req_ids
+# （本模块经 _group_smoke_req_ids 别名直接复用，避免 L2/L3 双份漂移）。
 MANAGED_SMOKE_TOOL_RELS = ("game/tools/run_smoke_tests.mjs", "game/tools/build_check.mjs")
+BUILD_CACHE_RELS = (
+    "game/.godot",
+    ".godot",
+    "game/node_modules",
+    "node_modules",
+    "game/package-lock.json",
+)
+
+
+def _cleanup_build_caches(workdir: Path) -> List[str]:
+    """Remove transient engine/dependency caches before staging the candidate tree.
+
+    L2 build/smoke may generate Godot editor caches or npm install artifacts; they
+    must never be committed as producer files or leak into downstream receipts.
+    """
+    removed: List[str] = []
+    root = Path(workdir)
+    for rel in BUILD_CACHE_RELS:
+        target = root / rel
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+                removed.append(rel)
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+                removed.append(rel)
+        except OSError as exc:
+            logger.warning("清理构建缓存失败 [%s]: %s", rel, exc)
+    return removed
+
+
+def _inject_bootstrap_harness(
+    manager,
+    session: SessionState,
+    workdir: Path,
+    bundle: Any = None,
+) -> List[str]:
+    """Bootstrap injection order: plugin harness first, then authoritative contracts.
+
+    ``inject_authoritative_replay_harness`` may upgrade runtime_harness (e.g. Godot
+    CLI path or engine replay command); writing contracts first would persist the
+    stale pre-injection profile into contracts/tech_profile.yaml.
+    """
+    visual_contract = None
+    if bundle is not None:
+        from se_contracts.visual_contract import compile_visual_style_contract
+
+        art_gc = getattr(
+            getattr(bundle, "art_requirements", None), "global_constraints", None
+        )
+        gdd_summary: Dict[str, Any] = {}
+        try:
+            gdd_summary["scope_tier"] = getattr(bundle.manifest, "scope_tier", "")
+            sys_gc = getattr(bundle.system_requirements, "global_constraints", {}) or {}
+            nfr = sys_gc.get("non_functional_targets", {}) if isinstance(sys_gc, dict) else {}
+            if isinstance(nfr, dict):
+                for key in ("min_supported_resolution", "base_aspect_ratio"):
+                    if key in nfr:
+                        gdd_summary[key] = nfr[key]
+        except Exception:
+            gdd_summary = {}
+        visual_contract = compile_visual_style_contract(
+            art_gc,
+            gdd_summary=gdd_summary,
+            engine=getattr(getattr(session, "tech_profile", None), "engine_plugin_id", None),
+        )
+    try:
+        if visual_contract is not None:
+            harness_files = inject_authoritative_replay_harness(
+                session, workdir, visual_style_contract=visual_contract
+            )
+        else:
+            harness_files = inject_authoritative_replay_harness(session, workdir)
+    except TypeError:
+        harness_files = inject_authoritative_replay_harness(session, workdir)
+    manager.write_contracts_to_main(session, workspace=workdir)
+    return list(harness_files or [])
 
 
 def _git(git, args, *, cwd=None) -> str:
@@ -109,29 +194,6 @@ def _checked_target(root: Path, path: str, scope: List[str]) -> Path:
         if node.is_symlink() or (callable(is_junction) and is_junction()):
             raise IntegrationError("PATH_LINK", f"集成路径包含链接：{path}")
     return target
-
-
-def _group_smoke_req_ids(session: SessionState, group_entry: Dict[str, Any]) -> List[str]:
-    """计算执行组的冒烟作用域：该组 task_ids 中 SYS 任务对应的 req ids。
-
-    bootstrap / 纯美术组没有 SYS 任务时返回空列表（调用方据此不设作用域，
-    冒烟按既有行为跑全部场景）。
-    """
-    req_ids: List[str] = []
-    seen: set[str] = set()
-    for tid in group_entry.get("task_ids") or []:
-        task_id = str(tid)
-        task = session.tasks.get(task_id)
-        is_sys = bool(SYS_TASK_ID_RE.fullmatch(task_id)) or (
-            task is not None and getattr(task, "kind", None) == TaskKind.SYS
-        )
-        if not is_sys:
-            continue
-        req_id = str(getattr(task, "req_id", None) or task_id).strip().upper()
-        if req_id and req_id not in seen:
-            seen.add(req_id)
-            req_ids.append(req_id)
-    return req_ids
 
 
 def _refresh_managed_smoke_harness(session: SessionState, workdir: Path) -> List[str]:
@@ -440,6 +502,26 @@ def run_l2_group_reviews(
     l2_feedback: Dict[str, List[str]] = {}
     l2_reused: List[str] = []
     cache_decisions: Dict[str, Dict[str, Any]] = {}
+    cross_scope_upstream_findings: List[Dict[str, Any]] = []
+    group_task_ids = {str(t) for t in (group_entry.get("task_ids") or [])}
+    current_group_id = str(group_entry.get("group_id") or "")
+    group_write_scope = l2_qa.l2_group_write_scope(session, group_entry)
+    package_changed_paths = l2_qa.l2_package_changed_paths(artifacts)
+    extra_review_set = {
+        str(rel).replace("\\", "/").strip()
+        for rel in (extra_review_files or [])
+        if str(rel or "").strip()
+    }
+    review_scope = {
+        "review_mode": "single_package",
+        "group_id": current_group_id or None,
+        "task_ids": sorted(group_task_ids),
+        "write_scope": list(group_write_scope),
+        "changed_paths": list(package_changed_paths),
+        "readonly_managed_paths": sorted(
+            extra_review_set - set(package_changed_paths)
+        ),
+    }
     # R-04: per-task reuse when everything the reviewer saw/depended on is
     # unchanged. The key binds declared files, L1, extra managed files, the
     # sanitized QA config, the actual built prompt, prompt/rule versions and rule
@@ -483,6 +565,11 @@ def run_l2_group_reviews(
         cache_miss_reason = ""
         try:
             t_ctx = pack_task_context(session, bundle, task, published_plan=published_plan)
+            if is_runtime_integ_task(task.task_id):
+                # L2 QA 与 L3 生产/审校同口径：INTEG-RUNTIME 需要真实联调需求/AC/
+                # 契约面（含 system_req_ids），否则 rule_runtime 装配与真实声明
+                # 加载门会因缺少声明集合被静默放宽。
+                t_ctx = enrich_integ_context(t_ctx, session, bundle)
             l1_model = Level1Report.model_validate(t_l1_data)
             prompt_messages = l2_qa.build_l2_review_messages(
                 task,
@@ -493,6 +580,7 @@ def run_l2_group_reviews(
                 vision_enabled=vision_enabled,
                 # L2-4: 完整候选清单随 payload 下发给组级 QA（与摘录文件同一清单）。
                 candidate_files=list(t_files),
+                bundle=bundle,
             )
             prompt_digest = stable_json_sha256(prompt_messages)
             context_digest = stable_json_sha256(_l2_task_context_snapshot(task, t_ctx))
@@ -585,6 +673,7 @@ def run_l2_group_reviews(
                 raise_on_invalid_checks=True,
                 is_mock_mode=is_mock_mode,
                 qa_config=qa_config or {},
+                review_scope=review_scope,
             )
         except Exception as exc:
             if isinstance(exc, OrchestratorError):
@@ -679,6 +768,9 @@ def run_l2_group_reviews(
         }
         if l2_rep.decision != "PASS":
             failed_findings = [f for f in l2_rep.findings if f.result == "FAIL"]
+            blocking_failed: List[Any] = []
+            scoped_records: List[Dict[str, Any]] = []
+            task_has_req_defect = False
             if not failed_findings:
                 l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
                 _feedback_bucket(tid).append(f"L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
@@ -687,31 +779,61 @@ def run_l2_group_reviews(
                     req_defect_findings.append(
                         {"task_id": tid, "finding": finding.model_dump(mode="json")}
                     )
+                    task_has_req_defect = True
+                    continue
+                classification = l2_qa.classify_single_package_l2_finding(
+                    finding,
+                    workdir=workdir,
+                    group_write_scope=group_write_scope,
+                    package_changed_paths=package_changed_paths,
+                    group_task_ids=group_task_ids,
+                    current_group_id=current_group_id or None,
+                    published_plan=published_plan,
+                )
+                if classification.get("cross_scope_upstream"):
+                    record = {
+                        "task_id": tid,
+                        **(classification.get("record") or {}),
+                    }
+                    cross_scope_upstream_findings.append(record)
+                    scoped_records.append(record)
+                    l2_qa.mark_report_finding_cross_scope(report_entry, finding, record)
+                    continue
+                blocking_failed.append(finding)
+            for finding in blocking_failed:
+                # v6.3: keep the legacy "[TID] ..." wire form (L3's existing
+                # parser routes it to the right item) but append fix_hint so
+                # the producer actually receives the actionable advice, not
+                # just the symptom evidence.
+                legacy_text = finding.evidence or finding.fix_hint or finding.ac_id
+                if finding.fix_hint and finding.fix_hint != legacy_text:
+                    legacy_text = f"{legacy_text}；修复建议：{finding.fix_hint}"
+                l2_failures.append(f"[{tid}] {legacy_text}")
+                parts: List[str] = []
+                if getattr(finding, "ac_id", None):
+                    parts.append(f"验收项 {finding.ac_id}")
+                if getattr(finding, "fix_hint", None):
+                    parts.append(f"修复建议：{finding.fix_hint}")
+                if getattr(finding, "evidence", None):
+                    parts.append(f"证据：{finding.evidence}")
+                message = "；".join(parts) or "L2 QA 未通过，请按验收标准修复。"
+                bucket = _feedback_bucket(tid)
+                if message not in bucket:
+                    bucket.append(message)
+            if scoped_records:
+                report_entry["cross_scope_upstream_findings"] = scoped_records
+                if blocking_failed or task_has_req_defect:
+                    report_entry["blocking_decision"] = "FAIL"
                 else:
-                    # v6.3: keep the legacy "[TID] ..." wire form (L3's existing
-                    # parser routes it to the right item) but append fix_hint so
-                    # the producer actually receives the actionable advice, not
-                    # just the symptom evidence.
-                    legacy_text = finding.evidence or finding.fix_hint or finding.ac_id
-                    if finding.fix_hint and finding.fix_hint != legacy_text:
-                        legacy_text = f"{legacy_text}；修复建议：{finding.fix_hint}"
-                    l2_failures.append(f"[{tid}] {legacy_text}")
-                    parts: List[str] = []
-                    if getattr(finding, "ac_id", None):
-                        parts.append(f"验收项 {finding.ac_id}")
-                    if getattr(finding, "fix_hint", None):
-                        parts.append(f"修复建议：{finding.fix_hint}")
-                    if getattr(finding, "evidence", None):
-                        parts.append(f"证据：{finding.evidence}")
-                    message = "；".join(parts) or "L2 QA 未通过，请按验收标准修复。"
-                    bucket = _feedback_bucket(tid)
-                    if message not in bucket:
-                        bucket.append(message)
+                    report_entry["original_decision"] = l2_rep.decision
+                    report_entry["decision"] = "PASS"
+                    report_entry["blocking_decision"] = "PASS"
     return {
         "reports": l2_reports,
         "errors": l2_errors,
         "requirement_defects": req_defect_findings,
         "failures": l2_failures,
+        "cross_scope_upstream_findings": cross_scope_upstream_findings,
         "feedback": {tid: msgs for tid, msgs in sorted(l2_feedback.items()) if msgs},
         "reused_task_ids": sorted(l2_reused),
         "cache_decisions": cache_decisions,
@@ -796,6 +918,14 @@ def receive_e8_package(
                 hsha = compute_file_sha256(workdir / refreshed_harness)
                 expected_files[refreshed_harness] = hsha
                 managed_outputs[refreshed_harness] = hsha
+                refreshed_path = workdir / refreshed_harness
+                for sibling_name in ("rule_runtime.mjs", "rule_runtime.gd"):
+                    sibling_fp = refreshed_path.with_name(sibling_name)
+                    if sibling_fp.is_file() and not sibling_fp.is_symlink():
+                        sibling_rel = sibling_fp.relative_to(workdir).as_posix()
+                        sibling_sha = compute_file_sha256(sibling_fp)
+                        expected_files[sibling_rel] = sibling_sha
+                        managed_outputs[sibling_rel] = sibling_sha
             # 0b. 同步刷新受管冒烟/构建脚本（旧 bootstrap 模板不支持按 req 作用域过滤）。
             for rel in _refresh_managed_smoke_harness(session, workdir):
                 tsha = compute_file_sha256(workdir / rel)
@@ -909,8 +1039,8 @@ def receive_e8_package(
 
             # 3. For BOOTSTRAP (TECH-001): ensure contracts/ and inject authoritative scenario_replay.mjs (Option 4A)
             if group_kind == "bootstrap":
-                manager.write_contracts_to_main(session, workspace=workdir)
-                harness_files = inject_authoritative_replay_harness(session, workdir)
+                # 先注入插件 harness（可能升级 tech_profile.runtime_harness），再写 contracts。
+                harness_files = _inject_bootstrap_harness(manager, session, workdir, bundle)
                 for rel in (*CONTRACT_PATHS, *harness_files):
                     fp = workdir / rel
                     if fp.is_file():
@@ -987,8 +1117,9 @@ def receive_e8_package(
                         )
 
             # 6. Run build + smoke (honors require_real_e8 in BOTH local and remote modes!)
-            # 冒烟按执行组作用域过滤：M01 只跑 SYS-001 的场景，避免把 M02..M08 尚未生产
-            # 的模块场景算成本组冒烟失败（bootstrap/纯美术组无 SYS 任务 -> 不设作用域）。
+            # 冒烟按执行组作用域过滤（与 L3 共用 group_smoke_req_ids 单一事实源）：
+            # M01 只跑 SYS-001 的场景；bootstrap/纯资产组使用显式非空隔离令牌，
+            # 严格跳过尚未生产的下游 tests/integration/。
             smoke_req_ids = _group_smoke_req_ids(session, group_entry)
             bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
                 session,
@@ -1000,7 +1131,7 @@ def receive_e8_package(
                 force_run=require_real_e8,
                 integration_base=base,
                 require_both=require_real_e8,
-                smoke_req_ids=smoke_req_ids or None,
+                smoke_req_ids=smoke_req_ids,
             )
             if bs_rec.result == "NOT_RUN" and not is_mock_mode:
                 raise IntegrationError(
@@ -1024,7 +1155,7 @@ def receive_e8_package(
             # 6b. 交付物真实性审计（可选开关；生产 yaml 默认开启，拒绝空壳/占位脚本）
             deliverable_audit: Dict[str, Any] = {}
             if enforce_deliverable_audit:
-                from .deliverable_audit import audit_deliverable
+                from se_contracts.deliverable_audit import audit_deliverable
 
                 deliverable_audit = audit_deliverable(session, workdir)
                 if not deliverable_audit.get("passed"):
@@ -1062,6 +1193,7 @@ def receive_e8_package(
             l2_feedback = l2_review.get("feedback") or {}
             l2_reused_task_ids = list(l2_review.get("reused_task_ids") or [])
             l2_cache_decisions = l2_review.get("cache_decisions") or {}
+            l2_cross_scope = list(l2_review.get("cross_scope_upstream_findings") or [])
             failed_task_ids = sorted(l2_feedback)
 
             if req_defect_findings:
@@ -1101,6 +1233,10 @@ def receive_e8_package(
                         "l2_feedback": l2_feedback,
                         "failed_task_ids": failed_task_ids,
                         "failures": list(l2_failures),
+                        **(
+                            {"cross_scope_upstream_findings": l2_cross_scope}
+                            if l2_cross_scope else {}
+                        ),
                         "retryable": True,
                     },
                 )
@@ -1115,6 +1251,7 @@ def receive_e8_package(
                         "l2_reports": l2_reports,
                         "reused_task_ids": l2_reused_task_ids,
                         "l2_cache_decisions": l2_cache_decisions,
+                        "cross_scope_upstream_findings": l2_cross_scope,
                         "l2_errors": l2_errors,
                         "l2_feedback": l2_feedback,
                         "failed_task_ids": failed_task_ids,
@@ -1128,6 +1265,7 @@ def receive_e8_package(
             # 8. Commit isolated candidate tree & pin git ref (main remains untouched!)
             if _clean_main(git) != base:
                 raise IntegrationError("BASE_CHANGED", "技术接收期间工程 HEAD 已变化，请重新接收。")
+            _cleanup_build_caches(workdir)
             git._run_git(["config", "core.autocrlf", "false"])
             stage_paths = ["game", *CONTRACT_PATHS] if group_kind == "bootstrap" else ["game"]
             _git(git, ["add", "-A", "--", *stage_paths], cwd=workdir)
@@ -1172,6 +1310,7 @@ def receive_e8_package(
                 "l2_reports": l2_reports,
                 "reused_task_ids": l2_reused_task_ids,
                 "l2_cache_decisions": l2_cache_decisions,
+                "cross_scope_upstream_findings": l2_cross_scope,
                 "build_smoke": bs_rec.model_dump(mode="json"),
                 "build_smoke_log_path": bs_log,
                 "deliverable_audit": deliverable_audit,

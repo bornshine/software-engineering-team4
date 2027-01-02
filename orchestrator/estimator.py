@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from .schemas import TaskKind, TaskRecord
+from se_contracts.schemas import TaskKind, TaskRecord
 
 DEFAULT_BASELINE_HOURS: Dict[str, Any] = {
     "TECH": 6.0,

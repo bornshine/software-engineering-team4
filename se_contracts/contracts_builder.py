@@ -20,22 +20,28 @@ from .schemas import (
     TechProfile,
 )
 
-STATE_OR_EVENT_RE = re.compile(r"\b(?:ST|EVT)_[A-Z0-9_]+\b")
+STATE_OR_EVENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:ST|EVT)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])"
+)
 
-#: 遗留题材词典白名单（仅用于旧需求自然语言动作的中文关键词映射）。
-#: 通用项目不依赖该词典：ASCII 词元或摘要哈希兜底可派生稳定契约 ID。
-LEGACY_INPUT_LEXICON_PROFILE = "legacy-natural-language-input-lexicon/v1"
+#: 通用 2D 动作中文关键词映射（仅做稳定 ID 派生提示）；
+#: 非通用动作不依赖该词典，未命中时由 ASCII 词元或摘要哈希兜底派生稳定契约 ID。
 KNOWN_INPUT_TOKENS = {
-    "隐瞒": "CONCEAL",
-    "伪装": "DISGUISE",
-    "落胎泉": "SPRING_SAMPLE",
-    "试样": "SAMPLE",
-    "证物": "SUBMIT_EVIDENCE",
-    "呈递": "SUBMIT",
-    "昼夜": "ADVANCE_PHASE",
-    "切换": "SWITCH_PHASE",
     "跳过": "SKIP",
     "重开": "RESTART",
+    "倒计时": "TICK",
+    "时间推进": "TICK",
+    "自然推进": "TICK",
+    "开局": "START",
+    "开始": "START",
+    "暂停": "PAUSE",
+    "继续": "RESUME",
+    "确认": "CONFIRM",
+    "取消": "CANCEL",
+    "移动": "MOVE",
+    "跳跃": "JUMP",
+    "攻击": "ATTACK",
+    "升级": "UPGRADE",
 }
 
 
@@ -89,6 +95,17 @@ def is_requirement_input_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", value) is not None
 
 
+def extract_explicit_input_id(source_text: object) -> Optional[str]:
+    """从如 'IN_PAUSE：暂停或继续单局' 的描述中提取显式 IN_* 动作标识（折叠误写的 IN_IN_ 前缀）。"""
+    if not isinstance(source_text, str):
+        return None
+    m = re.match(r"^\s*(IN_[A-Z0-9][A-Za-z0-9_]*)(?=\s*(?:[：:—–\-（(]|\s|$))", source_text)
+    if not m:
+        return None
+    token = re.sub(r"^(?:IN_)+", "IN_", m.group(1))
+    return token if re.fullmatch(r"IN_[A-Z0-9][A-Za-z0-9_]*", token) else None
+
+
 def _derive_input_id(req_id: str, source_text: str, used_ids: Set[str], idx: int) -> str:
     """为系统输入自然语言描述生成稳定、唯一的 IN_* 动作标识符。"""
     matched_parts: List[str] = []
@@ -99,6 +116,8 @@ def _derive_input_id(req_id: str, source_text: str, used_ids: Set[str], idx: int
         candidate = f"IN_{'_'.join(matched_parts[:2])}"
     else:
         ascii_words = re.findall(r"[A-Za-z0-9]+", source_text.upper())
+        while ascii_words and ascii_words[0] == "IN":
+            ascii_words.pop(0)
         if ascii_words:
             candidate = f"IN_{'_'.join(ascii_words[:3])}"
         else:
@@ -185,11 +204,16 @@ def build_state_events_contract(
         for inp in previous_contract.inputs:
             prev_by_key[(inp.req_id, inp.source_text)] = inp.id
 
-    # 先预留所有显式 ID，避免旧映射或自然语言派生名抢占后续需求的动作。
-    used_input_ids = {
-        text for req in bundle.system_requirements.stage_deliverables
-        for text in req.inputs if is_requirement_input_id(text)
-    }
+    # 先预留所有显式 ID（含 'IN_PAUSE：...' 头部标识），避免旧映射或自然语言派生名抢占后续需求的动作。
+    used_input_ids: Set[str] = set()
+    for req in bundle.system_requirements.stage_deliverables:
+        for text in req.inputs:
+            if is_requirement_input_id(text):
+                used_input_ids.add(text)
+            else:
+                explicit_id = extract_explicit_input_id(text)
+                if explicit_id:
+                    used_input_ids.add(explicit_id)
     inputs: List[InputActionDef] = []
     new_or_changed_inputs: List[str] = []
 
@@ -202,6 +226,12 @@ def build_state_events_contract(
                 if previous_contract is not None and prev_by_key.get(key) != text:
                     new_or_changed_inputs.append(text)
                 continue
+            explicit_id = extract_explicit_input_id(text)
+            if explicit_id:
+                inputs.append(InputActionDef(id=explicit_id, req_id=sys_item.req_id, source_text=text))
+                if previous_contract is not None and prev_by_key.get(key) != explicit_id:
+                    new_or_changed_inputs.append(explicit_id)
+                continue
             if key in prev_by_key and prev_by_key[key] not in used_input_ids:
                 in_id = prev_by_key[key]
                 used_input_ids.add(in_id)
@@ -209,10 +239,10 @@ def build_state_events_contract(
                 in_id = _derive_input_id(sys_item.req_id, text, used_input_ids, idx)
                 if previous_contract is not None:
                     new_or_changed_inputs.append(in_id)
-            if not re.match(r"^IN_[A-Z0-9_]+$", in_id):
+            if not re.fullmatch(r"IN_[A-Z0-9][A-Za-z0-9_]*", in_id):
                 raise OrchestratorError(
                     "ERR_SCHEMA_INVALID",
-                    f"非法输入标识 {in_id}，必须满足 ^IN_[A-Z0-9_]+$。",
+                    f"非法输入标识 {in_id}，必须满足 ^IN_[A-Z0-9][A-Za-z0-9_]*$。",
                     {"input_id": in_id},
                 )
             inputs.append(InputActionDef(id=in_id, req_id=sys_item.req_id, source_text=text))

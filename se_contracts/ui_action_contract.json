@@ -1,0 +1,330 @@
+{
+  "schema_version": "ui-action-contract/v1",
+  "description": "Single source of truth for frontend-backend action eligibility, payload requirements, and response contracts across L1/L2/L3/Studio.",
+  "total_package_status": {
+    "QUEUED": {
+      "allowed_actions": ["receive", "select"],
+      "forbidden_actions": ["autorun_rework"]
+    },
+    "VERIFYING": {
+      "allowed_actions": ["select"],
+      "forbidden_actions": ["autorun_rework"]
+    },
+    "MERGED": {
+      "allowed_actions": ["select"],
+      "forbidden_actions": ["autorun_rework"]
+    },
+    "DIRTY": {
+      "allowed_actions": ["dirty_reverify", "receive", "select"],
+      "forbidden_actions": ["autorun_rework"]
+    },
+    "REJECTED": {
+      "allowed_actions": ["autorun_rework", "resolve", "select"],
+      "forbidden_actions": []
+    },
+    "SUSPENDED_REQ_DEFECT": {
+      "allowed_actions": ["open_cr_v2", "goto_l2_cr", "select"],
+      "forbidden_actions": ["autorun_rework", "receive"],
+      "backend_guard": "execution_plane/server.py:_autorun_group_impl refuses force_rework_pending when _is_req_defect_suspension is true"
+    },
+    "SUPERSEDED": {
+      "allowed_actions": ["select"],
+      "forbidden_actions": ["autorun_rework"]
+    }
+  },
+  "total_integration_state": {
+    "COLLECTING": {
+      "allowed_actions": ["declare_complete", "set_expected_groups"],
+      "conditional_actions": {
+        "run_qa_final": {
+          "requires": ["completion_ready_or_all_expected_merged", "no_dirty_packages", "no_missing_seam_receipts", "no_rejected_or_suspended_packages"]
+        },
+        "reject_total": {
+          "requires": ["qa_final != null", "qa_final.passed == false"],
+          "description": "Allow targeted group/task rework rejection directly from COLLECTING after QA-FINAL fails."
+        }
+      },
+      "forbidden_actions": ["accept_total"]
+    },
+    "REWORK": {
+      "allowed_actions": ["declare_complete", "set_expected_groups"],
+      "conditional_actions": {
+        "run_qa_final": {
+          "requires": ["completion_ready_or_all_expected_merged", "no_dirty_packages", "no_missing_seam_receipts", "no_rejected_or_suspended_packages"]
+        }
+      },
+      "forbidden_actions": ["accept_total"]
+    },
+    "QA_FINAL_RUNNING": {
+      "allowed_actions": ["run_qa_final"],
+      "forbidden_actions": ["accept_total"]
+    },
+    "AWAITING_TOTAL_ACCEPTANCE": {
+      "allowed_actions": ["reject_total", "run_qa_final"],
+      "conditional_actions": {
+        "accept_total": {
+          "requires": ["qa_final.passed", "qa_final.release_eligible", "qa_final.verification_mode == real", "!qa_final.stale"]
+        }
+      },
+      "forbidden_actions": []
+    },
+    "RELEASED": {
+      "allowed_actions": [],
+      "forbidden_actions": ["declare_complete", "run_qa_final", "accept_total", "reject_total"]
+    }
+  },
+  "l3_item_state": {
+    "QUEUED": {
+      "allowed_actions": ["claim", "reset_autorun_retries", "restore_version"],
+      "forbidden_actions": ["approve", "reject", "revoke", "retryround", "abandongroup"]
+    },
+    "EXECUTING": {
+      "allowed_actions": ["submit"],
+      "forbidden_actions": ["claim", "approve", "reject", "reset_autorun_retries"]
+    },
+    "PENDING_GOD": {
+      "allowed_actions": ["approve", "reject"],
+      "forbidden_actions": ["claim", "submit", "revoke"]
+    },
+    "APPROVED": {
+      "allowed_actions": ["revoke"],
+      "forbidden_actions": ["claim", "submit", "approve", "reject"]
+    },
+    "SCREEN_REJECTED": {
+      "allowed_actions": ["claim", "reset_autorun_retries", "criteria_change_request"],
+      "forbidden_actions": ["approve", "reject"]
+    },
+    "REJECTED_BY_GOD": {
+      "allowed_actions": ["claim", "reset_autorun_retries", "restore_version", "criteria_change_request"],
+      "forbidden_actions": ["approve", "reject"]
+    },
+    "WAITING_DISPOSITION": {
+      "by_blocking_kind": {
+        "convergence_gate": {
+          "allowed_actions": ["retryround", "abandongroup"],
+          "forbidden_actions": ["reset_autorun_retries"]
+        },
+        "no_verdict": {
+          "allowed_actions": ["retryround", "abandongroup", "reset_autorun_retries"],
+          "forbidden_actions": []
+        },
+        "retry_exhausted": {
+          "allowed_actions": ["retryround", "abandongroup", "reset_autorun_retries"],
+          "forbidden_actions": []
+        }
+      }
+    },
+    "ABANDONED": {
+      "allowed_actions": [],
+      "forbidden_actions": ["claim", "submit", "approve", "reject", "retryround", "reset_autorun_retries"]
+    }
+  },
+  "ccr_status_rules": {
+    "AWAITING_DECISION": {
+      "default": {
+        "allowed_actions": ["adjudicate_approve", "reject"],
+        "forbidden_actions": ["withdraw"]
+      },
+      "when_change_type_L1_CHANGE": {
+        "allowed_actions": ["reject", "open_delta_rfc"],
+        "forbidden_actions": ["adjudicate_approve", "review_approve", "review_reject", "withdraw"],
+        "backend_guard": "se_contracts/acceptance_contract.py:normalize_human_adjudication raises ERR_CRITERIA_ADJUDICATION_L1_REQUIRED"
+      },
+      "when_envelope_requires_independent_review": {
+        "allowed_actions": ["adjudicate_approve", "reject", "review_approve", "review_reject"],
+        "forbidden_actions": ["withdraw"]
+      },
+      "when_envelope_policy_disabled": {
+        "allowed_actions": ["adjudicate_approve", "reject"],
+        "forbidden_actions": ["review_approve", "review_reject", "withdraw"],
+        "backend_guard": "orchestrator/_engine_ccr.py:review_criteria_change raises ERR_CRITERIA_REVIEW_OUT_OF_SCOPE"
+      }
+    },
+    "APPROVED_PENDING_SCENARIO_G2": {
+      "allowed_actions": ["goto_g2"],
+      "forbidden_actions": ["reject", "adjudicate_approve", "review_approve", "review_reject", "withdraw"],
+      "backend_guard": "orchestrator/_engine_ccr.py:reject_criteria_change raises 409 ERR_EXEC_CONFLICT when prior decision exists"
+    },
+    "APPROVED": {
+      "allowed_actions": ["withdraw"],
+      "forbidden_actions": ["adjudicate_approve", "reject", "review_approve", "review_reject"]
+    },
+    "REJECTED": {
+      "allowed_actions": [],
+      "forbidden_actions": ["adjudicate_approve", "reject", "review_approve", "review_reject", "withdraw"]
+    },
+    "WITHDRAWN": {
+      "allowed_actions": [],
+      "forbidden_actions": ["adjudicate_approve", "reject", "review_approve", "review_reject", "withdraw"]
+    },
+    "RESOLVED": {
+      "allowed_actions": [],
+      "forbidden_actions": ["adjudicate_approve", "reject", "review_approve", "review_reject", "withdraw"]
+    }
+  },
+  "l2_waiting_decision_rules": {
+    "REQUIREMENT_DEFECT": {
+      "allowed_actions": ["open_cr_v2", "submit_cr", "reject_defect"],
+      "forbidden_actions": ["autorun_rework"]
+    },
+    "SPOT_CHECK": {
+      "allowed_actions": ["approve", "reject"],
+      "forbidden_actions": []
+    },
+    "SCENARIO_DISPUTE": {
+      "when_execution_owner_frozen_batch": {
+        "allowed_actions": ["reject_dispute", "open_cr_v2"],
+        "forbidden_actions": ["rewrite_scenario"],
+        "backend_guard": "orchestrator/_engine_gates.py:_apply_g2_rewrite_scenario raises ERR_ACCEPTANCE_BATCH_ACTIVE"
+      },
+      "when_orchestrator_owner_or_undispatched": {
+        "allowed_actions": ["rewrite_scenario", "reject_dispute"],
+        "forbidden_actions": []
+      }
+    }
+  },
+  "l2_project_state": {
+    "AWAITING_TECH_CONFIRM": {
+      "allowed_actions": ["g1_confirm"],
+      "studio_attention_kind": "l2_gate"
+    },
+    "RUNNING": {
+      "allowed_actions": ["step", "dispatch", "pause", "cancel_running"]
+    },
+    "PAUSED": {
+      "allowed_actions": ["resume"]
+    },
+    "BLOCKED": {
+      "allowed_actions": ["resume", "g2_rework", "open_cr_v2"],
+      "studio_attention_kind": "l2_blocked",
+      "l2_action_bar_required": true
+    },
+    "QA_FAILED": {
+      "allowed_actions": ["resume", "open_cr_v2", "goto_governance"],
+      "studio_attention_kind": "qa_failed",
+      "l2_action_bar_required": true
+    },
+    "AWAITING_RELEASE": {
+      "allowed_actions": ["g4_approve_release", "g4_reject_tasks"],
+      "studio_attention_kind": "l2_gate"
+    },
+    "RELEASED": {
+      "allowed_actions": ["open_cr_v2"]
+    }
+  },
+  "payload_contracts": {
+    "l3_criteria_change_request": {
+      "endpoint": "POST /api/projects/{project_id}/execution/criteria_change_request",
+      "request_id_format": "uuid",
+      "valid_change_types": [
+        "CLARIFY",
+        "TIGHTEN",
+        "EQUIVALENT_MEASUREMENT",
+        "IN_ENVELOPE_TARGET",
+        "RELAX_OUT_OF_ENVELOPE",
+        "L1_CHANGE"
+      ],
+      "forbidden_legacy_change_types": ["THRESHOLD_TUNING", "SCENARIO_CLARIFY"],
+      "required_request_fields": [
+        "request_id",
+        "task_id",
+        "acceptance_basis_sha256",
+        "acceptance_contract_sha256",
+        "ac_id",
+        "source_req_id",
+        "source_ac_id",
+        "original_standard",
+        "change_type",
+        "proposed_standard",
+        "replacement_verification",
+        "preserved_invariants",
+        "risk_and_impact",
+        "reproduction",
+        "attempt",
+        "attempt_count",
+        "attempted_solutions",
+        "evidence"
+      ],
+      "evidence_item_fields": ["check_id", "path", "sha256"]
+    },
+    "l2_descoping": {
+      "endpoint": "POST /api/projects/{project_id}/descoping",
+      "required_fields": ["available_hours", "estimated_remaining_hours"],
+      "optional_fields": ["note"],
+      "response_failure_statuses": ["invalid_report"]
+    },
+    "l2_ccr_review": {
+      "endpoint": "POST /api/projects/{project_id}/execution/criteria-change-requests/{request_id}/review",
+      "required_fields": ["reviewer", "reviewer_role", "decision", "reason", "scope", "plan_sha256", "acceptance_basis_sha256"],
+      "valid_reviewer_roles": ["independent_qa", "human_director"],
+      "valid_decisions": ["APPROVE", "REJECT"],
+      "approve_requires_evidence_sha256_hex64": true
+    },
+    "l2_ccr_reject": {
+      "endpoint": "POST /api/projects/{project_id}/execution/criteria-change-requests/{request_id}/reject",
+      "required_fields": ["actor", "reason"],
+      "signature_required": false
+    },
+    "l2_ccr_adjudicate": {
+      "endpoint": "POST /api/projects/{project_id}/execution/criteria-change-requests/{request_id}/adjudicate",
+      "required_fields": ["actor", "signature", "decision", "reason", "request_sha256", "expected_plan_sha256", "expected_acceptance_basis_sha256"]
+    },
+    "l2_ccr_withdraw": {
+      "endpoint": "POST /api/projects/{project_id}/execution/criteria-change-requests/{request_id}/withdraw",
+      "required_fields": ["actor", "signature", "reason", "group_id", "authorization_id", "expected_plan_sha256", "expected_acceptance_basis_sha256"]
+    },
+    "l2_build_smoke_response": {
+      "endpoint": "POST /api/projects/{project_id}/checks/build-smoke",
+      "response_fields": ["ok", "record", "log_path", "evidence_path"],
+      "result_field_path": "record.result"
+    },
+    "live_status_response": {
+      "endpoint": "GET /api/projects/{project_id}/live-status",
+      "budget_path": "capacity.budget",
+      "budget_fields": ["blocked", "reason", "cost_used", "cost_cap", "calls_used", "calls_cap"],
+      "qa_final_fields": [
+        "verdict",
+        "status",
+        "passed",
+        "release_eligible",
+        "verification_mode",
+        "verdict_reason",
+        "stale",
+        "blocking_reasons",
+        "release_blockers",
+        "l2_error",
+        "release_gate_error",
+        "reviewer_model",
+        "l2_decision",
+        "l2_summary",
+        "l2_notes",
+        "l2_findings",
+        "suggested_reject_groups"
+      ],
+      "active_autorun_qa_final_fields": ["action", "group_id", "label", "stage", "stage_label", "current", "total"],
+      "qa_final_stage_event": {
+        "event_type": "qa_final_stage",
+        "payload_fields": ["stage", "label", "current", "total", "group_id", "status"]
+      },
+      "rejected_package_fields": ["group_id", "title", "status", "code", "raw_detail", "finding_count", "requirement_defects"]
+    },
+    "run_qa_final": {
+      "endpoint": "POST /api/projects/{project_id}/execution/run_qa_final",
+      "optional_fields": ["async"],
+      "async_response_status": 202,
+      "async_response_fields": ["ok", "accepted", "action", "project_id", "job_id", "status", "job_url"],
+      "job_poll_fields": ["job_id", "status", "stage", "stage_label", "result", "error"],
+      "sync_compat_statuses": [200, 422]
+    },
+    "known_integration_error_codes": {
+      "E8_BUILD_OVERWROTE_CANDIDATE": {
+        "title_zh": "构建脚本覆写了候选产物文件",
+        "evidence_fields": ["overwritten_files"]
+      }
+    },
+    "studio_failover_response": {
+      "endpoint": "POST /api/studio/model-pool/failover",
+      "autorun_fields": ["accepted", "job_id", "status"]
+    }
+  }
+}

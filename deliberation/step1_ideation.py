@@ -8,7 +8,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
-from .plain_language import HUMAN_DIRECTIVES_PROMPT_RULE
+from .plain_language import (
+    HUMAN_DIRECTIVES_PROMPT_RULE,
+    MICRO_2D_IDEATION_EXEMPTION_RULE,
+    MICRO_2D_SCOPE_GUARD_RULE,
+    micro_2d_rule,
+)
 from .schemas import (
     AngleCard,
     DeliberationError,
@@ -356,6 +361,60 @@ def draw_and_screen_pillar_cards(
             yellow_shrink_plan=d.get("yellow_shrink_plan") if lvl == "YELLOW" else None,
         )
 
+    ref_games = [
+        a.value
+        for a in (boundary.explicit_anchors or [])
+        if a.key in ("对标参考游戏", "reference_game") and str(a.value).strip()
+    ]
+    art_styles = [
+        str(a.value).strip()
+        for a in (boundary.explicit_anchors or [])
+        if a.key in ("美术风格", "art_style") and str(a.value).strip()
+    ]
+    locked_art_style = " / ".join(dict.fromkeys(art_styles))
+    session_durations = [
+        str(a.value).strip()
+        for a in (boundary.explicit_anchors or [])
+        if a.key in ("单局时长", "session_duration") and str(a.value).strip()
+    ]
+    locked_session_duration = " / ".join(dict.fromkeys(session_durations))
+    anchors_brief = [
+        {"key": a.key, "value": a.value, "source_quote": a.source_quote}
+        for a in (boundary.explicit_anchors or [])
+    ]
+    ref_game_rule = (
+        f"注意：用户指定了对标/参考游戏 {ref_games}。"
+        "你必须将其识别为【游戏体验与机制对标对象】（即便名称带口语化或错别字，也应理解为同类代表作/参考作），"
+        "提取该类游戏的核心循环、节奏与视觉观感来做创新变体，严禁将其拆成字面无关词或忽视对标关系！"
+        if ref_games
+        else ""
+    )
+    locked_art_rule = (
+        f"硬约束：用户已明确锁定美术风格为「{locked_art_style}」。"
+        "所有美术创意卡必须在该画风内部细分色板、轮廓线质感、动态/受击反馈与 UI 层次，"
+        "严禁推翻或替换为写实、极简几何、冷峻剖面等冲突画风！"
+        "随机视角词仅作构图或细节灵感，不可凌驾于已锁定画风之上。"
+        if pillar == "art" and locked_art_style
+        else ""
+    )
+    locked_duration_rule = (
+        f"硬约束：用户已明确锁定单局时长为「{locked_session_duration}」。"
+        "玩法卡必须围绕该时长设计 3 秒上手→高频正反馈→核心抉择→干脆结算重开的紧凑微循环，"
+        "严禁硬塞重度长局系统。"
+        if pillar == "gameplay" and locked_session_duration
+        else ""
+    )
+    refine_angle_rule = (
+        "模式说明（refine 细化模式）：所选视角卡仅作为「细化切入点建议（非硬性模板）」，"
+        "请优先忠于用户原始种子、对标参考游戏与已锁定锚点，绝不可为了迎合随机视角而扭曲核心题材或推翻锁定设定！"
+        if boundary.ideation_mode == "refine"
+        else ""
+    )
+    micro_rule = micro_2d_rule(
+        boundary.scope_tier,
+        f"{MICRO_2D_SCOPE_GUARD_RULE}{MICRO_2D_IDEATION_EXEMPTION_RULE}",
+    )
+
     def _draw_one(idx: int, angle: AngleCard, refine_variant: Optional[str]) -> IdeaCard:
         adapter = pool[idx % len(pool)]
         screen_hint = (
@@ -368,6 +427,11 @@ def draw_and_screen_pillar_cards(
             f"职责边界：{profile['scope_focus']}"
             f"严格越界禁令：{profile['forbid_bleed']}"
             f"{upstream_rule}"
+            f"{ref_game_rule}"
+            f"{locked_art_rule}"
+            f"{locked_duration_rule}"
+            f"{refine_angle_rule}"
+            f"{micro_rule}"
             f"若本维度融合区（tray_cards）里已有挑好的同维候选牌，可与之形成同维度互补，但绝不雷同。"
             "严格返回 JSON：{title, pitch, card_role_hint, core_verb, tension_tradeoff, angle_hook"
             + (", feasibility, screen_note, yellow_shrink_plan" if use_inline_screen else "")
@@ -384,6 +448,11 @@ def draw_and_screen_pillar_cards(
             "project_id": boundary.project_id,
             "project_name": boundary.project_name,
             "seed_idea": boundary.seed_idea,
+            "ideation_mode": boundary.ideation_mode,
+            "explicit_anchors": anchors_brief,
+            "reference_games": ref_games,
+            "locked_art_style": locked_art_style,
+            "locked_session_duration": locked_session_duration,
             "negatives": boundary.negatives,
             "pillar": pillar,
             "upstream_pillar_summary": upstream_block or upstream_pillar_summary,
@@ -392,6 +461,7 @@ def draw_and_screen_pillar_cards(
             "angle": angle.model_dump(mode="json"),
             "reroll_count": reroll_count,
             "refine_variant": refine_variant,
+            **({"scope_tier": boundary.scope_tier} if micro_rule else {}),
         }
         resp = adapter.invoke("step1_draw_card", sys_prompt, payload)
         if not resp.ok:
@@ -418,6 +488,11 @@ def draw_and_screen_pillar_cards(
             f"职责边界：{profile['scope_focus']}"
             f"严格越界禁令：{profile['forbid_bleed']}"
             f"{upstream_rule}"
+            f"{ref_game_rule}"
+            f"{locked_art_rule}"
+            f"{locked_duration_rule}"
+            f"{refine_angle_rule}"
+            f"{micro_rule}"
             f"请严格按输入 angles 列表的顺序，一次性产出 {n_cards} 张彼此气质迥异、绝不雷同的【{p_zh}】卡片。"
             '严格只输出一个合法 JSON 对象：{"cards": [{"angle_id": str, "title": str, "pitch": str, '
             '"card_role_hint": "main"|"rule_mutator"|"flavor_plugin", "core_verb": str, '
@@ -444,6 +519,11 @@ def draw_and_screen_pillar_cards(
         payload: Dict[str, Any] = {
             "project_name": boundary.project_name,
             "seed_idea": boundary.seed_idea,
+            "ideation_mode": boundary.ideation_mode,
+            "explicit_anchors": anchors_brief,
+            "reference_games": ref_games,
+            "locked_art_style": locked_art_style,
+            "locked_session_duration": locked_session_duration,
             "scope_tier": boundary.scope_tier,
             "negatives": boundary.negatives,
             "pillar": pillar,
@@ -567,6 +647,7 @@ def draw_and_screen_pillar_cards(
             (
                 f"你是{profile['judge_role']}，当前只审核【{p_zh} ({pillar})】维度的卡片。"
                 f"{profile['judge_criteria']}"
+                f"{micro_rule}"
                 '严格只输出一个合法 JSON 对象：{"screen_results": [{"card_id": str, "feasibility": "GREEN"|"YELLOW"|"RED", '
                 '"target_audience": str, "ten_sec_hook": str, "screen_note": str, "yellow_shrink_plan": str|null}]}。'
                 "card_id 必须原样保留输入卡片的 card_id。"
@@ -575,6 +656,8 @@ def draw_and_screen_pillar_cards(
                 "scope_tier": boundary.scope_tier,
                 "negatives": boundary.negatives,
                 "pillar": pillar,
+                "locked_art_style": locked_art_style,
+                "locked_session_duration": locked_session_duration,
                 "upstream_locked_pillars": upstream_list,
                 "cards": [c.model_dump(mode="json") for c in cards],
             },
@@ -721,6 +804,11 @@ def _run_fusion_over_cards(
     upstream_locked_pillars: Optional[Sequence[Dict[str, Any]]] = None,
     primary_card_id: Optional[str] = None,
     human_directives: Optional[Sequence[str]] = None,
+    locked_art_style: str = "",
+    locked_session_duration: str = "",
+    reference_games: Optional[Sequence[str]] = None,
+    ideation_mode: str = "",
+    scope_tier: str = "",
     emit: Optional[LiveEmitter] = None,
 ) -> FusionCheckResult:
     """四维度专属融合检验（玩法主次挂载 / 叙事切面编织 / 美术基底+表现 / 音频底色+点缀）并输出融合定调预览。"""
@@ -787,15 +875,35 @@ def _run_fusion_over_cards(
         "upstream_locked_pillars": list(upstream_locked_pillars or []),
         "selected_cards": [c.model_dump(mode="json") for c in ordered_cards],
         "human_directives": directives,
+        "locked_art_style": locked_art_style,
+        "locked_session_duration": locked_session_duration,
+        "reference_games": list(reference_games or []),
+        "ideation_mode": ideation_mode,
+        **({"scope_tier": scope_tier} if scope_tier else {}),
     }
+    fusion_anchor_rule = ""
+    if pillar_label == "art" and locked_art_style:
+        fusion_anchor_rule += (
+            f"硬约束：用户已锁定美术风格为「{locked_art_style}」，融合定调必须在同一画风内部统合色板、线稿与演出层次，严禁替换或漂移成冲突画风！"
+        )
+    if pillar_label == "gameplay" and locked_session_duration:
+        fusion_anchor_rule += (
+            f"硬约束：用户已锁定单局时长为「{locked_session_duration}」，融合定调必须保持紧凑短局微循环，严禁塞入重度长局系统！"
+        )
     if f_rule["requires_primary"]:
         fusion_payload["primary_card"] = ordered_cards[0].model_dump(mode="json")
         fusion_payload["secondary_cards"] = [c.model_dump(mode="json") for c in ordered_cards[1:]]
+    micro_fusion_rule = micro_2d_rule(
+        scope_tier,
+        f"{MICRO_2D_SCOPE_GUARD_RULE}{MICRO_2D_IDEATION_EXEMPTION_RULE}",
+    )
 
     resp = judge.invoke(
         "step1_fusion_check",
         (
             f"你是【{f_zh} ({pillar_label})】同维度融合判官与定调合稿专家。{f_rule['judge_instruction']}"
+            f"{fusion_anchor_rule}"
+            f"{micro_fusion_rule}"
             f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
             f"遍历全部 C(N,2) 组「{f_zh}」卡片组合（严禁混入其他维度视角，仅把前置锁定维度作为气质背景参考），对每一对给出 verdict："
             "COMPATIBLE | ADAPTABLE（附 1 句同维度融合边界约束 adaptation_constraint）| INCOMPATIBLE。"
@@ -903,6 +1011,11 @@ def run_step1_fusion_check(
     sub_card_ids: List[str],
     registry: AdapterRegistry,
     human_directives: Optional[Sequence[str]] = None,
+    locked_art_style: str = "",
+    locked_session_duration: str = "",
+    reference_games: Optional[Sequence[str]] = None,
+    ideation_mode: str = "",
+    scope_tier: str = "",
 ) -> FusionCheckResult:
     """兼容单柱主+副融合接口。"""
     clean_subs = [cid for cid in dict.fromkeys(sub_card_ids) if cid != main_card_id]
@@ -925,6 +1038,11 @@ def run_step1_fusion_check(
         max_cards=3,
         primary_card_id=main_card_id,
         human_directives=human_directives,
+        locked_art_style=locked_art_style,
+        locked_session_duration=locked_session_duration,
+        reference_games=reference_games,
+        ideation_mode=ideation_mode,
+        scope_tier=scope_tier,
     )
 
 
@@ -937,6 +1055,11 @@ def run_step1_tray_fusion_check(
     upstream_locked_pillars: Optional[Sequence[Dict[str, Any]]] = None,
     primary_card_id: Optional[str] = None,
     human_directives: Optional[Sequence[str]] = None,
+    locked_art_style: str = "",
+    locked_session_duration: str = "",
+    reference_games: Optional[Sequence[str]] = None,
+    ideation_mode: str = "",
+    scope_tier: str = "",
     emit: Optional[LiveEmitter] = None,
 ) -> FusionCheckResult:
     """本维度融合区检验（按玩法/叙事/美术/音频各自融合规则校验并合成定调预览）。"""
@@ -958,5 +1081,10 @@ def run_step1_tray_fusion_check(
         upstream_locked_pillars=upstream_locked_pillars,
         primary_card_id=primary_card_id,
         human_directives=human_directives,
+        locked_art_style=locked_art_style,
+        locked_session_duration=locked_session_duration,
+        reference_games=reference_games,
+        ideation_mode=ideation_mode,
+        scope_tier=scope_tier,
         emit=emit,
     )

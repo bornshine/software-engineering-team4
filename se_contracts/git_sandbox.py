@@ -23,7 +23,14 @@ class GitSandbox:
 
     def _check_git(self) -> bool:
         try:
-            res = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=5)
+            res = subprocess.run(
+                ["git", "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
             return res.returncode == 0
         except Exception:
             return False

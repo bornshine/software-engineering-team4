@@ -185,6 +185,30 @@ export function startGame() {
   if (typeof document === "undefined") return { systems, started: false };
   let progress = 0;
   if (typeof document.getElementById === "function") {
+    const app = document.getElementById("app");
+    const canvas = document.getElementById("game-canvas");
+    const ctx = canvas && typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+    const drawFrame = (label, bg) => {
+      if (!ctx || !canvas) return;
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#f3ede0";
+      ctx.font = "14px sans-serif";
+      ctx.fillText(label, 12, 24);
+    };
+    drawFrame("state: playing", "#1f2428");
+    if (app && typeof document.createElement === "function" && typeof app.appendChild === "function") {
+      const sprite = document.createElement("img");
+      sprite.src = resolveAssetPath("game/assets/art/art-001/art-001_01.svg");
+      sprite.alt = "art-001";
+      sprite.width = 32;
+      sprite.height = 32;
+      app.appendChild(sprite);
+      const audioEl = document.createElement("audio");
+      audioEl.src = resolveAssetPath("game/assets/audio/aud-001/aud-001_01.wav");
+      audioEl.preload = "auto";
+      app.appendChild(audioEl);
+    }
     const button = document.getElementById("go");
     const output = document.getElementById("state");
     if (button && output) {
@@ -194,6 +218,7 @@ export function startGame() {
         const nextState = progress >= 1 ? "won" : "playing";
         output.textContent = nextState;
         output.dataset.gameState = nextState;
+        drawFrame(`state: ${nextState} #${progress}`, "#2c5e3b");
       });
     }
   }

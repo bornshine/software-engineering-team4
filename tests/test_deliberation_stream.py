@@ -16,6 +16,7 @@ from unittest import mock
 
 from deliberation.adapters import api_adapter
 from deliberation.adapters.api_adapter import ApiRuntimeAdapter
+from se_llm.http_client import reset_endpoint_param_caps
 
 
 def _make_adapter() -> ApiRuntimeAdapter:
@@ -57,6 +58,12 @@ def _sse_chunk(content: str = "", finish_reason=None) -> str:
 
 
 class TestStreamSupport(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_endpoint_param_caps()
+
+    def tearDown(self) -> None:
+        reset_endpoint_param_caps()
+
     def test_request_body_includes_stream_by_default(self):
         adapter = _make_adapter()
         req, protocol = adapter._build_http_request("sk-test", "step2", "sys", {"a": 1})

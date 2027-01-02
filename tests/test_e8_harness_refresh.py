@@ -27,7 +27,7 @@ from orchestrator import e8_receiver
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from orchestrator.e8_receiver import receive_e8_package
-from orchestrator.workspace_manager import WorkspaceManager
+from se_contracts.integration_workspace import WorkspaceManager
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.scenario_runner import refresh_authoritative_replay_harness
 from se_contracts.schemas import (
@@ -119,7 +119,7 @@ class TestRefreshHelper(unittest.TestCase):
             runtime_text = (work / "game" / "tools" / "rule_runtime.mjs").read_text(encoding="utf-8")
             self.assertEqual(runtime_text, RULE_RUNTIME_TEMPLATE.read_text(encoding="utf-8"))
             combined = refreshed + "\n" + runtime_text
-            self.assertIn("rule.mode && action.mode", combined)
+            self.assertIn("ruleMode !== actMode", combined)
             self.assertIn("whenStateConditionMatches", combined)
             self.assertIn('op === "eq"', combined)
             self.assertEqual(sibling.read_text(encoding="utf-8"), "// keep me\n")
@@ -138,6 +138,9 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
 
     def _seed_main_workspace(self) -> None:
         ws = self.engine.workspace_mgr.main_workspace(PROJECT)
+        sys001_input = next(
+            i.id for i in self.session.state_events.inputs if i.req_id == "SYS-001"
+        )
         harness = ws / "game" / "tools" / "scenario_replay.mjs"
         harness.parent.mkdir(parents=True, exist_ok=True)
         harness.write_text(STALE_HARNESS, encoding="utf-8", newline="\n")
@@ -164,7 +167,7 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
             "req_id": "SYS-001",
             "covers": ["SYS-001-AC1"],
             "initial_state": {"ST_WATER_CURSE_STAGE": 0},
-            "steps": [{"frame": 1, "actions": [{"input": "IN_CONCEAL_DISGUISE"}]}],
+            "steps": [{"frame": 1, "actions": [{"input": sys001_input}]}],
             "expect": {
                 "final_state": {"ST_WATER_CURSE_STAGE": 1},
                 "events_include": ["EVT_DRINK_RIVER_WATER"],
@@ -192,18 +195,22 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
 
     def test_production_e8_refreshes_harness_before_l1_and_when_state_eq_passes(self) -> None:
         self._seed_main_workspace()
+        sys001_inputs = [
+            i.id for i in self.session.state_events.inputs if i.req_id == "SYS-001"
+        ]
+        sys001_input = sys001_inputs[0]
         self.session.tech_profile.runtime_harness["scenario_replay"] = (
             "node tools/scenario_replay.mjs {scenario_file}"
         )
 
         impl = {
             "req_id": "SYS-001",
-            "inputs": ["IN_CONCEAL_DISGUISE", "IN_SPRING_SAMPLE_SAMPLE"],
+            "inputs": sys001_inputs,
             "states": ["ST_WATER_CURSE_STAGE"],
             "events": ["EVT_DRINK_RIVER_WATER", "EVT_BREAK_CURSE"],
             "transitions": [
                 {
-                    "on_input": "IN_CONCEAL_DISGUISE",
+                    "on_input": sys001_input,
                     "when_state": {"ST_WATER_CURSE_STAGE": {"eq": 0}},
                     "set_state": {"ST_WATER_CURSE_STAGE": 1},
                     "emit_events": ["EVT_DRINK_RIVER_WATER"],
@@ -265,7 +272,7 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
         runtime_template = RULE_RUNTIME_TEMPLATE.read_text(encoding="utf-8")
         self.assertEqual(observed.get("rule_runtime_during_l1"), runtime_template)
         self.assertIn('from "./rule_runtime.mjs"', observed["harness_during_l1"])
-        self.assertIn("rule.mode && action.mode", runtime_template)
+        self.assertIn("ruleMode !== actMode", runtime_template)
         self.assertIn("whenStateConditionMatches", runtime_template)
         self.assertIn('op === "eq"', runtime_template)
 

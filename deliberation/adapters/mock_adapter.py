@@ -24,17 +24,13 @@ def _short_topic(seed: str, project_name: str = "") -> str:
     return candidate or "这个题材"
 
 
-def _is_nverguo(seed: str, project_id: str) -> bool:
-    blob = f"{seed} {project_id}".lower()
-    return any(k in blob for k in ("女儿国", "子母河", "西游", "nverguo", "xiyou"))
-
 
 class MockRuntimeAdapter:
     """
     确定性、零外部依赖的高保真仿真底座：
     - 离线演示 / CI 单测 / 无 API Key 体验全流程时启用；
     - 根据用户输入的 seed_idea 与抽到的纯角度词动态组装可玩内容，
-      对内置演示题材（西游·女儿国）与任意自定义灵感均能跑通 Step 0~5 及 Delta RFC。
+    对任意自定义灵感均能跑通 Step 0~5 及 Delta RFC。
     """
 
     mode = "mock"
@@ -681,16 +677,6 @@ class MockRuntimeAdapter:
     def _handle_step2_pillar_brief(self, data: Dict[str, Any]) -> Dict[str, Any]:
         pillar = str(data.get("pillar", "narrative"))
         seed = str(data.get("seed_idea", ""))
-        if _is_nverguo(seed, str(data.get("project_id", ""))):
-            return {
-                "pillar": pillar,
-                "author_role": f"specialist:{pillar}",
-                "statements": [
-                    "核心情绪必须守住「体面礼法下的无声试探」，绝不滑向低俗猎奇或拔刀打怪。",
-                    "女儿国国主是借势撬动旧礼法的冷静掌局者，台词克制古雅、留白有力。",
-                    "所有机制（印记隐瞒、朱砂呈词）必须天然承载人物心理拉扯，而非孤立刷数值。",
-                ],
-            }
         topic = _short_topic(seed)
         return {
             "pillar": pillar,
@@ -710,169 +696,6 @@ class MockRuntimeAdapter:
         lead_pillars = boundary.get("lead_pillars", ["narrative", "gameplay"])
         p0 = lead_pillars[0] if lead_pillars else "narrative"
         p1 = lead_pillars[1] if len(lead_pillars) > 1 else "gameplay"
-
-        if _is_nverguo(seed, project_id):
-            return {
-                "milestone_scope": "vertical_slice_act1",
-                "core_loop_overview": "渡口误饮初染因果印记 → 昼间大殿呈词盖印与太师博弈控制疑心值 → 夜间宵禁搜证寻真落胎泉 → 七日内破咒或走向终局摊牌。",
-                "root": {
-                    "commercial_positioning": "中小成本水墨工笔 2D 宫廷博弈叙事切片（定价区间 28~42 元，核心游玩 45~90 分钟高复玩）",
-                    "ten_sec_store_pitch": "误饮子母河水的七日朝堂问心局：一手遮掩体征异变，一手以朱砂呈词在冷静国主与太师间借礼破局。",
-                    "core_experience_promise": "克制窒息的无声礼教博弈与孤注一掷的清醒抉择，绝非打怪掉血或低俗闹剧。",
-                    "shared_entities": [
-                        {"entity_id": "ENT_HERO", "name": "取经人代表", "role_summary": "玩家扮演的过境破局者"},
-                        {"entity_id": "ENT_QUEEN", "name": "女儿国主", "role_summary": "借外来变数撬动旧礼法的冷静掌局者"},
-                        {"entity_id": "ENT_PRECEPTOR", "name": "太师", "role_summary": "旧礼法秩序维护者，压迫感来源"},
-                    ],
-                    "system_global_constraints": {
-                        "non_functional_targets": {
-                            "target_frame_rate_hz": 60,
-                            "input_to_feedback_max_ms": 80,
-                            "deterministic_save_load": True,
-                            "base_aspect_ratio": "16:9",
-                            "min_supported_resolution": "1280x720",
-                        },
-                        "shared_entity_dictionary": [
-                            {"entity_id": "ENT_HERO", "name": "取经人代表"},
-                            {"entity_id": "ENT_QUEEN", "name": "女儿国主"},
-                            {"entity_id": "ENT_PRECEPTOR", "name": "太师"},
-                        ],
-                        "architecture_boundaries": [
-                            "所有状态迁移与数值判定必须纯数据驱动且可脱离画面独立回放验证。",
-                            "禁止依赖任何联网服务器或外部云端存档服务，纯单机离线运行。",
-                        ],
-                    },
-                    "narrative_global_constraints": {
-                        "core_theme": "体面礼法之下的双向试探与清醒抉择",
-                        "world_laws": [
-                            "女儿国国主并非恋爱脑反派，而是借外来变数撬动太师旧礼法的冷静掌局者。",
-                            "严禁将女儿国降格为低俗猎奇笑料，全文本保持克制古雅的试探张力。",
-                        ],
-                        "tone_samples": {
-                            "good_examples": [
-                                {"speaker": "女儿国主", "line": "子母河水映的从来不是身孕，是过境之人不敢落笔的真话。"}
-                            ],
-                            "forbidden_examples": [
-                                {"line": "哈哈你个大男人怎么怀孕啦，快留下来当我的压寨夫君吧！", "reason": "违背克制博弈基调，滑向脸谱化低俗套路。"}
-                            ],
-                        },
-                    },
-                    "art_global_constraints": {
-                        "visual_direction": "中小体量水墨工笔 2D 风格化（宣纸纹理底 + 简洁剪影分层 + 朱砂功能色聚焦）",
-                        "camera_framing": "固定 2D 平面舞台剧透视，前景案台与中景立绘强图底分离",
-                        "color_palette": {
-                            "primary_bg": "#F3EDE0",
-                            "ink_structural": "#1F2428",
-                            "accent_signal": "#B83227",
-                            "curse_tint": "#2E6F7E",
-                        },
-                        "visual_anti_rules": [
-                            "严禁写实 PBR 质感、3D 写实骨骼模型与高饱和霓虹光污染。",
-                            "严禁复杂逐帧长片过场动画，立绘情绪切换采用差分表情+轻度呼吸位移动效。",
-                        ],
-                    },
-                    "audio_global_constraints": {
-                        "sonic_identity": "极简古琴、箫与木鱼/石磬点缀；克制留白，绝不堆砌交响史诗铜管",
-                        "loudness_hierarchy": [
-                            "第一层（最清晰）：呈词盖印、暴露警报等交互反馈 SFX",
-                            "第二层：环境底噪（微弱流水/殿堂风声）与极简古琴 BGM",
-                        ],
-                        "audio_anti_rules": [
-                            "严禁全程密集打击乐或现代电子合成器音色。",
-                            "严禁任何无触发事件的纯装饰长音频资产。",
-                        ],
-                    },
-                },
-                "symbol_registry": {
-                    "states": [
-                        {"id": "ST_WATER_CURSE_STAGE", "value_type": "enum_int(0..3)", "owner_sys": "SYS-001", "meaning": "子母河因果印记阶段：0未染 / 1微澜 / 2显相 / 3满溢"},
-                        {"id": "ST_COURT_SUSPICION", "value_type": "int(0..100)", "owner_sys": "SYS-002", "meaning": "朝堂对取经人一行身份的实时疑心值"},
-                    ],
-                    "events": [
-                        {"id": "EVT_DRINK_RIVER_WATER", "owner_sys": "SYS-001", "meaning": "角色误饮子母河水并初染印记"},
-                        {"id": "EVT_BREAK_CURSE", "owner_sys": "SYS-001", "meaning": "成功以真品落胎泉破除因果印记"},
-                        {"id": "EVT_DEBATE_EXPOSED", "owner_sys": "SYS-002", "meaning": "身份暴露或疑心值满溢触发的朝堂危机事件"},
-                    ],
-                    "inputs": [
-                        {"id": "IN_CHOOSE_CONCEAL", "owner_sys": "SYS-001", "description": "玩家在朝议中选择「隐瞒/伪装」对话选项"},
-                        {"id": "IN_USE_SPRING_SAMPLE", "owner_sys": "SYS-001", "description": "玩家在宵禁阶段使用「落胎泉试样」道具"},
-                        {"id": "IN_SUBMIT_EVIDENCE", "owner_sys": "SYS-002", "description": "玩家向案台呈递证物卡并盖下朱砂印确认"},
-                        {"id": "IN_ADVANCE_PHASE", "owner_sys": "SYS-002", "description": "昼夜阶段切换指令（第 1 日至第 7 日）"},
-                    ],
-                },
-                "systems": [
-                    {
-                        "sys_id": "SYS-001",
-                        "tree_path": "SYSTEMS/SYS-001",
-                        "gdd_id": "GDD-M01",
-                        "title": "子母河因果印记与体征隐瞒机制",
-                        "pillar_origin": p0,
-                        "priority": "P0",
-                        "focus_tier": "FLOW",
-                        "onboarding_phase": "first_5min",
-                        "concept_count": 1,
-                        "brief_goal": "3 阶段因果印记状态机，隐瞒升档、真品落胎泉清零锁定。",
-                        "needs_common_ui_art": True,
-                        "needs_common_sfx": True,
-                    },
-                    {
-                        "sys_id": "SYS-002",
-                        "tree_path": "SYSTEMS/SYS-002",
-                        "gdd_id": "GDD-M02",
-                        "title": "七日朝议质询与朱砂呈词循环",
-                        "pillar_origin": p1,
-                        "priority": "P0",
-                        "focus_tier": "ANCHOR",
-                        "onboarding_phase": "first_5min",
-                        "concept_count": 1,
-                        "brief_goal": "本作唯一高光记忆位：昼间呈递证物盖朱砂印博弈疑心值，夜间宵禁筹措。",
-                        "needs_common_ui_art": False,
-                        "needs_common_sfx": False,
-                    },
-                ],
-                "world_regions": [
-                    {
-                        "region_id": "A_river_ferry",
-                        "tree_path": "WORLD/A_river_ferry",
-                        "title": "子母河渡口",
-                        "shared_kit_summary": "熟宣淡墨河岸前景、水纹微动层",
-                        "shared_npc_pool": ["ENT_HERO"],
-                        "region_bgm_summary": "微弱流水底噪与零星古琴泛音",
-                        "leaves": [
-                            {
-                                "scene_id": "A1_drink_water",
-                                "tree_path": "WORLD/A_river_ferry/A1_drink_water",
-                                "title": "渡口误饮与初染印记",
-                                "linked_gdd_refs": ["GDD-M01"],
-                                "lead_discipline": "narrative",
-                                "onboarding_phase": "first_5min",
-                                "needs": {"system": True, "narrative": True, "art": False, "audio": False},
-                                "delta_brief": "承接初饮子母河水与三阶段异变心理独白组。",
-                            }
-                        ],
-                    },
-                    {
-                        "region_id": "B_royal_court",
-                        "tree_path": "WORLD/B_royal_court",
-                        "title": "女儿国朝堂大殿",
-                        "shared_kit_summary": "固定舞台透视前景案台、朱砂印盒与中景角色立绘位",
-                        "shared_npc_pool": ["ENT_HERO", "ENT_QUEEN", "ENT_PRECEPTOR"],
-                        "region_bgm_summary": "2 轨无缝古琴/箫循环（常态轨 + 高疑心紧绷弦音轨）",
-                        "leaves": [
-                            {
-                                "scene_id": "B1_morning_debate",
-                                "tree_path": "WORLD/B_royal_court/B1_morning_debate",
-                                "title": "昼间朝议质询与摊牌对峙",
-                                "linked_gdd_refs": ["GDD-M02"],
-                                "lead_discipline": "narrative",
-                                "onboarding_phase": "first_5min",
-                                "needs": {"system": True, "narrative": True, "art": True, "audio": True},
-                                "delta_brief": "承载高/中/低疑心太师质询剧本、国主与太师差分立绘及疑心音乐层。",
-                            }
-                        ],
-                    },
-                ],
-            }
 
         # 通用项目动态骨架
         topic = _short_topic(seed)
@@ -918,6 +741,22 @@ class MockRuntimeAdapter:
                 "art_global_constraints": {
                     "visual_direction": "中小体量 2D 风格化分层视觉（低饱和背景 + 强功能色聚焦）",
                     "camera_framing": "固定 2D 舞台透视，前景交互区与中景角色强图底分离",
+                    "render_mode": "procedural_vector",
+                    "palette_tokens": {
+                        "page_bg": "#181A1F",
+                        "stage_bg": "#181A1F",
+                        "surface_card": "#20242C",
+                        "surface_border": "#333B49",
+                        "ink_primary": "#EAE7DF",
+                        "ink_muted": "#B9C2CC",
+                        "accent_primary": "#D4B475",
+                        "accent_secondary": "#4E8B82",
+                        "accent_highlight": "#E8D9A8",
+                        "accent_danger": "#D96C5F",
+                        "grid_line": "#2E3644",
+                    },
+                    "feedback_language": "命中/成功以短促高光与轻位移反馈，失误/失败以克制警示色和短暂印记反馈，不遮挡主判定区。",
+                    "no_obstruction_rule": "核心判定区、主操作按钮与关键读数不得被浮字、特效覆盖层或结算弹窗遮挡。",
                     "color_palette": {
                         "primary_bg": "#181A1F",
                         "ink_structural": "#EAE7DF",
@@ -1027,7 +866,7 @@ class MockRuntimeAdapter:
     def _handle_step2_review_v0(self, data: Dict[str, Any]) -> Dict[str, Any]:
         role = str(data.get("reviewer_role", "tech"))
         skel = data.get("skeleton", {})
-        first_leaf = "WORLD/A_river_ferry/A1_drink_water"
+        first_leaf = "WORLD/A_opening/A1_trigger"
         if skel.get("world_regions") and skel["world_regions"][0].get("leaves"):
             first_leaf = skel["world_regions"][0]["leaves"][0]["tree_path"]
 
@@ -1164,132 +1003,6 @@ class MockRuntimeAdapter:
         gdd_id = sys_node["gdd_id"]
         symbols = data.get("symbol_registry", {})
 
-        if _is_nverguo(seed, project_id) and sys_id == "SYS-001":
-            return {
-                "anchor_heading": "## 2.1 子母河因果印记与体征隐瞒",
-                "entry_trigger": "渡口剧情误饮子母河水触发 EVT_DRINK_RIVER_WATER",
-                "core_rules": "3阶段离散因果印记；每次隐瞒升1档，宵禁验真落胎泉清零锁定",
-                "win_exit": "七日内以真品落胎泉清零印记并保留博弈筹码",
-                "fail_exit": "印记升至3阶满溢，次日开场强制进入暴露危机 EVT_DEBATE_EXPOSED",
-                "experience_intent": "克制窒息的体征隐瞒心理拉扯（绝非打怪掉血或低俗猎奇笑料）",
-                "acceptance_oracle": "任意状态下误饮+2次隐瞒精确抵达3阶且无溢出",
-                "anchor_polish_note": "",
-                "system_deliverable": {
-                    "req_id": "SYS-001",
-                    "discipline": "system",
-                    "tree_path": "SYSTEMS/SYS-001",
-                    "title": "子母河因果印记状态机",
-                    "linked_gdd_ref": "GDD-M01",
-                    "priority": "P0",
-                    "size_hint": "M",
-                    "inputs": [
-                        "[IN_CHOOSE_CONCEAL] 玩家在朝议中选择「隐瞒/伪装」对话选项",
-                        "[IN_USE_SPRING_SAMPLE] 玩家在宵禁阶段使用「落胎泉试样」道具",
-                    ],
-                    "business_rules": [
-                        "印记状态 ST_WATER_CURSE_STAGE 仅取离散整数 0（未染）、1（微澜）、2（显相）、3（满溢）。",
-                        "触发 EVT_DRINK_RIVER_WATER 后，ST_WATER_CURSE_STAGE 从 0 立即升至 1。",
-                        "每次选择伪装隐瞒且未被当场拆穿时，ST_WATER_CURSE_STAGE 递增 1（上限 3）。",
-                        "当 ST_WATER_CURSE_STAGE 达到 3 且进入次日朝议开场前，必须触发终局暴露事件 EVT_DEBATE_EXPOSED。",
-                        "在宵禁期成功核验真品落胎泉后触发 EVT_BREAK_CURSE，ST_WATER_CURSE_STAGE 立即归 0 并锁定不可再升。",
-                    ],
-                    "edge_cases": [
-                        "若 ST_WATER_CURSE_STAGE 已为 3 时再次执行隐瞒动作，数值保持 3 不溢出，且立即转为触发 EVT_DEBATE_EXPOSED。",
-                        "若同一结算帧内同时满足 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED，强制优先结算 EVT_BREAK_CURSE。",
-                    ],
-                    "exposed_state_ids": [
-                        {"id": "ST_WATER_CURSE_STAGE", "value_type": "enum_int(0..3)", "meaning": "子母河因果印记阶段：0未染 / 1微澜 / 2显相 / 3满溢"}
-                    ],
-                    "emitted_event_ids": [
-                        {"id": "EVT_DRINK_RIVER_WATER", "meaning": "角色误饮子母河水并初染印记"},
-                        {"id": "EVT_BREAK_CURSE", "meaning": "成功以真品落胎泉破除因果印记"},
-                    ],
-                    "acceptance_criteria": [
-                        "[SYS-001-AC1][HARD] 给定初始态 0，连续输入误饮 + 2次隐瞒后 ST_WATER_CURSE_STAGE 精确等于 3。",
-                        "[SYS-001-AC2][HARD] 同帧并发 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，最终状态为 0 且不进入暴露结局。",
-                    ],
-                },
-                "common_deliverables": [
-                    {
-                        "req_id": "ART-001",
-                        "discipline": "art",
-                        "tree_path": "SYSTEMS/SYS-001",
-                        "title": "因果印记四档水墨纹样与案台状态反馈套件",
-                        "linked_gdd_ref": "GDD-M01",
-                        "priority": "P0",
-                        "size_hint": "S",
-                        "linked_state_ids": ["ST_WATER_CURSE_STAGE"],
-                        "trigger_event_ids": [],
-                        "reuse_group": "UI_INK_SEAL_SET",
-                        "deliverable_spec": "提供对应 ST_WATER_CURSE_STAGE 0/1/2/3 四档的水墨水纹叠加徽记与边缘染墨滤镜规格（2D 矢量/精灵图，共享同一底框复用）。",
-                        "acceptance_criteria": [
-                            "[ART-001-AC1][TARGET range=0.5s~1.0s target<=0.5s] 四档视觉差异在 1280x720 缩略尺度下初始目标 0.5s 内（授权最宽 1.0s）肉眼可区分，且仅用规定石青/焦墨色板。",
-                            "[ART-001-AC2][HARD] 不遮挡核心对话字幕区与呈证交互热区。",
-                        ],
-                    },
-                    {
-                        "req_id": "AUD-001",
-                        "discipline": "audio",
-                        "tree_path": "SYSTEMS/SYS-001",
-                        "title": "子母河异变与破咒音效套件",
-                        "linked_gdd_ref": "GDD-M01",
-                        "priority": "P0",
-                        "size_hint": "S",
-                        "linked_state_ids": ["ST_WATER_CURSE_STAGE"],
-                        "trigger_event_ids": ["EVT_DRINK_RIVER_WATER", "EVT_BREAK_CURSE"],
-                        "deliverable_spec": "提供初饮水声异响 SFX（1.2s）、印记每升一档的低频水滴余韵 SFX（复用变调 3 档）以及破咒清越石磬 SFX（2.0s）。",
-                        "acceptance_criteria": [
-                            "[AUD-001-AC1][HARD] EVT_DRINK_RIVER_WATER 与 EVT_BREAK_CURSE 触发反馈情绪反差鲜明，峰值不削波。"
-                        ],
-                    },
-                ],
-            }
-
-        if _is_nverguo(seed, project_id) and sys_id == "SYS-002":
-            return {
-                "anchor_heading": "## 2.2 七日朝议质询与朱砂呈词",
-                "entry_trigger": "每日昼间进入大殿朝议",
-                "core_rules": "昼间呈递证物盖印增减疑心值(0..100)，夜间宵禁搜证筹措",
-                "win_exit": "第7日昼间结束且疑心值<100进入终局分支判定",
-                "fail_exit": "疑心值>=100当帧中止质询触发 EVT_DEBATE_EXPOSED",
-                "experience_intent": "无声礼教凝视下的双向试探博弈（绝非拔刀追杀或跳吓恐怖片）",
-                "acceptance_oracle": "疑心值严格钳位[0,100]，满100当帧触发暴露事件",
-                "anchor_polish_note": "ANCHOR 微打磨：高疑心区间(>=80)落朱砂印时触发轻微手抖晕墨细节，零涨体量拉满窒息手感。",
-                "system_deliverable": {
-                    "req_id": "SYS-002",
-                    "discipline": "system",
-                    "tree_path": "SYSTEMS/SYS-002",
-                    "title": "七日朝议质询与疑心值结算系统",
-                    "linked_gdd_ref": "GDD-M02",
-                    "priority": "P0",
-                    "size_hint": "M",
-                    "inputs": [
-                        "[IN_SUBMIT_EVIDENCE] 玩家向案台呈递证物卡并盖下朱砂印确认",
-                        "[IN_ADVANCE_PHASE] 昼夜阶段切换指令（第 1 日至第 7 日）",
-                    ],
-                    "business_rules": [
-                        "朝堂疑心值 ST_COURT_SUSPICION 范围锁定为整数 0..100，初始值为 20。",
-                        "呈递与当前质询矛盾的伪证导致 ST_COURT_SUSPICION 增加 25；呈递指向太师破绽的实证减少 15。",
-                        "当 ST_COURT_SUSPICION >= 100 时立即中止当日质询并触发 EVT_DEBATE_EXPOSED。",
-                    ],
-                    "edge_cases": [
-                        "ST_COURT_SUSPICION 增减后必须截断在 [0, 100] 闭区间内。",
-                        "当第 7 日昼间质询结束且 ST_COURT_SUSPICION < 100 时，即使处于宵禁过渡点也不再触发常规递增，直接进入终局分支判定。",
-                    ],
-                    "exposed_state_ids": [
-                        {"id": "ST_COURT_SUSPICION", "value_type": "int(0..100)", "meaning": "朝堂对取经人一行身份的实时疑心值"}
-                    ],
-                    "emitted_event_ids": [
-                        {"id": "EVT_DEBATE_EXPOSED", "meaning": "身份暴露或疑心值满溢触发的朝堂危机事件"}
-                    ],
-                    "acceptance_criteria": [
-                        "[SYS-002-AC1][HARD] 呈递实证使疑心值低于 0 时精确钳位为 0；达到或超过 100 时当帧触发 EVT_DEBATE_EXPOSED。",
-                        "[SYS-002-AC2][HARD] 存读档还原任意一日质询现场时，ST_COURT_SUSPICION 与已呈递证物集合 100% 一致。",
-                    ],
-                },
-                "common_deliverables": [],
-            }
-
         # 通用项目系统节点填充
         own_states = [s for s in symbols.get("states", []) if s["owner_sys"] == sys_id]
         own_events = [e for e in symbols.get("events", []) if e["owner_sys"] == sys_id]
@@ -1400,91 +1113,10 @@ class MockRuntimeAdapter:
     def _handle_step3_fill_world_discipline(self, data: Dict[str, Any]) -> Dict[str, Any]:
         leaf = data["leaf"]
         disc = str(data["discipline"])
-        seed = str(data.get("seed_idea", ""))
-        project_id = str(data.get("project_id", ""))
         gdd_ref = leaf["linked_gdd_refs"][0] if leaf.get("linked_gdd_refs") else "GDD-M01"
         symbols = data.get("symbol_registry", {})
         all_states = [s["id"] for s in symbols.get("states", [])]
         all_events = [e["id"] for e in symbols.get("events", [])]
-
-        if _is_nverguo(seed, project_id):
-            if leaf["scene_id"] == "A1_drink_water" and disc == "narrative":
-                return {
-                    "deliverable": {
-                        "req_id": "NAR-001",
-                        "discipline": "narrative",
-                        "tree_path": leaf["tree_path"],
-                        "title": "初饮子母河水与三阶段异变心理独白组",
-                        "linked_gdd_ref": "GDD-M01",
-                        "priority": "P0",
-                        "size_hint": "S",
-                        "linked_state_ids": ["ST_WATER_CURSE_STAGE"],
-                        "trigger_event_ids": ["EVT_DRINK_RIVER_WATER", "EVT_BREAK_CURSE"],
-                        "canon_refs": ["CANON-LOC-01", "CANON-RULE-01"],
-                        "deliverable_spec": "提供印记阶段 1/2/3 各 2 组短独白（每组 ≤60 字）及破咒后的 1 段收束对话（≤120 字），严格体现从侥幸隐瞒到直面抉择的语气递进。",
-                        "acceptance_criteria": [
-                            "[NAR-001-AC1][HARD] 所有台词均符合全局克制古雅语调，无任何禁用样张风格词汇。",
-                            "[NAR-001-AC2][HARD] 覆盖 ST_WATER_CURSE_STAGE=1/2/3 与两个触发事件，无空文本分支。",
-                        ],
-                    }
-                }
-            if leaf["scene_id"] == "B1_morning_debate":
-                if disc == "narrative":
-                    return {
-                        "deliverable": {
-                            "req_id": "NAR-002",
-                            "discipline": "narrative",
-                            "tree_path": leaf["tree_path"],
-                            "title": "太师质询与疑心满溢暴露对峙剧本",
-                            "linked_gdd_ref": "GDD-M02",
-                            "priority": "P0",
-                            "size_hint": "M",
-                            "linked_state_ids": ["ST_COURT_SUSPICION"],
-                            "trigger_event_ids": ["EVT_DEBATE_EXPOSED"],
-                            "canon_refs": ["CANON-CHAR-01", "CANON-CHAR-02"],
-                            "deliverable_spec": "编写 3 组高低疑心区间（0-39 / 40-79 / 80-99）的太师压迫追问分支，以及 EVT_DEBATE_EXPOSED 触发时的朝堂摊牌对峙演出文本。",
-                            "acceptance_criteria": [
-                                "[NAR-002-AC1][HARD] 三个疑心区间语气梯度清晰可辨，且国主台词始终保持借势试探立场，不与 CANON-CHAR-01 吃书。"
-                            ],
-                        }
-                    }
-                if disc == "art":
-                    return {
-                        "deliverable": {
-                            "req_id": "ART-002",
-                            "discipline": "art",
-                            "tree_path": leaf["tree_path"],
-                            "title": "太师与国主朝议立绘差分及疑心高危视觉警示",
-                            "linked_gdd_ref": "GDD-M02",
-                            "priority": "P0",
-                            "size_hint": "M",
-                            "linked_state_ids": ["ST_COURT_SUSPICION"],
-                            "trigger_event_ids": [],
-                            "reuse_group": "CHAR_PORTRAIT_DIFF",
-                            "deliverable_spec": "两位核心角色各 1 套基础工笔立绘 + 3 档神态差分（平静/试探/峻厉），配合高疑心区间（>=80）案台朱砂裂纹警示框。",
-                            "acceptance_criteria": [
-                                "[ART-002-AC1][HARD] 人物轮廓与背景明度差清晰，满足图底分离铁律；严格复用基础体块，不重画全身动态。"
-                            ],
-                        }
-                    }
-                if disc == "audio":
-                    return {
-                        "deliverable": {
-                            "req_id": "AUD-002",
-                            "discipline": "audio",
-                            "tree_path": leaf["tree_path"],
-                            "title": "朝堂疑心梯度配乐层与暴露惊堂音效",
-                            "linked_gdd_ref": "GDD-M02",
-                            "priority": "P0",
-                            "size_hint": "M",
-                            "linked_state_ids": ["ST_COURT_SUSPICION"],
-                            "trigger_event_ids": ["EVT_DEBATE_EXPOSED"],
-                            "deliverable_spec": "提供 2 轨无缝循环古琴/箫 BGM（常态平静轨 + 疑心>=60 叠入紧绷弦音轨）及 EVT_DEBATE_EXPOSED 骤停重击 SFX。",
-                            "acceptance_criteria": [
-                                "[AUD-002-AC1][TARGET range=80ms~150ms target<=80ms] 常态轨与紧绷轨同 BPM 可平滑淡入淡出，EVT_DEBATE_EXPOSED 触发时初始目标 80ms 内（授权最宽 150ms）压低 BGM 突出惊堂警示。"
-                            ],
-                        }
-                    }
 
         # 通用场景需求生成
         prefix_map = {"narrative": "NAR", "art": "ART", "audio": "AUD"}
@@ -1515,33 +1147,18 @@ class MockRuntimeAdapter:
     # ---- Step 3D：四工种整表反向复述（understanding_echo） ----
     def _handle_step3_copywriting(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Step 3B+ 文案填充：在系统/美术/音频定稿后，按场景产出可用的角色名册、对白与界面文案。"""
-        seed = str(data.get("seed_idea", ""))
-        pid = str(data.get("project_id", ""))
         scenes = data.get("scenes", []) or []
-        if _is_nverguo(seed, pid):
-            characters = [
-                {"name": "玄奘", "role": "入朝取经人", "voice": "克制、谨慎、少言"},
-                {"name": "国主", "role": "女儿国主", "voice": "冷静、礼数周全、话中带锋"},
-                {"name": "太师", "role": "朝堂礼法维护者", "voice": "古板、步步紧逼"},
-            ]
-            style_guide = "克制古雅的宫廷礼法口吻，短句藏锋，玩家可见文本不用系统术语。"
-            lead_lines = [
-                {"speaker": "玄奘", "line": "前头就是殿门了。"},
-                {"speaker": "国主", "line": "入殿之后，少说多看。"},
-            ]
-            objective = "稳住心神，见机行事"
-        else:
-            characters = [
-                {"name": "沈骁", "role": "主角 / 行动者", "voice": "短促、果断、少解释"},
-                {"name": "老栓", "role": "同行同伴", "voice": "沉稳、口语化、带经验"},
-                {"name": "霍恩", "role": "对手 / 守关者", "voice": "冷硬、命令式、短句"},
-            ]
-            style_guide = "短促有画面感的中文台词，少解释多行动；界面提示直白，不出现系统代号或现代术语。"
-            lead_lines = [
-                {"speaker": "沈骁", "line": "别回头，按计划走。"},
-                {"speaker": "老栓", "line": "稳住，我压着后头。"},
-            ]
-            objective = "看清局势，完成目标"
+        characters = [
+            {"name": "沈骁", "role": "主角 / 行动者", "voice": "短促、果断、少解释"},
+            {"name": "老栓", "role": "同行同伴", "voice": "沉稳、口语化、带经验"},
+            {"name": "霍恩", "role": "对手 / 守关者", "voice": "冷硬、命令式、短句"},
+        ]
+        style_guide = "短促有画面感的中文台词，少解释多行动；界面提示直白，不出现系统代号或现代术语。"
+        lead_lines = [
+            {"speaker": "沈骁", "line": "别回头，按计划走。"},
+            {"speaker": "老栓", "line": "稳住，我压着后头。"},
+        ]
+        objective = "看清局势，完成目标"
         out_scenes: List[Dict[str, Any]] = []
         for idx, sc in enumerate(scenes):
             if not isinstance(sc, dict):
@@ -1550,11 +1167,7 @@ class MockRuntimeAdapter:
             title = str(sc.get("title") or sid)
             beats = sc.get("emotion_beats") or []
             first_beat = str(beats[0]) if beats else ""
-            narration = (
-                f"{title}：稳住心神，先看清局势再动手。"
-                if not _is_nverguo(seed, pid)
-                else f"入殿前停在「{title}」，先稳住心神。"
-            )
+            narration = f"{title}：稳住心神，先看清局势再动手。"
             dialogue = [dict(line) for line in lead_lines]
             if dialogue:
                 dialogue[-1]["line"] = f"{dialogue[-1]['line']}"
@@ -1584,28 +1197,6 @@ class MockRuntimeAdapter:
     def _handle_step3_understanding_echo(self, data: Dict[str, Any]) -> Dict[str, Any]:
         disc = str(data["discipline"])
         seed = str(data.get("seed_idea", ""))
-        project_id = str(data.get("project_id", ""))
-        if _is_nverguo(seed, project_id):
-            echoes = {
-                "system": {
-                    "summary": "本作是双轨状态博弈（因果印记0..3与朝堂疑心0..100）驱动的克制宫廷盘问循环，胜负取决于礼法试探与宵禁筹措。",
-                    "anti_examples": ["绝不做成实时追逐战斗或视野锥拔刀追杀系统。", "绝不做成无脑刷数值升级或随机掉落装备系统。"],
-                },
-                "narrative": {
-                    "summary": "以克制古雅的宫廷礼法话术承载双向试探与清醒抉择，突出国主借势破局的冷静张力。",
-                    "anti_examples": ["绝不写成低俗猎奇的婚恋闹剧。", "绝不写成冗长说教式的无交互纯电子小说。"],
-                },
-                "art": {
-                    "summary": "熟宣底色+焦墨留白+朱砂危机聚焦的2D工笔舞台视觉，靠神态差分与水墨纹样传达无声压迫。",
-                    "anti_examples": ["绝不做写实3D渲染或高饱和荧光二次元光效。", "绝不做鬼屋流血跳吓式的恐怖片视觉。"],
-                },
-                "audio": {
-                    "summary": "极简古琴、箫与石磬水滴构成的克制留白声景，用低频水滴与骤停弦音烘托礼法窒息感。",
-                    "anti_examples": ["绝不使用热血交响铜管或高速BOSS战密集鼓点。", "绝不使用现代电子合成器或恐怖片刺耳尖叫。"],
-                },
-            }
-            return echoes[disc]
-
         topic = _short_topic(seed)
         generic_echoes = {
             "system": {
@@ -1635,12 +1226,7 @@ class MockRuntimeAdapter:
 
     # ---- Step 4B：异构轻量体验与保真审计 ----
     def _handle_step4_experience_audit(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        seed = str(data.get("seed_idea", ""))
-        spark_text = (
-            "偏殿药房增加「知情老宫女的秘密交易」分支（代价：+1 次要 NPC 立绘差分与 1 条分支结局）。"
-            if _is_nverguo(seed, str(data.get("project_id", "")))
-            else "中段危机后追加「反派反向交易」隐藏分支。"
-        )
+        spark_text = "中段危机后追加「反派反向交易」隐藏分支。"
         return {
             "issues": [],
             "auditor_notes": "上手门槛平滑、核心记忆点清晰，四部门设计方向完全对齐。",

@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
@@ -14,6 +15,7 @@ from uuid import uuid4
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integration import (
     INTEGRATION_OWNER_EXECUTION,
+    IntegrationSnapshot,
     TOTAL_INTEGRATION_EVENTS,
 )
 from se_contracts.protocol import IntegrationError
@@ -39,6 +41,123 @@ from ._service_prompts import INTERFACE_VERSION, _svc
 logger = logging.getLogger("execution_plane.service")
 
 
+def _pause_projection(plan: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalized pause/authorization meta shared by light and full snapshots."""
+    source = plan if isinstance(plan, dict) else {}
+    raw_reason = source.get("pause_reason")
+    pause_reason = str(raw_reason) if raw_reason not in (None, "") else None
+    return {
+        "paused": bool(source.get("paused_by_orchestrator")),
+        "pause_reason": pause_reason,
+        "paused_by_cancel_inflight": bool(source.get("paused_by_cancel_inflight")),
+        "authorization_revoked": bool(source.get("revoked")),
+    }
+
+
+def _compact_plan_usage_stub(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep only capacity/station-board relevant fields from another project's plan."""
+    dispatched_stub: Dict[str, Any] = {}
+    for gid, group in (plan.get("dispatched") or {}).items():
+        if not isinstance(group, dict):
+            continue
+        if group.get("abandoned"):
+            dispatched_stub[gid] = {"abandoned": True, "items": {}}
+            continue
+        items_stub: Dict[str, Any] = {}
+        for tid, item in (group.get("items") or {}).items():
+            if not isinstance(item, dict):
+                continue
+            state = item.get("state")
+            if state not in ("EXECUTING", "PENDING_GOD"):
+                continue
+            entry: Dict[str, Any] = {"state": state, "discipline": item.get("discipline")}
+            if state == "EXECUTING":
+                claim = item.get("claim")
+                if isinstance(claim, dict) and claim.get("expires_at") is not None:
+                    entry["claim"] = {"expires_at": claim["expires_at"]}
+            elif item.get("pending_since") is not None:
+                entry["pending_since"] = item["pending_since"]
+            items_stub[tid] = entry
+        if items_stub:
+            dispatched_stub[gid] = {"items": items_stub}
+    return {"dispatched": dispatched_stub}
+
+
+_LIGHT_WEIGHT_EVIDENCE_STR_MAX = 700
+_LIGHT_WEIGHT_REQUIREMENT_DEFECT_LIMIT = 5
+_LIGHT_WEIGHT_CROSS_SCOPE_LIMIT = 10
+_LIGHT_WEIGHT_EVIDENCE_FIELDS = (
+    "task_id", "group_id", "ac_id", "defect_type", "failure_category",
+    "evidence", "requirement_quote", "fix_hint", "failing_symbol_or_path",
+    "suspect_upstream_task_id", "owner_group_id", "failing_path",
+)
+
+
+def _compact_light_evidence_entry(entry: Any) -> Optional[Dict[str, Any]]:
+    """保留需求缺陷/跨写域 finding 的关键字段，截断长文本，不恢复全量重对象。"""
+    if not isinstance(entry, dict):
+        return None
+    nested = entry.get("finding") if isinstance(entry.get("finding"), dict) else None
+    sources = (entry, nested) if nested is not None else (entry,)
+    out: Dict[str, Any] = {}
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in _LIGHT_WEIGHT_EVIDENCE_FIELDS:
+            if key in out:
+                continue
+            val = src.get(key)
+            if val is None or isinstance(val, (dict, list)):
+                continue
+            text = str(val).strip()
+            if text:
+                out[key] = text[:_LIGHT_WEIGHT_EVIDENCE_STR_MAX]
+    return out or None
+
+
+def _compact_light_failure_evidence(
+    ev: Any, payload: Any = None
+) -> Dict[str, Any]:
+    """轻量投影保留精简后的 requirement_defects[:5] 与 cross_scope_upstream_findings[:10]。"""
+    out: Dict[str, Any] = {}
+    if isinstance(ev, dict) and isinstance(ev.get("findings"), list):
+        out["findings"] = [None] * len(ev["findings"])
+
+    def _collect(key: str, limit: int) -> List[Dict[str, Any]]:
+        collected: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for src in (ev, payload):
+            if not isinstance(src, dict):
+                continue
+            raw = src.get(key)
+            if not isinstance(raw, list):
+                continue
+            for item in raw:
+                if len(collected) >= limit:
+                    return collected
+                compact = _compact_light_evidence_entry(item)
+                if compact is None:
+                    continue
+                marker = json.dumps(compact, ensure_ascii=False, sort_keys=True)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                collected.append(compact)
+        return collected
+
+    req_defects = _collect(
+        "requirement_defects", _LIGHT_WEIGHT_REQUIREMENT_DEFECT_LIMIT
+    )
+    if req_defects:
+        out["requirement_defects"] = req_defects
+    cross_scope = _collect(
+        "cross_scope_upstream_findings", _LIGHT_WEIGHT_CROSS_SCOPE_LIMIT
+    )
+    if cross_scope:
+        out["cross_scope_upstream_findings"] = cross_scope
+    return out
+
+
 class _ServiceStateMixin:
     """SQLite plan persistence, budget/capacity/pressure, snapshot, reconcile, and screen readouts."""
 
@@ -56,12 +175,62 @@ class _ServiceStateMixin:
         ).fetchone()
         return json.loads(row[0]) if row else None
 
-    @staticmethod
-    def _save(db, key, plan):
+    def _save(self, db, key, plan):
         db.execute(
             "INSERT INTO execution_plans VALUES (?,?,?) ON CONFLICT(project_id,spec_version) DO UPDATE SET state=excluded.state",
             (*key, json.dumps(plan, ensure_ascii=False)),
         )
+        cache = getattr(self, "_plan_usage_cache", None)
+        if cache is not None:
+            cache.pop(key, None)
+        gens = getattr(self, "_save_gens", None)
+        if gens is None:
+            gens = {}
+            self._save_gens = gens
+        gens[key] = gens.get(key, 0) + 1
+
+    def _other_plan_usage_stubs(self, db, current_key) -> List[Dict[str, Any]]:
+        """Load compact capacity-only stubs for other projects, cached by event signature."""
+        cache = getattr(self, "_plan_usage_cache", None)
+        if cache is None:
+            cache = {}
+            self._plan_usage_cache = cache
+        rows = db.execute("SELECT project_id, spec_version FROM execution_plans").fetchall()
+        stubs: List[Dict[str, Any]] = []
+        live_keys = set()
+        for pid, spec in rows:
+            other_key = (pid, spec)
+            if other_key == current_key:
+                continue
+            live_keys.add(other_key)
+            ev_row = db.execute(
+                "SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM execution_events "
+                "WHERE project_id=? AND spec_version=?",
+                other_key,
+            ).fetchone()
+            ev_sig = (int(ev_row[0] or 0), int(ev_row[1] or 0))
+            cached = cache.get(other_key)
+            if cached is not None and cached[0] == ev_sig:
+                stubs.append(cached[1])
+                continue
+            state_row = db.execute(
+                "SELECT state FROM execution_plans WHERE project_id=? AND spec_version=?",
+                other_key,
+            ).fetchone()
+            if not state_row or not state_row[0]:
+                continue
+            try:
+                other = json.loads(state_row[0])
+            except ValueError:
+                continue
+            if not isinstance(other, dict) or not isinstance(other.get("dispatched"), dict):
+                continue
+            stub = _compact_plan_usage_stub(other)
+            cache[other_key] = (ev_sig, stub)
+            stubs.append(stub)
+        for stale_key in [k for k in cache if k != current_key and k not in live_keys]:
+            cache.pop(stale_key, None)
+        return stubs
 
     def _draft(self, session, bundle, plan=None):
         published = (plan or {}).get("published_plan")
@@ -182,29 +351,21 @@ class _ServiceStateMixin:
             return session
         return session.model_copy(update={"budget": budget.model_copy(update=update)})
 
-    def _capacity(self, db, session, current):
+    def _capacity(self, db, session, current, *, other_plans=None):
         if db is None:
             # Direct callers (tests / in-memory paths) may pass no
             # connection; open our own so persisted usage/leases count.
             with closing(self._connect()) as own_db:
-                return self._capacity(own_db, session, current)
+                return self._capacity(own_db, session, current, other_plans=other_plans)
         with self._budget_lock:
             # 有效租约是执行层全局容量：汇总 DB 中全部计划（其他项目、
             # 其他规格）的未过期 claim，不再依赖 workspace_mgr 是否存在
             # （独立服务 workspace_mgr=None 时旧逻辑漏算其他项目）。
-            # 当前计划用内存版（可能尚未落盘），其余用落盘版。
+            # 当前计划用内存版（可能尚未落盘），其余用紧凑缓存 stub（避免反复解析大 JSON）。
             plans = [current] if current else []
-            for pid, spec, state in db.execute(
-                "SELECT project_id, spec_version, state FROM execution_plans"
-            ):
-                if (pid, spec) == (session.project_id, session.spec_version):
-                    continue
-                try:
-                    other = json.loads(state)
-                except ValueError:
-                    continue
-                if isinstance(other, dict) and isinstance(other.get("dispatched"), dict):
-                    plans.append(other)
+            if other_plans is None:
+                other_plans = self._other_plan_usage_stubs(db, (session.project_id, session.spec_version))
+            plans.extend(other_plans)
             effective = self._effective_budget_session(db, session)
             result = _svc().capacity_snapshot(plans, effective, self.guard, self.capacity_limits, time.time(),
                                        current=current, template=self.templates.get((session.project_id, session.spec_version)))
@@ -357,8 +518,7 @@ class _ServiceStateMixin:
             return {}
         return {
             gid: receipt for gid, receipt in active.items()
-            if (not self.e8_check_config or (receipt.get("production_evidence_required") and receipt.get("e8_evidence")))
-            and git._run_git(["merge-base", "--is-ancestor", receipt["candidate_commit"], "refs/heads/main"])[0]
+            if git._run_git(["merge-base", "--is-ancestor", receipt["candidate_commit"], "refs/heads/main"])[0]
         }
 
     def _sync_bootstrap_tech(self, session, plan, bundle=None):
@@ -511,6 +671,14 @@ class _ServiceStateMixin:
             self._emit(db, key, group, "part_completed", {**row, "snapshot_seq": group["snapshot_seq"]})
 
     def reset_project(self, project_id):
+        cache = getattr(self, "_plan_usage_cache", None)
+        if cache is not None:
+            for k in [k for k in cache if k[0] == project_id]:
+                cache.pop(k, None)
+        gens = getattr(self, "_save_gens", None)
+        if gens is not None:
+            for k in [k for k in gens if k[0] == project_id]:
+                gens[k] = gens[k] + 1
         if not self.database.exists():
             return
         with closing(self._connect()) as db, db:
@@ -520,16 +688,150 @@ class _ServiceStateMixin:
             db.execute("DELETE FROM execution_usage WHERE project_id=?", (project_id,))
             db.execute("DELETE FROM execution_events WHERE project_id=?", (project_id,))
 
-    def snapshot(self, session, bundle):
+    def _lightweight_integration_projection(self, db, key) -> dict:
+        merger = self._get_total_merger()
+        if merger is None:
+            proj = IntegrationSnapshot(owner=self.integration_owner).to_projection()
+            return {
+                "owner": self.integration_owner,
+                "available": False,
+                "state": proj.get("state"),
+                "counts": proj.get("counts") or {},
+                "packages": [],
+            }
+        store = getattr(merger, "store", None)
+        store_db_path = getattr(store, "db_path", None)
+        same_db = False
+        if store_db_path is not None:
+            try:
+                same_db = Path(store_db_path).resolve() == Path(self.database).resolve()
+            except Exception:
+                same_db = False
+        if same_db:
+            try:
+                row = db.execute(
+                    "SELECT state FROM total_integration WHERE project_id=? AND spec_version=?",
+                    key,
+                ).fetchone()
+                if row is None:
+                    proj = IntegrationSnapshot(owner=self.integration_owner).to_projection()
+                    return {
+                        "owner": self.integration_owner,
+                        "available": True,
+                        "state": proj.get("state"),
+                        "counts": proj.get("counts") or {},
+                        "packages": [],
+                    }
+                counts = {
+                    "queued": 0,
+                    "verifying": 0,
+                    "merged": 0,
+                    "rejected": 0,
+                    "suspended_req_defect": 0,
+                    "superseded": 0,
+                    "dirty": 0,
+                }
+                status_map = {
+                    "QUEUED": "queued",
+                    "VERIFYING": "verifying",
+                    "MERGED": "merged",
+                    "REJECTED": "rejected",
+                    "SUSPENDED_REQ_DEFECT": "suspended_req_defect",
+                    "SUPERSEDED": "superseded",
+                    "DIRTY": "dirty",
+                }
+                latest: Dict[str, Tuple[str, Optional[str]]] = {}
+                for gid, status, failure_raw in db.execute(
+                    "SELECT group_id, status, "
+                    "CASE WHEN status IN ('REJECTED', 'SUSPENDED_REQ_DEFECT') THEN failure ELSE NULL END "
+                    "FROM total_packages WHERE project_id=? AND spec_version=? "
+                    "ORDER BY submitted_at, rowid",
+                    key,
+                ):
+                    st = str(status or "")
+                    field_name = status_map.get(st)
+                    if field_name:
+                        counts[field_name] += 1
+                    latest[str(gid)] = (st, failure_raw)
+                packages_out = []
+                for gid in sorted(latest):
+                    st, failure_raw = latest[gid]
+                    if st not in ("REJECTED", "SUSPENDED_REQ_DEFECT"):
+                        continue
+                    failure_obj = None
+                    if failure_raw:
+                        try:
+                            parsed = json.loads(failure_raw)
+                            if isinstance(parsed, dict):
+                                ev = parsed.get("evidence")
+                                ev_out = _compact_light_failure_evidence(ev, parsed)
+                                failure_obj = {
+                                    "code": parsed.get("code"),
+                                    "detail": str(parsed.get("detail") or "")[:1200],
+                                    **({"evidence": ev_out} if ev_out else {}),
+                                }
+                        except (TypeError, ValueError):
+                            failure_obj = None
+                    packages_out.append({
+                        "group_id": gid,
+                        "status": st,
+                        "failure": failure_obj,
+                    })
+                return {
+                    "owner": self.integration_owner,
+                    "available": True,
+                    "state": str(row[0] or "COLLECTING"),
+                    "counts": counts,
+                    "packages": packages_out,
+                }
+            except Exception as exc:
+                logger.warning("lightweight integration projection failed, falling back: %s", exc)
+        full_proj = self._integration_projection(db, key)
+        packages_out = []
+        for p in (full_proj.get("packages") or []):
+            if not isinstance(p, dict):
+                continue
+            pst = str(p.get("status") or "")
+            if pst not in ("REJECTED", "SUSPENDED_REQ_DEFECT"):
+                continue
+            fail = p.get("failure") if isinstance(p.get("failure"), dict) else None
+            failure_obj = None
+            if fail is not None:
+                ev = fail.get("evidence")
+                ev_out = _compact_light_failure_evidence(ev, fail)
+                failure_obj = {
+                    "code": fail.get("code"),
+                    "detail": str(fail.get("detail") or "")[:1200],
+                    **({"evidence": ev_out} if ev_out else {}),
+                }
+            packages_out.append({
+                "group_id": p.get("group_id"),
+                "status": pst,
+                "failure": failure_obj,
+            })
+        return {
+            "owner": full_proj.get("owner", self.integration_owner),
+            "available": bool(full_proj.get("available")),
+            "state": full_proj.get("state"),
+            "counts": full_proj.get("counts") or {},
+            "packages": packages_out,
+        }
+
+    def snapshot(self, session, bundle, *, include_heavy: bool = True):
         key = (session.project_id, session.spec_version)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN")
-            return self._snapshot(db, key, session, bundle)
+            return self._snapshot(db, key, session, bundle, include_heavy=include_heavy)
 
-    def _snapshot(self, db, key, session, bundle):
+    def _snapshot(self, db, key, session, bundle, *, include_heavy: bool = True):
         role = self.remote_role(session)
         plan = self._load(db, key)
-        capacity = self._capacity(db, session, plan)
+        pause_meta = _pause_projection(plan)
+        plan_paused = pause_meta["paused"]
+        plan_revoked = pause_meta["authorization_revoked"]
+        with self._budget_lock:
+            other_stubs = self._other_plan_usage_stubs(db, key)
+        capacity = self._capacity(db, session, plan, other_plans=other_stubs)
         cursor = db.execute(
             "SELECT COALESCE(MAX(seq), 0) FROM execution_events WHERE project_id=? AND spec_version=?", key
         ).fetchone()[0]
@@ -576,6 +878,183 @@ class _ServiceStateMixin:
                                  and _svc().dispatch_blocker(session, allow_bootstrap=(entry.get("group_kind") == "bootstrap")) is None),
             })
         to_show = list(dispatched.values())
+        if not include_heavy:
+            groups_out = {}
+            for group in to_show:
+                gid = group["group_id"]
+                still_waiting = self._group_waiting(session, graph["groups"][gid], active) if not plan_error else []
+                matches = self._baseline_matches(session, group)
+                group_mutable = (
+                    mutable and matches and not still_waiting
+                    and not group.get("release_rework_receipt")
+                    and not group.get("abandoned")
+                    and not any(gid in block["affected_groups"] for block in frozen)
+                )
+                deliv = group.get("delivery")
+                if isinstance(deliv, dict):
+                    deliv_out = {"status": deliv.get("status")} if deliv else {}
+                else:
+                    deliv_out = deliv
+                pr = group.get("pending_review")
+                pr_out = {"reason": pr.get("reason"), "stage": pr.get("stage")} if isinstance(pr, dict) else None
+                manifest = group.get("manifest")
+                manifest_out = {"authorization_id": manifest.get("authorization_id")} if isinstance(manifest, dict) else None
+                items_out = {}
+                for tid, item in (group.get("items") or {}).items():
+                    if not isinstance(item, dict):
+                        continue
+                    item_state = str(item.get("state") or "")
+                    need_review_detail = item_state == "PENDING_GOD" and not deliv_out and not pr_out
+                    versions = item.get("versions") or []
+                    current = versions[-1] if versions else None
+                    art_out = None
+                    if current:
+                        if need_review_detail:
+                            checks = current.get("checks") or []
+                            ai_rev = next(
+                                (c for c in checks if isinstance(c, dict) and c.get("check_id") == "AI.REVIEW.v1"),
+                                None,
+                            )
+                            art_out = {
+                                "version": current.get("version"),
+                                "sha256": current.get("sha256"),
+                                "checks": (
+                                    [{"check_id": "AI.REVIEW.v1", "detail": ai_rev.get("detail"), "message": ai_rev.get("message")}]
+                                    if ai_rev is not None else []
+                                ),
+                                "files": [
+                                    {
+                                        "path": f["path"],
+                                        "kind": self._classify_artifact_file(f["path"], has_text=("text" in f)),
+                                    }
+                                    for f in (current.get("files") or [])
+                                    if isinstance(f, dict) and f.get("path")
+                                ],
+                            }
+                        else:
+                            art_out = {
+                                "version": current.get("version"),
+                                "sha256": current.get("sha256"),
+                            }
+                    can_claim_raw = self._can_claim(group, item)
+                    cap_wait = _svc().capacity_reasons(capacity, (item["discipline"],)) if can_claim_raw else []
+                    ae = item.get("last_ai_error")
+                    ae_out = None
+                    if isinstance(ae, dict):
+                        ae_details = ae.get("details")
+                        ae_out = {
+                            "model": ae.get("model"),
+                            "message": ae.get("message"),
+                            "error_code": ae.get("error_code"),
+                            "retryable": bool(ae.get("retryable")),
+                            **({"verdict": ae.get("verdict")} if ae.get("verdict") is not None else {}),
+                            **({"details": {"model": ae_details.get("model")}} if isinstance(ae_details, dict) else {}),
+                        }
+                    blocking_raw = item.get("blocking")
+                    blocking_out = None
+                    if (
+                        (isinstance(blocking_raw, dict) and blocking_raw and not blocking_raw.get("resolved_at"))
+                        or item_state == "WAITING_DISPOSITION"
+                    ):
+                        blk_src = blocking_raw if isinstance(blocking_raw, dict) else {}
+                        blocking_out = {
+                            "block_id": blk_src.get("block_id"),
+                            "kind": blk_src.get("kind"),
+                            "reason": str(blk_src.get("reason") or ""),
+                            "gate": blk_src.get("gate"),
+                            "round": blk_src.get("round"),
+                            "blocked_since": blk_src.get("blocked_since"),
+                        }
+                    diag_summary = None
+                    if (
+                        item_state in (
+                            "WAITING_DISPOSITION", "SCREEN_REJECTED", "QUEUED", "REJECTED_BY_GOD",
+                        )
+                        or blocking_out or ae_out
+                    ):
+                        from ._service_review import build_item_diagnostic_summary
+
+                        diag_view = dict(item)
+                        if isinstance(current, dict):
+                            diag_view["artifact"] = current
+                        diag_summary = build_item_diagnostic_summary(
+                            diag_view,
+                            max_highlights=3,
+                            group_rejection=group.get("last_total_rejection"),
+                        )
+                    item_out = {
+                        "task_id": item.get("task_id", tid),
+                        "title": item.get("title"),
+                        "discipline": item.get("discipline"),
+                        "state": item.get("state"),
+                        "rigidity": item.get("rigidity"),
+                        "sampled": bool(item.get("sampled")),
+                        "can_claim": (
+                            role != "orchestrator" and can_claim_raw
+                            and not cap_wait
+                            and not plan_paused
+                            and not plan_revoked
+                        ),
+                        "artifact": art_out,
+                        "last_ai_error": ae_out,
+                        "autorun_retry_count": int(item.get("autorun_retry_count") or 0),
+                        "machine_failure_streak": int(item.get("machine_failure_streak") or 0),
+                    }
+                    if blocking_out is not None:
+                        item_out["blocking"] = blocking_out
+                    if diag_summary is not None:
+                        item_out["diagnostic_summary"] = diag_summary
+                    if need_review_detail:
+                        item_out["state_revision"] = item.get("state_revision")
+                        item_out["acceptance_criteria"] = item.get("acceptance_criteria") or []
+                    items_out[tid] = item_out
+                groups_out[gid] = {
+                    "group_id": gid,
+                    "mutable": bool(group_mutable),
+                    "delivery": deliv_out,
+                    "pending_review": pr_out,
+                    "state_revision": group.get("state_revision"),
+                    "manifest": manifest_out,
+                    "items": items_out,
+                }
+            integration_proj = self._lightweight_integration_projection(db, key)
+            plan_groups_out = [
+                {
+                    "group_id": entry.get("group_id"),
+                    "can_dispatch": entry.get("can_dispatch"),
+                    "title": entry.get("title"),
+                    "checkpoint": entry.get("checkpoint"),
+                    "disciplines": entry.get("disciplines"),
+                    "disciplines_present": entry.get("disciplines_present"),
+                    "task_ids": entry.get("task_ids"),
+                    "item_policies": entry.get("item_policies"),
+                }
+                for entry in entries
+            ]
+            return {
+                "interface_version": INTERFACE_VERSION,
+                "integration_owner": self.integration_owner,
+                "integration": integration_proj,
+                "project_id": key[0],
+                "project_name": getattr(session, "project_name", "") or key[0],
+                "spec_version": key[1],
+                "worker_mode": "api" if not self.force_mock and _roster_is_live(self._roster(db, key[0])[1]) else "deterministic_mock",
+                "autorun_max_item_retries": int(getattr(self, "autorun_max_item_retries", 3)),
+                "paused": plan_paused,
+                "pause_reason": pause_meta["pause_reason"],
+                "paused_by_cancel_inflight": pause_meta["paused_by_cancel_inflight"],
+                "authorization_revoked": plan_revoked,
+                "last_event_seq": cursor,
+                # Keep /live-status budget projection identical between full and
+                # light snapshots without shipping the heavy station board.
+                "capacity": {"budget": dict((capacity or {}).get("budget") or {})},
+                "groups": groups_out,
+                "plan": {
+                    "groups": plan_groups_out,
+                    "revision_seq": graph["revision_seq"],
+                    "error": plan_error,
+                },
+            }
         for group in to_show:
             still_waiting = self._group_waiting(session, graph["groups"][group["group_id"]], active) if not plan_error else []
             matches = self._baseline_matches(session, group)
@@ -615,8 +1094,54 @@ class _ServiceStateMixin:
                 item["capacity_wait"] = _svc().capacity_reasons(capacity, (item["discipline"],)) if self._can_claim(group, item) else []
                 item["can_claim"] = (role != "orchestrator" and self._can_claim(group, item)
                                      and not item["capacity_wait"]
-                                     and not (plan or {}).get("paused_by_orchestrator")
-                                     and not (plan or {}).get("revoked"))
+                                     and not plan_paused
+                                     and not plan_revoked)
+                item_state = str(item.get("state") or "")
+                blocking_raw = item.get("blocking")
+                has_blocking = (
+                    isinstance(blocking_raw, dict) and bool(blocking_raw)
+                    and not blocking_raw.get("resolved_at")
+                )
+                ae_raw = item.get("last_ai_error")
+                if (
+                    item_state in (
+                        "WAITING_DISPOSITION", "SCREEN_REJECTED", "QUEUED", "REJECTED_BY_GOD",
+                    )
+                    or has_blocking
+                    or isinstance(ae_raw, dict)
+                ):
+                    from ._service_review import build_item_diagnostic_summary
+
+                    item["diagnostic_summary"] = build_item_diagnostic_summary(
+                        item,
+                        max_highlights=3,
+                        group_rejection=group.get("last_total_rejection"),
+                    )
+                raw_versions = item.get("versions") or []
+                version_history = []
+                for ver in raw_versions:
+                    if not isinstance(ver, dict):
+                        continue
+                    v_checks = [c for c in (ver.get("checks") or []) if isinstance(c, dict)]
+                    v_reviews = [c for c in v_checks if c.get("check_id") == "AI.REVIEW.v1"]
+                    ai_review_res = str(v_reviews[-1].get("result") or "") if v_reviews else ""
+                    failed_cnt = sum(1 for c in v_checks if c.get("result") == "FAIL")
+                    v_files = [f for f in (ver.get("files") or []) if isinstance(f, dict)]
+                    v_mode = str(ver.get("verification_mode") or "")
+                    v_restored = ver.get("restored_from") if isinstance(ver.get("restored_from"), dict) else None
+                    version_history.append({
+                        "version": ver.get("version"),
+                        "sha256": str(ver.get("sha256") or "")[:16],
+                        "created_at": ver.get("created_at"),
+                        "verification_mode": v_mode,
+                        "file_count": len(v_files),
+                        "file_paths": [str(f.get("path") or "") for f in v_files if f.get("path")],
+                        "ai_review_result": ai_review_res,
+                        "failed_check_count": failed_cnt,
+                        "restorable": bool(v_mode == "real" and ai_review_res == "PASS"),
+                        "restored_from_version": v_restored.get("version") if v_restored else None,
+                    })
+                item["version_history"] = version_history
                 del item["versions"]
             group["timeline"] = [
                 {"seq": seq, **json.loads(event)}
@@ -667,18 +1192,7 @@ class _ServiceStateMixin:
                 } if sync_row else None),
             }
         integration_proj = self._integration_projection(db, key)
-        all_plans = [plan] if plan else []
-        for pid_row, spec_row, state_row in db.execute(
-            "SELECT project_id, spec_version, state FROM execution_plans"
-        ):
-            if (pid_row, spec_row) == key:
-                continue
-            try:
-                other_plan = json.loads(state_row)
-            except ValueError:
-                continue
-            if isinstance(other_plan, dict) and isinstance(other_plan.get("dispatched"), dict):
-                all_plans.append(other_plan)
+        all_plans = ([plan] if plan else []) + list(other_stubs)
         station_board = build_station_board(
             all_plans,
             plan or graph,
@@ -697,7 +1211,8 @@ class _ServiceStateMixin:
             "project_name": getattr(session, "project_name", "") or key[0],
             "spec_version": key[1],
             "worker_mode": "api" if not self.force_mock and _roster_is_live(self._roster(db, key[0])[1]) else "deterministic_mock",
-            "e8_mode": "real" if self.e8_check_config else "pilot",
+            "autorun_max_item_retries": int(getattr(self, "autorun_max_item_retries", 3)),
+            "e8_mode": "pilot",
             "capacity": capacity,
             "station_board": station_board,
             "historical_deliveries": history,
@@ -705,9 +1220,10 @@ class _ServiceStateMixin:
             "dispatch_blocker": _svc().dispatch_blocker(session),
             "mutable": bool(mutable),
             # R-01 链式自动推进的组间安全闸门（只读投影；暂停/撤销仍由既有命令写入）。
-            "paused": bool((plan or {}).get("paused_by_orchestrator")),
-            "pause_reason": (plan or {}).get("pause_reason"),
-            "authorization_revoked": bool((plan or {}).get("revoked")),
+            "paused": plan_paused,
+            "pause_reason": pause_meta["pause_reason"],
+            "paused_by_cancel_inflight": pause_meta["paused_by_cancel_inflight"],
+            "authorization_revoked": plan_revoked,
             "last_event_seq": cursor,
             "group": to_show[0] if to_show else None,
             "groups": {group["group_id"]: group for group in to_show},
@@ -883,9 +1399,9 @@ class _ServiceStateMixin:
                 try:
                     is_boot = group["manifest"]["groups"][0].get("group_kind") == "bootstrap"
                     require(group["baseline"] == _svc().integration_baseline(session, is_bootstrap=is_boot), "技术基线已变化，须重新验收。")
-                    self._verify_production_e8(session, bundle, plan, group)
-                    require(self.e8_adapter is not None, "独立执行层不负责 E8 主干合入，请由编排器完成。")
-                    self.e8_adapter.publish_package(self.workspace_mgr, session, delivery)
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT", "独立执行层不负责 E8 主干合入，请由编排器完成。"
+                    )
                 except IntegrationError as exc:
                     self._tech_rejected(db, key, group, exc)
                 except OrchestratorError as exc:
@@ -1091,44 +1607,6 @@ class _ServiceStateMixin:
                 mime = guessed or "application/octet-stream"
             return raw, mime
 
-    def reset_autorun_retries(self, session, group_id: Optional[str] = None) -> int:
-        """Reset autorun_retry_count on retryable failed items when a user explicitly re-triggers autorun."""
-        key = (session.project_id, session.spec_version)
-        reset_count = 0
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            plan = self._load(db, key)
-            if not plan:
-                return 0
-            dispatched = plan.get("dispatched") or {}
-            targets = [dispatched[group_id]] if (group_id and group_id in dispatched) else list(dispatched.values())
-            for grp in targets:
-                for item in (grp.get("items") or {}).values():
-                    state = item.get("state")
-                    last_error = item.get("last_ai_error")
-                    # QUEUED 且 last_ai_error 可重试是网关超时/429 后的典型状态；
-                    # 此前只重置 SCREEN_REJECTED/REJECTED_BY_GOD，导致显式重触发
-                    # autorun(reset_retries=true) 也清不掉重试计数而死锁在 NOOP。
-                    queued_retryable = (
-                        state == "QUEUED"
-                        and isinstance(last_error, dict)
-                        and bool(last_error.get("retryable"))
-                    )
-                    if (state in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}) \
-                            and not item.get("claim") \
-                            and (int(item.get("autorun_retry_count") or 0) > 0
-                                 or int(item.get("machine_failure_streak") or 0) > 0):
-                        item["autorun_retry_count"] = 0
-                        # NO_VERDICT 机器连败随显式重触发清零（服务商恢复后
-                        # 不应一失败就挂起）；已挂起项不在此列，须人工裁决。
-                        item["machine_failure_streak"] = 0
-                        if queued_retryable:
-                            item.pop("last_ai_error", None)
-                        reset_count += 1
-            if reset_count:
-                self._save(db, key, plan)
-        return reset_count
-
     def screen_snapshot(self, session, bundle) -> dict:
         """Read-only projection for the /screen big-screen view.
 
@@ -1202,9 +1680,9 @@ class _ServiceStateMixin:
             "project_name": getattr(session, "project_name", "") or session.project_id,
             "spec_version": snap["spec_version"],
             "worker_mode": snap["worker_mode"], "last_event_seq": snap["last_event_seq"],
+            "autorun_max_item_retries": snap.get("autorun_max_item_retries", int(getattr(self, "autorun_max_item_retries", 3))),
             "plan_revision": snap["plan"]["revision_seq"], "capacity": snap.get("capacity"),
             "station_board": snap.get("station_board"),
             "integration": screen_integration,
             "groups": out_groups, "events": events[:15],
         }
-

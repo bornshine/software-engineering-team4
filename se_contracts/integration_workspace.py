@@ -18,17 +18,26 @@ Responsibilities:
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+import uuid
 import yaml
 
 from .check_registry import CHECK_VERSION
 from .hashing import compute_file_sha256
+from .integ_runtime_contract import (
+    GROUP_ID as INTEG_RUNTIME_GROUP_ID,
+    TASK_ID as INTEG_RUNTIME_TASK_ID,
+    is_integ_task as is_runtime_integ_task,
+)
 from .process_runner import run_configured_command
 from .schemas import (
     SAFE_IDENTIFIER_RE,
@@ -42,9 +51,250 @@ from .schemas import (
 from .state_owner import atomic_write_text, force_rmtree
 from .write_scope import get_scenario_dir, is_path_allowed
 
+
+def _safe_log_token(value: Any) -> str:
+    return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(value or ""))
+
+
+def legacy_build_smoke_log_filename(stage: str, target_id: str, attempt: int = 1) -> str:
+    """旧版日志名（``<stage>_<target>_attempt<N>_build_smoke.log``），仅供读取兼容/回退。"""
+    return f"{str(stage).lower()}_{_safe_log_token(target_id)}_attempt{max(1, int(attempt))}_build_smoke.log"
+
+
+def build_smoke_log_filename(
+    stage: str,
+    target_id: str,
+    attempt: int = 1,
+    *,
+    now: Optional[datetime] = None,
+    nonce: Optional[str] = None,
+) -> str:
+    """生成唯一的构建/冒烟日志名（attempt + UTC 时间戳 + 短随机串），不再恒为 attempt1 覆盖。"""
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%S%fZ")
+    token = nonce or uuid.uuid4().hex[:8]
+    return (
+        f"{str(stage).lower()}_{_safe_log_token(target_id)}"
+        f"_attempt{max(1, int(attempt))}_{stamp}_{token}_build_smoke.log"
+    )
+
 from .git_sandbox import GitSandbox
 
-__all__ = ["WorkspaceManager", "IntegrationWorkspace"]
+__all__ = [
+    "WorkspaceManager",
+    "IntegrationWorkspace",
+    "_format_smoke_failure_summary",
+    "group_smoke_req_ids",
+    "SMOKE_SCOPE_ISOLATION_TOKEN",
+    "SYS_TASK_ID_RE",
+]
+
+logger = logging.getLogger(__name__)
+
+# E8 冒烟作用域（SE_SMOKE_REQ_IDS）单一事实源：
+# - `SYS-*` 任务 -> 该组 SYS 任务的 req_id；
+# - `TG-INTEG-RUNTIME` / 含 `INTEG-RUNTIME` 任务的联调组 -> `INTEG-RUNTIME` +
+#   已声明/已合入的 SYS req_id；
+# - bootstrap（TECH-001）或纯资产组（ART/AUD/NAR）没有 SYS/INTEG 任务时，
+#   绝不返回空列表（空列表会退化为全量冒烟并误跑下游 `tests/integration/`），
+#   而是返回该组任务 ID 列表或安全哨兵作为显式隔离令牌。
+SYS_TASK_ID_RE = re.compile(r"^SYS-\d{3}$")
+SMOKE_SCOPE_ISOLATION_TOKEN = "SMOKE-SCOPE-ISOLATED"
+
+
+def _task_is_sys(task_id: str, task: Any) -> bool:
+    if SYS_TASK_ID_RE.fullmatch(task_id):
+        return True
+    return getattr(task, "kind", None) == TaskKind.SYS
+
+
+def _task_is_integ(task_id: str, task: Any) -> bool:
+    if is_runtime_integ_task(task_id) or task_id == INTEG_RUNTIME_TASK_ID:
+        return True
+    return getattr(task, "kind", None) == TaskKind.INTEG
+
+
+def group_smoke_req_ids(session: Any, group_entry: Optional[Dict[str, Any]]) -> List[str]:
+    """Return the single-source smoke scope (``SE_SMOKE_REQ_IDS``) for one group.
+
+    Shared by L2 (``orchestrator/e8_receiver.py``) and L3
+    (``execution_plane/total_verify.py``) so both layers always pass the same
+    scope to ``WorkspaceManager.run_build_and_smoke``:
+
+    - SYS groups -> the group's SYS ``req_id`` list (uppercased, deduped);
+    - ``TG-INTEG-RUNTIME`` (or any group containing an INTEG task) ->
+      ``["INTEG-RUNTIME", *declared/merged SYS req_ids]``;
+    - bootstrap / pure asset groups with no SYS/INTEG task -> their task ID
+      list (e.g. ``["TECH-001"]``) or a safe isolation sentinel, never an
+      empty list.  Empty ``smoke_req_ids`` would be treated as "no scope" and
+      run the whole tree, including downstream ``tests/integration/``.
+
+    ``QA-FINAL`` full-project verification never uses this helper; callers
+    must pass ``smoke_req_ids=None`` there to keep full coverage.
+    """
+    entry = group_entry if isinstance(group_entry, dict) else {}
+    task_ids = [str(t).strip() for t in (entry.get("task_ids") or []) if str(t).strip()]
+    tasks_map = getattr(session, "tasks", None) if session is not None else None
+    if not isinstance(tasks_map, dict):
+        tasks_map = {}
+
+    sys_req_ids: List[str] = []
+    seen_req: set[str] = set()
+
+    def _add_sys_req(raw_task_id: Any, task: Any) -> None:
+        req_id = str(getattr(task, "req_id", None) or raw_task_id or "").strip().upper()
+        if req_id and req_id not in seen_req:
+            seen_req.add(req_id)
+            sys_req_ids.append(req_id)
+
+    has_integ = str(entry.get("group_id") or "").strip() == INTEG_RUNTIME_GROUP_ID
+    for tid in task_ids:
+        task = tasks_map.get(tid)
+        if _task_is_integ(tid, task):
+            has_integ = True
+            continue
+        if _task_is_sys(tid, task):
+            _add_sys_req(tid, task)
+
+    if has_integ:
+        # Include SYS req ids declared in the session (merged or declared), so
+        # the integration group's smoke covers the system tests it depends on.
+        for tid in sorted(str(t) for t in tasks_map):
+            task = tasks_map.get(tid)
+            if _task_is_sys(tid, task):
+                _add_sys_req(tid, task)
+        return [INTEG_RUNTIME_TASK_ID, *sorted(sys_req_ids)]
+
+    if sys_req_ids:
+        return sys_req_ids
+
+    tokens: List[str] = []
+    seen_tokens: set[str] = set()
+    for tid in task_ids:
+        clean = tid.upper()
+        if clean and clean not in seen_tokens:
+            seen_tokens.add(clean)
+            tokens.append(clean)
+    if tokens:
+        return tokens
+    return [SMOKE_SCOPE_ISOLATION_TOKEN]
+
+_SMOKE_NOISE_RE = re.compile(
+    r"(?:^\s*npm notice\b|"
+    r"^\s*\(node:\d+\)\s+(?:ExperimentalWarning|DeprecationWarning|\[DEP\d+\]):|"
+    r"^\s*\(Use\s+[`'\"]?node\s+--trace-(?:warnings|deprecation)\b)",
+    re.I,
+)
+_SMOKE_SIGNAL_TOKENS: Tuple[str, ...] = (
+    "✖",
+    "failing tests",
+    "AssertionError",
+    "SyntaxError",
+    "TypeError",
+    "ReferenceError",
+    "ERR_ASSERTION",
+    "Error:",
+    "FAILED",
+    "Expected",
+    "actual",
+    "expected",
+    "at ",
+)
+
+
+def _format_smoke_failure_summary(
+    label: str,
+    returncode: Optional[int],
+    stdout: str,
+    stderr: str,
+    limit: int = 4000,
+) -> str:
+    """Build a concise smoke/build failure summary that strips Node warning noise
+    and preserves exact failing lines (plus tail context) within ``limit`` chars."""
+    prefix = f"{label} exit={returncode}: "
+    body_budget = max(80, int(limit) - len(prefix))
+
+    def _clip_keep_edges(line: str, cap: int) -> str:
+        if len(line) <= cap:
+            return line
+        marker = "..."
+        budget = max(0, cap - len(marker))
+        head = budget // 3
+        tail = budget - head
+        return line[:head] + marker + (line[-tail:] if tail > 0 else "")
+
+    raw_lines: List[str] = []
+    for chunk in (stderr or "", stdout or ""):
+        for ln in chunk.splitlines():
+            stripped = ln.strip()
+            if not stripped:
+                continue
+            if _SMOKE_NOISE_RE.search(ln):
+                continue
+            raw_lines.append(stripped)
+
+    if not raw_lines:
+        fallback = "\n".join(x for x in ((stderr or "").strip(), (stdout or "").strip()) if x).strip()
+        return (prefix + fallback)[:limit]
+
+    signal_lines: List[str] = []
+    seen_signal_idx: set[int] = set()
+    for idx, ln in enumerate(raw_lines):
+        if any(tok in ln for tok in _SMOKE_SIGNAL_TOKENS):
+            if idx not in seen_signal_idx:
+                signal_lines.append(ln)
+                seen_signal_idx.add(idx)
+
+    tail_lines = raw_lines[-8:]
+
+    parts: List[str] = []
+    used = 0
+    included_idx: set[int] = set()
+    if signal_lines:
+        sig_budget = body_budget if len(tail_lines) == 0 else int(body_budget * 0.68)
+        signal_indices = sorted(seen_signal_idx)
+        for idx, ln in zip(signal_indices, signal_lines):
+            # Avoid duplicating huge lines that blow out the entire budget
+            piece = _clip_keep_edges(ln, max(80, min(3800, sig_budget)))
+            add_len = len(piece) + (1 if parts else 0)
+            if used + add_len > sig_budget:
+                break
+            parts.append(piece)
+            included_idx.add(idx)
+            used += add_len
+
+    # Append tail lines not already included (preserve tail over noisy head)
+    tail_indices = list(range(max(0, len(raw_lines) - len(tail_lines)), len(raw_lines)))
+    tail_add: List[str] = []
+    rem = body_budget - used - (5 if parts else 0)
+    if rem > 40:
+        for idx in reversed(tail_indices):
+            if idx in included_idx:
+                continue
+            ln = raw_lines[idx]
+            piece = _clip_keep_edges(ln, min(2000, max(280, body_budget)))
+            add_len = len(piece) + (1 if tail_add else 0)
+            if add_len > rem:
+                if not tail_add and rem > 30:
+                    tail_add.append(piece[-rem:])
+                break
+            tail_add.append(piece)
+            included_idx.add(idx)
+            rem -= add_len
+        tail_add.reverse()
+
+    if parts and tail_add:
+        body = "\n".join(parts) + "\n...\n" + "\n".join(tail_add)
+    elif parts:
+        body = "\n".join(parts)
+    else:
+        body = "\n".join(tail_lines)
+        if len(body) > body_budget:
+            body = "..." + body[-(body_budget - 3):]
+
+    summary = prefix + body
+    if len(summary) > limit:
+        summary = summary[: limit - 3] + "..."
+    return summary
 
 # Evidence log callback: (project_id, filename, log_text) -> relative log path.
 EvidenceLogWriter = Callable[[str, str, str], str]
@@ -422,7 +672,18 @@ class WorkspaceManager:
             except Exception:
                 has_deps = False
             if has_deps:
-                steps.append(("npm_install", "npm install --no-audit --no-fund"))
+                has_lockfile = (
+                    (run_cwd / "package-lock.json").is_file()
+                    or (run_cwd / "npm-shrinkwrap.json").is_file()
+                )
+                if has_lockfile:
+                    steps.append(("npm_install", "npm ci --no-audit --no-fund"))
+                else:
+                    logger.warning(
+                        "缺少 package-lock.json / npm-shrinkwrap.json，回退执行 npm install: %s",
+                        run_cwd.as_posix(),
+                    )
+                    steps.append(("npm_install", "npm install --no-audit --no-fund"))
         if build_cmd:
             steps.append(("build", build_cmd))
         if smoke_cmd:
@@ -454,11 +715,13 @@ class WorkspaceManager:
                 )
                 if proc.returncode != 0:
                     ok_all = False
-                    cleaned_err = "\n".join(
-                        ln for ln in (proc.stderr or "").splitlines() if not ln.lstrip().startswith("npm notice")
-                    ).strip()
-                    diag = "\n".join(x for x in (cleaned_err, (proc.stdout or "").strip()) if x).strip()
-                    fail_summary = f"{label} exit={proc.returncode}: {(diag or (proc.stderr or '').strip())[:360]}"
+                    fail_summary = _format_smoke_failure_summary(
+                        label,
+                        proc.returncode,
+                        proc.stdout or "",
+                        proc.stderr or "",
+                        limit=4000,
+                    )
                     break
                 if "godot" in cmd.lower():
                     # Godot 4 --headless --editor --quit 在存在 GDScript Parse Error 时仍可能返回 exit 0，
@@ -486,8 +749,9 @@ class WorkspaceManager:
                 log_chunks.append(f"\n=== {label.upper()} (ERROR) ===\nCMD: {cmd}\n{exc}")
                 break
 
-        safe_target = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in target_id)
-        log_name = f"{stage.lower()}_{safe_target}_attempt{attempt}_build_smoke.log"
+        # 每次执行独立落盘：旧命名恒为 attempt1 导致总合流/QA-FINAL 多次运行
+        # 互相覆盖，无法追溯上一轮失败证据（INV-7）。旧日志文件仍保留可读。
+        log_name = build_smoke_log_filename(stage, target_id, attempt)
         log_rel = self.evidence_log_writer(session.project_id, log_name, "\n".join(log_chunks) + "\n")
 
         rec = CheckEvidenceRecord(

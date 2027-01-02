@@ -19,6 +19,19 @@ from se_contracts.schemas import (
 from ._engine_helpers import _eng
 from .architecture_planner import ArchitecturePlanResult
 
+_REPLAN_LOCKED_REASON = (
+    "项目已批准验收场景或已派发任务至执行层，不能中途重写已锁定的任务图；"
+    "当前架构图可直接正常推进，请前往「03 执行产出」继续制作。"
+)
+_REPLAN_LOCKED_TASK_STATES = frozenset(
+    {
+        TaskStatus.RUNNING,
+        TaskStatus.SUCCEEDED,
+        TaskStatus.WAITING_DECISION,
+        TaskStatus.FAILED,
+    }
+)
+
 
 class _EngineArchitectureMixin:
     """Architecture planning, backfill, XINTEG activation, descoping, and project bootstrap/upgrade mixin."""
@@ -120,11 +133,36 @@ class _EngineArchitectureMixin:
         except Exception:
             return "off"
 
+    def _replan_lock_reason_locked(self, session: SessionState) -> Optional[str]:
+        """Return a human-readable lock reason if task-graph replanning is unsafe.
+
+        Replanning rewrites task IDs/XINTEG checkpoints and resets undispatched
+        E1 state, so it must be refused once any group has been dispatched, G2
+        scenarios have been approved/frozen, or any task has entered active or
+        terminal execution.  Must be called with ``self._lock`` held.
+        """
+        e1_path = self._e1_e8_state_path(session.project_id)
+        if e1_path.is_file():
+            try:
+                e1_data = json.loads(e1_path.read_text(encoding="utf-8"))
+            except Exception:
+                e1_data = {}
+            if isinstance(e1_data, dict) and e1_data.get("spec_version") == session.spec_version:
+                if bool(e1_data.get("dispatched")):
+                    return _REPLAN_LOCKED_REASON
+                published = (e1_data.get("plan") or {}).get("published_plan") or {}
+                if _eng().approved_scenario_files(published) is not None:
+                    return _REPLAN_LOCKED_REASON
+        for task in session.tasks.values():
+            if task.state in _REPLAN_LOCKED_TASK_STATES:
+                return _REPLAN_LOCKED_REASON
+        return None
+
     def get_architecture_status(self, project_id: str) -> Dict[str, Any]:
         """Planning/display state contract consumed by the studio UI (``planning`` key).
 
-        Shape: ``{status, planning, architecture_enabled, can_generate, error,
-        backfill_mode, source, fallback_reason, model, provider, mode,
+        Shape: ``{status, planning, architecture_enabled, can_generate, can_replan,
+        error, backfill_mode, source, fallback_reason, model, provider, mode,
         started_at, finished_at}``.
         """
         with self._lock:
@@ -135,11 +173,13 @@ class _EngineArchitectureMixin:
             tasks_exist = self._session_has_plannable_tasks(session)
             reg_enabled = bool(self.arch_registry.can_generate())
             reg_mode = self._arch_registry_mode()
+            replan_blocked_reason = self._replan_lock_reason_locked(session)
             base: Dict[str, Any] = {
                 "status": "missing",
                 "planning": False,
                 "architecture_enabled": bool(reg_enabled or tasks_exist),
                 "can_generate": bool(tasks_exist or reg_enabled),
+                "can_replan": replan_blocked_reason is None,
                 "error": None,
                 "backfill_mode": None,
                 "source": None,
@@ -203,44 +243,186 @@ class _EngineArchitectureMixin:
             return base
 
     def start_architecture_planning(self, project_id: str, *, force: bool = False) -> Dict[str, Any]:
-        """Ensure a displayable modular architecture exists for ``project_id``.
+        """Ensure a displayable modular architecture exists, or replan when ``force=True``.
 
-        Legacy projects (tasks exist, no arch plan) get a synchronous, read-only
-        backfill (fast: derived from existing tasks + GDD interaction matrix). Real
-        LLM planning only happens when a project is initialised/imported in v6 mode
-        (``_init_new_project``); it is never re-run against a live legacy session.
-        Idempotent: repeated calls and ``force`` return the current status.
+        - ``force=False``: idempotent status probe; legacy projects without an
+          architecture plan receive a display-only backfill cached on disk.
+        - ``force=True``: contract-safe replanning.  Refuses to mutate task IDs
+          when E1 dispatch or G2 scenario approval has already locked the graph
+          (returning ``replan_blocked=True, can_replan=False``).  Before lock,
+          runs ``_plan_and_compile_architecture`` outside ``self._lock`` and
+          atomically replaces ``architecture_plan.json``, session tasks/edges,
+          CPM, and undispatched E1 state.  Legacy projects with
+          ``dag_architect.mode == "off"`` remain idempotent visual-only backfill.
         """
+        if not force:
+            with self._lock:
+                session = self._load_session(project_id)
+                spec = session.spec_version
+                run = self._arch_runs.setdefault(project_id, {})
+                real = self._get_architecture(project_id, spec)
+                if real is not None:
+                    return self.get_architecture_status(project_id)
+                if run.get("status") == "planning":
+                    return self.get_architecture_status(project_id)
+                if self._session_has_plannable_tasks(session):
+                    run["status"] = "ready"
+                    run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
+                    run["finished_at"] = _eng().utc_now_iso()
+                    run["error"] = None
+                    try:
+                        display = self._get_architecture_display(project_id, spec, persist=True)
+                    except Exception as exc:  # pragma: no cover - defensive
+                        run["status"] = "failed"
+                        run["error"] = self.guard.redact_text(str(exc))
+                        return self.get_architecture_status(project_id)
+                    if display is None:
+                        run["status"] = "failed"
+                        run["error"] = "无法从当前任务与策划案回填模块化架构。"
+                    return self.get_architecture_status(project_id)
+                if self.arch_registry.can_generate():
+                    run["status"] = "failed"
+                    run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
+                    run["finished_at"] = _eng().utc_now_iso()
+                    run["error"] = "当前项目尚无任务基线，无法生成模块化架构；请先完成项目初始化。"
+                return self.get_architecture_status(project_id)
+
         with self._lock:
             session = self._load_session(project_id)
             spec = session.spec_version
             run = self._arch_runs.setdefault(project_id, {})
-            real = self._get_architecture(project_id, spec)
-            if real is not None:
-                return self.get_architecture_status(project_id)
+            blocked_reason = self._replan_lock_reason_locked(session)
+            if blocked_reason is not None:
+                return {
+                    **self.get_architecture_status(project_id),
+                    "replan_blocked": True,
+                    "replan_blocked_reason": blocked_reason,
+                    "can_replan": False,
+                }
             if run.get("status") == "planning":
                 return self.get_architecture_status(project_id)
-            if self._session_has_plannable_tasks(session):
-                run["status"] = "ready"
-                run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
-                run["finished_at"] = _eng().utc_now_iso()
-                run["error"] = None
-                try:
-                    display = self._get_architecture_display(project_id, spec, persist=True)
-                except Exception as exc:  # pragma: no cover - defensive
-                    run["status"] = "failed"
-                    run["error"] = self.guard.redact_text(str(exc))
-                    return self.get_architecture_status(project_id)
-                if display is None:
-                    run["status"] = "failed"
-                    run["error"] = "无法从当前任务与策划案回填模块化架构。"
+            cfg_mode = str(_eng().normalize_arch_config(self.config).get("mode") or "off").lower()
+            arch_mode_on = bool(self.arch_registry.can_generate() and cfg_mode != "off")
+            if not arch_mode_on:
+                if self._session_has_plannable_tasks(session):
+                    run["status"] = "ready"
+                    run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
+                    run["finished_at"] = _eng().utc_now_iso()
+                    run["error"] = None
+                    try:
+                        display = self._get_architecture_display(project_id, spec, persist=True)
+                    except Exception as exc:  # pragma: no cover - defensive
+                        run["status"] = "failed"
+                        run["error"] = self.guard.redact_text(str(exc))
+                        return self.get_architecture_status(project_id)
+                    if display is None:
+                        run["status"] = "failed"
+                        run["error"] = "无法从当前任务与策划案回填模块化架构。"
                 return self.get_architecture_status(project_id)
-            if self.arch_registry.can_generate():
+            if not self._session_has_plannable_tasks(session):
                 run["status"] = "failed"
                 run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
                 run["finished_at"] = _eng().utc_now_iso()
                 run["error"] = "当前项目尚无任务基线，无法生成模块化架构；请先完成项目初始化。"
-            return self.get_architecture_status(project_id)
+                return self.get_architecture_status(project_id)
+            bundle = self._get_bundle(session)
+            engine_plugin_id = getattr(session.tech_profile, "engine_plugin_id", None)
+            baseline_graph = _eng().build_task_graph(bundle, engine_plugin_id=engine_plugin_id)
+            _eng().apply_estimates(baseline_graph.tasks, self.config)
+            run["status"] = "planning"
+            run["started_at"] = _eng().utc_now_iso()
+            run["finished_at"] = None
+            run["error"] = None
+
+        replan_exc: Optional[Exception] = None
+        arch_result: Optional[ArchitecturePlanResult] = None
+        try:
+            arch_result = self._plan_and_compile_architecture(
+                bundle, baseline_graph, engine_plugin_id=engine_plugin_id, persist=False
+            )
+        except Exception as exc:
+            replan_exc = exc
+
+        with self._lock:
+            session = self._load_session(project_id)
+            run = self._arch_runs.setdefault(project_id, {})
+            if replan_exc is not None:
+                err_msg = self.guard.redact_text(str(replan_exc))
+                run["status"] = "failed"
+                run["finished_at"] = _eng().utc_now_iso()
+                run["error"] = err_msg
+                return {
+                    **self.get_architecture_status(project_id),
+                    "status": "failed",
+                    "planning": False,
+                    "error": err_msg,
+                    "replan_error": err_msg,
+                    "replanned": False,
+                    "replan_blocked": False,
+                }
+            if arch_result is None:
+                run["status"] = "ready"
+                run["finished_at"] = _eng().utc_now_iso()
+                run["error"] = None
+                return {
+                    **self.get_architecture_status(project_id),
+                    "replanned": False,
+                    "replan_blocked": False,
+                }
+            blocked_now = self._replan_lock_reason_locked(session)
+            if blocked_now is not None:
+                run["status"] = (
+                    "ready" if self._get_architecture(project_id, session.spec_version) is not None else "failed"
+                )
+                run["finished_at"] = _eng().utc_now_iso()
+                run["error"] = None
+                return {
+                    **self.get_architecture_status(project_id),
+                    "replanned": False,
+                    "replan_blocked": True,
+                    "replan_blocked_reason": blocked_now,
+                    "can_replan": False,
+                }
+            _eng().apply_estimates(baseline_graph.tasks, self.config)
+            _eng().save_architecture(self._architecture_path(project_id), arch_result)
+            session.tasks = {t.task_id: t for t in baseline_graph.tasks}
+            session.edges = [
+                [dep, t.task_id]
+                for t in baseline_graph.tasks
+                for dep in t.depends_on
+                if dep in session.tasks
+            ]
+            self._refresh_dependencies_locked(session)
+            self._refresh_cpm_locked(session)
+            e1_path = self._e1_e8_state_path(project_id)
+            if e1_path.is_file():
+                e1_path.unlink(missing_ok=True)
+            self._load_e1_e8_state(session, bundle)
+            self.store.save_session(session)
+            plan = arch_result.plan
+            self._emit(
+                session,
+                "ARCHITECTURE_PLANNED",
+                payload={
+                    "source": arch_result.source,
+                    "model": arch_result.meta.get("model"),
+                    "module_count": len(plan.get("modules", [])),
+                    "task_count": len(plan.get("tasks", [])),
+                    "cross_link_count": len(plan.get("cross_links", [])),
+                    "xintegr_count": len(plan.get("xintegr", [])),
+                    "architecture_hash": arch_result.meta.get("plan_hash"),
+                    "fallback_reason": arch_result.meta.get("fallback_reason"),
+                    "replanned": True,
+                },
+            )
+            run["status"] = "ready"
+            run["finished_at"] = _eng().utc_now_iso()
+            run["error"] = None
+            return {
+                **self.get_architecture_status(project_id),
+                "replanned": True,
+                "replan_blocked": False,
+            }
 
     def _descoping_state(self, project_id: str, spec_version: Optional[str] = None) -> Dict[str, Any]:
         # descoping.load_state/save_state resolve paths as
@@ -275,7 +457,12 @@ class _EngineArchitectureMixin:
         )
 
     def _plan_and_compile_architecture(
-        self, bundle: HandoffBundle, graph: Any, *, engine_plugin_id: Optional[str] = None
+        self,
+        bundle: HandoffBundle,
+        graph: Any,
+        *,
+        engine_plugin_id: Optional[str] = None,
+        persist: bool = True,
     ) -> Optional[ArchitecturePlanResult]:
         """Run the LLM architect (or deterministic fallback) and refine the baseline graph.
 
@@ -308,7 +495,8 @@ class _EngineArchitectureMixin:
         graph.tasks = ordered
         result.meta["spec_version"] = bundle.manifest.spec_version
         result.meta["project_id"] = bundle.manifest.project_id
-        _eng().save_architecture(self._architecture_path(bundle.manifest.project_id), result)
+        if persist:
+            _eng().save_architecture(self._architecture_path(bundle.manifest.project_id), result)
         return result
 
     @staticmethod
@@ -778,6 +966,150 @@ class _EngineArchitectureMixin:
         self._emit(session, "SESSION_RECOVERED", payload={"spec_version": session.spec_version})
         return session
 
+    def _carry_architecture_on_upgrade(
+        self,
+        session: SessionState,
+        new_bundle: HandoffBundle,
+        old_spec_version: str,
+    ) -> bool:
+        """Carry executable arch-plan/v1 across spec versions to keep group IDs stable."""
+        rec = self._architecture_record(session.project_id)
+        if not rec:
+            return False
+        plan = rec.get("plan")
+        meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+        if not isinstance(plan, dict) or _eng().is_backfill_plan(plan):
+            return False
+        rec_spec = str(meta.get("spec_version") or "")
+        if rec_spec and rec_spec != str(old_spec_version):
+            return False
+
+        from .architecture_planner import (
+            MAX_SYMBOLS,
+            _allowed_symbols,
+            _derive_relations,
+            _extract_declared_symbols,
+        )
+        from .e1_planner import KIND_TO_DISCIPLINE
+
+        valid_gdds = {
+            g.gdd_id
+            for g in (getattr(getattr(new_bundle, "gdd_index", None), "modules", None) or [])
+        }
+        migrated = json.loads(json.dumps(plan, ensure_ascii=False))
+        new_modules: List[Dict[str, Any]] = []
+        surviving_mids: Set[str] = set()
+        task_modules: Dict[str, str] = {}
+        for mod in migrated.get("modules") or []:
+            if not isinstance(mod, dict):
+                continue
+            gdd_ref = str(mod.get("gdd_ref") or "")
+            mid = str(mod.get("module_id") or "")
+            if not mid or gdd_ref not in valid_gdds:
+                continue
+            kept_tids: List[str] = []
+            for raw_tid in mod.get("task_ids") or []:
+                tid = str(raw_tid)
+                t = session.tasks.get(tid)
+                if t is not None and t.kind in KIND_TO_DISCIPLINE and t.gdd_ref == gdd_ref:
+                    kept_tids.append(tid)
+                    task_modules[tid] = mid
+            if not kept_tids:
+                continue
+            mod_copy = dict(mod)
+            mod_copy["task_ids"] = kept_tids
+            new_modules.append(mod_copy)
+            surviving_mids.add(mid)
+        if not new_modules:
+            return False
+        migrated["modules"] = new_modules
+        if isinstance(migrated.get("tasks"), list):
+            migrated["tasks"] = [
+                t for t in migrated["tasks"]
+                if isinstance(t, dict) and str(t.get("task_id") or "") in session.tasks
+            ]
+
+        # Sanitize carried cross_links & xintegr symbols against new_bundle's authoritative
+        # contract so legacy truncated prefixes (ST_M/EVT_W) or non-contract words (PLAYING)
+        # are scrubbed and replaced with exact full declared IDs during delta upgrade.
+        allowed_symbols = _allowed_symbols(new_bundle)
+        derived_links_by_sig: Dict[Tuple[str, str, str], List[str]] = {}
+        derived_x_by_mods: Dict[Tuple[str, ...], List[str]] = {}
+        try:
+            d_links, _d_arb, d_x, _ = _derive_relations(new_bundle, session.tasks, new_modules, task_modules)
+            for dl in d_links:
+                sig = (str(dl.get("from_task") or ""), str(dl.get("to_task") or ""), str(dl.get("kind") or "contract"))
+                derived_links_by_sig[sig] = list(dl.get("symbols") or [])
+            for dx in d_x:
+                mkey = tuple(sorted(str(m) for m in (dx.get("module_ids") or []) if m))
+                derived_x_by_mods[mkey] = list(dx.get("symbols") or [])
+        except Exception:
+            pass
+
+        if isinstance(migrated.get("cross_links"), list):
+            cleaned_links: List[Dict[str, Any]] = []
+            for cl in migrated["cross_links"]:
+                if not isinstance(cl, dict):
+                    continue
+                ft = str(cl.get("from_task") or "")
+                tt = str(cl.get("to_task") or "")
+                if (ft and ft not in session.tasks) or (tt and tt not in session.tasks):
+                    continue
+                cl_copy = dict(cl)
+                sig = (ft, tt, str(cl_copy.get("kind") or "contract"))
+                kept_syms = [
+                    str(s).strip()
+                    for s in (cl_copy.get("symbols") or [])
+                    if str(s).strip() in allowed_symbols
+                ]
+                for ds in derived_links_by_sig.get(sig, []):
+                    if ds in allowed_symbols and ds not in kept_syms:
+                        kept_syms.append(ds)
+                for rs in _extract_declared_symbols(cl_copy.get("rationale"), allowed_symbols):
+                    if rs not in kept_syms:
+                        kept_syms.append(rs)
+                cl_copy["symbols"] = list(dict.fromkeys(kept_syms))[:MAX_SYMBOLS]
+                cleaned_links.append(cl_copy)
+            migrated["cross_links"] = cleaned_links
+        if isinstance(migrated.get("xintegr"), list):
+            cleaned_x: List[Dict[str, Any]] = []
+            for xi in migrated["xintegr"]:
+                if not isinstance(xi, dict):
+                    continue
+                mids = [str(m) for m in (xi.get("module_ids") or []) if m]
+                if not all(m in surviving_mids for m in mids):
+                    continue
+                xi_copy = dict(xi)
+                mkey = tuple(sorted(mids))
+                kept_syms = [
+                    str(s).strip()
+                    for s in (xi_copy.get("symbols") or [])
+                    if str(s).strip() in allowed_symbols
+                ]
+                for ds in derived_x_by_mods.get(mkey, []):
+                    if ds in allowed_symbols and ds not in kept_syms:
+                        kept_syms.append(ds)
+                for chk in xi_copy.get("checks") or []:
+                    if isinstance(chk, str):
+                        for cs in _extract_declared_symbols(chk, allowed_symbols):
+                            if cs not in kept_syms:
+                                kept_syms.append(cs)
+                xi_copy["symbols"] = sorted(set(kept_syms))[:MAX_SYMBOLS + 2]
+                cleaned_x.append(xi_copy)
+            migrated["xintegr"] = cleaned_x
+        if migrated.get("spec_version"):
+            migrated["spec_version"] = session.spec_version
+
+        new_meta = dict(meta)
+        new_meta["spec_version"] = session.spec_version
+        new_meta["carried_from_spec"] = old_spec_version
+        new_meta["project_id"] = session.project_id
+        if not new_meta.get("source"):
+            new_meta["source"] = str(migrated.get("source") or "carried")
+        result = ArchitecturePlanResult(plan=migrated, meta=new_meta)
+        _eng().save_architecture(self._architecture_path(session.project_id), result)
+        return True
+
     def _upgrade_existing_session(
         self,
         session: SessionState,
@@ -789,11 +1121,14 @@ class _EngineArchitectureMixin:
         except IntegrationError as exc:
             raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
 
+        old_spec_version = session.spec_version
         old_bundle = self._get_bundle(session)
         old_state = self._load_e1_e8_state(session, old_bundle)
 
-        # A1 (v2.4 §7.2): build verified_scopes & seam closure metadata when seam contract is active.
-        _delta_verified_scopes: Optional[Dict[str, str]] = None
+        # A1 (v2.4 §7.2) + Batch B (#09): ALWAYS audit reuse evidence from old_state
+        # before reconciling delta upgrade, regardless of whether seam_contract is active.
+        _delta_verified_scopes: Dict[str, str] = {}
+        _old_reuse_credentials: Dict[str, Dict[str, Any]] = {}
         _delta_seam_checkpoints: Optional[List[Dict[str, Any]]] = None
         _delta_seam_clauses: Optional[List[Dict[str, Any]]] = None
         _raw_seam_contract = self._get_acceptance_contract_raw(old_state) or (
@@ -801,34 +1136,140 @@ class _EngineArchitectureMixin:
             .get("acceptance_basis", {})
             .get("seam_contract")
         )
-        if isinstance(_raw_seam_contract, dict) and _raw_seam_contract.get("seam_clauses") is not None:
-            _dispatched = old_state.get("dispatched") or {}
-            _plan_groups = (old_state.get("plan") or {}).get("groups") or {}
-            _v_receipts = old_state.get("verified_seam_receipts") or {}
-            _seam_groups: Set[str] = set()
-            for _cp_rec in _v_receipts.values():
-                if isinstance(_cp_rec, dict) and _cp_rec.get("status") == "PASS":
-                    for _gid in (_cp_rec.get("group_revisions") or {}).keys():
-                        _seam_groups.add(str(_gid))
-            _t2g: Dict[str, str] = {}
-            for _gid, _entry in _plan_groups.items():
-                if isinstance(_entry, dict):
-                    for _tid in _entry.get("task_ids") or []:
-                        _t2g[str(_tid)] = str(_gid)
-            _delta_verified_scopes = {}
-            for _tid, _task in (session.tasks or {}).items():
-                if _task.state != TaskStatus.SUCCEEDED:
-                    continue
-                _gid = _t2g.get(_tid)
-                _dst = str((_dispatched.get(_gid) or {}).get("status") or "") if _gid else ""
-                if _gid and _gid in _seam_groups and _dst == "MILESTONE_ACTIVE":
-                    _delta_verified_scopes[_tid] = "seam_verified"
-                elif _dst == "MILESTONE_ACTIVE":
-                    _delta_verified_scopes[_tid] = "solo_and_merged"
-                else:
-                    _delta_verified_scopes[_tid] = "solo_only"
+        _has_seam_contract = (
+            isinstance(_raw_seam_contract, dict)
+            and _raw_seam_contract.get("seam_clauses") is not None
+        )
+        if _has_seam_contract:
             _delta_seam_checkpoints = list(_raw_seam_contract.get("seam_checkpoints") or [])
             _delta_seam_clauses = list(_raw_seam_contract.get("seam_clauses") or [])
+
+        _dispatched = old_state.get("dispatched") or {}
+        _plan_groups = (old_state.get("plan") or {}).get("groups") or {}
+        _v_receipts = old_state.get("verified_seam_receipts") or {}
+        _seam_groups: Set[str] = set()
+        for _cp_rec in _v_receipts.values():
+            if isinstance(_cp_rec, dict) and _cp_rec.get("status") == "PASS":
+                for _gid in (_cp_rec.get("group_revisions") or {}).keys():
+                    _seam_groups.add(str(_gid))
+        _t2g: Dict[str, str] = {}
+        for _gid, _entry in _plan_groups.items():
+            if isinstance(_entry, dict):
+                for _tid in _entry.get("task_ids") or []:
+                    _t2g[str(_tid)] = str(_gid)
+
+        # Enforce E8/solo_only/hash credential auditing whenever the old spec has execution
+        # dispatch records or an active seam contract; pure in-memory L2 sessions with zero
+        # dispatched execution groups preserve legacy L2-only delta reuse semantics.
+        _enforce_exec_reuse_audit = bool(_dispatched) or _has_seam_contract
+        for _tid, _task in (session.tasks or {}).items():
+            if not _enforce_exec_reuse_audit:
+                break
+            if _task.state != TaskStatus.SUCCEEDED:
+                continue
+            _gid = _t2g.get(_tid)
+            _rec = (_dispatched.get(_gid) or {}) if _gid else {}
+            _dst = str(_rec.get("status") or "")
+            _receipt = _rec.get("receipt") if isinstance(_rec.get("receipt"), dict) else {}
+            _merge_audit = (
+                _receipt.get("merge_audit_receipt")
+                if isinstance(_receipt.get("merge_audit_receipt"), dict)
+                else {}
+            )
+            _carried_rec = (
+                _rec.get("carried_merge_receipt")
+                if isinstance(_rec.get("carried_merge_receipt"), dict)
+                else {}
+            )
+            _commit = str(
+                _merge_audit.get("git_commit_sha")
+                or _receipt.get("candidate_commit")
+                or _carried_rec.get("candidate_commit")
+                or _task.last_commit
+                or ""
+            ).strip()
+            # Authoritative post-merge tree hashes take priority over pre-merge artifact hashes
+            # so merger-managed files (e.g. game/package.json normalized by TotalMerger) match
+            # the parent TotalMerger Git blob exactly on cross-version materialization.
+            _merged_tree_files: Dict[str, str] = {}
+            for _src_tf in (
+                _carried_rec.get("tree_files"),
+                _receipt.get("tree_files"),
+                _merge_audit.get("tree_files"),
+            ):
+                if isinstance(_src_tf, dict):
+                    for _rp, _sh in _src_tf.items():
+                        if _rp and _sh:
+                            _merged_tree_files[str(_rp)] = str(_sh)
+
+            _managed_outputs: List[str] = []
+            for _src_mo in (
+                _receipt.get("managed_outputs"),
+                _merge_audit.get("managed_outputs"),
+            ):
+                if isinstance(_src_mo, (list, tuple, set)):
+                    for _mp in _src_mo:
+                        _mp_s = str(_mp or "").strip()
+                        if _mp_s and _mp_s not in _managed_outputs:
+                            _managed_outputs.append(_mp_s)
+
+            _file_hashes: Dict[str, str] = {}
+            for _art in (_task.artifacts or []):
+                _ap = getattr(_art, "path", None)
+                _asha = getattr(_art, "sha256", None)
+                if not _ap:
+                    continue
+                _ap_s = str(_ap)
+                if _ap_s in _merged_tree_files:
+                    _file_hashes[_ap_s] = _merged_tree_files[_ap_s]
+                elif _asha:
+                    _file_hashes[_ap_s] = str(_asha)
+            if not _file_hashes and _merged_tree_files:
+                for _rel, _sha in _merged_tree_files.items():
+                    if _rel and _sha and _eng().is_path_allowed(str(_rel), _task.writable_paths):
+                        _file_hashes[str(_rel)] = str(_sha)
+
+            if _dst != "MILESTONE_ACTIVE":
+                _delta_verified_scopes[_tid] = "solo_only"
+                continue
+            if not _commit or not _file_hashes:
+                _delta_verified_scopes[_tid] = "insufficient_evidence"
+                continue
+
+            if _gid and _gid in _seam_groups:
+                _scope_label = "seam_verified"
+            else:
+                _scope_label = "solo_and_merged"
+            _delta_verified_scopes[_tid] = _scope_label
+            _old_reuse_credentials[_tid] = {
+                "task_id": _tid,
+                "from_spec_version": old_spec_version,
+                "source_group_id": _gid,
+                "candidate_commit": _commit,
+                "candidate_tree": str(
+                    _merge_audit.get("git_tree_sha")
+                    or _receipt.get("candidate_tree")
+                    or _carried_rec.get("candidate_tree")
+                    or ""
+                ),
+                "package_sha256": str(
+                    _receipt.get("package_sha256")
+                    or (_rec.get("delivery_meta") or {}).get("package_sha256")
+                    or ""
+                ),
+                "milestone_id": str(
+                    _receipt.get("milestone_id")
+                    or (_plan_groups.get(_gid) or {}).get("checkpoint")
+                    or ""
+                ),
+                "write_scope": list(_task.writable_paths),
+                "artifacts": [a.model_dump(mode="json") for a in (_task.artifacts or [])],
+                "file_hashes": _file_hashes,
+                "managed_outputs": _managed_outputs,
+                "verification_mode": str(_receipt.get("verification_mode") or ""),
+                "verified_scope": _scope_label,
+                "has_merge_audit_receipt": bool(_merge_audit),
+            }
 
         # Notify L3 to drain in-flight tasks for the old spec via E1_CONTROL(REVOKE_SPEC)
         self._send_execution_control(
@@ -848,7 +1289,7 @@ class _EngineArchitectureMixin:
             store=self.store,
             workspace_mgr=self.workspace_mgr,
             aux_warnings=warnings,
-            verified_scopes=_delta_verified_scopes,
+            verified_scopes=_delta_verified_scopes or None,
             seam_checkpoints=_delta_seam_checkpoints,
             seam_clauses=_delta_seam_clauses,
         )
@@ -863,10 +1304,32 @@ class _EngineArchitectureMixin:
         )
         if upgraded_name and (not session.project_name or upgraded_name != session.project_id):
             session.project_name = upgraded_name
+
+        # Carry executable architecture plan across spec version so E1 group IDs stay stable.
+        arch_carried = self._carry_architecture_on_upgrade(session, new_bundle, old_spec_version)
         self.store.save_session(session)
 
-        # Rebuild E1 plan for the new spec version
-        self._load_e1_e8_state(session, new_bundle)
+        # Rebuild E1 plan for the new spec version and attach verified reuse credentials + CCRs.
+        new_state = self._load_e1_e8_state(session, new_bundle)
+        carried_reused = {
+            tid: _old_reuse_credentials[tid]
+            for tid in (report.reused_ids or [])
+            if tid in _old_reuse_credentials
+        }
+        new_state["carried_from_spec"] = old_spec_version
+        if carried_reused:
+            new_state["carried_reused_tasks"] = carried_reused
+        if isinstance(old_state.get("criteria_change_requests"), dict) and old_state["criteria_change_requests"]:
+            new_state["criteria_change_requests"] = json.loads(
+                json.dumps(old_state["criteria_change_requests"], ensure_ascii=False)
+            )
+        if isinstance(old_state.get("l1_delta_rfc_outcomes"), dict) and old_state["l1_delta_rfc_outcomes"]:
+            new_state["l1_delta_rfc_outcomes"] = json.loads(
+                json.dumps(old_state["l1_delta_rfc_outcomes"], ensure_ascii=False)
+            )
+        self._reconcile_l1_criteria_changes(session, new_state)
+        self._save_e1_e8_state(session.project_id, new_state)
+        self.store.save_session(session)
         self._emit(
             session,
             "DELTA_UPGRADE_APPLIED",
@@ -876,6 +1339,8 @@ class _EngineArchitectureMixin:
                 "tier": report.delta_tier,
                 "reused_count": len(report.reused_ids),
                 "dirty_count": len(report.dirty_ids),
+                "carried_credentials_count": len(carried_reused),
+                "architecture_carried": arch_carried,
             },
         )
         return session

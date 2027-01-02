@@ -27,6 +27,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import yaml
+
 from .seam_governance import (
     STATIC_PREVIEW_ID,
     STATIC_SEAM_CHECKPOINT_ID,
@@ -53,10 +55,29 @@ from .context import (
 from .entry_contract import check_godot_entry_contract, check_html_entry_contract
 from .hashing import compute_file_sha256
 from .protocol import ArtifactBlobStore
-from .scenario_runner import load_seam_scenarios_from_paths, run_seam_scenarios_replay
+from .scenario_runner import (
+    load_frozen_scenario_modes,
+    load_seam_scenarios_from_paths,
+    run_seam_scenarios_replay,
+)
 
 _SKIP_DIR_PARTS = {"node_modules", ".godot", "__pycache__", "tests", "test", ".git"}
 _SCAN_SUFFIXES = {".json", ".ts", ".js", ".mjs", ".py", ".gd", ".cs", ".yaml", ".yml"}
+#: Platform-managed runtime/harness files (same authoritative set as
+#: execution_plane/total_verify.py::_PLATFORM_MANAGED_RUNTIME_RELS and
+#: execution_plane/release_evidence.py::_PLATFORM_MANAGED_HARNESS_PATHS).
+#: They are injected/refreshed by the platform and may legitimately reference
+#: engine/platform internals; symbol-closure must not treat them as business
+#: source (and must still scan every real business source file).
+_PLATFORM_MANAGED_RELS = frozenset({
+    "game/tools/scenario_replay.gd",
+    "game/tools/scenario_replay.mjs",
+    "game/tools/rule_runtime.gd",
+    "game/tools/rule_runtime.mjs",
+    "game/src/platform/rule_runtime.mjs",
+    "game/src/platform/html5_media_runtime.mjs",
+})
+_PLATFORM_MANAGED_PREFIXES = ("game/src/platform/",)
 
 
 def _utc_now_iso() -> str:
@@ -84,6 +105,14 @@ def _iter_merged_code_files(workdir: Path, engine_plugin_id: str) -> List[Path]:
                 continue
             rel_parts = set(p.relative_to(game_dir).parts)
             if rel_parts & _SKIP_DIR_PARTS:
+                continue
+            try:
+                rel_posix = p.relative_to(workdir).as_posix()
+            except ValueError:
+                rel_posix = p.relative_to(game_dir).as_posix()
+            if rel_posix in _PLATFORM_MANAGED_RELS or any(
+                rel_posix.startswith(prefix) for prefix in _PLATFORM_MANAGED_PREFIXES
+            ):
                 continue
             if p not in seen:
                 seen.add(p)
@@ -152,12 +181,18 @@ def run_seam_symbol_closure(
         if item.req_id in (pending_reqs or ()):
             pending_ids.update(d.id for d in item.exposed_state_ids + item.emitted_event_ids)
             pending_ids.update(i for i in item.inputs if i.startswith("IN_"))
+    effective_allowed = allowed_ids | pending_ids
+    frozen_scenario_modes = load_frozen_scenario_modes(workdir) - effective_allowed
     unknown_ids: List[Dict[str, str]] = []
+    exempt_hits: set[str] = set()
     files = _iter_merged_code_files(workdir, engine_id)
     for p in files:
         rel = p.relative_to(workdir).as_posix()
         content = p.read_text(encoding="utf-8", errors="ignore")
-        for ident in sorted(set(find_unknown_contract_ids(content, allowed_ids | pending_ids))):
+        for ident in sorted(set(find_unknown_contract_ids(content, effective_allowed))):
+            if ident in frozen_scenario_modes:
+                exempt_hits.add(ident)
+                continue
             unknown_ids.append({"path": rel, "identifier": ident})
 
     contract_conflicts = _check_generated_contract_conflicts(workdir)
@@ -173,6 +208,7 @@ def run_seam_symbol_closure(
             "namespaces": ["ST_", "EVT_", "IN_"],
             "checked_files": len(files),
             "unknown_ids": unknown_ids,
+            "exempt_scenario_modes": sorted(exempt_hits),
             **({"pending": sorted(pending_ids)} if pending_reqs else {}),
             "contract_conflicts": contract_conflicts,
         },
@@ -182,7 +218,7 @@ def run_seam_symbol_closure(
 def _extract_asset_entry_paths(data: Any) -> List[str]:
     paths: List[str] = []
     if isinstance(data, dict):
-        for key in ("path", "file", "src", "asset_path"):
+        for key in ("res_path", "path", "file", "src", "asset_path"):
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 paths.append(val.strip())
@@ -198,26 +234,35 @@ def _extract_asset_entry_paths(data: Any) -> List[str]:
 def _resolve_safe_asset_path(workdir: Path, index_path: Path, raw_ref: str) -> Tuple[Optional[Path], Optional[str]]:
     """Resolve an asset entry relative to ``index_path.parent``, ``workdir/game``, or ``workdir``.
 
+    Supports Godot ``res://...`` URIs mapped to ``workdir/game/...``.
     Rejects absolute paths, drive letters, and ``..`` traversal outside ``workdir``.
     """
     ref = str(raw_ref or "").strip().replace("\\", "/")
     if not ref:
         return None, "empty_asset_path"
+    is_res_uri = ref.startswith("res://")
+    if is_res_uri:
+        ref = ref[len("res://"):].lstrip("/")
+        if not ref:
+            return None, "empty_asset_path"
     if ref.startswith("/") or ":" in ref or ".." in Path(ref).parts:
-        return None, f"unsafe_asset_path:{ref}"
+        return None, f"unsafe_asset_path:{raw_ref}"
     root = workdir.resolve()
-    candidates = [
-        (index_path.parent / ref).resolve(),
-        (root / "game" / ref).resolve(),
-        (root / ref).resolve(),
-    ]
+    if is_res_uri:
+        candidates = [(root / "game" / ref).resolve()]
+    else:
+        candidates = [
+            (index_path.parent / ref).resolve(),
+            (root / "game" / ref).resolve(),
+            (root / ref).resolve(),
+        ]
     for cand in candidates:
         if not cand.is_relative_to(root):
-            return None, f"asset_path_escape:{ref}"
+            return None, f"asset_path_escape:{raw_ref}"
     for cand in candidates:
         if cand.is_file():
             return cand, None
-    return candidates[0], f"missing_asset_file:{ref}"
+    return candidates[0], f"missing_asset_file:{raw_ref}"
 
 
 def run_seam_asset_index_binding(
@@ -272,49 +317,62 @@ def run_seam_asset_index_binding(
                     )
 
     assets_root = workdir / "game" / "assets"
-    checked_indexes: List[str] = []
-    checked_asset_files = 0
+    generated_root = workdir / "game" / "src" / "generated"
+    index_names = ("index.json", "manifest.json", "index.yaml", "index.yml")
+    index_files: List[Path] = []
     if assets_root.is_dir():
-        index_files = sorted(
+        index_files.extend(
             p
             for p in assets_root.rglob("*")
-            if p.is_file() and p.name.lower() in ("index.json", "manifest.json")
+            if p.is_file() and p.name.lower() in index_names
         )
-        for idx_path in index_files:
-            rel_idx = idx_path.relative_to(workdir).as_posix()
-            checked_indexes.append(rel_idx)
-            try:
-                data = json.loads(idx_path.read_text(encoding="utf-8"))
-            except Exception as exc:
+    if generated_root.is_dir():
+        index_files.extend(
+            p
+            for p in generated_root.iterdir()
+            if p.is_file() and p.name.lower().endswith("_index.json")
+        )
+    index_files = sorted(set(index_files))
+
+    checked_indexes: List[str] = []
+    checked_asset_files = 0
+    for idx_path in index_files:
+        rel_idx = idx_path.relative_to(workdir).as_posix()
+        checked_indexes.append(rel_idx)
+        is_yaml = idx_path.suffix.lower() in (".yaml", ".yml")
+        try:
+            raw_text = idx_path.read_text(encoding="utf-8")
+            data = yaml.safe_load(raw_text) if is_yaml else json.loads(raw_text)
+        except Exception as exc:
+            missing_refs.append(
+                {
+                    "kind": "invalid_index_yaml" if is_yaml else "invalid_index_json",
+                    "index": rel_idx,
+                    "error": str(exc),
+                }
+            )
+            continue
+        for raw_ref in _extract_asset_entry_paths(data):
+            resolved, err = _resolve_safe_asset_path(workdir, idx_path, raw_ref)
+            if err is not None:
                 missing_refs.append(
                     {
-                        "kind": "invalid_index_json",
+                        "kind": err.split(":", 1)[0],
                         "index": rel_idx,
-                        "error": str(exc),
+                        "path": raw_ref,
                     }
                 )
                 continue
-            for raw_ref in _extract_asset_entry_paths(data):
-                resolved, err = _resolve_safe_asset_path(workdir, idx_path, raw_ref)
-                if err is not None:
-                    missing_refs.append(
-                        {
-                            "kind": err.split(":", 1)[0],
-                            "index": rel_idx,
-                            "path": raw_ref,
-                        }
-                    )
-                    continue
-                assert resolved is not None
-                checked_asset_files += 1
-                if resolved.stat().st_size <= 0:
-                    missing_refs.append(
-                        {
-                            "kind": "empty_asset_file",
-                            "index": rel_idx,
-                            "path": raw_ref,
-                        }
-                    )
+            assert resolved is not None
+            checked_asset_files += 1
+            if resolved.stat().st_size <= 0:
+                missing_refs.append(
+                    {
+                        "kind": "empty_asset_file",
+                        "index": rel_idx,
+                        "path": raw_ref,
+                    }
+                )
 
     for disc in sorted(bound_disciplines):
         disc_dir = assets_root / disc
@@ -322,7 +380,7 @@ def run_seam_asset_index_binding(
             non_empty = [
                 p
                 for p in disc_dir.rglob("*")
-                if p.is_file() and p.name.lower() not in ("index.json", "manifest.json") and p.stat().st_size > 0
+                if p.is_file() and p.name.lower() not in index_names and p.stat().st_size > 0
             ]
             if not non_empty:
                 missing_refs.append(
@@ -543,6 +601,7 @@ def pack_tree_archive(repo_dir: Path, head_commit: str, blob_store: ArtifactBlob
         cwd=str(repo_dir),
         capture_output=True,
         check=True,
+        timeout=120,
     )
     meta = blob_store.put_bytes(proc.stdout)
     return str(meta["storage_ref"]), str(meta["sha256"])
@@ -583,7 +642,10 @@ def extract_tree_from_delivery(
         cwd=str(repo_path),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
+        timeout=60,
     ).stdout.strip()
     if expected_tree and actual_tree != expected_tree:
         raise ValueError(
@@ -594,6 +656,7 @@ def extract_tree_from_delivery(
         cwd=str(repo_path),
         capture_output=True,
         check=True,
+        timeout=120,
     )
     _safe_extract_tar(proc.stdout, dest_dir)
     return Path(dest_dir), actual_tree

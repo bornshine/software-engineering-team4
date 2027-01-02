@@ -60,7 +60,10 @@ function collectInjectedEvents(scenario) {
   const injected = new Set();
   for (const step of (scenario && scenario.steps) || []) {
     for (const act of step.actions || []) {
-      if (act && act.inject_event) injected.add(String(act.inject_event));
+      if (act && act.inject_event != null) {
+        const ev = String(act.inject_event).trim();
+        if (ev) injected.add(ev);
+      }
     }
   }
   return injected;
@@ -69,7 +72,7 @@ function collectInjectedEvents(scenario) {
 function hasInputAction(scenario) {
   for (const step of (scenario && scenario.steps) || []) {
     for (const act of step.actions || []) {
-      if (act && act.input) return true;
+      if (act && act.input != null && String(act.input).trim() !== "") return true;
     }
   }
   return false;
@@ -89,7 +92,16 @@ export function scenarioTautologyReason(scenario) {
   const initial = (scenario && scenario.initial_state) || {};
   const expect = (scenario && scenario.expect) || {};
   const injected = collectInjectedEvents(scenario);
-  const expectedEvents = Array.isArray(expect.events_include) ? expect.events_include.map(String) : [];
+  const expectedEvents = Array.isArray(expect.events_include)
+    ? expect.events_include
+        .filter((ev) => ev != null && String(ev).trim() !== "")
+        .map((ev) => String(ev).trim())
+    : [];
+  const excludedEvents = Array.isArray(expect.events_exclude)
+    ? expect.events_exclude
+        .filter((ev) => ev != null && String(ev).trim() !== "")
+        .map((ev) => String(ev).trim())
+    : [];
   const stateChanges = Object.keys(expect.final_state || {}).filter(
     (k) => initial[k] !== expect.final_state[k]
   );
@@ -99,8 +111,9 @@ export function scenarioTautologyReason(scenario) {
   if (expectedEvents.length > 0 && expectedEvents.every((ev) => injected.has(ev))) {
     return `期望事件 ${JSON.stringify(expectedEvents)} 全部由 inject_event 注入提供（回显），不能证明实现产生了该事件（恒真场景，禁止作为通过依据）`;
   }
-  if (expectedEvents.length === 0 && stateChanges.length === 0 && !legacyAssertion) {
-    return "场景未断言任何状态变化或事件（空跑/同义反复场景，禁止作为通过依据）";
+  const isInputNegative = excludedEvents.length > 0 && hasInputAction(scenario);
+  if (expectedEvents.length === 0 && stateChanges.length === 0 && !legacyAssertion && !isInputNegative) {
+    return "场景未断言任何状态变化、非注入事件或带 input 驱动的 events_exclude 负向抑制（空跑/同义反复场景，禁止作为通过依据）";
   }
   if (stateChanges.length > 0 && injected.size > 0 && !hasInputAction(scenario)) {
     return `期望状态变化 ${JSON.stringify(stateChanges)} 完全由 inject_event 注入造成，缺少 input 动作驱动实现逻辑（恒真场景，禁止作为通过依据）`;
@@ -162,7 +175,10 @@ export function evaluateScenario(scenario, implOverride = null) {
     const hasPositiveExpectation =
       Object.keys(expect.final_state || {}).length > 0 ||
       (Array.isArray(expect.events_include) && expect.events_include.length > 0) ||
-      Object.keys(expect.states || {}).length > 0;
+      Object.keys(expect.states || {}).length > 0 ||
+      (Array.isArray(expect.events_exclude) &&
+        expect.events_exclude.some((ev) => ev != null && String(ev).trim() !== "")) ||
+      (Array.isArray(expect.emitted_events) && expect.emitted_events.length > 0);
     if (hasPositiveExpectation) {
       return {
         passed: false,
@@ -206,8 +222,48 @@ export function evaluateScenario(scenario, implOverride = null) {
     impl.eval_mode || ""
   );
 
-  const equal = (a, b) => typeof a === "number" && typeof b === "number"
-    ? Math.abs(a - b) < 1e-9 : a === b;
+  const toFiniteNumber = (v) => {
+    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    if (typeof v === "string") {
+      const s = v.trim();
+      if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) {
+        const n = Number(s);
+        return Number.isFinite(n) ? n : null;
+      }
+    }
+    return null;
+  };
+  const equal = (a, b) => {
+    if (typeof a === "number" && typeof b === "number") {
+      return Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b) < 1e-9 : a === b;
+    }
+    if (typeof b === "string") {
+      const s = b.trim();
+      const cmp = s.match(/^(>=|<=|!=|==|>|<)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/);
+      if (cmp) {
+        const num = toFiniteNumber(a);
+        const rhs = Number(cmp[2]);
+        if (num === null || !Number.isFinite(rhs)) return false;
+        switch (cmp[1]) {
+          case ">": return num > rhs;
+          case ">=": return num >= rhs - 1e-9;
+          case "<": return num < rhs;
+          case "<=": return num <= rhs + 1e-9;
+          case "==": return Math.abs(num - rhs) < 1e-9;
+          case "!=": return Math.abs(num - rhs) >= 1e-9;
+        }
+      }
+      const rng = s.match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:~|\.\.)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/);
+      if (rng) {
+        const num = toFiniteNumber(a);
+        const lo = Number(rng[1]);
+        const hi = Number(rng[2]);
+        if (num === null || !Number.isFinite(lo) || !Number.isFinite(hi)) return false;
+        return num >= lo - 1e-9 && num <= hi + 1e-9;
+      }
+    }
+    return a === b;
+  };
   const display = v => typeof v === "number" ? v.toPrecision(17) : JSON.stringify(v);
   for (const [k, expectedVal] of Object.entries(expect.final_state || {})) {
     if (!equal(state[k], expectedVal)) {

@@ -8,11 +8,14 @@ from .live_chat import LiveEmitter, safe_emit
 from .plain_language import (
     EXIT_TYPE_ZH,
     HUMAN_DIRECTIVES_PROMPT_RULE,
+    MICRO_2D_SKELETON_RULE,
     PITCH_WRITING_RULES,
     PLAIN_WRITING_RULES,
     REVIEWER_ROLE_ZH,
     ROLE_ZH,
     UI_SIMPLICITY_HARD_RULE,
+    ZERO_PLAYER_TEXT_RULE,
+    micro_2d_rule,
     role_zh,
     short_text,
     strip_legacy_merge_note,
@@ -48,6 +51,88 @@ def _pick_keys(obj: Dict[str, Any], allowed: Set[str]) -> Dict[str, Any]:
     return {k: v for k, v in obj.items() if k in allowed}
 
 
+def _unwrap_skeleton_payload(raw: Any) -> Dict[str, Any]:
+    """兼容真实 LLM 常见的多层包装（skeleton / game_tree_skeleton / draft / plan / data / result）。"""
+    src: Any = raw
+    if not isinstance(src, dict):
+        return {}
+    for _ in range(4):
+        if any(k in src for k in ("root", "systems", "world_regions", "trunks")):
+            break
+        nested = None
+        for key in ("skeleton", "game_tree_skeleton", "draft", "plan", "data", "result", "payload", "output"):
+            val = src.get(key)
+            if isinstance(val, dict) and val:
+                nested = val
+                break
+        if nested is None:
+            break
+        src = nested
+    return dict(src) if isinstance(src, dict) else {}
+
+
+def _as_list(value: Any) -> List[Any]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        # 某些模型会返回 {"SYS-001": {...}} 形态，按值转回列表
+        return [v for v in value.values() if isinstance(v, dict)]
+    return []
+
+
+def _alias_pick(obj: Dict[str, Any], aliases: Tuple[str, ...]) -> Any:
+    for key in aliases:
+        if key in obj and obj[key] not in (None, ""):
+            return obj[key]
+    return None
+
+
+def _summarize_validation_error(exc: Exception) -> str:
+    """把 Pydantic / 结构校验异常压成可读短句，供自动修复重试提示与折叠技术详情使用。"""
+    try:
+        from pydantic import ValidationError
+
+        if isinstance(exc, ValidationError):
+            parts: List[str] = []
+            for err in exc.errors()[:8]:
+                loc = ".".join(str(x) for x in err.get("loc", ()))
+                msg = str(err.get("msg", ""))
+                parts.append(f"{loc}: {msg}" if loc else msg)
+            return "字段校验失败 -> " + "；".join(parts)
+    except Exception:
+        pass
+    text = str(exc).strip()
+    return text[:800] if text else exc.__class__.__name__
+
+
+def _skeleton_content_issues(skeleton: GameTreeSkeleton) -> List[str]:
+    """检查骨架是否具备可继续展开的最小内容；空骨架不允许进入评审或冻结。"""
+    issues: List[str] = []
+    if not skeleton.systems:
+        issues.append("systems 为空，至少需要 1 个核心系统")
+    elif any(not str(s.title or "").strip() for s in skeleton.systems):
+        issues.append("存在没有标题的核心系统")
+    if not skeleton.world_regions:
+        issues.append("world_regions 为空，至少需要 1 个关键场景区域")
+    elif not any(region.leaves for region in skeleton.world_regions):
+        issues.append("world_regions 里没有任何场景节点 leaves，至少需要 1 个场景")
+    else:
+        if any(not str(region.title or "").strip() for region in skeleton.world_regions):
+            issues.append("存在没有标题的场景区域")
+        if any(not str(leaf.title or "").strip() for region in skeleton.world_regions for leaf in region.leaves):
+            issues.append("存在没有标题的场景节点")
+    if not str(skeleton.core_loop_overview or "").strip():
+        issues.append("core_loop_overview 为空，需要写清一局核心循环")
+    sym = skeleton.symbol_registry
+    if not sym.states:
+        issues.append("symbol_registry.states 为空，至少需要 1 个 ST_* 状态")
+    if not sym.events:
+        issues.append("symbol_registry.events 为空，至少需要 1 个 EVT_* 事件")
+    if not sym.inputs:
+        issues.append("symbol_registry.inputs 为空，至少需要 1 个 IN_* 输入")
+    return issues
+
+
 def clamp_pacing_budget(
     skeleton: GameTreeSkeleton,
     *,
@@ -79,19 +164,26 @@ def clamp_pacing_budget(
 
 def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundary] = None) -> Dict[str, Any]:
     """清理真实 LLM 返回骨架中的多余字段与轻微结构差异，保证匹配 GameTreeSkeleton(extra='forbid')。"""
-    src = raw.get("skeleton") if isinstance(raw.get("skeleton"), dict) and "root" not in raw else raw
-    if not isinstance(src, dict):
-        src = {}
-    src = dict(src)
-    # 兼容别名：trunks / symbol_table
+    src = _unwrap_skeleton_payload(raw)
+    # 兼容别名：trunks / core_systems / regions / symbol_table
     trunks = src.get("trunks")
     if isinstance(trunks, dict):
-        if "systems" not in src and isinstance(trunks.get("systems"), list):
+        if not src.get("systems") and isinstance(trunks.get("systems"), (list, dict)):
             src["systems"] = trunks["systems"]
-        if "world_regions" not in src and isinstance(trunks.get("world_regions"), list):
+        if not src.get("world_regions") and isinstance(trunks.get("world_regions"), (list, dict)):
             src["world_regions"] = trunks["world_regions"]
+    if not src.get("systems"):
+        for alias in ("core_systems", "modules", "game_systems"):
+            if src.get(alias):
+                src["systems"] = src[alias]
+                break
+    if not src.get("world_regions"):
+        for alias in ("regions", "world", "scenes"):
+            if src.get(alias):
+                src["world_regions"] = src[alias]
+                break
     if "symbol_registry" not in src:
-        for alias in ("symbol_table", "symbols"):
+        for alias in ("symbol_table", "symbols", "symbols_registry"):
             if isinstance(src.get(alias), dict):
                 src["symbol_registry"] = src[alias]
                 break
@@ -110,6 +202,21 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
         },
     )
     root_raw = out.get("root") if isinstance(out.get("root"), dict) else {}
+    root_alias = {
+        "commercial_positioning": ("commercial_positioning", "positioning", "commercial"),
+        "ten_sec_store_pitch": ("ten_sec_store_pitch", "pitch", "ten_second_pitch", "store_pitch", "hook"),
+        "core_experience_promise": ("core_experience_promise", "core_experience", "experience_promise", "promise"),
+        "shared_entities": ("shared_entities", "entities", "shared_entity"),
+        "system_global_constraints": ("system_global_constraints", "system_constraints"),
+        "narrative_global_constraints": ("narrative_global_constraints", "narrative_constraints"),
+        "art_global_constraints": ("art_global_constraints", "art_constraints"),
+        "audio_global_constraints": ("audio_global_constraints", "audio_constraints"),
+    }
+    for target, aliases in root_alias.items():
+        if target not in root_raw or root_raw.get(target) in (None, ""):
+            val = _alias_pick(root_raw, aliases)
+            if val is not None:
+                root_raw[target] = val
     root = _pick_keys(
         root_raw,
         {
@@ -123,10 +230,15 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
             "audio_global_constraints",
         },
     )
+    is_micro = boundary is not None and str(getattr(boundary, "scope_tier", "") or "").strip() == "micro_2d"
     if boundary is not None:
         root.setdefault(
             "commercial_positioning",
-            f"2D 风格化独立切片（{boundary.project_name or boundary.project_id}）",
+            (
+                f"极简 2D 最小可玩原型（{boundary.project_name or boundary.project_id}）"
+                if is_micro
+                else f"2D 风格化独立切片（{boundary.project_name or boundary.project_id}）"
+            ),
         )
         root.setdefault("ten_sec_store_pitch", boundary.seed_idea[:80])
         root.setdefault("core_experience_promise", boundary.seed_idea[:80])
@@ -134,57 +246,89 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
         root.setdefault("commercial_positioning", "")
         root.setdefault("ten_sec_store_pitch", "")
         root.setdefault("core_experience_promise", "")
-    if isinstance(root.get("shared_entities"), list):
-        root["shared_entities"] = [
-            _pick_keys(e, {"entity_id", "name", "role_summary"})
-            for e in root["shared_entities"]
-            if isinstance(e, dict)
-        ]
+    for key in ("commercial_positioning", "ten_sec_store_pitch", "core_experience_promise"):
+        if not isinstance(root.get(key), str):
+            root[key] = str(root.get(key) or "")
+    for key in (
+        "system_global_constraints",
+        "narrative_global_constraints",
+        "art_global_constraints",
+        "audio_global_constraints",
+    ):
+        if not isinstance(root.get(key), dict):
+            root[key] = {}
+    is_zero_text = bool(
+        (boundary is not None and getattr(boundary, "zero_player_text", False))
+        or root["narrative_global_constraints"].get("zero_player_text") is True
+    )
+    if is_zero_text:
+        root["narrative_global_constraints"]["zero_player_text"] = True
+    if boundary is not None and getattr(boundary, "sandbox_no_win_loss", False):
+        root["system_global_constraints"]["sandbox_no_win_loss"] = True
+    clean_entities: List[Dict[str, Any]] = []
+    for idx, e in enumerate(_as_list(root.get("shared_entities")), start=1):
+        if isinstance(e, str):
+            e = {"name": e}
+        if not isinstance(e, dict):
+            continue
+        eid = str(_alias_pick(e, ("entity_id", "id", "entityId", "key")) or "").strip()
+        name = str(_alias_pick(e, ("name", "title", "label")) or "").strip()
+        role = str(_alias_pick(e, ("role_summary", "description", "summary", "role")) or "").strip()
+        if not eid and not name:
+            continue
+        if not eid:
+            eid = f"ENT_{idx:02d}"
+        if not name:
+            name = eid
+        clean_entities.append({"entity_id": eid, "name": name, "role_summary": role})
+    root["shared_entities"] = clean_entities
     out["root"] = root
 
-    sym_raw = out.get("symbol_registry") if isinstance(out.get("symbol_registry"), dict) else {}
-    clean_states: List[Dict[str, Any]] = []
-    for s in sym_raw.get("states", []):
-        if isinstance(s, dict):
-            item = _pick_keys(s, {"id", "value_type", "owner_sys", "meaning"})
-            if not item.get("id") and s.get("state_id"):
-                item["id"] = str(s["state_id"])
-            if item.get("id"):
-                item.setdefault("value_type", "number")
-                item.setdefault("owner_sys", "SYS-001")
-                item.setdefault("meaning", str(item["id"]))
-                clean_states.append(item)
-    clean_events: List[Dict[str, Any]] = []
-    for e in sym_raw.get("events", []):
-        if isinstance(e, dict):
-            item = _pick_keys(e, {"id", "owner_sys", "meaning"})
-            if not item.get("id") and e.get("event_id"):
-                item["id"] = str(e["event_id"])
-            if item.get("id"):
-                item.setdefault("owner_sys", "SYS-001")
-                item.setdefault("meaning", str(item["id"]))
-                clean_events.append(item)
-    clean_inputs: List[Dict[str, Any]] = []
-    for i in sym_raw.get("inputs", []):
-        if isinstance(i, dict):
-            item = _pick_keys(i, {"id", "owner_sys", "description"})
-            if not item.get("id") and i.get("input_id"):
-                item["id"] = str(i["input_id"])
-            if item.get("id"):
-                item.setdefault("owner_sys", "SYS-001")
-                item.setdefault("description", str(i.get("meaning") or item["id"]))
-                clean_inputs.append(item)
-    out["symbol_registry"] = {
-        "states": clean_states,
-        "events": clean_events,
-        "inputs": clean_inputs,
-    }
-
     default_pillar = boundary.lead_pillars[0] if boundary is not None and boundary.lead_pillars else "gameplay"
+    pb_raw = out.get("pillar_brief")
+    if isinstance(pb_raw, dict):
+        stmts = pb_raw.get("statements")
+        if not isinstance(stmts, list):
+            stmts = pb_raw.get("design_pillars")
+        has_stmt_list = isinstance(stmts, list)
+        pillar_val = pb_raw.get("pillar")
+        if pillar_val not in ("narrative", "gameplay", "art", "audio") and has_stmt_list:
+            pillar_val = default_pillar
+        if pillar_val not in ("narrative", "gameplay", "art", "audio"):
+            out["pillar_brief"] = None
+        else:
+            out["pillar_brief"] = {
+                "pillar": pillar_val,
+                "author_role": str(
+                    _alias_pick(pb_raw, ("author_role", "role", "author")) or f"specialist:{pillar_val}"
+                ),
+                "statements": [str(x) for x in stmts[:5]] if has_stmt_list else [],
+            }
+    elif pb_raw is not None:
+        out["pillar_brief"] = None
+
     clean_systems: List[Dict[str, Any]] = []
-    for idx, s in enumerate(out.get("systems", []), start=1):
+    seen_sys_ids: set[str] = set()
+    seen_gdd_ids: set[str] = set()
+    for idx, s in enumerate(_as_list(out.get("systems")), start=1):
+        if isinstance(s, str):
+            s = {"title": s}
         if not isinstance(s, dict):
             continue
+        s = dict(s)
+        alias_map = {
+            "sys_id": ("sys_id", "id", "system_id", "key"),
+            "title": ("title", "name", "label"),
+            "brief_goal": ("brief_goal", "goal", "description", "summary", "brief"),
+            "pillar_origin": ("pillar_origin", "pillar", "origin"),
+            "gdd_id": ("gdd_id", "gdd_ref", "gdd", "module_id"),
+            "tree_path": ("tree_path", "path"),
+        }
+        for target, aliases in alias_map.items():
+            if s.get(target) in (None, ""):
+                val = _alias_pick(s, aliases)
+                if val is not None:
+                    s[target] = val
         item = _pick_keys(
             s,
             {
@@ -202,11 +346,26 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
                 "needs_common_sfx",
             },
         )
-        sid = str(item.get("sys_id") or f"SYS-{idx:03d}")
+        sid = str(item.get("sys_id") or f"SYS-{idx:03d}").strip()
+        if not sid or sid in seen_sys_ids:
+            n = idx
+            while f"SYS-{n:03d}" in seen_sys_ids:
+                n += 1
+            sid = f"SYS-{n:03d}"
+        seen_sys_ids.add(sid)
         item["sys_id"] = sid
-        item.setdefault("tree_path", f"SYSTEMS/{sid}")
-        item.setdefault("gdd_id", f"GDD-M{idx:02d}")
-        item.setdefault("title", f"核心系统 {idx}")
+        item["tree_path"] = str(item.get("tree_path") or f"SYSTEMS/{sid}").strip() or f"SYSTEMS/{sid}"
+        gid = str(item.get("gdd_id") or f"GDD-M{idx:02d}").strip()
+        # 严格保证每个系统节点对应唯一的 GDD-Mxx 模块编号，避免两个系统共占 GDD-M01
+        # 导致下游 gdd_index 出现重复模块、L2 建图产生重复 INTEG-GDD-M01 并误报 ERR_DAG_CYCLE。
+        if not gid or gid in seen_gdd_ids:
+            n = idx
+            while f"GDD-M{n:02d}" in seen_gdd_ids:
+                n += 1
+            gid = f"GDD-M{n:02d}"
+        seen_gdd_ids.add(gid)
+        item["gdd_id"] = gid
+        item["title"] = str(item.get("title") or "").strip()
         if item.get("pillar_origin") not in ("narrative", "gameplay", "art", "audio"):
             item["pillar_origin"] = default_pillar
         if item.get("priority") not in ("P0", "P1", "P2"):
@@ -215,13 +374,85 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
             item["focus_tier"] = "FLOW"
         if item.get("onboarding_phase") not in ("first_5min", "early", "mid", "climax"):
             item["onboarding_phase"] = "first_5min"
+        try:
+            item["concept_count"] = max(1, int(item.get("concept_count") or 1))
+        except (TypeError, ValueError):
+            item["concept_count"] = 1
+        item["needs_common_ui_art"] = bool(item.get("needs_common_ui_art", not is_micro))
+        item["needs_common_sfx"] = bool(item.get("needs_common_sfx", not is_micro))
+        item["brief_goal"] = str(item.get("brief_goal") or "").strip()
         clean_systems.append(item)
     out["systems"] = clean_systems
+    default_sys_id = str(clean_systems[0]["sys_id"]).strip() if clean_systems else ""
+
+    sym_raw = out.get("symbol_registry") if isinstance(out.get("symbol_registry"), dict) else {}
+    clean_states: List[Dict[str, Any]] = []
+    for s in _as_list(_alias_pick(sym_raw, ("states", "state_list", "state_registry"))):
+        if isinstance(s, str):
+            s = {"id": s}
+        if not isinstance(s, dict):
+            continue
+        sid = str(_alias_pick(s, ("id", "state_id", "key", "name")) or "").strip()
+        if sid:
+            clean_states.append({
+                "id": sid,
+                "value_type": str(_alias_pick(s, ("value_type", "type")) or "number"),
+                "owner_sys": str(_alias_pick(s, ("owner_sys", "owner", "system", "sys_id")) or default_sys_id),
+                "meaning": str(_alias_pick(s, ("meaning", "description", "title", "name")) or sid),
+            })
+    clean_events: List[Dict[str, Any]] = []
+    for e in _as_list(_alias_pick(sym_raw, ("events", "event_list", "event_registry"))):
+        if isinstance(e, str):
+            e = {"id": e}
+        if not isinstance(e, dict):
+            continue
+        eid = str(_alias_pick(e, ("id", "event_id", "key", "name")) or "").strip()
+        if eid:
+            clean_events.append({
+                "id": eid,
+                "owner_sys": str(_alias_pick(e, ("owner_sys", "owner", "system", "sys_id")) or default_sys_id),
+                "meaning": str(_alias_pick(e, ("meaning", "description", "title", "name")) or eid),
+            })
+    clean_inputs: List[Dict[str, Any]] = []
+    for i in _as_list(_alias_pick(sym_raw, ("inputs", "input_list", "input_registry"))):
+        if isinstance(i, str):
+            i = {"id": i}
+        if not isinstance(i, dict):
+            continue
+        iid = str(_alias_pick(i, ("id", "input_id", "key", "name")) or "").strip()
+        if iid:
+            clean_inputs.append({
+                "id": iid,
+                "owner_sys": str(_alias_pick(i, ("owner_sys", "owner", "system", "sys_id")) or default_sys_id),
+                "description": str(_alias_pick(i, ("description", "meaning", "title", "label", "name")) or iid),
+            })
+    out["symbol_registry"] = {
+        "states": clean_states,
+        "events": clean_events,
+        "inputs": clean_inputs,
+    }
 
     clean_regions: List[Dict[str, Any]] = []
-    for r_idx, reg in enumerate(out.get("world_regions", []), start=1):
+    for r_idx, reg in enumerate(_as_list(out.get("world_regions")), start=1):
+        if isinstance(reg, str):
+            reg = {"title": reg}
         if not isinstance(reg, dict):
             continue
+        reg = dict(reg)
+        region_aliases = {
+            "region_id": ("region_id", "id", "key"),
+            "title": ("title", "name", "label"),
+            "shared_kit_summary": ("shared_kit_summary", "description", "summary", "kit_summary"),
+            "shared_npc_pool": ("shared_npc_pool", "npc_pool", "npcs"),
+            "region_bgm_summary": ("region_bgm_summary", "bgm_summary", "bgm", "music"),
+            "leaves": ("leaves", "scenes", "nodes", "scene_list"),
+            "tree_path": ("tree_path", "path"),
+        }
+        for target, aliases in region_aliases.items():
+            if reg.get(target) in (None, "", []):
+                val = _alias_pick(reg, aliases)
+                if val is not None:
+                    reg[target] = val
         r_item = _pick_keys(
             reg,
             {"region_id", "tree_path", "title", "shared_kit_summary", "shared_npc_pool", "region_bgm_summary", "leaves"},
@@ -229,11 +460,30 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
         rid = str(r_item.get("region_id") or f"R{r_idx}")
         r_item["region_id"] = rid
         r_item.setdefault("tree_path", f"WORLD/{rid}")
-        r_item.setdefault("title", f"区域 {r_idx}")
+        r_item["title"] = str(r_item.get("title") or "").strip()
+        r_item["shared_kit_summary"] = str(r_item.get("shared_kit_summary") or "")
+        r_item["shared_npc_pool"] = [str(x) for x in _as_list(r_item.get("shared_npc_pool"))]
+        r_item["region_bgm_summary"] = str(r_item.get("region_bgm_summary") or "")
         clean_leaves: List[Dict[str, Any]] = []
-        for l_idx, lf in enumerate(r_item.get("leaves", []), start=1):
+        for l_idx, lf in enumerate(_as_list(r_item.get("leaves")), start=1):
+            if isinstance(lf, str):
+                lf = {"title": lf}
             if not isinstance(lf, dict):
                 continue
+            lf = dict(lf)
+            leaf_aliases = {
+                "scene_id": ("scene_id", "id", "key"),
+                "title": ("title", "name", "label"),
+                "linked_gdd_refs": ("linked_gdd_refs", "gdd_refs", "linked_gdd_ref", "gdd_id"),
+                "lead_discipline": ("lead_discipline", "discipline", "lead"),
+                "delta_brief": ("delta_brief", "description", "summary", "brief"),
+                "tree_path": ("tree_path", "path"),
+            }
+            for target, aliases in leaf_aliases.items():
+                if lf.get(target) in (None, "", []):
+                    val = _alias_pick(lf, aliases)
+                    if val is not None:
+                        lf[target] = val
             l_item = _pick_keys(
                 lf,
                 {
@@ -250,16 +500,28 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
             scid = str(l_item.get("scene_id") or f"{rid}_{l_idx}")
             l_item["scene_id"] = scid
             l_item.setdefault("tree_path", f"{r_item['tree_path']}/{scid}")
-            l_item.setdefault("title", f"场景 {l_idx}")
+            l_item["title"] = str(l_item.get("title") or "").strip()
             if l_item.get("lead_discipline") not in ("narrative", "art"):
                 l_item["lead_discipline"] = "narrative"
             if l_item.get("onboarding_phase") not in ("first_5min", "early", "mid", "climax"):
                 l_item["onboarding_phase"] = "first_5min"
-            if isinstance(l_item.get("needs"), dict):
+            l_item["linked_gdd_refs"] = [str(x) for x in _as_list(l_item.get("linked_gdd_refs"))]
+            needs_raw = l_item.get("needs") if isinstance(l_item.get("needs"), dict) else {}
+            if is_micro:
+                # 极简模式默认关闭叙事/音频场景交付，允许零对白、零音效；显式 true 时仍尊重。
+                micro_needs_default = {"system": True, "narrative": False, "art": True, "audio": False}
                 l_item["needs"] = {
-                    d: bool(l_item["needs"].get(d, True))
+                    d: bool(needs_raw.get(d, micro_needs_default[d]))
                     for d in ("system", "narrative", "art", "audio")
                 }
+            else:
+                l_item["needs"] = {
+                    d: bool(needs_raw.get(d, True))
+                    for d in ("system", "narrative", "art", "audio")
+                }
+            if is_zero_text:
+                l_item["needs"]["narrative"] = False
+            l_item["delta_brief"] = str(l_item.get("delta_brief") or "")
             clean_leaves.append(l_item)
         r_item["leaves"] = clean_leaves
         clean_regions.append(r_item)
@@ -322,11 +584,15 @@ def _review_instruction(role: ReviewerRole, boundary: Step0Boundary, skeleton_ve
             if boundary.narrative_weight_tier == "NARRATIVE_HEAVY"
             else "（当前 narrative_weight_tier=LORE_LIGHT_ATMOSPHERE，严禁硬塞长过场和复杂对话树！）"
         )
+    micro_rule = micro_2d_rule(boundary.scope_tier, MICRO_2D_SKELETON_RULE)
+    zero_text_rule = ZERO_PLAYER_TEXT_RULE if getattr(boundary, "zero_player_text", False) else ""
     return (
         f"你是常驻圆桌评委（{role_zh(role)}）{extra_rule}。独立盲审骨架 {skeleton_version}，无真问题直接签 PASS；"
         "有意见必须交带级别和替代方案的结构化修改单。"
         f"{PLAIN_WRITING_RULES}"
         f"{UI_SIMPLICITY_HARD_RULE}"
+        f"{micro_rule}"
+        f"{zero_text_rule}"
         "failure_reason 用 1~2 句直白中文（建议 25~70 字）讲清问题与坏结果；"
         "proposed_alternative 用 1~2 句直白中文（建议 25~90 字）讲清改成什么、改完和现在有什么区别；"
         "要改哪个节点只填在 target_tree_paths 里，不要把路径或编号写进正文。"
@@ -614,12 +880,18 @@ def draft_skeleton_and_run_roundtable(
             max_attempts=2,
         )
         if b_resp.ok:
-            pillar_brief = PillarBrief(
-                pillar=lead_pillar,
-                author_role=str(b_resp.payload.get("author_role", f"specialist:{lead_pillar}")),
-                statements=[str(s) for s in b_resp.payload.get("statements", [])[:5]],
-            )
-            if pillar_brief.statements:
+            try:
+                raw_statements = b_resp.payload.get("statements", [])
+                if not isinstance(raw_statements, list):
+                    raw_statements = []
+                pillar_brief = PillarBrief(
+                    pillar=lead_pillar,
+                    author_role=str(b_resp.payload.get("author_role", f"specialist:{lead_pillar}") or f"specialist:{lead_pillar}"),
+                    statements=[str(s) for s in raw_statements[:5]],
+                )
+            except Exception:
+                pillar_brief = None
+            if pillar_brief and pillar_brief.statements:
                 safe_emit(
                     emit,
                     b_key,
@@ -656,50 +928,101 @@ def draft_skeleton_and_run_roundtable(
         for ps in pillar_states
     ]
     directives = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
-    draft_resp = lead.invoke(
-        "step2_draft_skeleton",
-        (
-            "你是游戏主策（唯一大脑）。基于 Step 1 锁定概念与第一支柱定调备忘，起草唯一双主干树骨架 v0，"
-            "必须包含 Root 四锁、GDD-Mxx 映射、ST_*/EVT_*/IN_* 符号签名表与 onboarding_phase。"
-            f"{PITCH_WRITING_RULES}"
-            f"{UI_SIMPLICITY_HARD_RULE}"
-            f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
-            '严格只输出一个合法 JSON 对象（严禁额外未知字段）：'
-            '{"milestone_scope": str, "core_loop_overview": str, '
-            '"root": {"commercial_positioning": str, "ten_sec_store_pitch": str, "core_experience_promise": str, '
-            '"shared_entities": [{"entity_id": str, "name": str, "role_summary": str}], '
-            '"system_global_constraints": dict, "narrative_global_constraints": dict, '
-            '"art_global_constraints": dict, "audio_global_constraints": dict}, '
-            '"symbol_registry": {"states": [{"id": str, "value_type": str, "owner_sys": str, "meaning": str}], '
-            '"events": [{"id": str, "owner_sys": str, "meaning": str}], '
-            '"inputs": [{"id": str, "owner_sys": str, "description": str}]}, '
-            '"systems": [{"sys_id": "SYS-001", "tree_path": "SYSTEMS/SYS-001", "gdd_id": "GDD-M01", "title": str, '
-            '"pillar_origin": "gameplay"|"narrative"|"art"|"audio", "priority": "P0"|"P1"|"P2", '
-            '"focus_tier": "ANCHOR"|"FLOW"|"UTILITY", "onboarding_phase": "first_5min"|"early"|"mid"|"climax", '
-            '"concept_count": int, "brief_goal": str, "needs_common_ui_art": bool, "needs_common_sfx": bool}], '
-            '"world_regions": [{"region_id": str, "tree_path": str, "title": str, "shared_kit_summary": str, '
-            '"shared_npc_pool": [str], "region_bgm_summary": str, '
-            '"leaves": [{"scene_id": str, "tree_path": str, "title": str, "linked_gdd_refs": ["GDD-M01"], '
-            '"lead_discipline": "narrative"|"art", "onboarding_phase": "first_5min"|"early"|"mid"|"climax", '
-            '"needs": {"system": bool, "narrative": bool, "art": bool, "audio": bool}, "delta_brief": str}]}]}。'
-        ),
-        {
-            "boundary": boundary.model_dump(mode="json"),
-            "pillar_brief": pillar_brief.model_dump(mode="json") if pillar_brief else None,
-            "locked_concepts": locked_concepts,
-            "human_directives": directives,
-        },
-        timeout_sec=180,
-        max_attempts=2,
+    draft_base_prompt = (
+        "你是游戏主策（唯一大脑）。基于 Step 1 锁定概念与第一支柱定调备忘，起草唯一双主干树骨架 v0，"
+        "必须包含 Root 四锁、GDD-Mxx 映射、ST_*/EVT_*/IN_* 符号签名表与 onboarding_phase。"
+        "systems 至少 1 个、world_regions 至少 1 个且至少包含 1 个 leaves 场景、core_loop_overview 必须非空。"
+        f"{PITCH_WRITING_RULES}"
+        f"{UI_SIMPLICITY_HARD_RULE}"
+        f"{micro_2d_rule(boundary.scope_tier, MICRO_2D_SKELETON_RULE)}"
+        f"{ZERO_PLAYER_TEXT_RULE if getattr(boundary, 'zero_player_text', False) else ''}"
+        f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
+        "art_global_constraints 必须输出机器可读的 render_mode（procedural_vector/raster_sprite/hybrid）"
+        "与 11 个标准 hex 键的 palette_tokens（page_bg/stage_bg/surface_card/surface_border/ink_primary/"
+        "ink_muted/accent_primary/accent_secondary/accent_highlight/accent_danger/grid_line），"
+        "浅底配深墨字、深底配浅字，正文前景与背景对比度至少 4.5:1、强调/危险色至少 3.0:1；"
+        "并写清 visual_theme、feedback_language 与 no_obstruction_rule。"
+        '严格只输出一个合法 JSON 对象（严禁额外未知字段）：'
+        '{"milestone_scope": str, "core_loop_overview": str, '
+        '"root": {"commercial_positioning": str, "ten_sec_store_pitch": str, "core_experience_promise": str, '
+        '"shared_entities": [{"entity_id": str, "name": str, "role_summary": str}], '
+        '"system_global_constraints": dict, "narrative_global_constraints": dict, '
+        '"art_global_constraints": {"visual_theme": str, "render_mode": "procedural_vector"|"raster_sprite"|"hybrid", '
+        '"palette_tokens": {"page_bg": "#RRGGBB", "stage_bg": "#RRGGBB", "surface_card": "#RRGGBB", '
+        '"surface_border": "#RRGGBB", "ink_primary": "#RRGGBB", "ink_muted": "#RRGGBB", '
+        '"accent_primary": "#RRGGBB", "accent_secondary": "#RRGGBB", "accent_highlight": "#RRGGBB", '
+        '"accent_danger": "#RRGGBB", "grid_line": "#RRGGBB"}, "feedback_language": str, '
+        '"no_obstruction_rule": str, ...}, "audio_global_constraints": dict}, '
+        '"symbol_registry": {"states": [{"id": str, "value_type": str, "owner_sys": str, "meaning": str}], '
+        '"events": [{"id": str, "owner_sys": str, "meaning": str}], '
+        '"inputs": [{"id": str, "owner_sys": str, "description": str}]}, '
+        '"systems": [{"sys_id": "SYS-001", "tree_path": "SYSTEMS/SYS-001", "gdd_id": "GDD-M01", "title": str, '
+        '"pillar_origin": "gameplay"|"narrative"|"art"|"audio", "priority": "P0"|"P1"|"P2", '
+        '"focus_tier": "ANCHOR"|"FLOW"|"UTILITY", "onboarding_phase": "first_5min"|"early"|"mid"|"climax", '
+        '"concept_count": int, "brief_goal": str, "needs_common_ui_art": bool, "needs_common_sfx": bool}], '
+        '"world_regions": [{"region_id": str, "tree_path": str, "title": str, "shared_kit_summary": str, '
+        '"shared_npc_pool": [str], "region_bgm_summary": str, '
+        '"leaves": [{"scene_id": str, "tree_path": str, "title": str, "linked_gdd_refs": ["GDD-M01"], '
+        '"lead_discipline": "narrative"|"art", "onboarding_phase": "first_5min"|"early"|"mid"|"climax", '
+        '"needs": {"system": bool, "narrative": bool, "art": bool, "audio": bool}, "delta_brief": str}]}]}。'
     )
-    if not draft_resp.ok:
-        raise DeliberationError("ERR_STEP2_DRAFT_FAILED", draft_resp.error_message)
-
-    raw_skel = _sanitize_skeleton_dict(dict(draft_resp.payload), boundary)
-    raw_skel["version"] = "v0"
-    raw_skel["pillar_brief"] = pillar_brief.model_dump(mode="json") if pillar_brief else None
-    skeleton = GameTreeSkeleton.model_validate(raw_skel)
-    clamp_pacing_budget(skeleton)
+    draft_payload_base = {
+        "boundary": boundary.model_dump(mode="json"),
+        "pillar_brief": pillar_brief.model_dump(mode="json") if pillar_brief else None,
+        "locked_concepts": locked_concepts,
+        "human_directives": directives,
+    }
+    max_draft_attempts = 3
+    draft_error = ""
+    skeleton: Optional[GameTreeSkeleton] = None
+    for attempt in range(1, max_draft_attempts + 1):
+        attempt_prompt = draft_base_prompt
+        attempt_payload = dict(draft_payload_base)
+        if attempt > 1:
+            attempt_prompt = (
+                draft_base_prompt
+                + f"\n上一次大纲输出未通过系统检查，原因：{draft_error}。"
+                "请严格修复该问题后重新输出完整合法的 JSON 对象（不要只输出片段，也不要解释）。"
+            )
+            attempt_payload["repair_feedback"] = draft_error
+            safe_emit(
+                emit,
+                "lead_designer",
+                lead,
+                kind="message",
+                step="step2",
+                text="系统这边出了点技术问题（大纲格式/内容没通过检查），正在自动重新起草…",
+                tag="自动重跑",
+            )
+        draft_resp = lead.invoke(
+            "step2_draft_skeleton",
+            attempt_prompt,
+            attempt_payload,
+            timeout_sec=180,
+            max_attempts=2,
+        )
+        if not draft_resp.ok:
+            draft_error = f"模型调用失败：{draft_resp.error_message or '模型未返回有效结果'}"
+            continue
+        try:
+            raw_skel = _sanitize_skeleton_dict(dict(draft_resp.payload), boundary)
+            raw_skel["version"] = "v0"
+            raw_skel["pillar_brief"] = pillar_brief.model_dump(mode="json") if pillar_brief else None
+            candidate = GameTreeSkeleton.model_validate(raw_skel)
+            clamp_pacing_budget(candidate)
+            issues = _skeleton_content_issues(candidate)
+            if issues:
+                raise ValueError("；".join(issues))
+            skeleton = candidate
+            break
+        except Exception as exc:
+            draft_error = _summarize_validation_error(exc)
+            continue
+    if skeleton is None:
+        raise DeliberationError(
+            "ERR_STEP2_DRAFT_FAILED",
+            f"主策划起草骨架 v0 失败（已自动修复重试 {max_draft_attempts} 次）：{draft_error or '模型未返回有效结果'}",
+        )
 
     n_scenes = sum(len(r.leaves) for r in skeleton.world_regions)
     safe_emit(
@@ -932,10 +1255,12 @@ def resolve_pile_b_conflict(
     conflict_id: str,
     preferred_exit: str = "COMPROMISE_THIRD_WAY",
     human_choice: str | None = None,
+    direct_side: str | None = None,
+    custom_decision: str | None = None,
     emit: Optional[LiveEmitter] = None,
 ) -> ConflictItem:
     """
-    Step 2D-B：堆 B 涉事方迷你专场（严格 3 条死出口）：
+    Step 2D-B：堆 B 涉事方迷你专场（严格 3 条死出口 + 人类直选/自定义定案 0 LLM 即时生效）：
     - COMPROMISE_THIRD_WAY（≤2 轮折中第三方案）
     - PILLAR_WEIGHT_RULING（按 lead_pillars 权重拍板并写不可变 ADR）
     - HUMAN_AB_CHOICE（打包清晰代价对比 A/B 选择题，由人类导演一键定调并写 ADR）
@@ -943,6 +1268,55 @@ def resolve_pile_b_conflict(
     conflict = next((c for c in step2.pile_b_conflicts if c.conflict_id == conflict_id), None)
     if conflict is None:
         raise DeliberationError("ERR_STEP2_CONFLICT_NOT_FOUND", f"未找到堆 B 冲突 {conflict_id}。")
+
+    # 人类直接填写定案（0 Token 即时生效）
+    if custom_decision is not None and str(custom_decision).strip():
+        text = str(custom_decision).strip()
+        conflict.exit_type = "HUMAN_AB_CHOICE"
+        conflict.final_decision = text
+        conflict.all_parties_bottom_line_safe = True
+        conflict.status = "RESOLVED"
+        adr = _append_adr(
+            adr_entries,
+            trigger=f"step2_pile_b_custom:{conflict.conflict_id}",
+            context=conflict.triage_reason,
+            decision=text,
+            rationale="人类导演直接填写最终定案。",
+            impacted_refs=_infer_impacted_refs(step2.current_skeleton, conflict.target_tree_paths),
+        )
+        conflict.adr_ref = adr.adr_id
+        return conflict
+
+    # 人类直接采用左右任意一方主张（0 Token 即时生效，无需等待 AI 生成 A/B）
+    if direct_side in ("left", "right"):
+        side_idx = 0 if direct_side == "left" else 1
+        prop_id = (
+            conflict.competing_proposals[side_idx]
+            if side_idx < len(conflict.competing_proposals)
+            else ""
+        )
+        prop = next(
+            (p for sub in step2.submissions for p in sub.proposals if p.proposal_id == prop_id),
+            None,
+        )
+        if prop is None:
+            raise DeliberationError("ERR_STEP2_CONFLICT_NOT_FOUND", f"未找到冲突 {conflict_id} 对应的主张 {prop_id}。")
+        decision_text = str(prop.proposed_alternative or prop.failure_reason or prop_id).strip()
+        conflict.chosen_human_option = "A" if direct_side == "left" else "B"  # type: ignore[assignment]
+        conflict.exit_type = "HUMAN_AB_CHOICE"
+        conflict.final_decision = decision_text
+        conflict.all_parties_bottom_line_safe = True
+        conflict.status = "RESOLVED"
+        adr = _append_adr(
+            adr_entries,
+            trigger=f"step2_pile_b_direct:{conflict.conflict_id}",
+            context=conflict.triage_reason,
+            decision=decision_text,
+            rationale=f"人类导演直接采用 {prop.reviewer_role} 的主张（{prop_id}）。",
+            impacted_refs=_infer_impacted_refs(step2.current_skeleton, conflict.target_tree_paths),
+        )
+        conflict.adr_ref = adr.adr_id
+        return conflict
 
     # 人类对 A/B 选择题做最终拍板
     if human_choice is not None:
@@ -1026,6 +1400,7 @@ def _build_merge_rewrite_prompt(
     to_version: str,
     alignment_feedback: str = "",
     human_directives: Optional[List[str]] = None,
+    scope_tier: str = "",
 ) -> str:
     feedback_rule = ""
     if str(alignment_feedback or "").strip():
@@ -1047,6 +1422,7 @@ def _build_merge_rewrite_prompt(
         f"{PLAIN_WRITING_RULES}"
         f"{PITCH_WRITING_RULES}"
         f"{UI_SIMPLICITY_HARD_RULE}"
+        f"{micro_2d_rule(scope_tier, MICRO_2D_SKELETON_RULE)}"
         f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
         "硬性要求：\n"
         "1. 只输出一个合法 JSON 对象，顶层与旧骨架保持相同结构与字段名"
@@ -1056,10 +1432,15 @@ def _build_merge_rewrite_prompt(
         "让改完的方案真正体现这些决定；未涉及的节点、字段与措辞尽量保持原样。\n"
         "3. 需要新增或调整的状态、事件、输入写进 symbol_registry；改系统或场景时同步相关引用。"
         "除非裁决明确要求，不要删除或新建现有系统与场景节点。\n"
+        "如果旧骨架的 systems 或 world_regions 为空，本次合稿必须补齐至少 1 个核心系统、"
+        "1 个场景区域和至少 1 个 leaves 场景，否则空骨架无法进入详细设计。\n"
         "4. 绝对不要把决定记录、采纳日志或『已合稿修订』之类的话追加进 core_loop_overview 或其他正文；"
         "core_loop_overview 只保留简洁的核心循环描述。\n"
         f"5. 用户可见的标题与说明保持直白中文；version 固定填 \"{to_version}\"；"
         "除非决策改变了核心玩法，否则保留精炼好读的 root.ten_sec_store_pitch 与 core_experience_promise。\n"
+        "8. root.shared_entities 的每一项必须严格使用 {\"entity_id\": str, \"name\": str, \"role_summary\": str}，"
+        "缺少 entity_id 的条目必须补齐；pillar_brief 如保留只能使用 {\"pillar\": str, \"author_role\": str, \"statements\": [str]}，"
+        "否则直接填 null。\n"
         f"{feedback_rule}"
         f"{directive_rule}"
         "只输出 JSON 对象本身，不要解释。"
@@ -1074,7 +1455,7 @@ def _coerce_merged_skeleton(
 ) -> GameTreeSkeleton:
     if not isinstance(raw, dict):
         raise ValueError("返回内容不是 JSON 对象")
-    src = raw.get("skeleton") if isinstance(raw.get("skeleton"), dict) and "root" not in raw else raw
+    src = _unwrap_skeleton_payload(raw)
     if not isinstance(src, dict) or not isinstance(src.get("root"), dict):
         raise ValueError("返回内容缺少完整的骨架结构")
 
@@ -1096,13 +1477,22 @@ def _coerce_merged_skeleton(
     clean = _sanitize_skeleton_dict(data, boundary)
     clean["version"] = to_version
     clean["core_loop_overview"] = strip_legacy_merge_note(clean.get("core_loop_overview", ""))
+    if clean.get("pillar_brief") is None and old_dump.get("pillar_brief") is not None:
+        clean["pillar_brief"] = old_dump.get("pillar_brief")
     new_skel = GameTreeSkeleton.model_validate(clean)
+
+    content_issues = _skeleton_content_issues(new_skel)
+    if content_issues:
+        raise ValueError("合稿结果内容不完整：" + "；".join(content_issues))
 
     old_sys_ids = {s.sys_id for s in old.systems}
     old_scene_ids = {leaf.scene_id for reg in old.world_regions for leaf in reg.leaves}
     new_sys_ids = {s.sys_id for s in new_skel.systems}
     new_scene_ids = {leaf.scene_id for reg in new_skel.world_regions for leaf in reg.leaves}
-    if new_sys_ids != old_sys_ids or new_scene_ids != old_scene_ids:
+    # 旧骨架本身为空（历史/异常 v0）时允许本次合稿补齐系统与场景；旧骨架已有节点时严格禁止增删。
+    if old_sys_ids and new_sys_ids != old_sys_ids:
+        raise ValueError("合稿结果意外增删了核心系统或关键场景节点")
+    if old_scene_ids and new_scene_ids != old_scene_ids:
         raise ValueError("合稿结果意外增删了核心系统或关键场景节点")
     return new_skel
 
@@ -1161,22 +1551,52 @@ def _revise_skeleton_with_lead(
             for c in conflicts
         ],
     }
-    resp = lead.invoke(
-        "step2_merge_skeleton",
-        _build_merge_rewrite_prompt(to_version, alignment_feedback, human_directives),
-        payload,
-        timeout_sec=180,
-        max_attempts=2,
+    base_prompt = _build_merge_rewrite_prompt(
+        to_version,
+        alignment_feedback,
+        human_directives,
+        scope_tier=(boundary.scope_tier if boundary is not None else ""),
     )
-    if not resp.ok:
-        raise DeliberationError(
-            "ERR_STEP2_MERGE_REWRITE_FAILED",
-            f"主策划合稿失败：{resp.error_message or '模型未返回有效结果'}",
+    max_repair_attempts = 3
+    last_error = ""
+    for attempt in range(1, max_repair_attempts + 1):
+        attempt_prompt = base_prompt
+        attempt_payload = dict(payload)
+        if attempt > 1:
+            attempt_prompt = (
+                base_prompt
+                + f"\n上一次合稿输出未通过系统检查，原因：{last_error}。"
+                "请严格修复该问题后重新输出完整合法的 JSON 对象（不要只输出改动片段，也不要解释）。"
+            )
+            attempt_payload["repair_feedback"] = last_error
+            safe_emit(
+                emit,
+                "lead_designer",
+                lead,
+                kind="message",
+                step="step2",
+                text="系统这边出了点技术问题（合稿结果没通过检查），正在自动重新合稿…",
+                tag="自动重跑",
+            )
+        resp = lead.invoke(
+            "step2_merge_skeleton",
+            attempt_prompt,
+            attempt_payload,
+            timeout_sec=180,
+            max_attempts=2,
         )
-    try:
-        return _coerce_merged_skeleton(resp.payload, old_skeleton, to_version, boundary)
-    except Exception as exc:
-        raise DeliberationError("ERR_STEP2_MERGE_REWRITE_FAILED", f"主策划合稿结果无法使用：{exc}")
+        if not resp.ok:
+            last_error = f"模型调用失败：{resp.error_message or '模型未返回有效结果'}"
+            continue
+        try:
+            return _coerce_merged_skeleton(resp.payload, old_skeleton, to_version, boundary)
+        except Exception as exc:
+            last_error = _summarize_validation_error(exc)
+            continue
+    raise DeliberationError(
+        "ERR_STEP2_MERGE_REWRITE_FAILED",
+        f"主策划合稿结果无法使用（已自动修复重试 {max_repair_attempts} 次）：{last_error or '模型未返回有效结果'}",
+    )
 
 
 def merge_and_verify_skeleton(
@@ -1265,18 +1685,40 @@ def merge_and_verify_skeleton(
                 )
             )
             changed_paths.extend(pr.target_tree_paths)
-            # 若程序硬红线涉及并发优先级仲裁，确保写入 ADR-001 留痕
-            if pr.reviewer_role == "tech" and pr.severity == "HARD_CONSTRAINT" and not any(
-                "同帧" in a.decision or "并发" in a.context for a in adr_entries
-            ):
-                _append_adr(
-                    adr_entries,
-                    trigger="step2_tech_hard_constraint",
-                    context=pr.failure_reason,
-                    decision="同帧并发破咒事件与暴露事件时，强制优先结算破咒事件并取消当帧暴露结算。",
-                    rationale="依据程序硬红线锁死并发确定性，消除状态死锁并保障玩家孤注一掷破咒动作的确定性回报。",
-                    impacted_refs=["GDD-M01", "SYS-001"],
+            # 采纳程序评审的硬约束时用该建议自身的上下文固化 ADR，绝不把
+            # 某个示例题材的设定/默认编号塞给其它项目；重复合稿时按提案幂等。
+            if pr.reviewer_role == "tech" and pr.severity == "HARD_CONSTRAINT":
+                adr_trigger = f"step2_tech_hard_constraint:{pr.proposal_id}"
+                constraint_context = (
+                    str(pr.failure_reason or "").strip()
+                    or "程序评审提出必须提前锁定的实现约束。"
                 )
+                constraint_decision = (
+                    str(pr.proposed_alternative or "").strip()
+                    or str(pr.failure_reason or "").strip()
+                    or "按程序评审要求锁定该实现约束，并在后续设计中遵守。"
+                )
+                already_recorded = any(
+                    a.trigger == adr_trigger
+                    or (
+                        a.trigger.startswith("step2_tech_hard_constraint")
+                        and a.context == constraint_context
+                        and a.decision == constraint_decision
+                    )
+                    for a in adr_entries
+                )
+                if not already_recorded:
+                    _append_adr(
+                        adr_entries,
+                        trigger=adr_trigger,
+                        context=constraint_context,
+                        decision=constraint_decision,
+                        rationale="依据程序评审的硬约束提前锁定实现边界，避免后续设计与实现阶段产生歧义或返工。",
+                        impacted_refs=_infer_impacted_refs(
+                            step2.current_skeleton, list(pr.target_tree_paths)
+                        ),
+                        skeleton=step2.current_skeleton,
+                    )
 
     for conf in step2.pile_b_conflicts:
         exit_label = EXIT_TYPE_ZH.get(str(conf.exit_type or ""), "已定下方案")
@@ -1306,6 +1748,7 @@ def merge_and_verify_skeleton(
         new_skel = step2.current_skeleton.model_copy(deep=True)
         new_skel.version = to_ver
         new_skel.core_loop_overview = strip_legacy_merge_note(new_skel.core_loop_overview)
+    step2.last_error = ""
 
     blast_radius = compute_blast_radius(new_skel, list(dict.fromkeys(changed_paths)))
     safe_emit(
@@ -1434,8 +1877,14 @@ def _append_adr(
     decision: str,
     rationale: str,
     impacted_refs: List[str],
+    skeleton: GameTreeSkeleton | None = None,
 ) -> AdrEntry:
     adr_id = f"ADR-{len(adr_entries) + 1:03d}"
+    fallback_gdd = (
+        str(skeleton.systems[0].gdd_id).strip()
+        if (skeleton is not None and skeleton.systems and str(skeleton.systems[0].gdd_id or "").strip())
+        else ""
+    )
     entry = AdrEntry(
         adr_id=adr_id,
         created_at=utc_now_iso(),
@@ -1444,7 +1893,7 @@ def _append_adr(
         context=context,
         decision=decision,
         rationale=rationale,
-        impacted_refs=impacted_refs or ["GDD-M01"],
+        impacted_refs=impacted_refs or ([fallback_gdd] if fallback_gdd else []),
     )
     adr_entries.append(entry)
     return entry
@@ -1452,7 +1901,7 @@ def _append_adr(
 
 def _infer_impacted_refs(skeleton: GameTreeSkeleton | None, paths: List[str]) -> List[str]:
     if skeleton is None:
-        return ["GDD-M01"]
+        return []
     refs: List[str] = []
     for p in paths:
         for s in skeleton.systems:
@@ -1466,4 +1915,9 @@ def _infer_impacted_refs(skeleton: GameTreeSkeleton | None, paths: List[str]) ->
                     for g in leaf.linked_gdd_refs:
                         if g not in refs:
                             refs.append(g)
-    return refs or ([skeleton.systems[0].gdd_id] if skeleton.systems else ["GDD-M01"])
+    first_gdd = (
+        str(skeleton.systems[0].gdd_id or "").strip()
+        if skeleton.systems
+        else ""
+    )
+    return refs or ([first_gdd] if first_gdd else [])

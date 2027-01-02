@@ -40,6 +40,7 @@ Differences from legacy E8 receive, by design:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -47,6 +48,7 @@ import os
 import re
 import shutil
 import subprocess
+from urllib.parse import unquote
 from base64 import b64decode
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,10 +56,14 @@ from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from se_contracts.acceptance_contract import frozen_numeric_grounding_mode
-from se_contracts.context import pack_task_context
+from se_contracts.context import CONTRACT_ID_PATTERN, pack_task_context
 from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.git_sandbox import GitSandbox
 from se_contracts.harness_bootstrap import inject_authoritative_replay_harness
+from se_contracts.tech_scaffold import (
+    derive_scaffold_initial_state,
+    refresh_managed_scaffold_files,
+)
 from se_contracts.hashing import canonical_content_bytes, compute_file_sha256, stable_json_sha256
 from se_contracts.integration import (
     ERR_BASE_CHANGED,
@@ -73,9 +79,15 @@ from se_contracts.integration import (
     PackageFailure,
     candidate_ref_for,
 )
-from se_contracts.integration_workspace import WorkspaceManager
+from se_contracts.integration_workspace import WorkspaceManager, group_smoke_req_ids
 from se_contracts.level1 import run_level1_checks
-from se_contracts.level2_qa import run_level2_qa
+from se_contracts.level2_qa import (
+    classify_single_package_l2_finding,
+    l2_group_write_scope,
+    l2_package_changed_paths,
+    mark_report_finding_cross_scope,
+    run_level2_qa,
+)
 from se_contracts.protocol import ArtifactBlobStore, decode_artifact_entry
 from se_contracts.scenario_runner import (
     author_scenarios_for_sys,
@@ -104,18 +116,21 @@ from .integ_runtime import (
     is_integ_task,
     static_violations as _integ_static_violations,
     system_declarations_for as _integ_system_declarations,
-    write_scope_for as _integ_write_scope,
+    runtime_write_scope as _integ_write_scope,
 )
 from .total_adapter import (
     build_verification_evidence,
     check_symbol_guard,
     collect_contract_symbols,
     collect_xintegr_checks,
+    contract_symbol_regex,
     evaluate_xintegr_check,
     filter_truncated_symbols,
     is_delegated,
     scan_tree_for_symbols,
 )
+
+_CONTRACT_SYMBOL_RE = contract_symbol_regex(CONTRACT_ID_PATTERN)
 
 __all__ = [
     "CONTRACT_PATHS",
@@ -135,6 +150,8 @@ __all__ = [
     "verify_package",
     "publish_candidate",
     "approved_scenario_scope",
+    "run_integ_preflight_build_smoke",
+    "PREFLIGHT_BUILD_SMOKE_CHECK_ID",
 ]
 
 logger = logging.getLogger("execution_plane.total_verify")
@@ -144,6 +161,8 @@ CONTRACT_PATHS = (
     "contracts/state_events.json",
     "contracts/asset_schemas.json",
 )
+PREFLIGHT_BUILD_SMOKE_CHECK_ID = "INTEG.BUILD.SMOKE.v1"
+_PREFLIGHT_BUILD_SMOKE_SCHEMA = "integ_preflight_build_smoke/v1"
 GENERATED_PATHS = tuple(
     f"game/src/generated/{name}.json"
     for name in ("narrative_index", "art_index", "audio_index", "modules_registry")
@@ -155,6 +174,57 @@ _SAFE_GDD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # ---------------------------------------------------------------------------
 # QA config / verification mode
 # ---------------------------------------------------------------------------
+
+
+def _lean_verify_enabled() -> bool:
+    return str(os.environ.get("SE_EXEC_LEAN_VERIFY") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _group_qa_final_rework_checklists(
+    group_entry: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    raw = (group_entry or {}).get("qa_final_rework_checklists")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(tid): checklist
+        for tid, checklist in raw.items()
+        if checklist
+    }
+
+
+def _qa_final_rework_checklist_text(checklist: Any) -> str:
+    if not checklist:
+        return ""
+    if isinstance(checklist, str):
+        return checklist.strip()
+    if isinstance(checklist, dict):
+        text = checklist.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        try:
+            return json.dumps(checklist, ensure_ascii=False)
+        except Exception:
+            return str(checklist)
+    return str(checklist).strip()
+
+
+def _lean_verify_allowed(
+    group_entry: Optional[Dict[str, Any]],
+    *,
+    has_integ_task: bool,
+    is_mock: bool,
+) -> bool:
+    """Lean fast-track is forbidden for groups holding a QA-FINAL checklist."""
+    if not _lean_verify_enabled():
+        return False
+    if has_integ_task or is_mock:
+        return False
+    if _group_qa_final_rework_checklists(group_entry):
+        return False
+    return True
 
 
 def is_mock_qa_config(qa_config: Optional[Dict[str, Any]]) -> bool:
@@ -541,6 +611,9 @@ class VerifyOutcome:
     #: message can carry its sha); None outside delegated mode.
     delegation_evidence: Optional[Dict[str, Any]] = None
     delegation_evidence_sha256: Optional[str] = None
+    #: Single-package L2 QA cross-scope upstream observations (audit only;
+    #: never blocking for the current group).
+    cross_scope_upstream_findings: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _checked_target(root: Path, path: str, scope: List[str]) -> Path:
@@ -865,6 +938,25 @@ def run_l2_group_reviews(
     l2_errors: Dict[str, Any] = {}
     req_defect_findings: List[Dict[str, Any]] = []
     l2_failures: List[str] = []
+    cross_scope_upstream_findings: List[Dict[str, Any]] = []
+    group_task_ids = {str(t) for t in (group_entry.get("task_ids") or [])}
+    current_group_id = str(group_entry.get("group_id") or "")
+    group_write_scope = l2_group_write_scope(session, group_entry)
+    package_changed_paths = l2_package_changed_paths(artifacts)
+    extra_review_set = {
+        str(rel).replace("\\", "/").strip()
+        for rel in (extra_review_files or [])
+        if str(rel or "").strip()
+    }
+    review_scope = {
+        "review_mode": "single_package",
+        "group_id": current_group_id or None,
+        "task_ids": sorted(group_task_ids),
+        "write_scope": list(group_write_scope),
+        "changed_paths": list(package_changed_paths),
+        "readonly_managed_paths": sorted(extra_review_set - set(package_changed_paths)),
+    }
+    qa_final_checklists = _group_qa_final_rework_checklists(group_entry)
     for tid in sorted(str(t) for t in (group_entry.get("task_ids") or [])):
         task = session.tasks.get(tid)
         if task is None or tid not in artifacts:
@@ -879,6 +971,11 @@ def run_l2_group_reviews(
             continue
         try:
             t_ctx = _pack_context_safe(session, bundle, task, published_plan=published_plan)
+            qa_final_checklist_text = _qa_final_rework_checklist_text(
+                qa_final_checklists.get(tid)
+            )
+            if qa_final_checklist_text:
+                t_ctx["qa_final_rework_checklist"] = qa_final_checklist_text
             l2_rep = run_level2_qa(
                 task,
                 t_ctx,
@@ -891,6 +988,7 @@ def run_l2_group_reviews(
                 # 批准冻结场景集在场时，se_drive 覆盖缺口不归责生产者
                 # （L2 程序化复核据此 + 确定性回放通过剔除该类 clause）。
                 approved_scenarios_frozen=bool(approved_scenarios),
+                review_scope=review_scope,
             )
         except Exception as exc:
             if isinstance(exc, OrchestratorError):
@@ -916,33 +1014,72 @@ def run_l2_group_reviews(
             }
             logger.warning("total-merge L2 QA failed [task=%s]: %s", tid, message[:300])
             continue
-        l2_reports[tid] = {
+        report_entry = {
             **l2_rep.model_dump(mode="json"),
             **{key: t_ctx[key] for key in ("acceptance_basis_sha256", "acceptance_contract_sha256")
                if key in t_ctx},
         }
+        l2_reports[tid] = report_entry
         if l2_rep.decision != "PASS":
             # 只把 result=FAIL 的 finding 计为 failure（与 e8_receiver 同口径）。
             # grounding 复核把全部 clause 被反驳的 finding 转 PASS、evidence
             # 留剔除记录作审计；若不按 result 过滤，剔除记录本身会被当成
             # l2_failure 误杀整组（2026-12-21 TG-M05 SYS-002 现场）。
             failed_findings = [f for f in l2_rep.findings if f.result == "FAIL"]
-            if not failed_findings:
-                # decision=FAIL 却无 FAIL finding（模型判定不一致）：仍记一条
-                # 通用 failure，不放行假绿。
-                l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
+            blocking_failed: List[Any] = []
+            scoped_records: List[Dict[str, Any]] = []
             for finding in failed_findings:
                 if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
                     req_defect_findings.append(
                         {"task_id": tid, "finding": finding.model_dump(mode="json")}
                     )
+                    continue
+                classification = classify_single_package_l2_finding(
+                    finding,
+                    workdir=workdir,
+                    group_write_scope=group_write_scope,
+                    package_changed_paths=package_changed_paths,
+                    group_task_ids=group_task_ids,
+                    current_group_id=current_group_id or None,
+                    published_plan=published_plan,
+                )
+                if classification.get("cross_scope_upstream"):
+                    record = {
+                        "task_id": tid,
+                        **(classification.get("record") or {}),
+                    }
+                    cross_scope_upstream_findings.append(record)
+                    scoped_records.append(record)
+                    mark_report_finding_cross_scope(report_entry, finding, record)
+                    continue
+                blocking_failed.append(finding)
+            if not failed_findings:
+                # decision=FAIL 却无 FAIL finding（模型判定不一致）：仍记一条
+                # 通用 failure，不放行假绿。
+                l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
+            for finding in blocking_failed:
+                l2_failures.append(f"[{tid}] {finding.evidence or finding.fix_hint or finding.ac_id}")
+            if scoped_records:
+                report_entry["cross_scope_upstream_findings"] = scoped_records
+                task_has_req_defect = any(
+                    item.get("task_id") == tid for item in req_defect_findings
+                )
+                if blocking_failed or task_has_req_defect:
+                    report_entry["blocking_decision"] = "FAIL"
                 else:
-                    l2_failures.append(f"[{tid}] {finding.evidence or finding.fix_hint or finding.ac_id}")
+                    # All QA FAIL findings for this task were cross-scope
+                    # upstream observations: the effective single-package
+                    # verdict is PASS while raw decision + findings stay in
+                    # cross_scope_upstream_findings for audit.
+                    report_entry["original_decision"] = l2_rep.decision
+                    report_entry["decision"] = "PASS"
+                    report_entry["blocking_decision"] = "PASS"
     return {
         "reports": l2_reports,
         "errors": l2_errors,
         "requirement_defects": req_defect_findings,
         "failures": l2_failures,
+        "cross_scope_upstream_findings": cross_scope_upstream_findings,
     }
 
 
@@ -963,6 +1100,710 @@ def _failure_from_error(exc: IntegrationError, outcome: VerifyOutcome) -> Packag
         retryable=exc.code in MACHINE_FAILURE_CODES,
         machine_failure=exc.code in MACHINE_FAILURE_CODES,
     )
+
+
+_FAILED_FILE_TOKEN_RE = re.compile(
+    r"(?P<path>(?:file:///)?(?:[A-Za-z]:[\\/]|/)?"
+    r"(?:[A-Za-z0-9_.\-@+~]+[\\/])*"
+    r"[A-Za-z0-9_.\-@+~]+\.(?:mjs|cjs|js|jsx|ts|tsx|gd|py|json|ya?ml|html?|"
+    r"css|scss|sh|toml|godot|tscn|tres|vue|svelte|rs|java|cs|go|cpp|cc|c|h|hpp|rb|php|lua))"
+    r"(?![A-Za-z0-9_\-]|\.[A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_INTERNAL_VERIFY_PATH_RE = re.compile(
+    r"(?:file:///)?(?:[A-Za-z]:[\\/]|/)[^\s\"'<>]*?[\\/]verify_worktrees[\\/]"
+    r"[^\s\"'<>/\\]+[\\/](?:[^\s\"'<>]*?[\\/])?candidate[\\/]",
+    re.IGNORECASE,
+)
+_INTERNAL_PREFLIGHT_PATH_RE = re.compile(
+    r"(?:file:///)?(?:[A-Za-z]:[\\/]|/)[^\s\"'<>]*?[\\/]integ-preflight-"
+    r"[^\s\"'<>/\\]+[\\/](?:[^\s\"'<>]*?[\\/])?candidate[\\/]",
+    re.IGNORECASE,
+)
+
+
+def sanitize_internal_build_paths(text: Any, workdir: Optional[Path] = None) -> str:
+    """Strip platform-internal worktree paths from build/test output before feedback."""
+    value = str(text or "")
+    if not value:
+        return value
+    prefixes = []
+    if workdir is not None:
+        try:
+            wd = Path(workdir)
+            for raw in (wd.as_posix(), str(wd), str(wd).replace("\\", "/")):
+                if raw:
+                    prefixes.extend([raw, f"file:///{raw}", f"file://{raw}"])
+        except Exception:
+            prefixes = []
+    for prefix in sorted(set(prefixes), key=len, reverse=True):
+        value = value.replace(prefix + "/", "").replace(prefix + "\\", "").replace(prefix, "")
+    value = _INTERNAL_VERIFY_PATH_RE.sub("", value)
+    value = _INTERNAL_PREFLIGHT_PATH_RE.sub("", value)
+    value = re.sub(r'(?:(?<=[\s"\'(\[])|^)/(?=game/)', "", value)
+    return value
+
+
+def _normalize_failed_path_token(raw: Any) -> str:
+    text = unquote(str(raw or "").strip().strip("`'\"()[]{},"))
+    text = text.replace("\\", "/")
+    low = text.lower()
+    if low.startswith("file:///"):
+        text = unquote(text[8:])
+    elif low.startswith("file://"):
+        text = unquote(text[7:])
+    text = re.sub(r"^[A-Za-z]:/", "", text)
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    text = re.sub(r"/{2,}", "/", text)
+    return text.strip()
+
+
+def match_failed_candidate_path(raw: Any, candidate_paths: Sequence[str]) -> Optional[str]:
+    """Match one raw output path to a candidate artifact path; null when ambiguous/unknown."""
+    normalized = _normalize_failed_path_token(raw)
+    if not normalized:
+        return None
+    known: List[str] = []
+    for path in candidate_paths or []:
+        norm = _normalize_failed_path_token(path)
+        if norm and norm not in known:
+            known.append(norm)
+    known_set = set(known)
+    if normalized in known_set:
+        return normalized
+    hits: List[str] = []
+    for path in known:
+        path_no_game = path[5:] if path.startswith("game/") else None
+        if (
+            normalized.endswith("/" + path)
+            or (path_no_game and (
+                normalized == path_no_game
+                or normalized.endswith("/" + path_no_game)
+            ))
+        ):
+            hits.append(path)
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        longest = max(len(hit) for hit in hits)
+        unique_longest = [hit for hit in hits if len(hit) == longest]
+        if len(unique_longest) == 1:
+            return unique_longest[0]
+        return None
+    if "/" not in normalized:
+        base_hits = [path for path in known if path.rsplit("/", 1)[-1] == normalized]
+        if len(base_hits) == 1:
+            return base_hits[0]
+    return None
+
+
+_JSON_PASS_ENTRY_RE = re.compile(
+    r'\{[^{}]*"(?:passed)"\s*:\s*true[^{}]*\}|'
+    r'\{[^{}]*"status"\s*:\s*"passed"[^{}]*\}',
+    re.IGNORECASE,
+)
+_PASS_LINE_PATTERNS = (
+    re.compile(r"^\s*ok\s+\d+\b", re.IGNORECASE),
+    re.compile(r"\[passed\]", re.IGNORECASE),
+    re.compile(r"[✓✔]"),
+    re.compile(r'"passed"\s*:\s*true', re.IGNORECASE),
+    re.compile(r'"status"\s*:\s*"passed"', re.IGNORECASE),
+    re.compile(r"^\s*PASS(?:ED)?\b"),
+)
+_FAILURE_LINE_RE = re.compile(
+    r"(?:"
+    r"\bnot ok\b|\bfailed\b|\bfailure\b|\bfail\b|\bfailures?\b|"
+    r"\berrors?\b|\bstderr\b|\bexception\b|\btraceback\b|\bassert(?:ion)?\b|"
+    r"parse error|script error|✖|失败|错误|"
+    r"(?:^|\s)at\s+(?:file:///|[A-Za-z]:[\\/]|/|\.{1,2}/|[^ \t]+[/.])|"
+    r'^\s*File\s+"'
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _add_candidate_match(
+    raw: Any, candidate_paths: Sequence[str], found: List[str]
+) -> None:
+    token = str(raw or "").strip()
+    if not token:
+        return
+    if token.lower().startswith("res://"):
+        token = "game/" + token[6:]
+    mapped = match_failed_candidate_path(token, candidate_paths)
+    if mapped and mapped not in found:
+        found.append(mapped)
+
+
+def _scan_text_for_candidate_paths(
+    text: Any, candidate_paths: Sequence[str], found: List[str]
+) -> None:
+    scan = re.sub(r"res://", "game/", str(text or ""), flags=re.IGNORECASE)
+    for match in _FAILED_FILE_TOKEN_RE.finditer(scan):
+        mapped = match_failed_candidate_path(match.group("path"), candidate_paths)
+        if mapped and mapped not in found:
+            found.append(mapped)
+
+
+def _iter_json_dict_spans(text: str) -> List[Tuple[Dict[str, Any], int, int]]:
+    """Find top-level JSON objects embedded in arbitrary test/build output."""
+    spans: List[Tuple[Dict[str, Any], int, int]] = []
+    decoder = json.JSONDecoder()
+    idx = 0
+    attempts = 0
+    length = len(text)
+    while idx < length and attempts < 4000:
+        pos = text.find("{", idx)
+        if pos < 0:
+            break
+        attempts += 1
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except ValueError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict):
+            spans.append((obj, pos, end))
+            idx = max(end, pos + 1)
+        else:
+            idx = pos + 1
+    return spans
+
+
+def _collect_structured_failed_paths(
+    node: Any,
+    candidate_paths: Sequence[str],
+    found: List[str],
+    depth: int = 0,
+) -> None:
+    if depth > 4:
+        return
+    if isinstance(node, dict):
+        looks_like_test_payload = any(
+            key in node for key in ("test_results", "results", "errors", "passed")
+        )
+        if looks_like_test_payload:
+            test_results = node.get("test_results")
+            if isinstance(test_results, list):
+                for item in test_results:
+                    if isinstance(item, dict) and item.get("passed") is False:
+                        _add_candidate_match(
+                            item.get("file") or item.get("path"), candidate_paths, found
+                        )
+            results = node.get("results")
+            if isinstance(results, list):
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    status = str(item.get("status") or "").strip().lower()
+                    if status and status != "passed":
+                        _add_candidate_match(
+                            item.get("path") or item.get("file"), candidate_paths, found
+                        )
+            errors = node.get("errors")
+            if isinstance(errors, list):
+                for item in errors:
+                    if isinstance(item, str):
+                        _scan_text_for_candidate_paths(item, candidate_paths, found)
+                    elif isinstance(item, dict):
+                        _scan_text_for_candidate_paths(
+                            json.dumps(item, ensure_ascii=False), candidate_paths, found
+                        )
+            elif isinstance(errors, str):
+                _scan_text_for_candidate_paths(errors, candidate_paths, found)
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                _collect_structured_failed_paths(value, candidate_paths, found, depth + 1)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                _collect_structured_failed_paths(item, candidate_paths, found, depth + 1)
+
+
+def _blank_span(text: str, start: int, end: int) -> str:
+    removed = text[start:end]
+    return "".join("\n" if ch == "\n" else " " for ch in removed)
+
+
+def _strip_json_array_field(text: str, field_name: str) -> str:
+    """Remove a JSON ``"<field_name>": [...]`` block (balanced brackets)."""
+    pattern = re.compile(r'"%s"\s*:\s*\[' % re.escape(field_name), re.IGNORECASE)
+    out: List[str] = []
+    pos = 0
+    for match in pattern.finditer(text):
+        if match.start() < pos:
+            continue
+        out.append(text[pos:match.start()])
+        idx = match.end()
+        depth = 1
+        in_string = False
+        escaped = False
+        while idx < len(text) and depth > 0:
+            ch = text[idx]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+            idx += 1
+        block = _blank_span(text, match.start(), idx)
+        out.append(block)
+        pos = idx
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def extract_failed_candidate_files(
+    output_text: Any, candidate_paths: Sequence[str]
+) -> List[str]:
+    """Extract candidate file paths referenced by Node/pytest/Godot/generic build output.
+
+    Two-stage parser (item 45 / 2e):
+
+    1. Structured JSON first: only ``test_results`` entries with
+       ``passed is False`` and Godot ``results`` entries with
+       ``status != "passed"`` (plus ``errors`` stacks) may contribute candidate
+       paths; ``passed: true`` entries are never collected.
+    2. Fallback text scan: strip JSON test_results/results blocks and explicit
+       PASS lines, then scan only failure blocks (``not ok`` / ``FAILED`` /
+       ``Error:`` / stack ``at ...``) for candidate paths.
+
+    Fail-safe: unknown/ambiguous/non-candidate failures return an empty list.
+    """
+    text = str(output_text or "")
+    if not text.strip():
+        return []
+    spans = _iter_json_dict_spans(text)
+    structured: List[str] = []
+    for obj, _start, _end in spans:
+        _collect_structured_failed_paths(obj, candidate_paths, structured, depth=0)
+    if structured:
+        return structured
+
+    residual = text
+    # Blank parsed JSON payloads so pass entries cannot leak into the fallback.
+    for _obj, start, end in sorted(spans, key=lambda item: item[1], reverse=True):
+        residual = (
+            residual[:start]
+            + _blank_span(residual, start, end)
+            + residual[end:]
+        )
+    # Also drop structurally truncated JSON arrays (unparseable payloads).
+    for field in ("test_results", "results"):
+        residual = _strip_json_array_field(residual, field)
+    residual = _JSON_PASS_ENTRY_RE.sub(" ", residual)
+
+    found: List[str] = []
+    for line in residual.splitlines():
+        if not line.strip():
+            continue
+        if any(pattern.search(line) for pattern in _PASS_LINE_PATTERNS):
+            continue
+        if not _FAILURE_LINE_RE.search(line):
+            continue
+        _scan_text_for_candidate_paths(line, candidate_paths, found)
+    return found
+
+
+def _preflight_candidate_files_digest(artifacts: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+    digest: Dict[str, Dict[str, str]] = {}
+    if not isinstance(artifacts, dict):
+        return digest
+    for tid, artifact in sorted(artifacts.items()):
+        if not isinstance(artifact, dict):
+            continue
+        mapping: Dict[str, str] = {}
+        for entry in artifact.get("files") or []:
+            if isinstance(entry, dict) and entry.get("path"):
+                mapping[str(entry["path"])] = str(entry.get("sha256") or "")
+        digest[str(tid)] = mapping
+    return digest
+
+
+def _preflight_build_smoke_key(
+    base: str,
+    group_entry: Optional[Dict[str, Any]],
+    artifacts: Dict[str, Any],
+    session: SessionState,
+    published_plan: Optional[Dict[str, Any]],
+    remove_paths: Optional[Sequence[str]] = None,
+) -> str:
+    harness = getattr(getattr(session, "tech_profile", None), "runtime_harness", None) or {}
+    scenarios: Dict[str, str] = {}
+    if isinstance(published_plan, dict):
+        try:
+            from se_contracts.release_plan import approved_scenario_files
+
+            files = approved_scenario_files(published_plan)
+            if isinstance(files, dict):
+                scenarios = {
+                    str(rel): str(
+                        (entry or {}).get("sha256")
+                        if isinstance(entry, dict)
+                        else (entry or "")
+                    )
+                    for rel, entry in files.items()
+                }
+        except Exception:
+            scenarios = {}
+    return stable_json_sha256(
+        {
+            "schema": _PREFLIGHT_BUILD_SMOKE_SCHEMA,
+            "base": str(base or ""),
+            "group_id": str((group_entry or {}).get("group_id") or ""),
+            "candidate_files": _preflight_candidate_files_digest(artifacts),
+            "build": str(harness.get("build") or "").strip(),
+            "smoke": str(harness.get("smoke") or harness.get("unit_test") or "").strip(),
+            "engine": str(
+                getattr(getattr(session, "tech_profile", None), "engine_plugin_id", "")
+                or ""
+            ).strip().lower(),
+            "scenario_sha256": stable_json_sha256(scenarios),
+            "remove_paths": sorted(
+                str(path).replace("\\", "/")
+                for path in (remove_paths or [])
+                if str(path or "").strip()
+            ),
+        }
+    )
+
+
+def _reusable_preflight_build_smoke(
+    artifacts: Dict[str, Any],
+    base: str,
+    session: SessionState,
+    group_entry: Optional[Dict[str, Any]],
+    published_plan: Optional[Dict[str, Any]],
+    remove_paths: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return verified preflight evidence only when candidate/base/config all match."""
+    if not isinstance(artifacts, dict):
+        return None
+    expected_key = _preflight_build_smoke_key(
+        base, group_entry, artifacts, session, published_plan, remove_paths
+    )
+    for artifact in artifacts.values():
+        if not isinstance(artifact, dict):
+            continue
+        checks = artifact.get("checks")
+        if not isinstance(checks, list):
+            continue
+        for check in reversed(checks):
+            if not isinstance(check, dict):
+                continue
+            cid = str(check.get("check_id") or "").strip().upper()
+            if cid not in {PREFLIGHT_BUILD_SMOKE_CHECK_ID.upper(), "INTEG.BUILD.SMOKE"}:
+                continue
+            if str(check.get("result") or "").strip().upper() != "PASS":
+                continue
+            evidence = check.get("evidence")
+            if not isinstance(evidence, dict):
+                continue
+            if str(evidence.get("schema") or "") != _PREFLIGHT_BUILD_SMOKE_SCHEMA:
+                continue
+            if str(evidence.get("preflight_key") or "") != expected_key:
+                continue
+            if str(evidence.get("integration_base") or "") != str(base or ""):
+                continue
+            build_smoke = evidence.get("build_smoke")
+            if not isinstance(build_smoke, dict):
+                continue
+            if str(build_smoke.get("result") or "").strip().upper() != "PASS":
+                continue
+            if evidence.get("overwritten_files"):
+                continue
+            return copy.deepcopy(evidence)
+    return None
+
+
+def run_integ_preflight_build_smoke(
+    manager: WorkspaceManager,
+    git: GitSandbox,
+    verify_root: Path,
+    session: SessionState,
+    bundle: HandoffBundle,
+    *,
+    group_entry: Dict[str, Any],
+    artifacts: Dict[str, Any],
+    blob_store: Optional[ArtifactBlobStore] = None,
+    published_plan: Optional[Dict[str, Any]] = None,
+    attempt: int = 1,
+    remove_paths: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Run the total-merger INTEG.BUILD.SMOKE helper before APPROVED/candidate_ready.
+
+    Uses the exact same ``WorkspaceManager.run_build_and_smoke`` execution path
+    (build + smoke commands, log archive, exit-code evidence, overwrite guard)
+    on an isolated worktree of total clean HEAD overlaid with the candidate.
+    The returned check evidence is keyed by base commit + candidate file
+    digests + build/smoke commands + scenario digest so total merge can safely
+    reuse it as depth defense instead of rerunning identical commands.
+    """
+    group_id = str((group_entry or {}).get("group_id") or "")
+    base = clean_head(git)
+    verify_root = Path(verify_root)
+    verify_root.mkdir(parents=True, exist_ok=True)
+    files_digest = _preflight_candidate_files_digest(artifacts)
+    key = _preflight_build_smoke_key(
+        base, group_entry, artifacts, session, published_plan, remove_paths
+    )
+    with TemporaryDirectory(
+        prefix="integ-preflight-", dir=verify_root, ignore_cleanup_errors=True
+    ) as temp:
+        workdir = Path(temp) / "candidate"
+        if not git.create_worktree(workdir, base):
+            raise IntegrationError(
+                ERR_WORKTREE_CREATE,
+                "无法创建 INTEG 预检隔离工作树。",
+                {"group_id": group_id, "integration_base": base},
+            )
+        try:
+            removed: List[str] = []
+            for raw_rel in remove_paths or []:
+                rel = str(raw_rel or "").replace("\\", "/")
+                if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                    continue
+                target = workdir / rel
+                if target.is_file() and not target.is_symlink():
+                    target.unlink()
+                    removed.append(rel)
+            replay_cmd = (
+                getattr(getattr(session, "tech_profile", None), "runtime_harness", None)
+                or {}
+            ).get("scenario_replay", "")
+            refresh_authoritative_replay_harness(workdir, replay_cmd)
+            refresh_managed_scaffold_files(
+                workdir, initial_state=derive_scaffold_initial_state(session)
+            )
+            approved_scenarios = None
+            if isinstance(published_plan, dict):
+                from se_contracts.release_plan import approved_scenario_files
+
+                approved_scenarios = approved_scenario_files(published_plan)
+            if approved_scenarios:
+                from se_contracts.release_plan import stage_approved_scenarios
+
+                scope = approved_scenario_scope(
+                    workdir, session, group_entry, approved_scenarios
+                )
+                try:
+                    stage_approved_scenarios(
+                        workdir, approved_scenarios, scope["req_ids"], replace_stale=True
+                    )
+                except OrchestratorError as exc:
+                    raise IntegrationError(
+                        "INTEG_PREFLIGHT_SCENARIO",
+                        exc.message,
+                        {
+                            "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID,
+                            **(exc.details or {}),
+                        },
+                    ) from exc
+            expected_candidate: Dict[str, str] = {}
+            policies = (group_entry or {}).get("item_policies") or {}
+            engine = getattr(getattr(session, "tech_profile", None), "engine_plugin_id", None)
+            for tid, artifact in sorted(artifacts.items()):
+                if not isinstance(artifact, dict):
+                    continue
+                task = session.tasks.get(tid)
+                policy = policies.get(tid) or {}
+                if task is not None and is_integ_task(tid):
+                    scope_paths = _integ_write_scope(engine)
+                elif task is not None:
+                    scope_paths = list(policy.get("write_scope") or task.writable_paths)
+                else:
+                    scope_paths = list(policy.get("write_scope") or _integ_write_scope(engine))
+                for entry in artifact.get("files") or []:
+                    if (
+                        not isinstance(entry, dict)
+                        or not entry.get("path")
+                        or not entry.get("sha256")
+                    ):
+                        raise IntegrationError(
+                            "E8_ARTIFACT_INVALID",
+                            f"交付项 {tid} 文件条目缺少 path/sha256。",
+                            {"task_id": tid, "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID},
+                        )
+                    raw = _decode_file_bytes(entry, blob_store)
+                    rel = str(entry["path"])
+                    target = _checked_target(workdir, rel, scope_paths)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(raw)
+                    actual = compute_file_sha256(target)
+                    if actual != str(entry["sha256"]):
+                        raise IntegrationError(
+                            "FILE_DIGEST",
+                            f"导入文件摘要不符：{rel}",
+                            {
+                                "path": rel,
+                                "task_id": tid,
+                                "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID,
+                            },
+                        )
+                    expected_candidate[rel] = actual
+            manager.regenerate_shared_generated_files(session, workspace=workdir)
+            bs_attempt = max(
+                1,
+                int(
+                    (group_entry or {}).get("rework_generation")
+                    or (group_entry or {}).get("attempt")
+                    or attempt
+                    or 1
+                ),
+            )
+            bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
+                session,
+                target_dir=workdir,
+                stage="INTEG_PREFLIGHT",
+                target_id=group_id,
+                attempt=bs_attempt,
+                is_mock_mode=False,
+                force_run=True,
+                integration_base=base,
+                require_both=True,
+                smoke_req_ids=group_smoke_req_ids(session, group_entry),
+            )
+            overwritten: List[Any] = []
+            guard_error = ""
+            try:
+                _guard_candidate_files_after_build(workdir, expected_candidate, {})
+            except IntegrationError as exc:
+                ev = dict(exc.evidence or {})
+                overwritten = list(ev.get("overwritten_files") or [])
+                guard_error = str(exc)
+            bs_dump = bs_rec.model_dump(mode="json")
+            bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
+            bs_dump.setdefault("evidence", dict(bs_rec.evidence))
+            if isinstance(bs_dump.get("detail"), str):
+                bs_dump["detail"] = sanitize_internal_build_paths(bs_dump["detail"], workdir)
+            if isinstance(bs_dump.get("evidence"), dict):
+                for field_name in ("error", "stdout", "stderr"):
+                    if isinstance(bs_dump["evidence"].get(field_name), str):
+                        bs_dump["evidence"][field_name] = sanitize_internal_build_paths(
+                            bs_dump["evidence"][field_name], workdir
+                        )
+            ok = bool(bs_ok) and not guard_error
+            err_text = ""
+            if not bs_ok:
+                err_text = str(
+                    bs_rec.evidence.get("error") or bs_rec.detail or bs_rec.result or ""
+                ).strip()
+            err_text = sanitize_internal_build_paths(err_text, workdir)
+            if guard_error:
+                guard_error = sanitize_internal_build_paths(guard_error, workdir)
+                err_text = (err_text + "；" if err_text else "") + guard_error
+            detail = (
+                "INTEG 联调期 build+smoke 预检通过（与总合流 INTEG.BUILD.SMOKE 同源共享 helper）"
+                if ok
+                else f"INTEG 联调期 build+smoke 预检失败：{err_text or '构建/测试失败'}"
+            )
+            candidate_paths = sorted(
+                {
+                    path
+                    for files in files_digest.values()
+                    for path in files
+                }
+            )
+            failure_text = "\n".join(
+                [
+                    str(detail or ""),
+                    str((bs_dump.get("evidence") or {}).get("error") or ""),
+                    str((bs_dump.get("evidence") or {}).get("stdout") or ""),
+                    str((bs_dump.get("evidence") or {}).get("stderr") or ""),
+                    str(guard_error or ""),
+                ]
+            )
+            failed_files = (
+                []
+                if ok
+                else extract_failed_candidate_files(failure_text, candidate_paths)
+            )
+            evidence = {
+                "schema": _PREFLIGHT_BUILD_SMOKE_SCHEMA,
+                "preflight_key": key,
+                "integration_base": base,
+                "candidate_files": files_digest,
+                "files": list(failed_files),
+                "failed_files": list(failed_files),
+                "target_files": list(failed_files),
+                "build_smoke": bs_dump,
+                "build_smoke_log_path": bs_log,
+                "build_and_smoke_commands": dict(
+                    bs_rec.evidence.get("build_and_smoke_commands") or {}
+                ),
+                **({"remove_paths": removed} if removed else {}),
+                **({"overwritten_files": overwritten} if overwritten else {}),
+            }
+            check = {
+                "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID,
+                "result": "PASS" if ok else "FAIL",
+                "detail": detail,
+                "evidence": evidence,
+                "files": list(failed_files),
+                "target_files": list(failed_files),
+            }
+            return {
+                "ok": ok,
+                "check": check,
+                "build_smoke": bs_dump,
+                "log_path": bs_log,
+                "base": base,
+                "preflight_key": key,
+            }
+        except IntegrationError as exc:
+            if exc.code == ERR_WORKTREE_CREATE:
+                raise
+            ev = dict(exc.evidence or {})
+            for ev_key, value in list(ev.items()):
+                if isinstance(value, str):
+                    ev[ev_key] = sanitize_internal_build_paths(value)
+            detail = sanitize_internal_build_paths(
+                f"INTEG 联调期 build+smoke 预检失败：{exc}"
+            )
+            candidate_paths = sorted(
+                {path for files in files_digest.values() for path in files}
+            )
+            failed_files = extract_failed_candidate_files(
+                detail + "\n" + json.dumps(ev, ensure_ascii=False), candidate_paths
+            )
+            evidence = {
+                "schema": _PREFLIGHT_BUILD_SMOKE_SCHEMA,
+                "preflight_key": key,
+                "integration_base": base,
+                "candidate_files": files_digest,
+                "files": list(failed_files),
+                "failed_files": list(failed_files),
+                "target_files": list(failed_files),
+                "error": detail,
+                **ev,
+            }
+            return {
+                "ok": False,
+                "check": {
+                    "check_id": PREFLIGHT_BUILD_SMOKE_CHECK_ID,
+                    "result": "FAIL",
+                    "detail": detail,
+                    "evidence": evidence,
+                    "files": list(failed_files),
+                    "target_files": list(failed_files),
+                },
+                "build_smoke": None,
+                "log_path": None,
+                "base": base,
+            }
+        finally:
+            git.remove_worktree(workdir)
 
 
 def verify_package(
@@ -1058,6 +1899,104 @@ def verify_package(
     return outcome
 
 
+_PLATFORM_MANAGED_RUNTIME_RELS = (
+    "game/tools/rule_runtime.mjs",
+    "game/tools/rule_runtime.gd",
+    "game/src/platform/rule_runtime.mjs",
+    "game/src/platform/html5_media_runtime.mjs",
+)
+_PLATFORM_MANAGED_PATH_PREFIXES = ("game/src/platform/",)
+
+
+def _register_managed_file(
+    workdir: Path,
+    rel: str,
+    expected_files: Dict[str, str],
+    managed_outputs: Dict[str, str],
+) -> None:
+    fp = workdir / rel
+    if fp.is_file() and not fp.is_symlink():
+        sha = compute_file_sha256(fp)
+        expected_files[rel] = sha
+        managed_outputs[rel] = sha
+
+
+def _normalize_rel_path(rel: Any) -> str:
+    return str(rel or "").replace("\\", "/").lstrip("./")
+
+
+def _is_platform_managed_path(rel: Any) -> bool:
+    norm = _normalize_rel_path(rel)
+    return norm in {_normalize_rel_path(p) for p in _PLATFORM_MANAGED_RUNTIME_RELS} or any(
+        norm.startswith(prefix) for prefix in _PLATFORM_MANAGED_PATH_PREFIXES
+    )
+
+
+def _guard_candidate_files_after_build(
+    workdir: Path,
+    expected_files: Dict[str, str],
+    managed_outputs: Dict[str, str],
+) -> None:
+    """Fail fast if the build step mutated/removed any non-managed candidate file."""
+    managed_rel = {_normalize_rel_path(rel) for rel in managed_outputs}
+    overwritten: List[Dict[str, Any]] = []
+    for rel, expected_sha in sorted(expected_files.items()):
+        norm = _normalize_rel_path(rel)
+        if norm in managed_rel or _is_platform_managed_path(rel):
+            continue
+        target = workdir / rel
+        actual_sha = (
+            compute_file_sha256(target)
+            if target.is_file() and not target.is_symlink()
+            else None
+        )
+        if actual_sha != expected_sha:
+            overwritten.append({
+                "path": rel,
+                "expected_sha256": expected_sha,
+                "actual_sha256": actual_sha,
+            })
+    if not overwritten:
+        return
+    path_list = "、".join(str(item["path"]) for item in overwritten[:8])
+    diff_lines = "；".join(
+        f"{item['path']} 期望 sha256={item['expected_sha256']}，构建后={item['actual_sha256'] or '文件缺失'}"
+        for item in overwritten[:8]
+    )
+    raise IntegrationError(
+        "E8_BUILD_OVERWROTE_CANDIDATE",
+        "构建步骤覆写了任务提交的候选文件："
+        f"{path_list}。原因：构建脚本覆写了任务提交的候选文件，建议检查构建脚本与源码/构建产物归属。"
+        f"哈希差异：{diff_lines}。",
+        {"stage": "build_smoke", "overwritten_files": overwritten},
+    )
+
+
+def _cleanup_build_artifacts(
+    workdir: Path,
+    expected_files: Dict[str, str],
+    managed_outputs: Dict[str, str],
+) -> None:
+    """Remove unmanaged build/dependency caches before ``git add -A``."""
+    declared = {
+        _normalize_rel_path(rel) for rel in (*expected_files.keys(), *managed_outputs.keys())
+    }
+    for rel_dir in ("game/node_modules", "node_modules"):
+        prefix = rel_dir + "/"
+        if any(path == rel_dir or path.startswith(prefix) for path in declared):
+            continue
+        target = workdir / rel_dir
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+        elif target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+    lock_rel = "game/package-lock.json"
+    if lock_rel not in declared:
+        lock_path = workdir / lock_rel
+        if lock_path.is_file() or lock_path.is_symlink():
+            lock_path.unlink(missing_ok=True)
+
+
 def _verify_in_worktree(
     manager: WorkspaceManager,
     git: GitSandbox,
@@ -1110,9 +2049,21 @@ def _verify_in_worktree(
         workdir, (getattr(session.tech_profile, "runtime_harness", None) or {}).get("scenario_replay", "")
     )
     if refreshed:
-        sha = compute_file_sha256(workdir / refreshed)
-        expected_files[refreshed] = sha
-        managed_outputs[refreshed] = sha
+        refreshed_path = workdir / refreshed
+        _register_managed_file(workdir, refreshed, expected_files, managed_outputs)
+        for sibling_name in ("rule_runtime.mjs", "rule_runtime.gd"):
+            sibling_fp = refreshed_path.with_name(sibling_name)
+            if sibling_fp.is_file() and not sibling_fp.is_symlink():
+                sibling_rel = sibling_fp.relative_to(workdir).as_posix()
+                _register_managed_file(workdir, sibling_rel, expected_files, managed_outputs)
+    # 1b. 框架受管文件保护刷新（所有组别生效）：旧版 tests/replay.test.mjs /
+    # tools/build.mjs 命中已知历史模板哈希时刷新为当前权威模板并纳入受管输出，
+    # 使既有项目在下一次总合流即受益；AI/用户改写过的文件绝不覆盖。
+    for scaffold_rel in refresh_managed_scaffold_files(
+        workdir,
+        initial_state=derive_scaffold_initial_state(session),
+    ):
+        _register_managed_file(workdir, scaffold_rel, expected_files, managed_outputs)
 
     # 2. Task-set + bindings validation.
     policies = group_entry.get("item_policies") or {}
@@ -1285,7 +2236,7 @@ def _verify_in_worktree(
     )
     if l1_failures:
         raise IntegrationError(
-            "E8_L1_FAILED", "; ".join(l1_failures[:5]),
+            "E8_L1_FAILED", "; ".join(l1_failures[:10]),
             {"failures": l1_failures, "l1": outcome.l1_reports, "check_id": "L1"},
         )
     outcome.verification.append(
@@ -1319,7 +2270,7 @@ def _verify_in_worktree(
         )
         if violations:
             raise IntegrationError(
-                "E8_INTEG_RUNTIME_STATIC", "; ".join(violations[:5]),
+                "E8_INTEG_RUNTIME_STATIC", "; ".join(violations[:10]),
                 {"violations": violations, "warnings": static_warnings,
                  "check_id": "INTEG.RUNTIME.STATIC"},
             )
@@ -1333,14 +2284,36 @@ def _verify_in_worktree(
 
     # 4. BOOTSTRAP harness injection / production module binding + generated.
     if group_kind == "bootstrap":
+        from se_contracts.visual_contract import compile_visual_style_contract
+
+        art_gc = getattr(
+            getattr(bundle, "art_requirements", None), "global_constraints", None
+        )
+        visual_gdd_summary: Dict[str, Any] = {}
+        try:
+            visual_gdd_summary["scope_tier"] = getattr(bundle.manifest, "scope_tier", "")
+            sys_gc = getattr(bundle.system_requirements, "global_constraints", {}) or {}
+            nfr = sys_gc.get("non_functional_targets", {}) if isinstance(sys_gc, dict) else {}
+            if isinstance(nfr, dict):
+                for key in ("min_supported_resolution", "base_aspect_ratio"):
+                    if key in nfr:
+                        visual_gdd_summary[key] = nfr[key]
+        except Exception:
+            visual_gdd_summary = {}
+        visual_contract = compile_visual_style_contract(
+            art_gc,
+            gdd_summary=visual_gdd_summary,
+            engine=getattr(getattr(session, "tech_profile", None), "engine_plugin_id", None),
+        )
+        try:
+            harness_files = inject_authoritative_replay_harness(
+                session, workdir, visual_style_contract=visual_contract
+            )
+        except TypeError:
+            harness_files = inject_authoritative_replay_harness(session, workdir)
         manager.write_contracts_to_main(session, workspace=workdir)
-        harness_files = inject_authoritative_replay_harness(session, workdir)
-        for rel in (*CONTRACT_PATHS, *harness_files):
-            fp = workdir / rel
-            if fp.is_file():
-                sha = compute_file_sha256(fp)
-                expected_files[rel] = sha
-                managed_outputs[rel] = sha
+        for rel in (*CONTRACT_PATHS, *harness_files, *_PLATFORM_MANAGED_RUNTIME_RELS):
+            _register_managed_file(workdir, rel, expected_files, managed_outputs)
     elif gdd_ref:
         if not _SAFE_GDD_RE.fullmatch(gdd_ref) or ".." in gdd_ref:
             raise IntegrationError(
@@ -1419,7 +2392,7 @@ def _verify_in_worktree(
             outcome.l1_reports[integ_task.task_id] = integ_l1.model_dump(mode="json")
             if not integ_l1.passed:
                 raise IntegrationError(
-                    "INTEG_L1_FAILED", "; ".join(integ_l1.failed_checks[:5]),
+                    "INTEG_L1_FAILED", "; ".join(integ_l1.failed_checks[:10]),
                     {"integ_l1": integ_l1.model_dump(mode="json"), "check_id": "INTEG.L1"},
                 )
             outcome.verification.append(
@@ -1434,95 +2407,177 @@ def _verify_in_worktree(
     # can never be laundered into a PASS check.
     v6 = group_entry.get("v6") if isinstance(group_entry.get("v6"), dict) else {}
     delegated = is_delegated(v6)
-    bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
-        session, target_dir=workdir, stage="TOTAL_MERGE", target_id=group_id,
-        attempt=1, is_mock_mode=is_mock, force_run=delegated or not is_mock,
-        integration_base=base, require_both=delegated or not is_mock,
+    _smoke_attempt = max(
+        1, int(group_entry.get("rework_generation") or group_entry.get("attempt") or 1)
     )
-    outcome.build_smoke = bs_rec.model_dump(mode="json")
-    outcome.build_smoke_log_path = bs_log
-    bs_dump = dict(outcome.build_smoke)
-    bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
-    bs_dump.setdefault("evidence", dict(bs_rec.evidence))
-    outcome.verification.append(bs_dump)
-    if (delegated or not is_mock) and bs_rec.result == "NOT_RUN":
-        raise IntegrationError(
-            "E8_BUILD_SMOKE_NOT_RUN",
-            "真实模式要求实际执行构建与冒烟，不能以 NOT_RUN 通过总合流。",
-            {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+    reusable_preflight = None
+    if not is_mock:
+        reusable_preflight = _reusable_preflight_build_smoke(
+            artifacts, base, session, group_entry, published_plan, remove_paths
         )
-    if not bs_ok:
-        raise IntegrationError(
-            "E8_BUILD_SMOKE_FAILED",
-            f"构建冒烟失败: {bs_rec.evidence.get('error', '')}",
-            {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+    if reusable_preflight is not None:
+        outcome.build_smoke = copy.deepcopy(reusable_preflight["build_smoke"])
+        outcome.build_smoke_log_path = reusable_preflight.get("build_smoke_log_path")
+        bs_dump = dict(outcome.build_smoke)
+        bs_dump.setdefault(
+            "detail", str((outcome.build_smoke.get("evidence") or {}).get("note") or "PASS")
         )
+        bs_dump.setdefault(
+            "evidence", dict(outcome.build_smoke.get("evidence") or {})
+        )
+        bs_dump["preflight_reused"] = True
+        outcome.verification.append(bs_dump)
+    else:
+        bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
+            session, target_dir=workdir, stage="TOTAL_MERGE", target_id=group_id,
+            attempt=_smoke_attempt, is_mock_mode=is_mock, force_run=delegated or not is_mock,
+            integration_base=base, require_both=delegated or not is_mock,
+            smoke_req_ids=group_smoke_req_ids(session, group_entry),
+        )
+        outcome.build_smoke = bs_rec.model_dump(mode="json")
+        outcome.build_smoke_log_path = bs_log
+        bs_dump = dict(outcome.build_smoke)
+        bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
+        bs_dump.setdefault("evidence", dict(bs_rec.evidence))
+        outcome.verification.append(bs_dump)
+        if (delegated or not is_mock) and bs_rec.result == "NOT_RUN":
+            raise IntegrationError(
+                "E8_BUILD_SMOKE_NOT_RUN",
+                "真实模式要求实际执行构建与冒烟，不能以 NOT_RUN 通过总合流。",
+                {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+            )
+        if not bs_ok:
+            raise IntegrationError(
+                "E8_BUILD_SMOKE_FAILED",
+                f"构建冒烟失败: {bs_rec.evidence.get('error', '')}",
+                {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+            )
+    # 6b. Build-step overwrite guard: candidate files must not be silently
+    # rewritten/deleted by legacy build scripts before L2 independently
+    # reviews the (otherwise stale) code.
+    _guard_candidate_files_after_build(workdir, expected_files, managed_outputs)
 
     # 7. Independent QA (three-way verdict; requirement defect suspends).
-    l2_review = run_l2_group_reviews(
-        session, bundle, group_entry, artifacts, workdir, outcome.l1_reports,
-        is_mock_mode=is_mock, qa_config=qa_config,
-        extra_review_files=review_extra_files,
-        approved_scenarios=approved_scenarios,
-        published_plan=published_plan,
-    )
-    outcome.l2_reports = l2_review["reports"]
-    outcome.requirement_defects = l2_review["requirement_defects"]
-    if outcome.requirement_defects:
-        outcome.verdict = "SUSPENDED_REQ_DEFECT"
-        outcome.failure = PackageFailure(
-            code=ERR_REQUIREMENT_DEFECT,
-            detail="独立 QA 判定需求缺陷，挂起报上帝裁决（降低标准/放弃该件），不发 CR。",
-            evidence={
+    # In lean fast-track mode (SE_EXEC_LEAN_VERIFY=1), non-INTEG groups that
+    # already passed all 0-Token deterministic L1/replay/INTEG.L1/build-smoke
+    # gates skip redundant per-package text-LLM QA; heavy independent QA and
+    # real playable browser/engine checks stay enforced on TG-INTEG-RUNTIME & QA-FINAL.
+    has_integ_task = any(is_integ_task(str(tid)) for tid in (group_entry.get("task_ids") or []))
+    if _lean_verify_allowed(group_entry, has_integ_task=has_integ_task, is_mock=is_mock):
+        lean_reports: Dict[str, Dict[str, Any]] = {}
+        for tid in sorted(str(t) for t in (group_entry.get("task_ids") or [])):
+            if tid.startswith("SYS-LND-"):
+                continue
+            lean_reports[tid] = {
+                "task_id": tid,
+                "decision": "PASS",
+                "verdict": "PASS",
+                "reviewer_model": "deterministic-lean-gate",
+                "summary": "精简确定性快检通过（L1/回放/构建冒烟已 PASS；重型独立 QA 保留于 INTEG-RUNTIME 与 QA-FINAL）。",
+                "findings": [],
+                "defects": [],
+                "lean_fasttrack": True,
+            }
+        outcome.l2_reports = lean_reports
+        outcome.requirement_defects = []
+        outcome.verification.append(
+            {"check_id": "L2.QA", "result": "PASS",
+             "detail": f"精简确定性快检通过（{len(lean_reports)} 项，跳过单组重复纯文本 QA；终检保留于 INTEG-RUNTIME 与 QA-FINAL）",
+             "evidence": {"task_ids": sorted(lean_reports), "lean_fasttrack": True}}
+        )
+    else:
+        l2_review = run_l2_group_reviews(
+            session, bundle, group_entry, artifacts, workdir, outcome.l1_reports,
+            is_mock_mode=is_mock, qa_config=qa_config,
+            extra_review_files=review_extra_files,
+            approved_scenarios=approved_scenarios,
+            published_plan=published_plan,
+        )
+        outcome.l2_reports = l2_review["reports"]
+        outcome.requirement_defects = l2_review["requirement_defects"]
+        cross_scope_findings = list(
+            l2_review.get("cross_scope_upstream_findings") or []
+        )
+        outcome.cross_scope_upstream_findings = cross_scope_findings
+        if outcome.requirement_defects:
+            outcome.verdict = "SUSPENDED_REQ_DEFECT"
+            req_evidence = {
                 "check_id": "L2.QA",
                 "requirement_defects": outcome.requirement_defects,
                 "findings": [d.get("finding") for d in outcome.requirement_defects],
                 "l2_reports": outcome.l2_reports,
                 "l1_reports": outcome.l1_reports,
-            },
+            }
+            if cross_scope_findings:
+                req_evidence["cross_scope_upstream_findings"] = cross_scope_findings
+            outcome.failure = PackageFailure(
+                code=ERR_REQUIREMENT_DEFECT,
+                detail="独立 QA 判定需求缺陷，挂起报上帝裁决（降低标准/放弃该件），不发 CR。",
+                evidence=req_evidence,
+            )
+            outcome.verification.append(
+                {"check_id": "L2.QA", "result": "FAIL",
+                 "detail": "需求缺陷挂起（SUSPENDED_REQ_DEFECT）",
+                 "evidence": {"requirement_defects": outcome.requirement_defects}}
+            )
+            outcome.managed_outputs = sorted(managed_outputs)
+            outcome.tree_files = dict(expected_files)
+            return
+        if l2_review["errors"] and not l2_review["failures"]:
+            retryable = all(entry["details"].get("retryable") is not False
+                            for entry in l2_review["errors"].values())
+            first = "; ".join(
+                f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
+                for tid, entry in sorted(l2_review["errors"].items())[:3]
+            )
+            model_evidence: Dict[str, Any] = {
+                "l2_errors": l2_review["errors"], "l2_reports": outcome.l2_reports,
+                "retryable": retryable, "check_id": "L2.QA",
+            }
+            if cross_scope_findings:
+                model_evidence["cross_scope_upstream_findings"] = cross_scope_findings
+            raise IntegrationError(
+                "E8_L2_QA_MODEL_FAILED", first, model_evidence,
+            )
+        if l2_review["failures"] or l2_review["errors"]:
+            failures = list(l2_review["failures"])
+            failures.extend(
+                f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
+                for tid, entry in sorted(l2_review["errors"].items())
+            )
+            findings = [
+                {"task_id": tid, "finding": finding}
+                for tid, rep in outcome.l2_reports.items()
+                for finding in (rep.get("findings") or [])
+                if not (isinstance(finding, dict) and finding.get("cross_scope_upstream"))
+            ]
+            fail_evidence: Dict[str, Any] = {
+                "l2_failures": failures, "findings": findings,
+                "l2_reports": outcome.l2_reports, "l2_errors": l2_review["errors"],
+                "check_id": "L2.QA",
+            }
+            if cross_scope_findings:
+                fail_evidence["cross_scope_upstream_findings"] = cross_scope_findings
+            raise IntegrationError(
+                "E8_L2_QA_FAILED", "; ".join(failures[:10]),
+                fail_evidence,
+            )
+        pass_evidence: Dict[str, Any] = {"task_ids": sorted(outcome.l2_reports)}
+        pass_detail = (
+            f"独立 QA 通过（{len(outcome.l2_reports)} 项，"
+            f"mode={'mock' if is_mock else 'real'}）"
         )
+        if cross_scope_findings:
+            pass_evidence["cross_scope_upstream_findings"] = cross_scope_findings
+            pass_detail += (
+                f"；跨写域上游观察 {len(cross_scope_findings)} 条已分流"
+                "（不阻断当前组，保留审计）"
+            )
         outcome.verification.append(
-            {"check_id": "L2.QA", "result": "FAIL",
-             "detail": "需求缺陷挂起（SUSPENDED_REQ_DEFECT）",
-             "evidence": {"requirement_defects": outcome.requirement_defects}}
+            {"check_id": "L2.QA", "result": "PASS",
+             "detail": pass_detail,
+             "evidence": pass_evidence}
         )
-        outcome.managed_outputs = sorted(managed_outputs)
-        outcome.tree_files = dict(expected_files)
-        return
-    if l2_review["errors"] and not l2_review["failures"]:
-        retryable = all(entry["details"].get("retryable") is not False
-                        for entry in l2_review["errors"].values())
-        first = "; ".join(
-            f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
-            for tid, entry in sorted(l2_review["errors"].items())[:3]
-        )
-        raise IntegrationError(
-            "E8_L2_QA_MODEL_FAILED", first,
-            {"l2_errors": l2_review["errors"], "l2_reports": outcome.l2_reports,
-             "retryable": retryable, "check_id": "L2.QA"},
-        )
-    if l2_review["failures"] or l2_review["errors"]:
-        failures = list(l2_review["failures"])
-        failures.extend(
-            f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
-            for tid, entry in sorted(l2_review["errors"].items())
-        )
-        findings = [
-            {"task_id": tid, "finding": finding}
-            for tid, rep in outcome.l2_reports.items()
-            for finding in (rep.get("findings") or [])
-        ]
-        raise IntegrationError(
-            "E8_L2_QA_FAILED", "; ".join(failures[:5]),
-            {"l2_failures": failures, "findings": findings,
-             "l2_reports": outcome.l2_reports, "l2_errors": l2_review["errors"],
-             "check_id": "L2.QA"},
-        )
-    outcome.verification.append(
-        {"check_id": "L2.QA", "result": "PASS",
-         "detail": f"独立 QA 通过（{len(outcome.l2_reports)} 项，mode={'mock' if is_mock else 'real'}）",
-         "evidence": {"task_ids": sorted(outcome.l2_reports)}}
-    )
 
     # 7b. v6 deterministic self-checks on the candidate tree: contract
     # symbol guardrail (cross_module_links.symbols must not be deleted or
@@ -1532,7 +2587,11 @@ def _verify_in_worktree(
     xintegr_results: List[Dict[str, Any]] = []
     if v6:
         guarded = [entry["symbol"] for entry in collect_contract_symbols(v6)]
-        known_contract_symbols: set[str] = set(guarded)
+        # Authoritative contract symbols come ONLY from session.state_events
+        # (states/events/inputs). Never seed this with plan/guarded symbols:
+        # a dirty or truncated plan symbol (e.g. EVT_W) must not legitimize
+        # itself as a declared contract identifier.
+        known_contract_symbols: set[str] = set()
         se_contract = getattr(session, "state_events", None)
         if se_contract is not None:
             for item_s in getattr(se_contract, "states", None) or []:
@@ -1549,7 +2608,7 @@ def _verify_in_worktree(
         for item in xintegr_raw:
             if isinstance(item["raw"], str):
                 found_syms = filter_truncated_symbols(
-                    re.findall(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b", item["raw"]),
+                    _CONTRACT_SYMBOL_RE.findall(str(item["raw"])),
                     known_contract_symbols or None,
                 )
                 wanted.update(found_syms)
@@ -1566,17 +2625,40 @@ def _verify_in_worktree(
         symbol_guard = check_symbol_guard(
             v6, candidate_paths=candidate_paths, base_symbols=base_symbols,
             group_task_ids=group_entry.get("task_ids") or [],
+            known_contract_symbols=(
+                known_contract_symbols if se_contract is not None else None
+            ),
         )
         guard_evidence = {"symbols": symbol_guard["symbols"]}
+        guard_detail = (
+            f"契约符号护栏通过（{len(symbol_guard['symbols'])} 个符号）"
+            if symbol_guard["passed"]
+            else "契约符号被删除/改名："
+            + "、".join(f["symbol"] for f in symbol_guard["failures"])
+        )
+        if symbol_guard.get("plan_symbol_defect"):
+            undeclared = symbol_guard.get("undeclared_guarded_symbols") or []
+            suspected = symbol_guard.get("suspected_prefix_matches") or {}
+            remediation = (
+                "缺失的契约守卫符号不在权威契约 session.state_events 中（可能是旧计划脏符号或"
+                "被截断的前缀，如 EVT_W）；请通过 L2 升版（G2）刷新计划后重试，"
+                "严禁在产物中添加假别名或猜测放行。"
+            )
+            guard_evidence.update({
+                "plan_symbol_defect": True,
+                "undeclared_guarded_symbols": list(undeclared),
+                "suspected_prefix_matches": dict(suspected),
+                "remediation": remediation,
+            })
+            if not symbol_guard["passed"]:
+                guard_detail += (
+                    f"；缺失符号 {'、'.join(undeclared)} 不在权威契约 session.state_events 中"
+                    "（疑似计划脏符号/截断前缀）。" + remediation
+                )
         outcome.verification.append({
             "check_id": "V6.SYMBOL_GUARD",
             "result": "PASS" if symbol_guard["passed"] else "FAIL",
-            "detail": (
-                f"契约符号护栏通过（{len(symbol_guard['symbols'])} 个符号）"
-                if symbol_guard["passed"]
-                else "契约符号被删除/改名："
-                + "、".join(f["symbol"] for f in symbol_guard["failures"])
-            ),
+            "detail": guard_detail,
             "evidence": guard_evidence,
         })
         for item in xintegr_raw:
@@ -1604,21 +2686,32 @@ def _verify_in_worktree(
             and entry.get("result") != "PASS"
         ]
         if v6_failures:
+            v6_evidence: Dict[str, Any] = {
+                "check_id": v6_failures[0].get("check_id"),
+                "delegation_error": "REWORK_NEEDED",
+                "failed_checks": [
+                    {"name": f.get("check_id"), "status": "FAIL",
+                     "detail": f.get("detail")}
+                    for f in v6_failures
+                ],
+                "symbol_guard": symbol_guard,
+                "xintegr": xintegr_results,
+            }
+            if symbol_guard.get("plan_symbol_defect"):
+                v6_evidence.update({
+                    "plan_symbol_defect": True,
+                    "undeclared_guarded_symbols": list(
+                        symbol_guard.get("undeclared_guarded_symbols") or []
+                    ),
+                    "suspected_prefix_matches": dict(
+                        symbol_guard.get("suspected_prefix_matches") or {}
+                    ),
+                })
             raise IntegrationError(
                 "V6_SELF_CHECK_FAILED",
                 "v6 自检未通过（REWORK_NEEDED，不交付、不生成回执）："
-                + "；".join(str(f.get("detail")) for f in v6_failures[:5]),
-                {
-                    "check_id": v6_failures[0].get("check_id"),
-                    "delegation_error": "REWORK_NEEDED",
-                    "failed_checks": [
-                        {"name": f.get("check_id"), "status": "FAIL",
-                         "detail": f.get("detail")}
-                        for f in v6_failures
-                    ],
-                    "symbol_guard": symbol_guard,
-                    "xintegr": xintegr_results,
-                },
+                + "；".join(str(f.get("detail")) for f in v6_failures[:10]),
+                v6_evidence,
             )
 
     # 8. Merge manifest + candidate commit pinned at the deterministic ref.
@@ -1632,16 +2725,17 @@ def _verify_in_worktree(
         expected_files[TOTAL_MANIFEST_FILENAME] = sha
         managed_outputs[TOTAL_MANIFEST_FILENAME] = sha
 
-    if clean_head(git) != base:
-        raise IntegrationError(
-            ERR_BASE_CHANGED, "验证期间总工程 HEAD 已变化，请重新合流。",
-            {"expected": base, "check_id": "PACKAGE.GIT_TREE"},
-        )
     # 清理 Godot 等引擎在 BUILD.SMOKE / 回放期间产生的临时编辑缓存（.godot/），
     # 绝不纳入候选提交树，同时规避 Windows 下 .godot/editor/*.sample-folding-*.cfg 超长路径报错。
     for cache_dir in (workdir / "game" / ".godot", workdir / ".godot"):
         if cache_dir.is_dir():
             shutil.rmtree(cache_dir, ignore_errors=True)
+    _cleanup_build_artifacts(workdir, expected_files, managed_outputs)
+    if clean_head(git) != base:
+        raise IntegrationError(
+            ERR_BASE_CHANGED, "验证期间总工程 HEAD 已变化，请重新合流。",
+            {"expected": base, "check_id": "PACKAGE.GIT_TREE"},
+        )
     git._run_git(["config", "core.autocrlf", "false"])
     git._run_git(["config", "core.longpaths", "true"])
     run_git(git, ["add", "-A"], cwd=workdir)

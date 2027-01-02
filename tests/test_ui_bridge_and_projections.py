@@ -508,7 +508,7 @@ class TestUiBridgeAndProjections(unittest.TestCase):
     def test_g2_dispatch_blockers_and_job_conflict_recovery_contract(self) -> None:
         app_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
         index_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("app.js?v=7.1.0", index_html)
+        self.assertRegex(index_html, r"app\.js\?v=\d+\.\d+\.\d+")
         for token in (
             "normalizeDispatchBlockers",
             "applyDispatchOutcomeToG2State",
@@ -531,8 +531,21 @@ class TestUiBridgeAndProjections(unittest.TestCase):
         delib_html = (REPO_ROOT / "deliberation_frontend" / "index.html").read_text(encoding="utf-8")
         l2_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
 
-        self.assertIn("app.js?v=7.1.0", studio_html)
-        self.assertIn("app.js?v=7.0.1", delib_html)
+        self.assertRegex(studio_html, r"app\.js\?v=\d+\.\d+\.\d+")
+        self.assertRegex(studio_html, r"styles\.css\?v=\d+\.\d+\.\d+")
+        self.assertIn("studio-live-strip", studio_html)
+        self.assertIn("studio-attention-modal", studio_html)
+        self.assertIn("pollActiveProjectLive", studio_js)
+        self.assertIn("renderAttentionModal", studio_js)
+        self.assertIn("failover-model", studio_js)
+        self.assertRegex(delib_html, r"app\.js\?v=\d+\.\d+\.\d+")
+        for mp_token in ("mp-pool-card", "mp-apply-inline", "mp-model-search", "dirty-apply-bar", "mp-probe-visible"):
+            self.assertIn(mp_token, studio_js)
+        self.assertIn("startL1SyncPolling", delib_js)
+        self.assertIn("pollL1BackendOnce", delib_js)
+        self.assertIn("enqueuePileB", delib_js)
+        self.assertIn("renderL2ActionBar", l2_js)
+        self.assertIn("startL2FallbackPolling", l2_js)
         for src in (studio_js, delib_js, l2_js):
             self.assertIn("rjgc_studio_active_project_v1", src)
         self.assertIn("setActiveProject", studio_js)
@@ -542,6 +555,55 @@ class TestUiBridgeAndProjections(unittest.TestCase):
         self.assertIn("pickPreferredProjectId", l2_js)
         self.assertIn("rjgc_l2_view_prefs_v1", l2_js)
         self.assertIn("renderL2SyncNotice", l2_js)
+
+    def test_l3_loading_prestage_and_rework_ui_contract(self) -> None:
+        exec_js = (REPO_ROOT / "frontend" / "execution.js").read_text(encoding="utf-8")
+        l2_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+        l2_css = (REPO_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+        studio_js = (REPO_ROOT / "studio_frontend" / "app.js").read_text(encoding="utf-8")
+
+        for token in (
+            "exec-top-loading-bar",
+            "exec-loading-card",
+            "exec-working-banner",
+            "_isNotYetInL3Error",
+            "_renderPreL3GuideCard",
+            "exec-prestage-card",
+            "goto_l2",
+            "force_rework_pending",
+            "studio:refresh-execution",
+        ):
+            self.assertIn(token, exec_js)
+        # Ensure refresh() renders before awaiting refreshAux (no initial render waterfall)
+        self.assertNotIn("snapshot = data;\n        await refreshAux(current);", exec_js)
+        self.assertNotIn("snapshot = data;\r\n        await refreshAux(current);", exec_js)
+
+        for token in (".exec-prestage-card", ".exec-loading-card", ".exec-working-banner", ".exec-btn-loading"):
+            self.assertIn(token, l2_css)
+
+        for token in ("force_rework_pending: true", "reset_retries: true", "optimisticBusy", "待派发"):
+            self.assertIn(token, studio_js)
+
+        # EXECUTION_ENTRY fast-path opens executionBoard without waiting for loadEnginePlugins
+        boot_idx = l2_js.index("async function bootstrap()")
+        boot_block = l2_js[boot_idx : boot_idx + 6000]
+        self.assertLess(boot_block.index("if (EXECUTION_ENTRY)"), boot_block.index("loadEnginePlugins()"))
+
+        # Live game window must strictly isolate to current project (never fall back to release/html5 xiyou packages)
+        rpw_idx = exec_js.index("async function resolvePlayWindowUrl(")
+        rpw_end = exec_js.index("function ensureLiveHost()", rpw_idx)
+        rpw_block = exec_js[rpw_idx:rpw_end]
+        self.assertNotIn("/api/playwindow/packages", rpw_block)
+        self.assertIn("live-preview", rpw_block)
+        self.assertIn('liveFrame.src = "about:blank"', exec_js)
+
+        # Live-mode entrypoints must not unconditionally auto-load xiyou fixture
+        for entry_name in ("execution_app.py", "studio_app.py", "app.py"):
+            src = (REPO_ROOT / entry_name).read_text(encoding="utf-8")
+            self.assertNotIn("\n        elif default_v1.is_dir():", src)
+            self.assertNotIn("\n        elif default_v1_exec.is_dir():", src)
+            self.assertNotIn("\n    elif not o_engine.list_projects() and default_v1.exists():", src)
+            self.assertNotIn("\n        elif not engine.list_projects() and default_v1.exists():", src)
 
 
 if __name__ == "__main__":

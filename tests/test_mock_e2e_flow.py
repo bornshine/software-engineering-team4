@@ -21,7 +21,7 @@ from pathlib import Path
 
 from execution_plane.artifacts import artifact_file
 from execution_plane.mock_producer import MockWorker
-from orchestrator.deliverable_audit import audit_deliverable
+from se_contracts.deliverable_audit import audit_deliverable
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from se_contracts.context import pack_task_context

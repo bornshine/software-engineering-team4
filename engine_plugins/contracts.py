@@ -183,6 +183,36 @@ class DeliberationGuidance(BaseModel):
     notes: str = ""
 
 
+class VisualFrameRecord(BaseModel):
+    """One captured visual keyframe with DOM / draw / canvas telemetry."""
+
+    model_config = ConfigDict(extra="allow")
+
+    state: str = ""
+    path: str = ""
+    width: int = 0
+    height: int = 0
+    sha256: str = ""
+    dom_telemetry: Dict[str, Any] = Field(default_factory=dict)
+    drawn_assets: List[Dict[str, Any]] = Field(default_factory=list)
+    canvas_stats: Dict[str, Any] = Field(default_factory=dict)
+
+
+class VisualCaptureBundle(BaseModel):
+    """Cross-engine standard visual keyframe capture payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: str = "visual_capture/v1"
+    engine: str = ""
+    captured: bool = False
+    skip_reason: str = ""
+    frames: List[VisualFrameRecord] = Field(default_factory=list)
+    viewport: Dict[str, int] = Field(default_factory=dict)
+    elapsed_ms: float = 0.0
+    warnings: List[str] = Field(default_factory=list)
+
+
 class GameEnginePlugin(ABC):
     """
     游戏引擎插件抽象基类（供外部开发者实现 Unity / Godot / Unreal / Cocos / Phaser 等具体引擎插件）。
@@ -271,3 +301,47 @@ class GameEnginePlugin(ABC):
         返回错误描述列表；返回空列表表示校验通过。
         """
         return []
+
+    def get_runtime_media_guidance(self) -> str:
+        """
+        第三层 INTEG-RUNTIME 联调期：返回引擎专属的实时主循环、单一权威状态源、
+        真实美术渲染与真实音频播放规范说明。
+        默认返回空字符串，保持未覆盖该钩子的自定义/模板插件 100% 向后兼容。
+        """
+        return ""
+
+    def capture_visual_frames(
+        self,
+        workspace: Path,
+        contract: Any = None,
+        output_dir: Optional[Path] = None,
+        timeout_sec: float = 30.0,
+    ) -> VisualCaptureBundle:
+        """可选跨引擎关键帧采集钩子；默认返回未实现（向后兼容）。"""
+        return VisualCaptureBundle(
+            engine=self.manifest().plugin_id,
+            captured=False,
+            skip_reason="not_implemented",
+        )
+
+    def verify_playable_entry(
+        self,
+        workspace: Path,
+        *,
+        timeout_sec: float = 25.0,
+    ) -> Dict[str, Any]:
+        """
+        跨引擎可玩性与真实媒体硬门核验钩子。
+
+        统一返回结构：
+        ``{ok, skipped, engine_plugin_id, checks, failures, details}``。
+        默认实现返回 ``skipped=True``，确保未实现探测器的插件向后兼容。
+        """
+        return {
+            "ok": True,
+            "skipped": True,
+            "engine_plugin_id": self.manifest().plugin_id,
+            "checks": {},
+            "failures": [],
+            "details": {"reason": "plugin_has_no_playability_probe"},
+        }

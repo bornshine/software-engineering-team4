@@ -175,6 +175,172 @@ class TestL2ProjectionRecovery(unittest.TestCase):
         self.assertEqual(state2["projection_recovery_audit"][-1]["detail"],
                          "artifacts_changed")
 
+    def _pending_payload_for(self, grant, package_sha="d" * 64, *, forged=False):
+        receipt, evidence = _valid_receipt(self.gid, self.tasks)
+        receipt["authorization_id"] = grant["authorization_id"]
+        receipt["package_sha256"] = package_sha
+        if forged:
+            receipt["evidence_sha256"] = "0" * 64
+        return {
+            "group_id": self.gid,
+            "authorization_id": grant["authorization_id"],
+            "revision_seq": receipt["revision_seq"],
+            "candidate_id": receipt["candidate_id"],
+            "package_sha256": package_sha,
+            "manifest_sha256": receipt["artifact_manifest_sha256"],
+            "integration_base": receipt["integration_base"],
+            "merge_audit_receipt": receipt,
+            "verification_evidence": evidence,
+        }
+
+    def test_activation_not_projected_transient_pending_delivery_not_escalated(self):
+        self._setup()
+        grant = self.state["dispatched"][self.gid]
+        grant["status"] = "DELIVERED"
+        grant["task_ids"] = list(self.tasks)
+        package_sha = "d" * 64
+        payload = self._pending_payload_for(grant, package_sha)
+        self.state.setdefault("pending_deliveries", {})[self.gid] = {
+            "delivery_payload": payload,
+            "artifacts": {},
+            "received_at": "2026-12-21T12:00:00Z",
+        }
+        snap_group = _snap_group(
+            self.gid, self.tasks, auth=grant["authorization_id"],
+            delivery={"status": "MILESTONE_ACTIVE", "package_sha256": package_sha,
+                      "milestone_id": "M1",
+                      "merge_audit_receipt": payload["merge_audit_receipt"]})
+        # 直调旧 reason 路径也不得升级人工。
+        result = self._recover(
+            {self.gid: {"reason": "activation_not_projected",
+                        "package_sha256": package_sha}},
+            {self.gid: snap_group})
+        self.assertFalse(result.get("audit"))
+        self.assertNotIn(f"{self.gid}:activation_not_projected",
+                         self.state.get("projection_escalations", {}))
+        events = [e["event_type"] for e in self.engine.store.read_events(PROJECT)]
+        self.assertNotIn("L3_PROJECTION_ESCALATED", events)
+        self.assertEqual(grant["status"], "DELIVERED")
+        self.assertTrue(any(str(k).startswith(f"{self.gid}:")
+                            for k in self.state.get("projection_pending_settlement", {})))
+
+        # 经综合快照入口应归类为非人工升级的 activation_pending_e8_settlement。
+        snap = {
+            "project_id": PROJECT,
+            "spec_version": self.session.spec_version,
+            "integration": {"owner": "execution", "state": "REWORK",
+                            "rework_generation": 0, "head_commit": None,
+                            "head_tree": None, "qa_final": None},
+            "plan": {"graph_sha256": self.h.published["plan_sha256"]},
+            "groups": {self.gid: snap_group},
+        }
+        self.state["last_l3_integration_receipt"] = snap
+        self.engine._sync_l3_integration_qa_state(PROJECT, self.session, self.state)
+        self.assertEqual(
+            self.state["l3_projection_issues"][self.gid]["reason"],
+            "activation_pending_e8_settlement",
+        )
+        self.assertNotIn(f"{self.gid}:activation_not_projected",
+                         self.state.get("projection_escalations", {}))
+
+    def test_activation_not_projected_true_stuck_still_escalates(self):
+        self._setup()
+        grant = self.state["dispatched"][self.gid]
+        grant["status"] = "DELIVERED"
+        grant["task_ids"] = list(self.tasks)
+        snap = {self.gid: _snap_group(
+            self.gid, self.tasks, auth=grant["authorization_id"],
+            delivery={"status": "MILESTONE_ACTIVE", "package_sha256": "d" * 64,
+                      "milestone_id": "M1"})}
+        result = self._recover(
+            {self.gid: {"reason": "activation_not_projected",
+                        "package_sha256": "d" * 64}}, snap)
+        key = f"{self.gid}:activation_not_projected"
+        self.assertIn(key, self.state["projection_escalations"])
+        escalation = self.state["projection_escalations"][key]
+        self.assertTrue(escalation["human_required"])
+        self.assertEqual(escalation["detail"], "activation_requires_e8_human_activation")
+        self.assertEqual(grant["status"], "DELIVERED")
+        events = [e for e in self.engine.store.read_events(PROJECT)
+                  if e["event_type"] == "L3_PROJECTION_ESCALATED"]
+        self.assertTrue(events)
+        self.assertTrue(events[-1]["payload"]["human_required"])
+        self.assertEqual(result["audit"][-1]["action"], "escalate_human")
+
+    def test_activation_pending_invalid_receipt_still_escalates(self):
+        self._setup()
+        grant = self.state["dispatched"][self.gid]
+        grant["status"] = "DELIVERED"
+        grant["task_ids"] = list(self.tasks)
+        package_sha = "d" * 64
+        self.state.setdefault("pending_deliveries", {})[self.gid] = {
+            "delivery_payload": self._pending_payload_for(grant, package_sha, forged=True),
+            "artifacts": {},
+        }
+        snap = {self.gid: _snap_group(
+            self.gid, self.tasks, auth=grant["authorization_id"],
+            delivery={"status": "MILESTONE_ACTIVE", "package_sha256": package_sha,
+                      "milestone_id": "M1"})}
+        self._recover({self.gid: {"reason": "activation_not_projected",
+                                  "package_sha256": package_sha}}, snap)
+        key = f"{self.gid}:activation_not_projected"
+        self.assertIn(key, self.state["projection_escalations"])
+        self.assertTrue(self.state["projection_escalations"][key]["human_required"])
+        self.assertEqual(grant["status"], "DELIVERED")
+
+    def test_activation_not_projected_scope_out_of_bounds_escalates(self):
+        self._setup()
+        grant = self.state["dispatched"][self.gid]
+        grant["status"] = "TECH_ACCEPTED"
+        grant["receipt"] = {"verdict": "TECH_ACCEPTED", "package_sha256": "d" * 64}
+        grant["approved_by"] = "human_director"
+        subset = self.tasks[:-1]
+        snap = {self.gid: _snap_group(
+            self.gid, subset, auth=grant["authorization_id"],
+            delivery={"status": "MILESTONE_ACTIVE", "package_sha256": "d" * 64,
+                      "milestone_id": "M1"})}
+        result = self._recover(
+            {self.gid: {"reason": "activation_not_projected",
+                        "package_sha256": "d" * 64}}, snap)
+        self.assertEqual(result["audit"][-1]["detail"], "activation_projection_out_of_bounds")
+        self.assertTrue(result["audit"][-1]["human_required"])
+        self.assertNotEqual(grant["status"], "MILESTONE_ACTIVE")
+
+    def test_projection_escalation_marked_resolved_after_milestone_active(self):
+        self._setup()
+        grant = self.state["dispatched"][self.gid]
+        grant["status"] = "DELIVERED"
+        grant["task_ids"] = list(self.tasks)
+        snap = {self.gid: _snap_group(
+            self.gid, self.tasks, auth=grant["authorization_id"],
+            delivery={"status": "MILESTONE_ACTIVE", "package_sha256": "d" * 64,
+                      "milestone_id": "M1"})}
+        self._recover({self.gid: {"reason": "activation_not_projected",
+                                  "package_sha256": "d" * 64}}, snap)
+        key = f"{self.gid}:activation_not_projected"
+        self.assertTrue(self.state["projection_escalations"][key]["human_required"])
+        # 真正进入 MILESTONE_ACTIVE 后综合同步自动标记 resolved。
+        grant["status"] = "MILESTONE_ACTIVE"
+        self.state["last_l3_integration_receipt"] = None
+        self.engine._sync_l3_integration_qa_state(PROJECT, self.session, self.state)
+        esc = self.state["projection_escalations"][key]
+        self.assertFalse(esc["human_required"])
+        self.assertEqual(esc["resolved_by"], "e8_milestone_active")
+        self.assertIn("resolved_at", esc)
+        grant_esc = grant["projection_escalations"][key]
+        self.assertFalse(grant_esc["human_required"])
+        self.assertNotIn(key, self.state.get("projection_recovery_attempts", {}))
+        # 历史 resolved 记录不得再屏蔽同 key 后续真实恢复。
+        grant["status"] = "DELIVERED"
+        snap2 = {self.gid: _snap_group(
+            self.gid, self.tasks, auth=grant["authorization_id"],
+            delivery={"status": "MILESTONE_ACTIVE", "package_sha256": "d" * 64,
+                      "milestone_id": "M1"})}
+        self._recover({self.gid: {"reason": "activation_not_projected",
+                                  "package_sha256": "d" * 64}}, snap2)
+        # 无合法 pending 时仍会重新升级人工，不被历史 resolved 标记跳过。
+        self.assertTrue(grant["projection_escalations"][key]["human_required"])
+
 
 class _DummyService(ExecutionService):
     def __init__(self):
@@ -272,8 +438,8 @@ class TestRosterAndAuthorizationRecovery(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertEqual(group3["recovery_audit"][-1]["reason"], "artifacts_changed")
 
-        # 同一问题自动续期上限 2 次（首次成功已计 1 次），第三次挂起等人工。
-        for _ in range(1):
+        # 同一问题自动续期上限 8 次（首次成功已计 1 次），第 9 次挂起等人工。
+        for _ in range(7):
             group["upstream"]["TG-UP"]["package_sha256"] = "oldpkg"
             new_receipt2 = copy.deepcopy(new_receipt)
             new_receipt2["package_sha256"] = "newpkg"

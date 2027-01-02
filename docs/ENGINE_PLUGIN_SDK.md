@@ -33,7 +33,6 @@ plugins/engines/godot4-2d/
 ├── plugin.yaml     # 插件元数据声明（必需）
 ├── plugin.py       # 继承 GameEnginePlugin 的插件类（必需）
 ├── mcp_client.py   # Godot AI MCP 客户端（streamable HTTP，发现能力文件/鉴权/工具调用）
-├── mcp_bridge.py   # 供本系统调用的 MCP 控制桥 CLI
 └── README.md       # 使用说明（推荐）
 ```
 
@@ -112,5 +111,5 @@ capabilities:
 - **必须经 MCP 控制 Godot**：Godot 插件的控制能力（启动编辑器打开项目、查询编辑器状态、创建/修改脚本、打开/保存场景、增改节点、运行/停止游戏、截图、读日志、跑测试等）全部通过 **Godot AI MCP**（`addons/godot_ai` 插件自动启动的 streamable HTTP MCP 服务，默认 `127.0.0.1:<port>/mcp`）实现；没有 MCP 即不能操作 Godot；
 - **不是 MCP 安装器**：插件不会下载、安装、启用或配置任何 MCP 插件 / MCP 服务器（包括 `godot_ai`、`godot-mcp` 等），也不会修改用户项目里的 `project.godot`/`addons/` 或本机 MCP 客户端配置；
 - **如实反映「用户没装 / 未连接」**：`EngineEnvironmentStatus` 提供 `integration_mode`、`mcp_required`、`mcp_installed`、`mcp_server_running`、`mcp_editor_connected`、`mcp_sessions`、`mcp_endpoint`、`mcp_note`。Godot 插件探测本机 Godot 引擎（PATH、`GODOT_BIN`、注册表、常见安装目录、磁盘根目录便携版）、Godot AI MCP 能力文件、MCP 服务可达性与已连接的 Godot 编辑器会话；任一环节缺失都会在面板如实提示，且控制调用抛出稳定错误码；
-- **控制通道**：`Godot4Plugin` 提供 `mcp_status()`、`mcp_list_sessions()`、`mcp_call(tool, args)`、`launch_editor(project_dir)` 以及脚本/场景/运行/测试等便捷方法；`plugins/engines/godot4-2d/mcp_bridge.py` 提供等价的命令行工具入口，供本系统其他进程直接调用；
+- **控制通道**：`Godot4Plugin` 提供 `mcp_status()`、`mcp_list_sessions()`、`mcp_call(tool, args)`、`launch_editor(project_dir)` 以及脚本/场景/运行/测试等便捷方法；
 - **无头脚本定位**：`runtime_harness` 中的 Godot CLI 无头命令（`--headless --no-header`）仅用于 L1/L2 离线确定性验收（stdout 为纯净 JSON）；它是自动检查工具，不替代 Godot AI MCP 对 Godot 编辑器的控制。

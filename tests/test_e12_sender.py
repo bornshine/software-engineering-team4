@@ -35,7 +35,7 @@ from orchestrator import architecture_planner as ap
 from orchestrator import descoping as ds
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
-from orchestrator.schemas import SessionState, TaskKind, TaskRecord, TaskStatus
+from se_contracts.schemas import SessionState, TaskKind, TaskRecord, TaskStatus
 from se_contracts.state_owner import force_rmtree
 
 

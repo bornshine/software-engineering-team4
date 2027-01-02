@@ -11,9 +11,13 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 from se_contracts.schemas import SAFE_IDENTIFIER_RE
+from se_contracts.error_catalog import error_payload_fields, list_error_catalog
 
 from .engine import DeliberationEngine
 from .schemas import DeliberationError, DeltaRfcInput, Step0FormInput
+
+_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 STATIC_FILES = {
     "/": "index.html",
@@ -21,6 +25,20 @@ STATIC_FILES = {
     "/styles.css": "styles.css",
     "/app.js": "app.js",
 }
+
+
+def _is_local_operator(handler: BaseHTTPRequestHandler) -> bool:
+    client = handler.client_address[0] if handler.client_address else ""
+    if client not in _LOCAL_HOSTS:
+        return False
+    origin = handler.headers.get("Origin")
+    if origin:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(origin)
+        if parsed.scheme != "http" or parsed.hostname not in _LOCAL_HOSTS:
+            return False
+    return True
 
 
 class DeliberationHTTPServer(ThreadingHTTPServer):
@@ -49,11 +67,36 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_error_json(self, code: int, err_code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
-        self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+        payload = {"error_code": err_code, "message": message, "details": details or {}}
+        payload.update(error_payload_fields(err_code, message, details or {}))
+        self._send_json(code, payload)
 
     def _read_json(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0:
+        raw_cl = str(self.headers.get("Content-Length", "") or "").strip()
+        if not raw_cl:
+            length = 0
+        else:
+            try:
+                length = int(raw_cl)
+            except (TypeError, ValueError) as exc:
+                raise DeliberationError(
+                    "ERR_BAD_CONTENT_LENGTH",
+                    "Content-Length 非法。",
+                    {"http_status": 400},
+                ) from exc
+        if length < 0:
+            raise DeliberationError(
+                "ERR_BAD_CONTENT_LENGTH",
+                "Content-Length 不能为负数。",
+                {"http_status": 400},
+            )
+        if length > _MAX_REQUEST_BODY_BYTES:
+            raise DeliberationError(
+                "ERR_PAYLOAD_TOO_LARGE",
+                f"请求体超过上限（{_MAX_REQUEST_BODY_BYTES // (1024 * 1024)} MiB）。",
+                {"http_status": 413},
+            )
+        if length == 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
         if not raw.strip():
@@ -120,10 +163,11 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
     def _handle_sse(self, project_id: str) -> None:
         engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
         last_id = int(self.headers.get("Last-Event-ID", "0") or 0)
+        self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
 
         q = engine.store.subscribe(project_id)
@@ -148,10 +192,11 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_live_sse(self, channel: str) -> None:
         engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
+        self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
 
         q = engine.store.subscribe_live(channel)
@@ -206,6 +251,9 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/meta":
                 self._send_json(200, engine.get_meta())
                 return
+            if path == "/api/error-catalog":
+                self._send_json(200, list_error_catalog())
+                return
             if path == "/api/settings/agents":
                 self._send_json(200, engine.get_agent_settings())
                 return
@@ -247,6 +295,11 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 self._handle_sse(m.group(1))
                 return
 
+            m = re.match(r"^/api/projects/([^/]+)/step3/progress$", path)
+            if m:
+                self._send_json(200, engine.get_step3_progress(m.group(1)))
+                return
+
             m = re.match(r"^/api/projects/([^/]+)/handoff-files$", path)
             if m:
                 self._send_json(200, {"files": engine.list_handoff_files(m.group(1))})
@@ -254,7 +307,37 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未知路径: {path}")
         except DeliberationError as exc:
-            self._send_error_json(400, exc.code, exc.message, exc.details)
+            status_code = int(exc.details.get("http_status", 400)) if isinstance(exc.details, dict) else 400
+            self._send_error_json(status_code, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
+        try:
+            if not _is_local_operator(self):
+                self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源请求删除项目。")
+                return
+            path = unquote(parsed.path)
+            m = re.fullmatch(r"/api/projects/(.+)", path)
+            if not m:
+                self._send_error_json(404, "ERR_NOT_FOUND", f"未知路径: {path}")
+                return
+            project_id = m.group(1)
+            if "\\" in project_id or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", project_id) or ".." in project_id:
+                self._send_error_json(400, "ERR_SCHEMA_INVALID", f"非法 project_id: {project_id!r}")
+                return
+            self._send_json(200, engine.delete_project(project_id))
+        except DeliberationError as exc:
+            status = 400
+            if exc.code == "ERR_PROJECT_NOT_FOUND":
+                status = 404
+            elif exc.code == "ERR_EXEC_CONFLICT":
+                status = 409
+            elif exc.code == "ERR_FORBIDDEN":
+                status = 403
+            self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
 
@@ -302,8 +385,20 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/settings/model-library/apply":
-                if body.get("preset_id") or body.get("slots"):
-                    engine.update_model_library({k: v for k, v in body.items() if k in ("preset_id", "active_preset", "slots")})
+                if (
+                    body.get("preset_id")
+                    or body.get("slots")
+                    or body.get("active_preset")
+                    or "visual_craft" in body
+                    or body.get("clear_visual_craft")
+                ):
+                    engine.update_model_library(
+                        {
+                            k: v
+                            for k, v in body.items()
+                            if k in ("preset_id", "active_preset", "slots", "visual_craft", "clear_visual_craft")
+                        }
+                    )
                 applied = engine.apply_model_library(
                     layers=body.get("layers"),
                     force_mock=body.get("force_mock"),
@@ -463,6 +558,8 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                     conflict_id=str(body.get("conflict_id", "")),
                     preferred_exit=str(body.get("preferred_exit", "COMPROMISE_THIRD_WAY")),
                     human_choice=body.get("human_choice"),
+                    direct_side=body.get("direct_side"),
+                    custom_decision=body.get("custom_decision"),
                     stream_id=stream_id,
                 )
                 self._send_json(200, self._session_response(engine, sess.project_id))
@@ -476,8 +573,12 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
 
             m = re.match(r"^/api/projects/([^/]+)/step3/fill$", path)
             if m:
-                sess = engine.step3_run_tree_fill(m.group(1), stream_id=stream_id)
-                self._send_json(200, self._session_response(engine, sess.project_id))
+                if bool(body.get("async")):
+                    prog = engine.start_step3_tree_fill_async(m.group(1), stream_id=stream_id)
+                    self._send_json(202, {"accepted": True, "progress": prog})
+                else:
+                    sess = engine.step3_run_tree_fill(m.group(1), stream_id=stream_id)
+                    self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 
             m = re.match(r"^/api/projects/([^/]+)/step4/audit$", path)
