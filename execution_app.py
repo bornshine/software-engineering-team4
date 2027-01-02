@@ -110,7 +110,7 @@ def main():
     parser.add_argument("--config", default="", help="独立执行层配置文件路径 (YAML/JSON)")
     parser.add_argument("--state-root", default=".execution_plane/", help="独立执行层状态目录 (SQLite 落盘位置)")
     parser.add_argument("--handoff", type=Path, help="启动时预载的不可变交接包目录")
-    parser.add_argument("--execution-demo", action="store_true", help="加载内置西游执行模板")
+    parser.add_argument("--execution-demo", action="store_true", help="加载内置通用执行模板")
     parser.add_argument("--execution-template", action="append", metavar="YAML", help="显式加载执行模板")
     parser.add_argument("--mock", action="store_true", help="固定 Mock 离线模式")
     parser.add_argument(
@@ -175,11 +175,8 @@ def main():
 
     with own_state_root(state_root):
         runtime = StandaloneExecutionRuntime(cfg, base_dir=base_dir, force_mock=args.mock)
-        default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
         if args.handoff:
             runtime.load_handoff(args.handoff.resolve())
-        elif (args.mock or args.execution_demo) and default_v1.is_dir():
-            runtime.load_handoff(default_v1)
 
         with ExecutionHTTPServer((args.host, args.port), runtime, base_dir / "frontend") as server:
             mode_tag = l3_startup_tag(runtime.effective_mode(), force_mock=runtime.service.force_mock)

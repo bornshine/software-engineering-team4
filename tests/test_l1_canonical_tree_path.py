@@ -21,7 +21,7 @@ from deliberation.step3_tree_fill import (
 )
 from deliberation.step4_auditor import run_step4_audit
 from orchestrator.dag_builder import _ANCHOR_ART_PREFIXES, apply_art_anchor_dependencies
-from orchestrator.schemas import TaskKind, TaskRecord
+from se_contracts.schemas import TaskKind, TaskRecord
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

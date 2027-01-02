@@ -25,7 +25,7 @@ from execution_plane.integ_runtime import (
     scope_override_for,
     static_violations,
     system_declarations_for,
-    write_scope_for,
+    runtime_write_scope,
 )
 from execution_plane.total_merger import TotalMerger, scenario_replay_outcomes
 from se_contracts.hashing import stable_json_sha256
@@ -136,9 +136,9 @@ class TestGodotScopeAndStaticGate(unittest.TestCase):
     ]
 
     def test_scope_by_engine_and_release_plan_parity(self):
-        self.assertEqual(write_scope_for("godot4-2d"), GODOT_WRITE_SCOPE)
-        self.assertEqual(write_scope_for("html5-web"), WRITE_SCOPE)
-        self.assertEqual(write_scope_for(None), WRITE_SCOPE)
+        self.assertEqual(runtime_write_scope("godot4-2d"), GODOT_WRITE_SCOPE)
+        self.assertEqual(runtime_write_scope("html5-web"), WRITE_SCOPE)
+        self.assertEqual(runtime_write_scope(None), WRITE_SCOPE)
         self.assertEqual(list(GODOT_RUNTIME_SCOPE), GODOT_WRITE_SCOPE)
         self.assertEqual(runtime_scope_for("godot4-2d"), GODOT_RUNTIME_SCOPE)
         self.assertEqual(build_task(["SYS-101"], engine="godot4-2d").writable_paths,

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 import yaml
 
-from .schemas import ChangeRequest, SessionState, TaskStatus
+from se_contracts.schemas import ChangeRequest, SessionState, TaskStatus
 from .state_store import StateStore
 
 

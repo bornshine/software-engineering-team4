@@ -22,23 +22,6 @@
 - `create_script` / `patch_script` / `read_script`、`open_scene` / `save_scene` / `get_scene_hierarchy`、`create_node` / `set_node_property`、`run_project` / `stop_project`、`screenshot` / `read_logs` / `run_tests` / `quit_editor`；
 - `launch_editor(project_dir, wait_seconds=60)`：仅当项目已安装并启用 `addons/godot_ai` 时启动 Godot 编辑器并等待 MCP 会话就绪；否则拒绝并提示用户自行安装/启用 MCP。
 
-命令行控制桥（等价能力，供本系统其他进程/Agent 直接调用）：
-
-```bash
-# 查看引擎与 MCP 状态（--project 可附加检查某个 Godot 项目是否安装并启用 Godot AI 插件）
-python plugins/engines/godot4-2d/mcp_bridge.py status --project <godot_project_dir>
-
-# 列出已连接的 Godot 编辑器会话
-python plugins/engines/godot4-2d/mcp_bridge.py sessions
-
-# 仅当项目已安装并启用 MCP 时启动 Godot 编辑器并等待会话
-python plugins/engines/godot4-2d/mcp_bridge.py launch --project <godot_project_dir> --wait 60
-
-# 调用任意 Godot AI MCP 工具
-python plugins/engines/godot4-2d/mcp_bridge.py call editor_state
-python plugins/engines/godot4-2d/mcp_bridge.py call script_create --args-file args.json
-```
-
 ## 本机 Godot 引擎探测
 
 自动探测 Godot 4 CLI（结果缓存 5 秒，点击「刷新扫描插件」可立即重扫）：

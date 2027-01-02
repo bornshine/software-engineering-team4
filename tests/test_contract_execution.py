@@ -202,7 +202,7 @@ class TestContractFullChainJudge(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("version: 1\nreq_id: AUD-001\n", encoding="utf-8")
             with patch(
-                "orchestrator.verifier.level2_qa.open_http_request",
+                "se_contracts.level2_qa.open_http_request",
                 return_value=_FakeResponse(
                     {"choices": [{"message": {"content": json.dumps(qa_payload, ensure_ascii=False)}}]}
                 ),

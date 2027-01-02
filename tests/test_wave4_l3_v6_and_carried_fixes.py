@@ -335,7 +335,12 @@ class LiveTotalQaGateBoundaryTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             rt = StandaloneExecutionRuntime(
-                {"state_root": str(Path(tmp) / "state"), "execution_demo": True},
+                {
+                    "state_root": str(Path(tmp) / "state"),
+                    "execution_templates": [
+                        str(ROOT / "examples" / "execution" / "xiyou.yaml")
+                    ],
+                },
                 base_dir=ROOT,
                 force_mock=False,
             )

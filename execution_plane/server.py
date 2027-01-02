@@ -1270,7 +1270,7 @@ class StandaloneExecutionRuntime:
 
         template_paths = list(self.config.get("execution_templates") or [])
         if self.config.get("execution_demo"):
-            default_tpl = str(self.base_dir / "examples" / "execution" / "xiyou.yaml")
+            default_tpl = str(self.base_dir / "examples" / "execution" / "template.yaml")
             if default_tpl not in template_paths and Path(default_tpl).is_file():
                 template_paths.append(default_tpl)
         templates = load_templates(template_paths, self.base_dir) if template_paths else {}
@@ -1301,7 +1301,6 @@ class StandaloneExecutionRuntime:
             capacity=self.config.get("execution_capacity"),
             remote=remote,
             force_mock=bool(force_mock or self.config.get("test_mode", {}).get("all_workers_mock", False)),
-            e8_adapter=None,
             guard=self.guard,
             review_excerpt_limit=self._review_budget_config()["file_char_limit"],
             review_total_budget=self._review_budget_config()["total_char_limit"],

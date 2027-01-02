@@ -27,7 +27,7 @@ from orchestrator import e8_receiver
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from orchestrator.e8_receiver import receive_e8_package
-from orchestrator.workspace_manager import WorkspaceManager
+from se_contracts.integration_workspace import WorkspaceManager
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.scenario_runner import (
     MANAGED_GODOT_REPLAY_HARNESS_MARKER,

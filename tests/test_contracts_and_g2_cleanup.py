@@ -54,10 +54,11 @@ class TestInputIdExtractionAndCleanup(unittest.TestCase):
         self.assertEqual(derived_zh_tick, "IN_TICK")
 
         derived_zh_start = _derive_input_id("SYS-001", "开局确认", used, 4)
-        self.assertEqual(derived_zh_start, "IN_START")
+        self.assertEqual(derived_zh_start, "IN_START_CONFIRM")
 
         derived_zh_hammer = _derive_input_id("SYS-001", "落锤击打", used, 5)
-        self.assertEqual(derived_zh_hammer, "IN_HAMMER")
+        self.assertRegex(derived_zh_hammer, r"^IN_SYS_001_5_[0-9A-F]{6}$")
+        self.assertFalse(derived_zh_hammer.startswith("IN_IN_"), derived_zh_hammer)
 
         derived_zh_upgrade = _derive_input_id("SYS-001", "商店升级", used, 6)
         self.assertEqual(derived_zh_upgrade, "IN_UPGRADE")

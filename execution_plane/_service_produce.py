@@ -50,7 +50,7 @@ from .integ_runtime import (
     scope_override_for as _integ_scope_override,
     static_violations as _integ_static_violations,
     system_declarations_for as _integ_system_declarations,
-    write_scope_for as _integ_write_scope,
+    runtime_write_scope as _integ_write_scope,
 )
 from .repair import (
     REPAIR_INSTRUCTIONS,

@@ -679,7 +679,7 @@ class TestServerChannelStoreRunnerPlannerFixes(unittest.TestCase):
     def test_e8_receiver_rejects_unnormalized_paths(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            from orchestrator.workspace_manager import WorkspaceManager
+            from se_contracts.integration_workspace import WorkspaceManager
             ws = WorkspaceManager(root / "ws", root / "state")
             session = _mini_session()
             bundle = _mini_bundle()

@@ -59,47 +59,43 @@ from .step4_auditor import run_step4_audit
 from .step5_handoff import build_director_review_summary, freeze_handoff_bundle
 
 
+def _load_demo_canon_fixture(project_id: str) -> List[CanonFactEntry]:
+    """Load optional demo canon from an external static fixture (never runtime data)."""
+    path = Path(__file__).resolve().parents[1] / "fixtures" / "canon" / "demo_canon.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = data.get(str(project_id or "").strip().lower()) if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return []
+    out: List[CanonFactEntry] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        try:
+            out.append(CanonFactEntry(**item))
+        except ValidationError:
+            continue
+    return out
+
+
 def _default_canon_for_project(
     project_id: str,
     seed_idea: str,
     *,
     fixture_demo: bool = True,
 ) -> List[CanonFactEntry]:
-    """Build initial canon; the xiyou demo fixture canon requires explicit fixture/demo mode.
+    """Build initial canon; optional demo fixture canon requires explicit fixture/demo mode.
 
     ``create_project`` passes ``fixture_demo`` only for mock/demo runs or when
-    config explicitly enables ``fixture_demo_canon``. Production projects
-    (even if they reuse the historical fixture id) only get the generic
-    seed-derived canon. The default ``fixture_demo=True`` preserves direct
-    fixture/test helper callers.
+    config explicitly enables ``fixture_demo_canon``. Production projects only
+    get the generic seed-derived canon.
     """
-    if fixture_demo and str(project_id or "").strip().lower() == "xiyou-nverguo":
-        return [
-            CanonFactEntry(
-                canon_id="CANON-CHAR-01",
-                category="character",
-                name="女儿国主",
-                immutable_facts=["深知外来取经人身份异常，但选择以朝堂礼法博弈试探而非直接羁押。"],
-            ),
-            CanonFactEntry(
-                canon_id="CANON-CHAR-02",
-                category="character",
-                name="太师",
-                immutable_facts=["旧礼法秩序维护者，对一切外来变量持高度审慎与排斥态度。"],
-            ),
-            CanonFactEntry(
-                canon_id="CANON-LOC-01",
-                category="location",
-                name="子母河",
-                immutable_facts=["河水在本作中兼具生理异变与心证显相双重象征，唯有真品落胎泉可逆转。"],
-            ),
-            CanonFactEntry(
-                canon_id="CANON-RULE-01",
-                category="world_rule",
-                name="因果印记不可隐藏原则",
-                immutable_facts=["因果印记阶段升至 3 阶满溢时必然触发朝堂显相，不存在永久白嫖隐瞒解法。"],
-            ),
-        ]
+    if fixture_demo:
+        demo = _load_demo_canon_fixture(project_id)
+        if demo:
+            return demo
     clean_seed = " ".join(seed_idea.split()).strip().rstrip("。.;；")
     if len(clean_seed) > 240:
         clean_seed = clean_seed[:240].rstrip("，,、；;：:") + "…"

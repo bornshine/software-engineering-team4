@@ -307,10 +307,6 @@ def runtime_write_scope(
     return base
 
 
-# Backward-compatible alias used by existing callers/tests.
-write_scope_for = runtime_write_scope
-
-
 def required_files_for(engine: Any = None) -> List[str]:
     return list(GODOT_REQUIRED_FILES if engine_family(engine) == "godot" else REQUIRED_FILES)
 

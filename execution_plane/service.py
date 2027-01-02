@@ -109,7 +109,7 @@ from .integ_runtime import (
     scope_override_for as _integ_scope_override,
     static_violations as _integ_static_violations,
     system_declarations_for as _integ_system_declarations,
-    write_scope_for as _integ_write_scope,
+    runtime_write_scope as _integ_write_scope,
 )
 from .mock_producer import MockWorker, mock_output_paths
 from .repair import (
@@ -230,7 +230,7 @@ class ExecutionService(
     _ServiceProduceMixin,
 ):
     def __init__(self, state_root: Path, workspace_mgr=None, *, templates=None, freeze_hours=72, capacity=None, remote=None,
-                 e8_check_config=None, force_mock=False, e8_adapter=None, guard=None,
+                 force_mock=False, guard=None,
                  review_excerpt_limit=None, review_total_budget=None,
                  total_merger=None, integration_owner=INTEGRATION_OWNER_EXECUTION,
                  total_merge_require_human_approval=False,
@@ -240,12 +240,6 @@ class ExecutionService(
         self.state_root = Path(state_root)
         self.database = state_root / "execution.sqlite3"
         self.workspace_mgr = workspace_mgr
-        # Deprecated: the same-process E8 adapter was never
-        # injected in production; receive/activate now run the total merger
-        # when integration_owner="execution".  The parameter is retained so
-        # external construction points do not break, and the legacy path is
-        # still used verbatim when integration_owner="orchestrator".
-        self.e8_adapter = e8_adapter
         if integration_owner not in INTEGRATION_OWNERS:
             raise ValueError(f"integration_owner must be one of {sorted(INTEGRATION_OWNERS)}")
         self.integration_owner = integration_owner
@@ -271,7 +265,8 @@ class ExecutionService(
         self._pending_rework_invalidations: list = []
         self._pending_rework_lock = threading.Lock()
         self._total_event_local = threading.local()
-        self.guard = guard or (workspace_mgr.store.guard if workspace_mgr is not None else BudgetGuard())
+        store = getattr(workspace_mgr, "store", None)
+        self.guard = guard or (store.guard if store is not None else BudgetGuard())
         self.ai_runner = ExecutionAiRunner(self.guard)
         # 并发 autorun worker 共享同一 service/session：连接初始化（PRAGMA/DDL）与预算读写需串行化。
         self._connect_lock = threading.RLock()
@@ -279,7 +274,6 @@ class ExecutionService(
         self.remote = remote
         # Remote dual-process mode is NO LONGER forced to mock: L3 can run its live AI Roster independently!
         self.force_mock = bool(force_mock)
-        self.e8_check_config = e8_check_config
         self.templates = templates or {}
         self.template_projects = {project for project, _ in self.templates}
         self.freeze_seconds = freeze_hours * 3600
@@ -631,20 +625,17 @@ class ExecutionService(
                     "force_mock": self.force_mock, "effective_mode": effective_mode,
                     "roster_locked": bool(active_tasks), "active_tasks": active_tasks}
 
-    def command(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
-                prepare_ai=False, checked_ai=None):
+    def command(self, session, bundle, action, body, *, prepare_ai=False, checked_ai=None):
         # Flush queued rework invalidations before (so accept_total sees the
         # bumped generation) and after (rework decided by this command).
         self._flush_total_rework_invalidations()
         try:
             return self._command_impl(
-                session, bundle, action, body, prepare_e8=prepare_e8,
-                checked_e8=checked_e8, prepare_ai=prepare_ai, checked_ai=checked_ai)
+                session, bundle, action, body, prepare_ai=prepare_ai, checked_ai=checked_ai)
         finally:
             self._flush_total_rework_invalidations()
 
-    def _command_impl(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
-                      prepare_ai=False, checked_ai=None):
+    def _command_impl(self, session, bundle, action, body, *, prepare_ai=False, checked_ai=None):
         key = (session.project_id, session.spec_version)
         role = self.remote_role(session)
         if role:
@@ -868,7 +859,6 @@ class ExecutionService(
                     self._rework_action(db, key, plan, group, session, action, body)
                 else:
                     prepared = self._group_action(db, key, plan, group, session, bundle, action, body,
-                                                  prepare_e8=prepare_e8, checked_e8=checked_e8,
                                                   roster=roster if live and action == "candidate" else None,
                                                   checked_ai=checked_ai)
                     if prepared is not None:

@@ -330,7 +330,9 @@ def _split_oversized_modules(
     When tasks carry `tree_path`, split by cohesive scene/subtree leaves first so
     same-scene vertical slices (SYS/NAR/ART/AUD) stay together; only chunk if a
     single leaf exceeds `max_tasks`. When no task in an oversized module has a
-    `tree_path`, fall back to legacy `by_kind` packing for backward compatibility.
+    `tree_path`, split deterministically by sorted task id in `max_tasks` chunks
+    (never by discipline, so cross-discipline tasks are not regrouped into
+    horizontal slices).
     """
     if max_tasks < 1:
         raise ValueError("max_tasks must be positive")
@@ -379,16 +381,12 @@ def _split_oversized_modules(
                 )
             split_mode_label = "树路径垂直切片"
         else:
-            by_kind: Dict[str, List[str]] = {}
-            for tid in task_ids:
-                kind = str(task_by_id.get(tid, {}).get("kind") or "OTHER")
-                by_kind.setdefault(kind, []).append(tid)
-            for kind_ids in by_kind.values():
-                chunks.extend(
-                    kind_ids[start:start + max_tasks]
-                    for start in range(0, len(kind_ids), max_tasks)
-                )
-            split_mode_label = "工种"
+            ordered = sorted(task_ids)
+            chunks.extend(
+                ordered[start:start + max_tasks]
+                for start in range(0, len(ordered), max_tasks)
+            )
+            split_mode_label = "任务 ID 顺序分块"
         packed: List[List[str]] = []
         for chunk in chunks:
             if packed and len(packed[-1]) + len(chunk) <= max_tasks:

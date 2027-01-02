@@ -28,7 +28,7 @@ from execution_plane.integ_runtime import (
     review_note_for,
     static_violations,
     system_declarations_for,
-    write_scope_for,
+    runtime_write_scope,
 )
 from execution_plane.total_verify import _lean_verify_enabled
 from se_contracts.deliverable_specs import (
@@ -662,7 +662,7 @@ class PromptAndIntegRuntimeCleanlinessTest(unittest.TestCase):
             sess = rt.load_handoff(handoff_dir, engine_plugin_id="html5-web", selection_source="test")
             bundle = rt._bundles[sess.project_id]
 
-            scope = write_scope_for("html5-web", bundle=bundle, session=sess)
+            scope = runtime_write_scope("html5-web", bundle=bundle, session=sess)
             self.assertIn("game/src/modules/gdd-meteor/", scope)
             self.assertNotIn("game/src/modules/gdd-m01/", scope)
 

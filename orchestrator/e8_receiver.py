@@ -32,17 +32,17 @@ from se_contracts.integ_runtime_contract import (
 from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256, stable_json_sha256
 from se_contracts.integration_workspace import (
     group_smoke_req_ids as _group_smoke_req_ids,
+    WorkspaceManager,
+    _snapshot_tree,
 )
 from se_contracts import level2_qa as l2_qa
+from se_contracts.harness_bootstrap import inject_authoritative_replay_harness
 from se_contracts.level1 import run_level1_checks
+from se_contracts.level2_qa import run_level2_qa
 from se_contracts.protocol import ArtifactBlobStore, IntegrationError, decode_artifact_entry
 from se_contracts.scenario_runner import load_scenarios_from_dir, refresh_authoritative_replay_harness
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, HandoffBundle, OrchestratorError, SessionState, TaskKind
 from se_contracts.write_scope import is_path_allowed
-
-from .harness_bootstrap import inject_authoritative_replay_harness
-from .verifier.level2_qa import run_level2_qa
-from .workspace_manager import WorkspaceManager, _snapshot_tree
 
 CONTRACT_PATHS = ("contracts/tech_profile.yaml", "contracts/state_events.json", "contracts/asset_schemas.json")
 GENERATED_PATHS = tuple(
@@ -1119,7 +1119,7 @@ def receive_e8_package(
             # 6b. 交付物真实性审计（可选开关；生产 yaml 默认开启，拒绝空壳/占位脚本）
             deliverable_audit: Dict[str, Any] = {}
             if enforce_deliverable_audit:
-                from .deliverable_audit import audit_deliverable
+                from se_contracts.deliverable_audit import audit_deliverable
 
                 deliverable_audit = audit_deliverable(session, workdir)
                 if not deliverable_audit.get("passed"):

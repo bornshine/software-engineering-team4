@@ -69,6 +69,7 @@ from se_contracts.integration import (
     INTEGRATION_OWNER_ORCHESTRATOR,
 )
 from se_contracts.level1 import run_level1_checks
+from se_contracts.level2_qa import run_level2_qa, should_require_spot_check
 from se_contracts.model_pool import is_banned_model
 from se_contracts.protocol import IntegrationError, build_control_event_payload
 from se_contracts.scenario_runner import (
@@ -94,6 +95,8 @@ from se_contracts.schemas import (
     TechProfile,
 )
 from se_contracts.state_owner import atomic_write_text, utc_now_iso
+from se_contracts.integration_workspace import WorkspaceManager
+from se_contracts.deliverable_audit import audit_deliverable
 
 from .acceptance_compiler import (
     build_seam_constraints_for_task,
@@ -146,10 +149,7 @@ from .job_runner import OrchestrationJobRunner
 from .pilot_profile import PILOT_WAITING, evaluate_pilot_gate
 from .project_fsm import transition_project_state
 from .state_store import StateStore, force_rmtree
-from .verifier.level2_qa import run_level2_qa, should_require_spot_check
 from .verifier.qa_client import QaModelRegistry
-from .workspace_manager import WorkspaceManager
-from .deliverable_audit import audit_deliverable
 
 from ._engine_helpers import (
     DEFAULT_REWORK_MAX_ROUNDS,
@@ -224,7 +224,7 @@ class OrchestratorEngine(
         state_root = self._resolve_root(self.config.get("state_root", ".orchestrator/"))
         workspace_root = self._resolve_root(self.config.get("workspace_root", "workspace/"))
         self.store = StateStore(state_root, self.guard)
-        self.workspace_mgr = WorkspaceManager(workspace_root, self.store)
+        self.workspace_mgr = WorkspaceManager(workspace_root, state_root, self.store.write_evidence_log)
         self.qa_registry = QaModelRegistry(self.config, state_root=state_root, force_mock=force_mock)
         # v6.1: the DAG architect is a first-class orchestrator model role
         # (ROLE_DAG_ARCHITECT), selected from the unified model pool independently
@@ -238,9 +238,9 @@ class OrchestratorEngine(
 
         template_paths = list(self.config.get("execution_templates") or [])
         if self.config.get("execution_demo"):
-            xiyou_tpl = str(self.base_dir / "examples" / "execution" / "xiyou.yaml")
-            if xiyou_tpl not in template_paths and Path(xiyou_tpl).is_file():
-                template_paths.append(xiyou_tpl)
+            default_tpl = str(self.base_dir / "examples" / "execution" / "template.yaml")
+            if default_tpl not in template_paths and Path(default_tpl).is_file():
+                template_paths.append(default_tpl)
         self.e1_templates = load_e1_templates(template_paths, self.base_dir) if template_paths else {}
 
         self.channel: ExecutionChannel = channel or self._init_channel(state_root)

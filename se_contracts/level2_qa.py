@@ -4304,7 +4304,7 @@ def evaluate_l2_contract_grounding(
         static_files: List[Dict[str, Any]] = []
         for rel in manifest:
             try:
-                in_scope = bool(_l2_path_in_scope(rel, runtime_mod.write_scope_for(_engine))) if _l2_path_in_scope else True
+                in_scope = bool(_l2_path_in_scope(rel, runtime_mod.runtime_write_scope(_engine))) if _l2_path_in_scope else True
             except Exception:
                 in_scope = True
             if not in_scope:

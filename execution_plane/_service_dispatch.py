@@ -10,7 +10,7 @@ from contextlib import closing
 from uuid import uuid4
 
 from se_contracts.hashing import delivery_index_matches, delivery_index_sha256, stable_json_sha256
-from se_contracts.integration import INTEGRATION_OWNER_EXECUTION, INTEGRATION_OWNER_ORCHESTRATOR, TOTAL_EVENT_SOURCE
+from se_contracts.integration import INTEGRATION_OWNER_EXECUTION, TOTAL_EVENT_SOURCE
 from se_contracts.protocol import IntegrationError
 from se_contracts.release_plan import is_xintegr_task
 from se_contracts.schemas import OrchestratorError, TaskKind, TaskStatus
@@ -20,7 +20,7 @@ from .config import DISCIPLINES
 from .integ_runtime import (
     enrich_context as _enrich_integ_context,
     is_integ_task,
-    write_scope_for as _integ_write_scope,
+    runtime_write_scope as _integ_write_scope,
 )
 from .revision import artifact_input, edit_overlay, fingerprint_items, source_input
 from .rework import downstream, impacted
@@ -55,12 +55,6 @@ class _ServiceDispatchMixin:
                     task = session.tasks.get(tid)
                     if task and tid not in owned and (task.history or task.state not in (TaskStatus.PENDING, TaskStatus.READY)):
                         raise OrchestratorError("ERR_EXEC_CONFIG", f"目标规格不能接管原编排器已处理的任务 {tid}。")
-        if (plan and draft["groups"] and self.integration_owner == INTEGRATION_OWNER_ORCHESTRATOR
-                and self.e8_adapter is not None and self.workspace_mgr is not None):
-            try:
-                self.e8_adapter.check_delta_workspace(self.workspace_mgr, session)
-            except IntegrationError as exc:
-                raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
         return draft
 
     def delta_reacceptance(self, session, draft):
@@ -78,18 +72,6 @@ class _ServiceDispatchMixin:
     @staticmethod
     def _module(group):
         return group["manifest"]["groups"][0]["gdd_ref"]
-
-    def _historical_packages(self, db, key, group):
-        module = self._module(group)
-        yield from group.get("revoked_deliveries", [])
-        for (state,) in db.execute("SELECT state FROM execution_plans WHERE project_id=? AND spec_version<>?", key):
-            for past in json.loads(state)["dispatched"].values():
-                if self._module(past) != module or not group["items"].keys() & past["items"].keys():
-                    continue
-                receipt = past["delivery"]
-                if receipt and receipt["status"] == "MILESTONE_ACTIVE":
-                    yield receipt
-                yield from past.get("revoked_deliveries", [])
 
     def _carry_delta(self, db, key, session, bundle, plan, group):
         if not session.parent_version or not bundle.diff_summary:
@@ -850,20 +832,7 @@ class _ServiceDispatchMixin:
         source = TOTAL_EVENT_SOURCE if self.integration_owner == INTEGRATION_OWNER_EXECUTION else "orchestrator"
         self._emit(db, key, group, "task_package_tech_result", delivery, source, source)
 
-    def _verify_production_e8(self, session, bundle, plan, group):
-        receipt = group["delivery"]
-        if not self.e8_check_config:
-            if receipt.get("production_evidence_required"):
-                raise IntegrationError("E8_CHECK_CONFIG", "正式 E8 必须保留真实证据门配置。")
-            return
-        require(self.e8_adapter is not None, "独立执行层不负责 E8 证据校验。")
-        scope = self.e8_adapter.replay_scope(plan, session, group)
-        try:
-            self.e8_adapter.verify_e8_checks(self.workspace_mgr, session, group, receipt, self.e8_check_config(session, bundle), scope)
-        except (OSError, ValueError, OrchestratorError) as exc:
-            raise IntegrationError("E8_CHECK_CONFIG", str(exc)) from exc
-
-    def _group_action(self, db, key, plan, group, session, bundle, action, body, *, prepare_e8, checked_e8,
+    def _group_action(self, db, key, plan, group, session, bundle, action, body, *,
                       roster=None, checked_ai=None):
         require(not group.get("pending_review"), "请先确认待裁决的打回记录。")
         revision = body.get("expected_revision")
@@ -931,60 +900,7 @@ class _ServiceDispatchMixin:
                 self._emit(db, key, group, "task_package_delivered", deliver_payload,
                            actor="human_director", attachment=attachment)
             elif action == "receive":
-                require(self.e8_adapter is not None, "E8 技术接收由编排层执行。")
-                allowed = {"DELIVERED", "TECH_REJECTED"}
-                if self.e8_check_config and delivery and delivery["status"] == "TECH_ACCEPTED" and not delivery.get("promotion_pending"):
-                    try:
-                        self._verify_production_e8(session, bundle, plan, group)
-                    except IntegrationError:
-                        allowed.add("TECH_ACCEPTED")
-                require(delivery and delivery["status"] in allowed, "需要先由人类终验并交付，或既有证据已失效。")
-                require(self.e8_check_config or not delivery.get("production_evidence_required"),
-                        "正式 E8 必须保留真实证据门配置。")
-                for field in ("candidate_commit", "candidate_tree", "integration_base", "verification", "accepted_at", "failure",
-                              "tree_files", "managed_outputs", "check_version", "e8_evidence"):
-                    delivery.pop(field, None)
-                try:
-                    if not self.e8_check_config or prepare_e8:
-                        # Legacy E8 consumes a group instead of an artifact map.
-                        review_group = copy.deepcopy(group)
-                        for tid, artifact in self._total_artifacts(group, session, bundle).items():
-                            review_group["items"][tid]["versions"][-1] = artifact
-                    if not self.e8_check_config:
-                        receipt = self.e8_adapter.prepare_package(self.workspace_mgr, session, bundle, review_group,
-                                                                  self._historical_packages(db, key, group))
-                    elif prepare_e8:
-                        config = self.e8_check_config(session, bundle)
-                        candidate_receipt = self.e8_adapter.prepare_package(self.workspace_mgr, session, bundle, review_group,
-                                                                            self._historical_packages(db, key, group), formal=True)
-                        candidate_receipt.update(candidate_id=delivery["candidate_id"], package_sha256=delivery["package_sha256"])
-                        target = self.e8_adapter.e8_target(session, group, candidate_receipt, config,
-                                                           self.e8_adapter.replay_scope(plan, session, group), uuid4().hex)
-                        return {"prepared_e8": candidate_receipt, "target": target, "check_config": config}
-                    else:
-                        delivery["production_evidence_required"] = True
-                        if isinstance(checked_e8, IntegrationError):
-                            raise checked_e8
-                        if not checked_e8:
-                            raise IntegrationError("E8_EVIDENCE_STALE", "缺少本次正式验收的候选证据。")
-                        receipt = checked_e8
-                        if any(receipt[field] != delivery[field] for field in ("candidate_id", "package_sha256")):
-                            raise IntegrationError("E8_EVIDENCE_STALE", "本次证据的任务包已变化。")
-                        config = self.e8_check_config(session, bundle)
-                        self.e8_adapter.verify_e8_checks(self.workspace_mgr, session, group, receipt, config,
-                                                         self.e8_adapter.replay_scope(plan, session, group))
-                        self.e8_adapter.verify_prepared_package(self.workspace_mgr, session, receipt)
-                except IntegrationError as exc:
-                    if self.e8_check_config:
-                        delivery["production_evidence_required"] = True
-                    self._tech_rejected(db, key, group, exc)
-                except (OSError, ValueError, OrchestratorError) as exc:
-                    if self.e8_check_config:
-                        delivery["production_evidence_required"] = True
-                    self._tech_rejected(db, key, group, IntegrationError("INTEG_IO", str(exc)))
-                else:
-                    delivery.update(status="TECH_ACCEPTED", accepted_at=_svc().utc_now_iso(), **receipt)
-                    self._emit(db, key, group, "task_package_tech_result", delivery, "orchestrator", "orchestrator")
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "E8 技术接收由编排层执行。")
             elif action == "activate":
                 require(delivery and delivery["status"] == "TECH_ACCEPTED", "技术接收完成后才可确认里程碑。")
                 require(delivery["candidate_commit"] == body.get("integration_commit")
@@ -994,17 +910,11 @@ class _ServiceDispatchMixin:
                 audit_id = str(body.get("audit_id") or "").strip()
                 require(bool(approver) and bool(audit_id),
                         "activate 需要显式人工批准 actor/approved_by 与 audit_id，禁止自动写 human_director。")
-                try:
-                    self._verify_production_e8(session, bundle, plan, group)
-                except IntegrationError as exc:
-                    self._tech_rejected(db, key, group, exc)
-                else:
-                    delivery["promotion_pending"] = {
-                        "approved_by": approver,
-                        "approved_at": _svc().utc_now_iso(),
-                        "audit_id": audit_id,
-                    }
+                delivery["promotion_pending"] = {
+                    "approved_by": approver,
+                    "approved_at": _svc().utc_now_iso(),
+                    "audit_id": audit_id,
+                }
             else:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", "未知执行操作。")
         group["state_revision"] += 1
-

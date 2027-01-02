@@ -36,7 +36,7 @@ from se_contracts.integration_workspace import SMOKE_SCOPE_ISOLATION_TOKEN
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from orchestrator.state_store import StateStore
-from orchestrator.workspace_manager import WorkspaceManager
+from se_contracts.integration_workspace import WorkspaceManager
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.schemas import (
     CheckEvidenceRecord,
@@ -236,7 +236,9 @@ class TestRunBuildAndSmokeScopeEnv(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.store = StateStore(self.root / "state")
-        self.manager = WorkspaceManager(self.root / "workspace", self.store)
+        self.manager = WorkspaceManager(
+            self.root / "workspace", self.root / "state", self.store.write_evidence_log
+        )
         self.session = SessionState(
             project_id="smoke-scope-env",
             spec_version="v1.0.0",

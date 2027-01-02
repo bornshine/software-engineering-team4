@@ -9,15 +9,15 @@ from se_contracts.contract_validator import (
     ALLOWED_CONTRACT_VERSIONS,
     ALLOWED_SCOPE_TIERS,
     SUBJECTIVE_4B_EXPERIENCE_KEYS,
+    compute_canonical_sha256,
     evaluate_interceptors_passed,
     subjective_4b_waiver_message,
     validate_handoff_for_execution,
     validate_manifest_integrity,
     verified_symbol_waivers,
 )
-
-from .handoff_loader import compute_canonical_sha256, compute_file_sha256
-from .schemas import HandoffBundle, OrchestratorError, SessionState
+from se_contracts.hashing import compute_file_sha256
+from se_contracts.schemas import HandoffBundle, OrchestratorError, SessionState
 
 logger = logging.getLogger(__name__)
 

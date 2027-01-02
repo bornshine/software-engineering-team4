@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set
 
-from .schemas import HandoffBundle, SessionState, TaskKind, TaskStatus
+from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TaskStatus
 
 SCHEMA_VERSION = "fault_diagnosis/v1"
 

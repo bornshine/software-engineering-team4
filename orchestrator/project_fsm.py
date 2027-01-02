@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Dict, Set
 
-from .schemas import OrchestratorError, ProjectState
+from se_contracts.schemas import OrchestratorError, ProjectState
 
 VALID_PROJECT_TRANSITIONS: Dict[ProjectState, Set[ProjectState]] = {
     ProjectState.LOADED: {ProjectState.AWAITING_TECH_CONFIRM},

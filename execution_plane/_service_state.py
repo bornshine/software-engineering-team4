@@ -518,8 +518,7 @@ class _ServiceStateMixin:
             return {}
         return {
             gid: receipt for gid, receipt in active.items()
-            if (not self.e8_check_config or (receipt.get("production_evidence_required") and receipt.get("e8_evidence")))
-            and git._run_git(["merge-base", "--is-ancestor", receipt["candidate_commit"], "refs/heads/main"])[0]
+            if git._run_git(["merge-base", "--is-ancestor", receipt["candidate_commit"], "refs/heads/main"])[0]
         }
 
     def _sync_bootstrap_tech(self, session, plan, bundle=None):
@@ -1213,7 +1212,7 @@ class _ServiceStateMixin:
             "spec_version": key[1],
             "worker_mode": "api" if not self.force_mock and _roster_is_live(self._roster(db, key[0])[1]) else "deterministic_mock",
             "autorun_max_item_retries": int(getattr(self, "autorun_max_item_retries", 3)),
-            "e8_mode": "real" if self.e8_check_config else "pilot",
+            "e8_mode": "pilot",
             "capacity": capacity,
             "station_board": station_board,
             "historical_deliveries": history,
@@ -1400,9 +1399,9 @@ class _ServiceStateMixin:
                 try:
                     is_boot = group["manifest"]["groups"][0].get("group_kind") == "bootstrap"
                     require(group["baseline"] == _svc().integration_baseline(session, is_bootstrap=is_boot), "技术基线已变化，须重新验收。")
-                    self._verify_production_e8(session, bundle, plan, group)
-                    require(self.e8_adapter is not None, "独立执行层不负责 E8 主干合入，请由编排器完成。")
-                    self.e8_adapter.publish_package(self.workspace_mgr, session, delivery)
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT", "独立执行层不负责 E8 主干合入，请由编排器完成。"
+                    )
                 except IntegrationError as exc:
                     self._tech_rejected(db, key, group, exc)
                 except OrchestratorError as exc:

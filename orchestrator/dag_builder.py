@@ -9,8 +9,8 @@ from collections import deque
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .schemas import HandoffBundle, OrchestratorError, TaskGraph, TaskKind, TaskRecord
-from .tech_bootstrap import get_scenario_dir, get_task_writable_paths
+from se_contracts.contracts_builder import get_scenario_dir, get_task_writable_paths
+from se_contracts.schemas import HandoffBundle, OrchestratorError, TaskGraph, TaskKind, TaskRecord
 
 TECH_TASK_ID = "TECH-001"
 FINAL_TASK_ID = "QA-FINAL"

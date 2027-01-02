@@ -27,7 +27,7 @@ from se_contracts.schemas import OrchestratorError
 from se_contracts.state_owner import force_rmtree
 
 ROOT = Path(__file__).resolve().parents[1]
-REAL_HANDOFF = ROOT / "handoff" / "proj-23a103" / "v1.0.0"
+REAL_HANDOFF = ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
 
 MECHANICAL_KEYS = (
     "linked_gdd_ref_integrity",
@@ -81,9 +81,22 @@ class Item40L2Handoff4BHumanWaiverTests(unittest.TestCase):
             json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
 
+    def _prepare_4b_waiver_manifest(self, handoff_dir: Path) -> None:
+        """Self-contained 4B waiver fixture: mechanical all True, 3 subjective False."""
+        def mutate(data: dict[str, Any]) -> None:
+            ic = data.setdefault("interceptors_passed", {})
+            for key in MECHANICAL_KEYS:
+                ic[key] = True
+            for key in SUBJECTIVE_4B_EXPERIENCE_KEYS:
+                ic[key] = False
+            data.setdefault("approval_signature", {})["status"] = "APPROVED"
+
+        self._mutate_manifest(handoff_dir, mutate)
+
     def test_real_handoff_4b_false_with_human_approval_is_accepted(self) -> None:
-        """现网已冻结 handoff/proj-23a103：机械项全 True + APPROVED + 3 项 4B 为 False。"""
-        handoff = self._copy_handoff("real_proj_23a103")
+        """Committed fixture with mechanical all True + APPROVED + 3 subjective 4B False."""
+        handoff = self._copy_handoff("fixture_4b_waiver")
+        self._prepare_4b_waiver_manifest(handoff)
         data = json.loads((handoff / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(data["approval_signature"]["status"], "APPROVED")
         for key in MECHANICAL_KEYS:
@@ -100,7 +113,7 @@ class Item40L2Handoff4BHumanWaiverTests(unittest.TestCase):
         )
 
         validated = validate_handoff_for_execution(handoff)
-        self.assertEqual(validated.manifest.project_id, "proj-23a103")
+        self.assertEqual(validated.manifest.project_id, "xiyou-nverguo")
 
         engine = OrchestratorEngine(
             _l2_config(self._tmp),
@@ -109,13 +122,14 @@ class Item40L2Handoff4BHumanWaiverTests(unittest.TestCase):
             channel=InMemoryExecutionChannel(blob_root=self._tmp / "blobs"),
         )
         state, load_mode = engine.load_project(handoff)
-        self.assertEqual(state.project_id, "proj-23a103")
+        self.assertEqual(state.project_id, "xiyou-nverguo")
         self.assertEqual(load_mode, "NEW")
 
     def test_any_mechanical_interceptor_false_still_rejected_even_approved(self) -> None:
         for key in MECHANICAL_KEYS:
             with self.subTest(key=key):
                 handoff = self._copy_handoff(f"bad_mech_{key}")
+                self._prepare_4b_waiver_manifest(handoff)
                 self._mutate_manifest(
                     handoff,
                     lambda d, k=key: d["interceptors_passed"].__setitem__(k, False),
@@ -130,6 +144,7 @@ class Item40L2Handoff4BHumanWaiverTests(unittest.TestCase):
 
     def test_unapproved_signature_still_rejected_even_all_true(self) -> None:
         handoff = self._copy_handoff("bad_unapproved")
+        self._prepare_4b_waiver_manifest(handoff)
 
         def mutate(d: dict[str, Any]) -> None:
             d["approval_signature"]["status"] = "PENDING"

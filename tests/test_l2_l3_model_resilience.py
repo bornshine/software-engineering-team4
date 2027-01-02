@@ -23,7 +23,7 @@ from execution_plane import Calls, MockWorker, Model, Roster, StandaloneExecutio
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.e8_receiver import run_l2_group_reviews
 from orchestrator.execution_channel import InMemoryExecutionChannel
-from orchestrator.verifier.level2_qa import resolve_l2_qa_call_settings, run_level2_qa
+from se_contracts.level2_qa import resolve_l2_qa_call_settings, run_level2_qa
 from orchestrator.verifier.qa_client import QaModelRegistry
 from se_contracts.budget import BudgetGuard
 from se_contracts.handoff import load_handoff_bundle
@@ -191,7 +191,7 @@ class TestL2QAModelResilience(unittest.TestCase):
         )
         repaired = _FakeResponse({})
         repaired.read = Mock(side_effect=IncompleteRead(body))
-        with patch("orchestrator.verifier.level2_qa.open_http_request",
+        with patch("se_contracts.level2_qa.open_http_request",
                    side_effect=[first, repaired]) as request:
             report = run_level2_qa(
                 self.task, self.ctx, self.l1, self.bundle, self.workdir,
@@ -209,7 +209,7 @@ class TestL2QAModelResilience(unittest.TestCase):
         payload = {"choices": [{"message": {"content": "ok"}}]}
         for options in ({}, {"stream": False}):
             with self.subTest(options=options), patch(
-                "orchestrator.verifier.level2_qa.open_http_request"
+                "se_contracts.level2_qa.open_http_request"
             ) as request:
                 response = request.return_value.__enter__.return_value
                 response.read.side_effect = IncompleteRead(json.dumps(payload).encode())
@@ -241,7 +241,7 @@ class TestL2QAModelResilience(unittest.TestCase):
             timeouts.append(timeout)
             raise TimeoutError("simulated hung L2 QA model")
 
-        with patch("orchestrator.verifier.level2_qa.open_http_request", side_effect=_timeout):
+        with patch("se_contracts.level2_qa.open_http_request", side_effect=_timeout):
             with self.assertLogs("orchestrator.level2_qa", level="WARNING") as logs:
                 with self.assertRaises(OrchestratorError) as raised:
                     run_level2_qa(
@@ -312,7 +312,7 @@ class TestL2QAModelResilience(unittest.TestCase):
         qa_config = self._qa_config(
             stream=True, timeout_sec=17, max_attempts=1, fallback_model="qa-backup", api_backoff={"max_retries": 3, "base_sec": 0}
         )
-        with patch("orchestrator.verifier.level2_qa.open_http_request", side_effect=_open):
+        with patch("se_contracts.level2_qa.open_http_request", side_effect=_open):
             report = run_level2_qa(
                 self.task,
                 self.ctx,
@@ -1037,7 +1037,7 @@ class TestL2QANoFalseGreenCriteria(unittest.TestCase):
         for content in cases:
             with self.subTest(content=content):
                 with patch(
-                    "orchestrator.verifier.level2_qa.open_http_request",
+                    "se_contracts.level2_qa.open_http_request",
                     side_effect=lambda *args, **kwargs: self._api_response(content),
                 ) as request:
                     with self.assertRaises(OrchestratorError) as raised:
@@ -1073,7 +1073,7 @@ class TestL2QANoFalseGreenCriteria(unittest.TestCase):
             "notes": "ok",
         }
         with patch(
-            "orchestrator.verifier.level2_qa.open_http_request",
+            "se_contracts.level2_qa.open_http_request",
             return_value=self._api_response(good),
         ):
             rep_ok = self._run(self.ctx, is_mock_mode=False, qa_config=self.qa_config)

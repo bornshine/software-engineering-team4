@@ -31,8 +31,8 @@ from execution_plane.server import (
     is_local_operator,
 )
 from orchestrator.engine import OrchestratorEngine
-from orchestrator.schemas import OrchestratorError
 from orchestrator.server import OrchestratorRequestHandler, discover_fixtures
+from se_contracts.schemas import OrchestratorError
 
 logger = logging.getLogger("studio.server")
 

@@ -22,7 +22,7 @@ from execution_plane.server import StandaloneExecutionRuntime
 from model_library import ModelLibraryStore
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
-from orchestrator.harness_bootstrap import CANONICAL_REPLAY_CMD, inject_authoritative_replay_harness
+from se_contracts.harness_bootstrap import CANONICAL_REPLAY_CMD, inject_authoritative_replay_harness
 from se_contracts.budget import BudgetGuard
 from se_contracts.level1 import run_level1_checks
 from se_contracts.scenario_runner import _sanitize_authored_scenarios, run_scenarios_replay_with_evidence, validate_scenarios
@@ -164,7 +164,7 @@ class TestModelLibraryAndFixes(unittest.TestCase):
         self.assertIn("幽灵船打摩斯信号灯对话，抉择是否指引它们靠岸", canons[0].immutable_facts[0])
 
         # L2 QA _coerce_verify_finding 容错非标准 defect_type（如 ARTIFACT_CORRUPTION）
-        from orchestrator.verifier.level2_qa import _coerce_verify_finding
+        from se_contracts.level2_qa import _coerce_verify_finding
         coerced = _coerce_verify_finding(
             {
                 "ac_id": "TECH-001-AC1",

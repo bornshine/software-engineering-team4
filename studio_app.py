@@ -101,10 +101,10 @@ def _seed_demo_project_if_empty(engine: DeliberationEngine) -> None:
         return
     engine.create_project(
         Step0FormInput(
-            project_id="xiyou-nverguo",
-            project_name="西游 · 女儿国",
+            project_id="demo-2d",
+            project_name="雨夜旧书店",
             input_mode="form",
-            seed_idea="西游记·女儿国：误饮子母河水的七日朝堂问心局，在冷静国主与保守太师间借礼法破局",
+            seed_idea="雨夜旧书店记忆解谜：靠拼接旧票据还原被篡改的往事",
             negatives=["禁写实3D重资产", "禁低俗猎奇笑料", "禁纯播片无交互"],
             scope_tier="indie_stylized_2d",
             lead_pillars=["narrative", "gameplay"],
@@ -124,8 +124,8 @@ def main() -> None:
     parser.add_argument("--execution-url", default="", help="独立第三层执行服务地址 (如 http://127.0.0.1:8081)")
     parser.add_argument("--shared-blob-dir", default=".shared_artifacts", help="L2/L3 共享产物大文件目录（方案 A）")
     parser.add_argument("--mock", action="store_true", help="强制双层均使用确定性高保真 Mock 底座（零 API Key）")
-    parser.add_argument("--demo-seed", action="store_true", help="第一层空工作区时预置西游·女儿国演示项目")
-    parser.add_argument("--execution-demo", action="store_true", help="为第二层内置西游项目启用执行层演示")
+    parser.add_argument("--demo-seed", action="store_true", help="第一层空工作区时预置通用 2D 演示项目")
+    parser.add_argument("--execution-demo", action="store_true", help="为第二层内置通用执行模板启用演示")
     parser.add_argument("--execution-template", action="append", metavar="YAML", help="显式加载执行层模板 YAML")
     parser.add_argument("--handoff", type=Path, help="启动时在第二层加载或恢复指定交接包目录")
     args = parser.parse_args()
@@ -196,11 +196,8 @@ def serve(args, base_dir, d_cfg, o_cfg):
         if args.execution_template:
             exec_cfg["execution_templates"] = [str(Path(p).resolve()) for p in args.execution_template]
         exec_rt = StandaloneExecutionRuntime(exec_cfg, base_dir=base_dir, force_mock=args.mock)
-        default_v1_exec = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
         if args.handoff:
             exec_rt.load_handoff(args.handoff.resolve())
-        elif (args.mock or args.demo_seed or args.execution_demo) and default_v1_exec.is_dir():
-            exec_rt.load_handoff(default_v1_exec)
         embedded_exec_srv = ExecutionHTTPServer(("127.0.0.1", 0), exec_rt, base_dir / "frontend")
         exec_thread = threading.Thread(target=embedded_exec_srv.serve_forever, daemon=True)
         exec_thread.start()
@@ -209,11 +206,8 @@ def serve(args, base_dir, d_cfg, o_cfg):
 
     o_engine = OrchestratorEngine(o_cfg, base_dir=base_dir, force_mock=args.mock)
 
-    default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
     if args.handoff:
         o_engine.load_project(args.handoff.resolve())
-    elif (args.mock or args.demo_seed or args.execution_demo) and not o_engine.list_projects() and default_v1.exists():
-        o_engine.load_project(default_v1)
 
     # 3. 启动统一轻聚合门户 HTTP 服务（L3 通过 --execution-url 或自动本地 HTTP 协议桥代理）
     bound_port = args.port

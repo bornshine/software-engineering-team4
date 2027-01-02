@@ -337,13 +337,13 @@ def main() -> None:
         help="L2↔L3 传输模式：auto（默认，新库/空旧库用多项目 http，带数据旧库自动匹配已有绑定）/ spool / http",
     )
     parser.add_argument("--mock", action="store_true", help="Mock 离线仿真模式")
-    parser.add_argument("--execution-demo", action="store_true", help="两端加载内置西游执行模板（同一模板）")
+    parser.add_argument("--execution-demo", action="store_true", help="两端加载内置通用执行模板（同一模板）")
     parser.add_argument("--execution-template", action="append", metavar="YAML", help="两端显式加载同一执行模板 YAML")
     parser.add_argument("--demo-seed", action="store_true", help="预置第一层演示项目")
     parser.add_argument(
         "--project-id",
         default="",
-        help="仅 spool 单项目通道使用：绑定的项目 ID（显式传入时自动选择 spool；未传且走 spool 时回退 xiyou-nverguo）",
+        help="仅 spool 单项目通道使用：绑定的项目 ID（显式传入时自动选择 spool；未传且走 spool 时回退 demo-project）",
     )
     parser.add_argument("--spec-version", default="", help="仅 spool 单项目通道使用：绑定的规格版本（默认 v1.0.0）")
     parser.add_argument("--channel-id", default="", help="仅 spool 单项目通道使用：可选固定通道 ID；默认在通道目录内持久生成")
@@ -427,7 +427,7 @@ def main() -> None:
         effective_transport = args.transport
     args.transport = effective_transport
     if not str(args.project_id or "").strip():
-        args.project_id = "xiyou-nverguo"
+        args.project_id = "demo-project"
     if not str(args.spec_version or "").strip():
         args.spec_version = "v1.0.0"
 
@@ -453,7 +453,7 @@ def main() -> None:
 
     templates = [str(Path(path).resolve()) for path in (args.execution_template or [])]
     if args.execution_demo:
-        demo_tpl = str((base_dir / "examples" / "execution" / "xiyou_v2_full.yaml").resolve())
+        demo_tpl = str((base_dir / "examples" / "execution" / "template.yaml").resolve())
         if demo_tpl not in templates:
             templates.append(demo_tpl)
     template_cfg: dict = {}

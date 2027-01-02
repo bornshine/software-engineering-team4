@@ -41,7 +41,7 @@ from orchestrator.dag_builder import build_task_graph
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from orchestrator.server import OrchestratorHTTPServer
-from orchestrator.verifier.level2_qa import build_l2_review_messages, collect_artifact_excerpts
+from se_contracts.level2_qa import build_l2_review_messages, collect_artifact_excerpts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_V1 = REPO_ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"

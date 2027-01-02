@@ -445,10 +445,24 @@ class LimitsRegistryTests(unittest.TestCase):
             )
 
 
-#: Item 45 Batch 4b 永久防回流门禁：核心运行时源码不得再出现单项目（西游/开门）
-#: 专有标识符、状态/事件名或题材词。``se_drive`` 是平台 Godot real-entry/v1
-#: 通用契约 API，不是单项目硬编码，故不列入禁用词。
-CORE_RUNTIME_ROOTS = ("se_contracts", "execution_plane", "orchestrator", "engine_plugins", "plugins")
+#: Item 45 Batch 5 永久防回流门禁：核心运行时源码与启动器不得再出现单项目
+#: （西游/开门）专有标识符、状态/事件名或题材词。``se_drive`` 是平台 Godot
+#: real-entry/v1 通用契约 API，不是单项目硬编码，故不列入禁用词。
+CORE_RUNTIME_ROOTS = (
+    "se_contracts",
+    "execution_plane",
+    "orchestrator",
+    "engine_plugins",
+    "plugins",
+    "deliberation",
+)
+CORE_RUNTIME_ENTRY_FILES = (
+    "run_all.py",
+    "app.py",
+    "deliberation_app.py",
+    "execution_app.py",
+    "studio_app.py",
+)
 CORE_RUNTIME_SUFFIXES = frozenset({".py", ".mjs", ".gd"})
 CORE_RUNTIME_HARDCODE_TOKENS = (
     "EVT_DRINK_RIVER_WATER",
@@ -482,23 +496,34 @@ CORE_RUNTIME_HARDCODE_TOKENS = (
     "xiyou",
 )
 
-#: Batch 5 pending 白名单（最多 3 个文件）：仅限启动默认演示模板/桥接示例中
-#: 残留的历史项目目录名 ``xiyou``；Batch 5 清理后必须连同本白名单一起归零。
-#: 每个文件仅允许白名单声明的 ``xiyou`` 词元，其它禁用词仍会立即失败。
-BATCH5_PENDING_HARDCODE_WHITELIST: Dict[str, Tuple[str, ...]] = {
-    # Batch 5 pending: 启动默认演示模板路径 examples/execution/xiyou.yaml
-    "execution_plane/server.py": ("xiyou",),
-    # Batch 5 pending: execution_demo 模板路径 examples/execution/xiyou.yaml
-    "orchestrator/engine.py": ("xiyou",),
-    # Batch 5 pending: MCP bridge CLI 文档示例 workspace/xiyou/game
-    "plugins/engines/godot4-2d/mcp_bridge.py": ("xiyou",),
-}
+#: Batch 5 已清零：核心运行时与启动器不允许任何白名单豁免。
+BATCH5_PENDING_HARDCODE_WHITELIST: Dict[str, Tuple[str, ...]] = {}
+
+#: Batch 5 删除的 14 个 orchestrator 历史 re-export shim 与死桥接脚本，禁止回流。
+DELETED_COMPAT_SHIMS = (
+    "orchestrator/budget_guard.py",
+    "orchestrator/check_registry.py",
+    "orchestrator/context_packer.py",
+    "orchestrator/deliverable_audit.py",
+    "orchestrator/git_sandbox.py",
+    "orchestrator/handoff_loader.py",
+    "orchestrator/harness_bootstrap.py",
+    "orchestrator/schemas.py",
+    "orchestrator/state_owner.py",
+    "orchestrator/tech_bootstrap.py",
+    "orchestrator/workspace_manager.py",
+    "orchestrator/verifier/level1.py",
+    "orchestrator/verifier/level2_qa.py",
+    "orchestrator/verifier/scenario_runner.py",
+)
+DELETED_BRIDGE_SCRIPTS = ("plugins/engines/godot4-2d/mcp_bridge.py",)
 
 
 def _scan_core_runtime_hardcodes(root: Path = ROOT) -> Dict[str, List[Tuple[str, int, str]]]:
     """Return {rel_path: [(token, line_no, line_text), ...]} for banned tokens."""
     hits: Dict[str, List[Tuple[str, int, str]]] = {}
     lowered_tokens = [(tok, tok.lower()) for tok in CORE_RUNTIME_HARDCODE_TOKENS]
+    candidates: List[Path] = []
     for rel_root in CORE_RUNTIME_ROOTS:
         base = root / rel_root
         if not base.is_dir():
@@ -508,25 +533,31 @@ def _scan_core_runtime_hardcodes(root: Path = ROOT) -> Dict[str, List[Tuple[str,
                 continue
             if any(part in SKIP_DIR_PARTS for part in path.parts):
                 continue
-            rel = path.relative_to(root).as_posix()
-            text = path.read_text(encoding="utf-8", errors="replace")
-            lowered = text.lower()
-            file_hits: List[Tuple[str, int, str]] = []
-            for token, low_token in lowered_tokens:
-                if low_token in lowered:
-                    for idx, line in enumerate(text.splitlines(), start=1):
-                        if low_token in line.lower():
-                            file_hits.append((token, idx, line.strip()))
-            if file_hits:
-                hits[rel] = file_hits
+            candidates.append(path)
+    for rel_file in CORE_RUNTIME_ENTRY_FILES:
+        entry = root / rel_file
+        if entry.is_file():
+            candidates.append(entry)
+    for path in sorted(set(candidates)):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lowered = text.lower()
+        file_hits: List[Tuple[str, int, str]] = []
+        for token, low_token in lowered_tokens:
+            if low_token in lowered:
+                for idx, line in enumerate(text.splitlines(), start=1):
+                    if low_token in line.lower():
+                        file_hits.append((token, idx, line.strip()))
+        if file_hits:
+            hits[rel] = file_hits
     return hits
 
 
 class CoreRuntimeZeroSingleProjectHardcodeInvariantTests(unittest.TestCase):
     def test_core_runtime_zero_single_project_xiyou_hardcodes(self) -> None:
-        """Item 45 Batch 4b: 核心运行时源码零单项目（西游/开门）硬编码且白名单有界。"""
-        # 白名单最多 3 个文件，Batch 5 清理后应归零。
-        self.assertLessEqual(len(BATCH5_PENDING_HARDCODE_WHITELIST), 3)
+        """Item 45 Batch 5: 核心运行时源码与启动器零单项目（西游/开门）硬编码。"""
+        # Batch 5 已清零，白名单必须为空。
+        self.assertEqual(BATCH5_PENDING_HARDCODE_WHITELIST, {})
         for rel, allowed_tokens in BATCH5_PENDING_HARDCODE_WHITELIST.items():
             self.assertTrue((ROOT / rel).is_file(), f"白名单文件不存在: {rel}")
             self.assertTrue(allowed_tokens, f"空白名单必须移除: {rel}")
@@ -553,8 +584,20 @@ class CoreRuntimeZeroSingleProjectHardcodeInvariantTests(unittest.TestCase):
             self.fail(
                 "核心运行时源码出现单项目（西游/开门）专有硬编码；请删除项目特判并"
                 "迁移到契约驱动/测试侧夹具（se_contracts|execution_plane|orchestrator|"
-                "engine_plugins|plugins）：\n" + detail
+                "engine_plugins|plugins|deliberation|启动器）：\n" + detail
             )
+
+    def test_removed_compat_shims_and_mcp_bridge_do_not_return(self) -> None:
+        """Item 45 Batch 5: 14 个 orchestrator shim 与 mcp_bridge.py 不得回流。"""
+        offenders = [
+            rel for rel in (*DELETED_COMPAT_SHIMS, *DELETED_BRIDGE_SCRIPTS)
+            if (ROOT / rel).exists()
+        ]
+        self.assertEqual(
+            offenders,
+            [],
+            "已删除的历史兼容 shim/死桥接脚本回流: " + "、".join(offenders),
+        )
 
 
 if __name__ == "__main__":

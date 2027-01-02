@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from execution_plane.service import _normalize_sys_inputs, _sys_input_ids
-from orchestrator.tech_bootstrap import build_state_events_contract
+from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.context import contract_id_whitelist, pack_task_context
 from se_contracts.level1 import run_level1_checks
 from se_contracts.level2_qa import evaluate_l2_contract_grounding

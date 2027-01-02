@@ -19,7 +19,7 @@ from engine_plugins.contracts import (
     normalize_system_skeleton_paths,
 )
 from engine_plugins.registry import EnginePluginRegistry
-from orchestrator.tech_bootstrap import get_task_writable_paths
+from se_contracts.contracts_builder import get_task_writable_paths
 from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.context import pack_task_context
 from se_contracts.handoff import load_handoff_bundle

@@ -70,7 +70,6 @@ from se_contracts.integ_runtime_contract import (
     required_files_for,
     required_test_files_for,
     runtime_write_scope,
-    write_scope_for,
 )
 
 logger = logging.getLogger(__name__)
@@ -457,7 +456,7 @@ def review_note_for(params: Dict[str, Any]) -> str:
 def scope_override_for(engine: Any = None) -> str:
     return (
         "【写域覆盖规则，优先级最高，与上文冲突时以本条为准】"
-        f"本任务授权写域仅为：{'、'.join(write_scope_for(engine))}。"
+        f"本任务授权写域仅为：{'、'.join(runtime_write_scope(engine))}。"
         "返回的每个 files[].path 必须位于上述写域内（文件项只允许该文件本身）；"
         "系统声明 *_system.json、generated 索引、module_binding、contracts、"
         "package.json 等写域外文件一律不要产出，只读取消费。"
@@ -484,7 +483,7 @@ def build_task(production_task_ids: Sequence[str], engine: Any = None) -> TaskRe
         gdd_ref=None,
         priority="P0",
         depends_on=sorted(set(production_task_ids)),
-        writable_paths=write_scope_for(engine),
+        writable_paths=runtime_write_scope(engine),
         guidance_notes=[default_guidance_for(engine)],
     )
 
@@ -508,7 +507,7 @@ def group_entry(*, business_milestones: Sequence[str], engine: Any = None) -> Di
                 "task_id": TASK_ID,
                 "rigidity": "AUTO",
                 "landing": "none",
-                "write_scope": write_scope_for(engine),
+                "write_scope": runtime_write_scope(engine),
                 "depends_on": [],
             }
         },
@@ -1178,7 +1177,7 @@ def static_violations(
             f"系统声明 {rel} 在总工程中不存在（无生产任务/未合流），"
             "联调加载门豁免加载该声明"
             for rel in missing_declarations)
-    scope = write_scope_for(engine, bundle=bundle, session=session)
+    scope = runtime_write_scope(engine, bundle=bundle, session=session)
     required_files = required_files_for(engine)
     required_tests = required_test_files_for(engine)
     godot = engine_family(engine) == "godot"

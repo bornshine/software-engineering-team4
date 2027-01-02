@@ -36,7 +36,7 @@ from execution_plane.integ_runtime import (
     WRITE_SCOPE,
     collect_reference,
     static_violations,
-    write_scope_for,
+    runtime_write_scope,
 )
 from se_contracts import integ_runtime_contract
 from se_contracts.release_plan import RUNTIME_SCOPE, runtime_scope_for, runtime_task
@@ -96,7 +96,7 @@ class TestUnifiedIntegRuntimeScope(unittest.TestCase):
         self.assertEqual(list(RUNTIME_SCOPE), WRITE_SCOPE)
         self.assertEqual(integ_runtime_contract.WRITE_SCOPE, WRITE_SCOPE)
         self.assertEqual(list(runtime_scope_for("html5-web")), WRITE_SCOPE)
-        self.assertEqual(write_scope_for("html5-web"), WRITE_SCOPE)
+        self.assertEqual(runtime_write_scope("html5-web"), WRITE_SCOPE)
         self.assertEqual(runtime_task(["SYS-SHIP-01"], engine="html5-web").writable_paths, WRITE_SCOPE)
         self.assertIn("game/src/modules/", WRITE_SCOPE)
         self.assertNotIn("game/src/modules/gdd-m01/", WRITE_SCOPE)

@@ -206,11 +206,11 @@ class WebCanvasTsEntryContractAndScopeTest(unittest.TestCase):
         self.assertEqual(list(integ_runtime.WRITE_SCOPE), expected)
         self.assertEqual(integ_contract.runtime_write_scope("html5-web"), expected)
         self.assertEqual(list(release_plan.runtime_scope_for("html5-web")), expected)
-        self.assertEqual(integ_runtime.write_scope_for("html5-web"), expected)
+        self.assertEqual(integ_runtime.runtime_write_scope("html5-web"), expected)
         self.assertEqual(
             list(release_plan.GODOT_RUNTIME_SCOPE), list(integ_contract.GODOT_WRITE_SCOPE))
         self.assertEqual(
-            integ_runtime.write_scope_for("godot4-2d"), list(integ_contract.GODOT_WRITE_SCOPE))
+            integ_runtime.runtime_write_scope("godot4-2d"), list(integ_contract.GODOT_WRITE_SCOPE))
 
         for path in (
             "game/src/modules/gdd-m01/module_binding.json",

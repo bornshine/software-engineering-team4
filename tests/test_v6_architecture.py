@@ -253,8 +253,8 @@ class ArchitecturePlannerTests(unittest.TestCase):
             owner = next(m for m in result if task["task_id"] in m["task_ids"])
             self.assertEqual(task["module_id"], owner["module_id"])
         self.assertTrue(any("W_MODULE_SPLIT" in w for w in warnings))
-        self.assertEqual({next(m["module_id"] for m in result if f"T{i:02d}" in m["task_ids"]) for i in range(5)}, {"M01-A"})
-        self.assertEqual({next(m["module_id"] for m in result if f"T{i:02d}" in m["task_ids"]) for i in range(5, 8)}, {"M01-A-2"})
+        self.assertEqual({next(m["module_id"] for m in result if f"T{i:02d}" in m["task_ids"]) for i in range(6)}, {"M01-A"})
+        self.assertEqual({next(m["module_id"] for m in result if f"T{i:02d}" in m["task_ids"]) for i in range(6, 8)}, {"M01-A-2"})
 
     def test_invalid_pilot_profile_is_derived_on_repair_round(self):
         raw = copy.deepcopy(self.plan0)

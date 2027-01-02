@@ -44,7 +44,7 @@ class TestSysInputRepack(unittest.TestCase):
         with patch.object(self.service, "_restore_deterministic_checks", return_value=[]) as checks, \
                 patch.object(self.service, "_capacity", return_value={"budget": {}}):
             result = self.service._group_action(None, None, {}, group, self.session, self.bundle,
-                "candidate", {"expected_revision": 1}, prepare_e8=False, checked_e8=None, roster={})
+                "candidate", {"expected_revision": 1}, roster={})
         self.assert_corrected(item["versions"][1])
         self.assertEqual(checks.call_args.args[4], item["versions"][1]["files"])
         self.assertEqual(result["prepared_ai"]["package"]["items"]["SYS-002"]["sha256"],
@@ -87,7 +87,7 @@ class TestSysInputRepack(unittest.TestCase):
                    return_value=(True, [], {"run_mode": "REAL"})) as replay, \
                 patch.object(self.service, "_capacity", return_value={"budget": {}}):
             self.service._group_action(None, None, {}, group, self.session, self.bundle,
-                "candidate", {"expected_revision": 1}, prepare_e8=False, checked_e8=None, roster={})
+                "candidate", {"expected_revision": 1}, roster={})
         self.assertTrue(replay.call_args.args[0])
         updated = item["versions"][1]
         doc = json.loads(artifact_bytes(updated["files"][0]))

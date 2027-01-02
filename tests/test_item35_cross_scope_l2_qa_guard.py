@@ -273,7 +273,7 @@ class CrossScopeClassifierBoundaryTest(unittest.TestCase):
                   changed=None, write_scope=None, published_plan=None,
                   defect_type="IMPLEMENTATION", category="OTHER"):
         scope = (
-            list(integ_runtime.write_scope_for(engine))
+            list(integ_runtime.runtime_write_scope(engine))
             if write_scope is None else list(write_scope)
         )
         finding = VerifyFinding(

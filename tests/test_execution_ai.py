@@ -761,7 +761,10 @@ class ExecutionAITest(unittest.TestCase):
     def test_http_roles_hot_swap_and_read_only_shared_execution(self):
         with tempfile.TemporaryDirectory() as directory, model_key():
             root = Path(directory)
-            l3_cfg = {"state_root": str(root / "l3_state"), "execution_demo": True}
+            l3_cfg = {
+                "state_root": str(root / "l3_state"),
+                "execution_templates": [str(ROOT / "examples" / "execution" / "xiyou.yaml")],
+            }
             l3_rt = StandaloneExecutionRuntime(l3_cfg, base_dir=ROOT, force_mock=False)
             l3_sess = l3_rt.load_handoff(FIXTURE)
             # Mark TECH-001 baseline satisfied for the v1 pilot template (SYS/NAR groups)

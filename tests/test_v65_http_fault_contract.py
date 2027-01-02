@@ -39,6 +39,7 @@ from execution_plane.ai import (
     MAX_RETRY_AFTER_SECONDS,
     Calls,
     Model,
+    ModelCircuitBreaker,
     Producer,
     _parse_retry_after,
     _retry_delay_seconds,
@@ -417,7 +418,7 @@ class TestHttpFaultContract(unittest.TestCase):
             retry_max_backoff_sec=0.0,
             timeout_sec=5,
         )
-        calls = Calls(BudgetGuard({}))
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker())
         result, error, elapsed = self._invoke(
             "429_numeric_retry_after_then_200",
             server,
@@ -451,7 +452,7 @@ class TestHttpFaultContract(unittest.TestCase):
             retry_max_backoff_sec=1.0,
             timeout_sec=5,
         )
-        calls = Calls(BudgetGuard({}))
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker())
         result, error, elapsed = self._invoke(
             "503_then_200_local_backoff",
             server,
@@ -478,7 +479,7 @@ class TestHttpFaultContract(unittest.TestCase):
             retry_max_backoff_sec=0.5,
             timeout_sec=1,
         )
-        calls = Calls(BudgetGuard({}))
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker())
         result, error, elapsed = self._invoke(
             "read_timeout_then_200",
             server,
@@ -506,7 +507,7 @@ class TestHttpFaultContract(unittest.TestCase):
             retry_max_backoff_sec=0.5,
             timeout_sec=5,
         )
-        calls = Calls(BudgetGuard({}))
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker())
         result, error, elapsed = self._invoke(
             "peer_disconnect_then_200",
             server,
@@ -542,7 +543,7 @@ class TestHttpFaultContract(unittest.TestCase):
             retry_max_backoff_sec=1.0,
             timeout_sec=5,
         )
-        calls = Calls(BudgetGuard({}))
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker())
         result, error, elapsed = self._invoke(
             "429_http_date_then_200",
             server,
@@ -580,7 +581,7 @@ class TestHttpFaultContract(unittest.TestCase):
             retry_max_backoff_sec=1.0,
             timeout_sec=5,
         )
-        calls = Calls(BudgetGuard({}))
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker())
         result, error, elapsed = self._invoke(
             "429_invalid_retry_after_fallback",
             server,
@@ -613,7 +614,7 @@ class TestHttpFaultContract(unittest.TestCase):
             retry_max_backoff_sec=1.0,
             timeout_sec=5,
         )
-        calls = Calls(BudgetGuard({}))
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker())
         result, error, elapsed = self._invoke(
             "429_past_http_date_fallback",
             server,
@@ -647,7 +648,7 @@ class TestHttpFaultContract(unittest.TestCase):
             retry_max_backoff_sec=1.0,
             timeout_sec=5,
         )
-        calls = Calls(BudgetGuard({}))
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker())
         result, error, elapsed = self._invoke(
             "exhausted_429_503_500",
             server,
@@ -691,7 +692,7 @@ class TestHttpFaultContract(unittest.TestCase):
             retry_max_backoff_sec=0.2,
             timeout_sec=1,
         )
-        calls = Calls(BudgetGuard({}))
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker())
         result, error, elapsed = self._invoke(
             "exhausted_two_timeouts",
             server,

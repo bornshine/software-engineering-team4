@@ -6,9 +6,11 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from .cpm import compute_cpm
 from .dag_builder import build_task_graph
 from .estimator import apply_estimates
-from .handoff_loader import stable_json_sha256
 from .project_fsm import transition_project_state
-from .schemas import (
+from se_contracts.contracts_builder import build_state_events_contract, get_task_writable_paths
+from se_contracts.hashing import stable_json_sha256
+from se_contracts.integration_workspace import WorkspaceManager
+from se_contracts.schemas import (
     DeltaReport,
     HandoffBundle,
     OrchestratorError,
@@ -20,8 +22,6 @@ from .schemas import (
     TombstoneRecord,
 )
 from .state_store import StateStore, utc_now_iso
-from .tech_bootstrap import build_state_events_contract, get_task_writable_paths
-from .workspace_manager import WorkspaceManager
 
 
 def _collect_downstream_closure(seeds: Set[str], edges: List[List[str]]) -> Set[str]:

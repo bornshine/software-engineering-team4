@@ -22,7 +22,7 @@ from orchestrator.contract_validator import validate_handoff_bundle
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from orchestrator.state_store import StateStore
-from orchestrator.workspace_manager import WorkspaceManager
+from se_contracts.integration_workspace import WorkspaceManager
 from se_contracts.contract_validator import (
     REQUIRED_HANDOFF_FILES,
     validate_handoff_for_execution,
@@ -319,7 +319,7 @@ class TestSup06PathTraversal(unittest.TestCase):
 
     def test_workspace_manager_containment(self) -> None:
         store = StateStore(self._tmp / "state")
-        wm = WorkspaceManager(self._tmp / "workspace", store)
+        wm = WorkspaceManager(self._tmp / "workspace", self._tmp / "state", store.write_evidence_log)
         self.assertEqual(wm.main_workspace("proj-ok"), (self._tmp / "workspace").resolve() / "proj-ok")
         for bad in ("../escape", "..\\escape", "a/b", "C:foo", "a..b"):
             with self.assertRaises(OrchestratorError) as ctx:

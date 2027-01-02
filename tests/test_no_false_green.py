@@ -25,7 +25,7 @@ from orchestrator.engine import (
     _qa_report_non_real_checks,
 )
 from orchestrator.execution_channel import InMemoryExecutionChannel
-from orchestrator.verifier.level2_qa import run_level2_qa
+from se_contracts.level2_qa import run_level2_qa
 from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.handoff import load_handoff_bundle
 from se_contracts.hashing import stable_json_sha256

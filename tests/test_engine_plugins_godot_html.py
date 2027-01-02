@@ -923,23 +923,7 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
         self.assertTrue(plugin.mcp_status(proj)["project_mcp_ready"])
         self.assertEqual((proj / "project.godot").read_text(encoding="utf-8"), enabled_text)
 
-    def test_09_bridge_cli_and_real_godot_ai_mcp_if_running(self) -> None:
-        # 命令行控制桥：使用隔离目录验证未安装 MCP 时的明确错误与退出码
-        bridge = REPO_ROOT / "plugins" / "engines" / "godot4-2d" / "mcp_bridge.py"
-        env = {**os.environ, "GODOT_AI_CAPABILITY_DIR": str(self.cap_dir)}
-        proc = subprocess.run(
-            [sys.executable, str(bridge), "sessions"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-        )
-        payload = json.loads(proc.stdout)
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["error"]["code"], "MCP_NOT_INSTALLED")
-
+    def test_09_real_godot_ai_mcp_if_running(self) -> None:
         # 真实本机 Godot AI MCP（若正在运行）：验证能发现并握手；未运行时跳过
         plugin = self.registry.resolve("godot4-2d")
         with patch.dict(os.environ, {"GODOT_AI_CAPABILITY_DIR": ""}):

@@ -158,7 +158,7 @@ class _GateBase(unittest.TestCase):
         candidate_files: list[str] | None = None,
     ):
         with patch(
-            "orchestrator.verifier.level2_qa.open_http_request",
+            "se_contracts.level2_qa.open_http_request",
             return_value=_FakeResponse(
                 {"choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}]}
             ),

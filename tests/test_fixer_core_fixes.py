@@ -17,7 +17,7 @@ from engine_plugins.registry import get_engine_plugin_registry
 from execution_plane import Calls, Model
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
-from orchestrator.verifier.level2_qa import run_level2_qa, should_require_spot_check
+from se_contracts.level2_qa import run_level2_qa, should_require_spot_check
 from se_contracts.budget import BudgetGuard
 from se_contracts.handoff import load_handoff_bundle
 from se_contracts.level1 import run_level1_checks
@@ -196,7 +196,7 @@ class TestFixerCoreFixes(unittest.TestCase):
                 json.dumps({"decision": "PASS", "findings": []}),
                 json.dumps({"decision": "PASS", "findings": [{"ac_id": "WRONG-AC", "result": "PASS"}]}),
             ):
-                with patch("orchestrator.verifier.level2_qa.open_http_request", side_effect=lambda *a, **k: _Resp(content)) as req_mock:
+                with patch("se_contracts.level2_qa.open_http_request", side_effect=lambda *a, **k: _Resp(content)) as req_mock:
                     with self.assertRaises(OrchestratorError) as exc_ctx:
                         run_level2_qa(
                             task,
@@ -281,7 +281,7 @@ class TestFixerCoreFixes(unittest.TestCase):
         self.assertIn("HTML5 Web 引擎规范", captured["instructions"])
 
     def test_deliverable_audit_blocks_mock_shell(self) -> None:
-        from orchestrator.deliverable_audit import audit_deliverable
+        from se_contracts.deliverable_audit import audit_deliverable
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
