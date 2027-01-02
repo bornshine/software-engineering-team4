@@ -80,6 +80,16 @@ _EVIDENCE_LOG_FILENAME_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}\.(?:log|txt)$"
 )
 _EVIDENCE_LOG_MAX_BYTES = 1 * 1024 * 1024
+_VISUAL_EVIDENCE_FILENAME_RE = re.compile(
+    r"^[A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp)$",
+    re.IGNORECASE,
+)
+_VISUAL_EVIDENCE_MIME_TYPES: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 
 def _normalize_autorun_guidance(value: Any) -> str:
@@ -7304,6 +7314,95 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             "redacted": True,
         })
 
+    def _visual_evidence_dir(self, project_id: str) -> Optional[Path]:
+        if not isinstance(project_id, str) or not SAFE_IDENTIFIER_RE.fullmatch(project_id):
+            return None
+        rt = getattr(self.server, "runtime", None)
+        state_root = (
+            getattr(rt, "state_root", None)
+            or getattr(getattr(rt, "service", None), "state_root", None)
+            or getattr(self, "state_root", None)
+        )
+        if not state_root:
+            return None
+        safe_project = re.sub(r"[^A-Za-z0-9._-]", "_", project_id) or "project"
+        return Path(state_root) / safe_project / "evidence" / "visual"
+
+    def _serve_visual_evidence(self, project_id: str, filename: str) -> None:
+        from se_contracts import limits as _limits
+
+        vis_dir = self._visual_evidence_dir(project_id)
+        if vis_dir is None:
+            self._send_error_json(400, "ERR_INVALID_PROJECT_ID", "非法 project_id。")
+            return
+        name = str(filename or "")
+        max_name = int(_limits.VISUAL_EVIDENCE_MAX_FILENAME_CHARS)
+        max_bytes = int(_limits.VISUAL_EVIDENCE_MAX_BYTES)
+        if (
+            not name
+            or len(name) > max_name
+            or name != Path(name).name
+            or "/" in name
+            or "\\" in name
+            or ".." in name
+            or "\x00" in name
+            or not _VISUAL_EVIDENCE_FILENAME_RE.fullmatch(name)
+        ):
+            self._send_error_json(400, "ERR_INVALID_PATH", "非法视觉证据截图文件名。")
+            return
+        try:
+            if vis_dir.is_symlink():
+                self._send_error_json(400, "ERR_INVALID_PATH", "视觉证据目录不得为符号链接。")
+                return
+            if not vis_dir.is_dir():
+                self._send_error_json(404, "ERR_VISUAL_EVIDENCE_NOT_FOUND", "视觉证据截图不存在。")
+                return
+            root_resolved = vis_dir.resolve()
+            candidate = vis_dir / name
+            if candidate.is_symlink():
+                self._send_error_json(400, "ERR_INVALID_PATH", "视觉证据截图不得为符号链接。")
+                return
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                self._send_error_json(400, "ERR_INVALID_PATH", "视觉证据路径越界。")
+                return
+            if not resolved.is_file():
+                self._send_error_json(404, "ERR_VISUAL_EVIDENCE_NOT_FOUND", "视觉证据截图不存在。")
+                return
+            size = resolved.stat().st_size
+            if size > max_bytes:
+                self._send_error_json(
+                    413,
+                    "ERR_VISUAL_EVIDENCE_TOO_LARGE",
+                    f"视觉证据截图超过大小上限（{size} > {max_bytes} 字节）。",
+                    {"size_bytes": size, "max_bytes": max_bytes},
+                )
+                return
+            with resolved.open("rb") as stream:
+                raw_bytes = stream.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                self._send_error_json(
+                    413,
+                    "ERR_VISUAL_EVIDENCE_TOO_LARGE",
+                    f"视觉证据截图超过大小上限（{max_bytes} 字节）。",
+                    {"max_bytes": max_bytes},
+                )
+                return
+        except OSError as exc:
+            self._send_error_json(500, "ERR_VISUAL_EVIDENCE_NOT_FOUND", f"读取视觉证据截图失败：{exc}")
+            return
+        mime = _VISUAL_EVIDENCE_MIME_TYPES.get(resolved.suffix.lower(), "application/octet-stream")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "private, max-age=300")
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+        except _DISCONNECT_ERRORS as exc:
+            logger.debug("execution client disconnected while sending visual evidence: %s", exc)
+
     def _qa_final_history(self, project_id: str, qs: Dict[str, List[str]]) -> None:
         """受控只读接口：返回项目 QA-FINAL 多轮不可变报告历史（不含内部其他数据）。"""
         try:
@@ -8077,6 +8176,10 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     m_el.group(1), m_el.group(2),
                     raw=str(raw_query[0]).strip().lower() in ("1", "true", "yes"),
                 )
+                return
+            m_ve = re.fullmatch(r"/api/projects/([^/]+)/visual-evidence/(.+)", play_path)
+            if m_ve:
+                self._serve_visual_evidence(m_ve.group(1), m_ve.group(2))
                 return
             m_qfh = re.fullmatch(r"/api/projects/([^/]+)/qa-final-history", play_path)
             if m_qfh:

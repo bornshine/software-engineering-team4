@@ -849,6 +849,19 @@ class ModelLibraryStore:
                 }
                 for p in MODEL_LIBRARY_PRESETS.values()
             ]
+            visual_craft_resolved: Optional[Dict[str, Any]] = None
+            try:
+                resolved_vc = resolve_visual_polish_model(
+                    {"slots": copy.deepcopy(self._slots)},
+                    visual_craft=copy.deepcopy(self._visual_craft),
+                    allow_cli=False,
+                )
+                if isinstance(resolved_vc, dict):
+                    visual_craft_resolved = {
+                        k: v for k, v in resolved_vc.items() if k != "api_key"
+                    }
+            except PoolModeError:
+                visual_craft_resolved = None
             return {
                 "active_preset": self.active_preset,
                 "slots": slots_out,
@@ -857,6 +870,7 @@ class ModelLibraryStore:
                     if self._visual_craft is not None
                     else None
                 ),
+                "visual_craft_resolved": visual_craft_resolved,
                 "presets": presets_out,
                 "mappings": {
                     "deliberation": dict(DELIBERATION_ROLE_SLOT_MAP),
@@ -1022,6 +1036,8 @@ class ModelLibraryStore:
                 "merge": merge_spec,
                 "total_qa": total_qa_spec,
             }
+            if mode != "mock" and self._visual_craft is not None:
+                out["visual_craft"] = _to_execution_model_spec(self._visual_craft)
             if isinstance((existing_roster or {}).get("escalation"), dict):
                 out["escalation"] = copy.deepcopy(existing_roster["escalation"])
             else:

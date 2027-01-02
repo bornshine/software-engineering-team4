@@ -95,6 +95,8 @@
     // 动态模型中心状态
     poolData: null,
     poolProjectId: "",
+    poolModelLibrary: null,
+    poolVisualCraftBusy: false,
     poolModels: [],
     poolStrategy: "free_diverse",
     poolSingleId: "",
@@ -2331,6 +2333,9 @@
 
   function hydratePoolState(data) {
     state.poolData = data;
+    if (data && data.model_library && typeof data.model_library === "object") {
+      state.poolModelLibrary = data.model_library;
+    }
     state.poolStrategy = data.strategy || "free_diverse";
     state.poolSingleId = data.single_model_id || "";
     state.poolOverrides = { ...(data.overrides || {}) };
@@ -2496,6 +2501,124 @@
       }
     }
     renderModelsPanel();
+  }
+
+  function normalizeVisualCraftSelection(librarySnap, poolModels) {
+    const lib = librarySnap && typeof librarySnap === "object" ? librarySnap : {};
+    const override = lib.visual_craft && typeof lib.visual_craft === "object" ? lib.visual_craft : null;
+    const resolved = lib.visual_craft_resolved && typeof lib.visual_craft_resolved === "object"
+      ? lib.visual_craft_resolved
+      : null;
+    const rawPool = Array.isArray(poolModels) ? poolModels : [];
+    const options = rawPool
+      .filter((m) => {
+        if (!m || typeof m !== "object") return false;
+        if (m.adapter === "mock" || m.adapter === "cli") return false;
+        if ((m.modality || "chat") !== "chat") return false;
+        if (m.probe_status === "fail") return false;
+        if (!String(m.model || "").trim()) return false;
+        return Boolean(m.enabled);
+      })
+      .map((m) => ({
+        id: String(m.id || ""),
+        label: String(m.label || m.model || m.id || ""),
+        provider: String(m.provider || ""),
+        model: String(m.model || ""),
+        adapter: String(m.adapter || "api"),
+        api_base: String(m.api_base || ""),
+        api_key_env: String(m.api_key_env || ""),
+        source_name: String(m.source_name || m.provider || ""),
+      }))
+      .filter((opt) => opt.id);
+
+    const fmtSpec = (spec) => {
+      if (!spec || typeof spec !== "object") return "";
+      const mod = String(spec.model || "").trim();
+      const prov = String(spec.provider || "").trim();
+      const slot = String(spec.resolved_from_slot || "").trim();
+      const core = prov && mod ? `${prov} · ${mod}` : (mod || prov);
+      return slot && slot !== "visual_craft" ? `${core}（${slot}）` : core;
+    };
+
+    let selectedId = "";
+    if (override) {
+      const ovModel = String(override.model || "").trim().toLowerCase();
+      const ovProv = String(override.provider || "").trim().toLowerCase();
+      const matched = options.find(
+        (opt) => opt.model.toLowerCase() === ovModel && (!ovProv || opt.provider.toLowerCase() === ovProv)
+      );
+      if (matched) {
+        selectedId = matched.id;
+      } else if (ovModel) {
+        selectedId = `__custom__:${ovProv}:${override.model}`;
+      }
+    }
+    return {
+      slotCount: Array.isArray(lib.slots) ? lib.slots.length : 5,
+      isOverride: Boolean(override),
+      selectedId,
+      overrideLabel: fmtSpec(override),
+      autoResolvedLabel: fmtSpec(resolved) || "高审美档（自动解析）",
+      options,
+    };
+  }
+
+  function buildVisualCraftOverridePayload(selectedModelId, poolModels) {
+    const cleanId = String(selectedModelId || "").trim();
+    if (!cleanId) {
+      return { clear_visual_craft: true };
+    }
+    const rawPool = Array.isArray(poolModels) ? poolModels : [];
+    const hit = rawPool.find((m) => m && String(m.id || "") === cleanId);
+    if (!hit) {
+      return { model_id: cleanId };
+    }
+    return {
+      visual_craft: {
+        adapter: hit.adapter || "api",
+        provider: hit.provider || "",
+        model: String(hit.model || "").trim(),
+        api_base: hit.api_base || "",
+        api_key_env: hit.api_key_env || defaultEnvFor(hit.provider),
+      },
+    };
+  }
+
+  function renderVisualCraftDetailsHtml(librarySnap, poolModels, { busy = false } = {}) {
+    const view = normalizeVisualCraftSelection(librarySnap, poolModels);
+    const statusText = view.isOverride
+      ? `已手动覆写：${view.overrideLabel}`
+      : `跟随高审美档自动路由（当前解析：${view.autoResolvedLabel}）`;
+    const customOptHtml = view.selectedId.startsWith("__custom__:")
+      ? `<option value="${esc(view.selectedId)}" selected>当前覆写：${esc(view.overrideLabel)}</option>`
+      : "";
+    return `<details class="sp-card" id="mp-visual-craft-details" data-visual-craft-panel="1" data-top-slot-count="${view.slotCount}">
+      <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-weight:600;font-size:13px;">
+        <span>进阶选项：视觉表现打磨槽位（可选）</span>
+        <span class="chip ${view.isOverride ? "gold" : ""}" data-visual-craft-status="1">${esc(statusText)}</span>
+      </summary>
+      <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+        <div class="panel-sub" style="margin:0;">保持顶层 5 档简洁模型库不变；默认跟随高审美档自动路由，仅当需要单独指定视觉表现打磨（VISUAL-POLISH）模型时才展开覆写。</div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <select id="mp-visual-craft-select" class="sp-select" style="min-width:280px;" ${busy ? "disabled" : ""}>
+            <option value="" ${!view.isOverride ? "selected" : ""}>跟随高审美档自动路由（当前解析：${esc(view.autoResolvedLabel)}）</option>
+            ${customOptHtml}
+            ${view.options
+              .map(
+                (opt) =>
+                  `<option value="${esc(opt.id)}" ${view.selectedId === opt.id ? "selected" : ""}>指定：${esc(opt.label)} (${esc(opt.source_name)})</option>`
+              )
+              .join("")}
+          </select>
+          <button type="button" class="studio-btn primary btn-xs" id="mp-visual-craft-save" ${busy ? "disabled" : ""}>${busy ? "保存中…" : "保存视觉覆写"}</button>
+          ${
+            view.isOverride
+              ? `<button type="button" class="studio-btn btn-xs" id="mp-visual-craft-clear" ${busy ? "disabled" : ""}>恢复自动路由</button>`
+              : ""
+          }
+        </div>
+      </div>
+    </details>`;
   }
 
   function renderModelsPanel() {
@@ -2794,6 +2917,8 @@
           <div class="rec-scroll-box">${recsHtml}</div>
         </div>
 
+        ${renderVisualCraftDetailsHtml(state.poolModelLibrary || data.model_library, state.poolModels, { busy: state.poolBusy || state.poolVisualCraftBusy })}
+
         <div class="sp-card" id="mp-pool-card">
           <div class="sp-card-head">
             <div>
@@ -2946,6 +3071,51 @@
     if ($("mp-jump-pool")) {
       $("mp-jump-pool").onclick = () => {
         $("mp-pool-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      };
+    }
+
+    const saveVisualCraft = async (payload, okMsg) => {
+      state.poolVisualCraftBusy = true;
+      renderModelsPanel();
+      try {
+        const res = await apiPost("/api/studio/model-library/visual-craft", payload);
+        if (res && res.library) {
+          state.poolModelLibrary = res.library;
+          if (state.poolData) state.poolData.model_library = res.library;
+        }
+        toast(okMsg, "ok");
+      } catch (err) {
+        toast(err.message || "保存视觉打磨模型覆写失败", "err");
+      } finally {
+        state.poolVisualCraftBusy = false;
+        renderModelsPanel();
+      }
+    };
+
+    const vcSaveBtn = $("mp-visual-craft-save");
+    if (vcSaveBtn) {
+      vcSaveBtn.onclick = () => {
+        const selEl = $("mp-visual-craft-select");
+        const chosen = selEl ? String(selEl.value || "").trim() : "";
+        if (chosen.startsWith("__custom__:")) {
+          toast("当前覆写已是已保存配置，未做变更。", "ok");
+          return;
+        }
+        const payload = buildVisualCraftOverridePayload(chosen, state.poolModels);
+        const okMsg = chosen
+          ? "已保存进阶视觉表现打磨槽位覆写（API Key 保持脱敏隔离）。"
+          : "已恢复视觉表现打磨槽位为「跟随高审美档自动路由」。";
+        void saveVisualCraft(payload, okMsg);
+      };
+    }
+
+    const vcClearBtn = $("mp-visual-craft-clear");
+    if (vcClearBtn) {
+      vcClearBtn.onclick = () => {
+        void saveVisualCraft(
+          { clear_visual_craft: true },
+          "已清除视觉打磨覆写，恢复为「跟随高审美档自动路由」。"
+        );
       };
     }
 
@@ -5865,6 +6035,9 @@
     defaultBaseFor,
     resolveProviderSwitch,
     buildModelPoolUrl,
+    normalizeVisualCraftSelection,
+    buildVisualCraftOverridePayload,
+    renderVisualCraftDetailsHtml,
     syncL2AndUnlockNextWave,
     getStudioState: () => ({
       activeLayer: state.activeLayer,

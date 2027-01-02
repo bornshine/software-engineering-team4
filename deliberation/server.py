@@ -385,8 +385,20 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/settings/model-library/apply":
-                if body.get("preset_id") or body.get("slots"):
-                    engine.update_model_library({k: v for k, v in body.items() if k in ("preset_id", "active_preset", "slots")})
+                if (
+                    body.get("preset_id")
+                    or body.get("slots")
+                    or body.get("active_preset")
+                    or "visual_craft" in body
+                    or body.get("clear_visual_craft")
+                ):
+                    engine.update_model_library(
+                        {
+                            k: v
+                            for k, v in body.items()
+                            if k in ("preset_id", "active_preset", "slots", "visual_craft", "clear_visual_craft")
+                        }
+                    )
                 applied = engine.apply_model_library(
                     layers=body.get("layers"),
                     force_mock=body.get("force_mock"),

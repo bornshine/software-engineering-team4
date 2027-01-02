@@ -6,7 +6,9 @@ import contextvars
 import copy
 import json
 import logging
+import re
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1815,6 +1817,116 @@ class _TotalMergerQaFinalMixin:
             visual_report_data["disposition_hint"] = "WAITING_DISPOSITION"
         return visual_report_data
 
+    def _visual_evidence_dir(self, project_id: str) -> Path:
+        safe_project = re.sub(r"[^A-Za-z0-9._-]", "_", str(project_id or "")) or "project"
+        return Path(self.state_root) / safe_project / "evidence" / "visual"
+
+    def _persist_visual_evidence_frames(
+        self,
+        project_id: str,
+        visual_report_data: Optional[Dict[str, Any]],
+        *,
+        tag: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Persist bounded keyframe PNGs to ``<state_root>/<project>/evidence/visual/``.
+
+        Writes only whitelisted relative ``evidence_filename`` values onto frame entries so
+        the UI/API never needs or receives raw local absolute paths.
+        """
+        if not isinstance(visual_report_data, dict):
+            return visual_report_data
+        from se_contracts import limits as _limits
+
+        max_files = int(_limits.VISUAL_EVIDENCE_MAX_FILES_PER_REPORT)
+        max_primary = int(_limits.VISUAL_VLM_MAX_FRAMES)
+        max_bytes = int(_limits.VISUAL_EVIDENCE_MAX_BYTES)
+        max_name_chars = int(_limits.VISUAL_EVIDENCE_MAX_FILENAME_CHARS)
+        allowed_suffixes = {".png", ".jpg", ".jpeg", ".webp"}
+
+        safe_tag = re.sub(r"[^A-Za-z0-9_-]", "_", str(tag or "run")).strip("_")[:32] or "run"
+        evidence_dir = self._visual_evidence_dir(project_id)
+        try:
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            if evidence_dir.is_symlink():
+                return visual_report_data
+            evidence_root = evidence_dir.resolve()
+        except OSError:
+            return visual_report_data
+
+        copied_by_src: Dict[str, str] = {}
+        persisted_names: List[str] = []
+
+        def _copy_frame(entry: Dict[str, Any], role_prefix: str, idx: int) -> None:
+            if not isinstance(entry, dict):
+                return
+            raw_path = str(entry.get("path") or "").strip()
+            if not raw_path:
+                return
+            src = Path(raw_path)
+            try:
+                if src.is_symlink() or not src.is_file():
+                    return
+                src_resolved = src.resolve()
+                src_key = str(src_resolved)
+            except OSError:
+                return
+            if src_key in copied_by_src:
+                entry["evidence_filename"] = copied_by_src[src_key]
+                return
+            if len(persisted_names) >= max_files:
+                return
+            suffix = src_resolved.suffix.lower()
+            if suffix not in allowed_suffixes:
+                return
+            try:
+                size = src_resolved.stat().st_size
+                if size <= 0 or size > max_bytes:
+                    return
+                raw_bytes = src_resolved.read_bytes()
+            except OSError:
+                return
+            if not raw_bytes or len(raw_bytes) > max_bytes:
+                return
+            state_slug = re.sub(
+                r"[^A-Za-z0-9_-]",
+                "_",
+                str(entry.get("state") or entry.get("frame") or f"frame{idx}"),
+            ).strip("_")[:32] or f"frame{idx}"
+            base_name = f"qa_final_{safe_tag}_{role_prefix}_{idx:02d}_{state_slug}{suffix}"
+            if len(base_name) > max_name_chars:
+                trim_len = max(8, max_name_chars - len(suffix))
+                base_name = f"{base_name[:trim_len]}{suffix}"
+            dest = evidence_dir / base_name
+            try:
+                dest_resolved = dest.resolve()
+                if not dest_resolved.is_relative_to(evidence_root):
+                    return
+                tmp_dest = evidence_dir / f".tmp_{base_name}"
+                tmp_dest.write_bytes(raw_bytes)
+                tmp_dest.replace(dest)
+            except OSError:
+                return
+            copied_by_src[src_key] = base_name
+            persisted_names.append(base_name)
+            entry["evidence_filename"] = base_name
+
+        raw_frames = visual_report_data.get("frames")
+        if isinstance(raw_frames, list):
+            for idx, frame in enumerate(raw_frames[:max_primary]):
+                _copy_frame(frame, "frame", idx)
+
+        ba = visual_report_data.get("before_after_frames")
+        if isinstance(ba, dict):
+            for side in ("before", "after"):
+                side_frames = ba.get(side)
+                if isinstance(side_frames, list):
+                    for idx, frame in enumerate(side_frames[:max_primary]):
+                        _copy_frame(frame, side, idx)
+
+        if persisted_names:
+            visual_report_data["evidence_files"] = list(persisted_names)
+        return visual_report_data
+
     def _run_qa_final_locked(
         self, project_id: str, spec_version: str, *,
         triggered_by: str, session: Optional[SessionState], bundle: Optional[HandoffBundle],
@@ -2022,6 +2134,24 @@ class _TotalMergerQaFinalMixin:
                                 visual_report_data["visual_polish_error"] = (
                                     f"{type(exc).__name__}: {exc}"
                                 )
+                        try:
+                            head_tag = str(head_commit or "").strip()[:12] or "head"
+                            tag_seed = (
+                                f"r{int(rework_generation or 0)}_"
+                                f"{head_tag}_"
+                                f"{int(time.time() * 1000) % 1000000}"
+                            )
+                            visual_report_data = self._persist_visual_evidence_frames(
+                                project_id,
+                                visual_report_data,
+                                tag=tag_seed,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "persist visual evidence frames failed [project=%s]: %s",
+                                project_id,
+                                exc,
+                            )
                 manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
                 self._emit_qa_final_progress(
                     {

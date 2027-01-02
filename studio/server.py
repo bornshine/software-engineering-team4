@@ -32,6 +32,7 @@ from execution_plane.server import (
 )
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.server import OrchestratorRequestHandler, discover_fixtures
+from se_contracts.model_pool import PoolModeError
 from se_contracts.schemas import OrchestratorError
 
 logger = logging.getLogger("studio.server")
@@ -1915,7 +1916,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     self.close_connection = True
                 response_started = True
                 self.send_response(resp.status)
-                for name in ("Content-Type", "Content-Length", "Content-Range", "Cache-Control", "Location", "Content-Security-Policy", "Accept-Ranges", "Content-Disposition"):
+                for name in ("Content-Type", "Content-Length", "Content-Range", "Cache-Control", "Location", "Content-Security-Policy", "Accept-Ranges", "Content-Disposition", "X-Content-Type-Options"):
                     val = resp.getheader(name)
                     if val:
                         self.send_header(name, val)
@@ -2084,9 +2085,19 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         d_eng = srv.deliberation_engine
         o_eng = srv.orchestrator_engine
 
-        if body.get("preset_id") or body.get("slots") or body.get("active_preset"):
+        if (
+            body.get("preset_id")
+            or body.get("slots")
+            or body.get("active_preset")
+            or "visual_craft" in body
+            or body.get("clear_visual_craft")
+        ):
             d_eng.update_model_library(
-                {k: v for k, v in body.items() if k in ("preset_id", "active_preset", "slots")}
+                {
+                    k: v
+                    for k, v in body.items()
+                    if k in ("preset_id", "active_preset", "slots", "visual_craft", "clear_visual_craft")
+                }
             )
 
         raw_layers = body.get("layers")
@@ -2191,6 +2202,64 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 )
 
         return {"library": d_eng.get_model_library(), "applied": applied}
+
+    def _handle_update_visual_craft(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Save or clear the optional advanced ``visual_craft`` override (secret-free echo)."""
+        from model_library import validate_visual_craft_override
+
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        payload = body if isinstance(body, dict) else {}
+        clear_req = bool(payload.get("clear_visual_craft"))
+        vc_input = payload.get("visual_craft")
+        model_id = str(payload.get("model_id") or "").strip()
+
+        if clear_req or ("visual_craft" in payload and vc_input in (None, "", {})):
+            d_eng.update_model_library({"clear_visual_craft": True})
+        else:
+            spec_to_save: Any = vc_input
+            if spec_to_save is None and model_id:
+                found = next(
+                    (
+                        m
+                        for m in (getattr(d_eng.model_pool, "models", None) or [])
+                        if isinstance(m, dict) and str(m.get("id") or "") == model_id
+                    ),
+                    None,
+                )
+                if found is None:
+                    raise PoolModeError(
+                        "ERR_VISUAL_CRAFT_INVALID",
+                        f"在模型池中未找到指定模型：{model_id}",
+                        {"field": "model_id", "model_id": model_id},
+                    )
+                spec_to_save = {
+                    "adapter": found.get("adapter") or "api",
+                    "provider": found.get("provider") or "",
+                    "runtime": found.get("runtime") or "",
+                    "model": found.get("model") or "",
+                    "api_base": found.get("api_base") or "",
+                    "api_key_env": found.get("api_key_env") or "",
+                    **({"api_key": found["api_key"]} if found.get("api_key") else {}),
+                }
+            checked = validate_visual_craft_override(spec_to_save)
+            if not checked.get("ok"):
+                err_code = str(checked.get("error_code") or "ERR_VISUAL_CRAFT_INVALID")
+                errs = checked.get("errors") or ["visual_craft 覆写配置不合法。"]
+                raise PoolModeError(
+                    err_code,
+                    str(errs[0]),
+                    checked.get("details") if isinstance(checked.get("details"), dict) else {"errors": errs},
+                )
+            d_eng.update_model_library({"visual_craft": spec_to_save})
+
+        lib_snap = d_eng.get_model_library()
+        return {
+            "ok": True,
+            "library": lib_snap,
+            "visual_craft": lib_snap.get("visual_craft"),
+            "visual_craft_resolved": lib_snap.get("visual_craft_resolved"),
+        }
 
     def _list_execution_projects_over_http(self, execution_url: str) -> List[str]:
         conn, origin = _open_exec_connection(execution_url, timeout=5)
@@ -2350,6 +2419,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         )
         snap["applied"] = {**(snap.get("applied") or {}), **l23}
         snap["live_applied"] = self._collect_live_applied_models()
+        try:
+            snap["model_library"] = d_eng.get_model_library()
+        except Exception as exc:
+            logger.debug("Failed to attach model_library snapshot after apply_model_pool: %s", exc)
         return snap
 
     def _handle_engine_plugins_get(self, *, probe_env: bool = True) -> Dict[str, Any]:
@@ -2604,6 +2677,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self._build_studio_status())
                 return
 
+            if path == "/api/studio/model-library":
+                self._send_json(200, srv.deliberation_engine.get_model_library())
+                return
+
             if path == "/api/studio/model-pool":
                 from urllib.parse import parse_qs
 
@@ -2612,6 +2689,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 preferred_pid = (qs.get("project_id") or [""])[0].strip()
                 snap = srv.deliberation_engine.get_model_pool(refresh=do_refresh)
                 snap["live_applied"] = self._collect_live_applied_models(preferred_project_id=preferred_pid)
+                try:
+                    snap["model_library"] = srv.deliberation_engine.get_model_library()
+                except Exception as exc:
+                    logger.debug("Failed to attach model_library snapshot to model-pool: %s", exc)
                 self._send_json(200, snap)
                 return
 
@@ -2624,7 +2705,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到路由: {path}")
-        except (DeliberationError, OrchestratorError, PluginValidationError) as exc:
+        except (DeliberationError, OrchestratorError, PluginValidationError, PoolModeError) as exc:
             self._send_error_json(400, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
@@ -2733,6 +2814,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self._handle_apply_model_library(body))
                 return
 
+            if path == "/api/studio/model-library/visual-craft":
+                self._send_json(200, self._handle_update_visual_craft(body))
+                return
+
             if path == "/api/studio/model-pool/refresh":
                 self._send_json(200, srv.deliberation_engine.refresh_model_pool(body))
                 return
@@ -2774,7 +2859,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到接口: {path}")
         except _RequestBodyError as exc:
             self._send_error_json(exc.status, exc.code, exc.message)
-        except (DeliberationError, OrchestratorError, PluginValidationError) as exc:
+        except (DeliberationError, OrchestratorError, PluginValidationError, PoolModeError) as exc:
             self._send_error_json(400, exc.code, exc.message, exc.details)
         except ValueError as exc:
             self._send_error_json(400, "ERR_BAD_REQUEST", str(exc))

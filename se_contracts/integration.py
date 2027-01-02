@@ -27,6 +27,7 @@ frontend / rework / tests rely on is named explicitly below.
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Protocol, Sequence, Tuple
 
@@ -482,6 +483,228 @@ def _project_l2_report(raw: Any) -> Dict[str, Any]:
     }
 
 
+_SAFE_VISUAL_EVIDENCE_FILENAME_RE = re.compile(
+    r"^[A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp)$",
+    re.IGNORECASE,
+)
+
+
+def _safe_visual_filename(raw: Any) -> str:
+    from . import limits as _limits
+
+    name = str(raw or "").strip()
+    if (
+        not name
+        or len(name) > int(_limits.VISUAL_EVIDENCE_MAX_FILENAME_CHARS)
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or "\x00" in name
+        or not _SAFE_VISUAL_EVIDENCE_FILENAME_RE.fullmatch(name)
+    ):
+        return ""
+    return name
+
+
+def _project_visual_frame_list(raw_frames: Any, *, max_items: int) -> List[Dict[str, Any]]:
+    if not isinstance(raw_frames, (list, tuple)):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw_frames:
+        if not isinstance(item, dict):
+            continue
+        state = str(item.get("state") or item.get("frame") or "").strip()
+        filename = _safe_visual_filename(item.get("evidence_filename"))
+        entry: Dict[str, Any] = {
+            "state": state,
+        }
+        if filename:
+            entry["evidence_filename"] = filename
+        for dim_key in ("width", "height"):
+            val = item.get(dim_key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                entry[dim_key] = int(val)
+        sha = str(item.get("sha256") or "").strip()
+        if sha:
+            entry["sha256"] = sha[:16]
+        if state or filename:
+            out.append(entry)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _project_visual_defects(raw_defects: Any, *, max_items: int, text_cap: int) -> List[Dict[str, Any]]:
+    from . import limits as _limits
+
+    if not isinstance(raw_defects, (list, tuple)):
+        return []
+    out: List[Dict[str, Any]] = []
+    for raw in raw_defects:
+        if not isinstance(raw, dict):
+            continue
+        bbox_raw = raw.get("region_bbox_norm")
+        bbox_clean: Optional[List[float]] = None
+        if isinstance(bbox_raw, (list, tuple)) and len(bbox_raw) == 4:
+            try:
+                nums = [round(float(x), 3) for x in bbox_raw]
+                if 0.0 <= nums[0] < nums[2] <= 1.0 and 0.0 <= nums[1] < nums[3] <= 1.0:
+                    bbox_clean = nums
+            except (TypeError, ValueError):
+                bbox_clean = None
+        out.append({
+            "severity": str(raw.get("severity") or "P2_ADVISORY").strip().upper(),
+            "dimension": str(raw.get("dimension") or "").strip(),
+            "frame": str(raw.get("frame") or "").strip(),
+            "region_bbox_norm": bbox_clean,
+            "issue": _limits.clip_head_tail(raw.get("issue") or "", text_cap),
+            "target_file_hint": _limits.clip_head_tail(raw.get("target_file_hint") or "", text_cap),
+            "concrete_fix": _limits.clip_head_tail(raw.get("concrete_fix") or "", text_cap),
+            "downgraded_from_p0_reason": str(raw.get("downgraded_from_p0_reason") or "").strip() or None,
+        })
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _project_visual_report(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Sanitized compact projection of ``QaFinalReport.visual_report`` for UI/API.
+
+    Never exposes local absolute disk paths (only whitelisted ``evidence_filename``).
+    """
+    if not isinstance(raw, dict):
+        return None
+    from . import limits as _limits
+
+    max_frames = int(_limits.VISUAL_REPORT_PROJECTION_FRAMES_ITEMS)
+    max_defects = int(_limits.VISUAL_REPORT_PROJECTION_DEFECTS_ITEMS)
+    text_cap = int(_limits.VISUAL_REPORT_PROJECTION_TEXT_CHARS)
+
+    checks_raw = raw.get("checks") if isinstance(raw.get("checks"), dict) else {}
+    raw_records = checks_raw.get("check_records")
+    if not isinstance(raw_records, list):
+        raw_records = checks_raw.get("checks") if isinstance(checks_raw.get("checks"), list) else []
+    check_records: List[Dict[str, Any]] = []
+    passed_cnt = 0
+    failed_cnt = 0
+    for rec in raw_records:
+        if not isinstance(rec, dict):
+            continue
+        res_str = str(rec.get("result") or "").strip().upper()
+        if not res_str and "passed" in rec:
+            res_str = "PASS" if rec.get("passed") else "FAIL"
+        if res_str == "PASS":
+            passed_cnt += 1
+        elif res_str in ("FAIL", "ERROR"):
+            failed_cnt += 1
+        check_records.append({
+            "check_id": str(rec.get("check_id") or "").strip(),
+            "result": res_str or "UNKNOWN",
+            "detail": _limits.clip_head_tail(rec.get("detail") or "", text_cap),
+        })
+
+    vlm_raw = raw.get("visual_vlm_review") if isinstance(raw.get("visual_vlm_review"), dict) else None
+    vlm_proj: Optional[Dict[str, Any]] = None
+    if vlm_raw is not None:
+        scores_clean: Dict[str, float] = {}
+        raw_scores = vlm_raw.get("scores")
+        if isinstance(raw_scores, dict):
+            for k, v in raw_scores.items():
+                try:
+                    scores_clean[str(k)] = round(float(v), 2)
+                except (TypeError, ValueError):
+                    continue
+        mean_score = vlm_raw.get("mean_score")
+        if mean_score is None and scores_clean:
+            mean_score = round(sum(scores_clean.values()) / len(scores_clean), 2)
+        vlm_proj = {
+            "visual_vlm_status": str(
+                vlm_raw.get("visual_vlm_status") or raw.get("visual_vlm_status") or ""
+            ).strip(),
+            "verdict": str(vlm_raw.get("verdict") or "").strip(),
+            "reviewer_model": str(vlm_raw.get("reviewer_model") or "").strip() or None,
+            "mean_score": round(float(mean_score), 2) if isinstance(mean_score, (int, float)) else None,
+            "scores": scores_clean,
+            "p0_count": int(vlm_raw.get("p0_count") or 0),
+            "p1_count": int(vlm_raw.get("p1_count") or 0),
+            "p2_count": int(vlm_raw.get("p2_count") or 0),
+            "downgraded_p0_count": int(vlm_raw.get("downgraded_p0_count") or 0),
+            "summary": _limits.clip_head_tail(vlm_raw.get("summary") or "", text_cap),
+            "human_spot_check_recommended": bool(vlm_raw.get("human_spot_check_recommended")),
+            "defects": _project_visual_defects(
+                vlm_raw.get("defects"), max_items=max_defects, text_cap=text_cap
+            ),
+        }
+
+    gate_raw = raw.get("visual_gate_decision") if isinstance(raw.get("visual_gate_decision"), dict) else None
+    gate_proj: Optional[Dict[str, Any]] = None
+    if gate_raw is not None:
+        gate_proj = {
+            "action": str(gate_raw.get("action") or "").strip(),
+            "blocking": bool(gate_raw.get("blocking")),
+            "reason": str(gate_raw.get("reason") or "").strip(),
+            "disposition_required": bool(gate_raw.get("disposition_required")),
+            "p0_count": int(gate_raw.get("p0_count") or 0),
+            "p1_count": int(gate_raw.get("p1_count") or 0),
+            "p2_count": int(gate_raw.get("p2_count") or 0),
+            "mean_score": gate_raw.get("mean_score"),
+            "visual_round": int(gate_raw.get("visual_round") or 0),
+        }
+
+    ba_raw = raw.get("before_after_frames") if isinstance(raw.get("before_after_frames"), dict) else None
+    ba_proj: Optional[Dict[str, Any]] = None
+    if ba_raw is not None:
+        before_list = _project_visual_frame_list(ba_raw.get("before"), max_items=max_frames)
+        after_list = _project_visual_frame_list(ba_raw.get("after"), max_items=max_frames)
+        if before_list or after_list:
+            ba_proj = {
+                "before": before_list,
+                "after": after_list,
+                "baseline_restored": bool(ba_raw.get("baseline_restored")),
+                "selected_after": str(ba_raw.get("selected_after") or "").strip() or None,
+            }
+
+    evidence_files = [
+        fn for fn in (_safe_visual_filename(x) for x in (raw.get("evidence_files") or [])) if fn
+    ]
+
+    return {
+        "schema_version": str(raw.get("schema_version") or "visual_l1_report/v1"),
+        "enabled": bool(raw.get("enabled", True)),
+        "explicit_contract": bool(raw.get("explicit_contract")),
+        "engine": str(raw.get("engine") or "").strip() or None,
+        "captured": bool(raw.get("captured")),
+        "skip_reason": str(raw.get("skip_reason") or "").strip(),
+        "passed": raw.get("passed"),
+        "failed_checks": [str(x) for x in (raw.get("failed_checks") or []) if x],
+        "blocking_applied": bool(raw.get("blocking_applied")),
+        "viewport": dict(raw.get("viewport") or {}) if isinstance(raw.get("viewport"), dict) else {},
+        "checks_summary": {
+            "total": len(check_records),
+            "passed_count": passed_cnt,
+            "failed_count": failed_cnt,
+            "records": check_records,
+        },
+        "frames": _project_visual_frame_list(raw.get("frames"), max_items=max_frames),
+        "evidence_files": evidence_files,
+        "visual_vlm_status": str(raw.get("visual_vlm_status") or "").strip(),
+        "visual_vlm_review": vlm_proj,
+        "visual_gate_decision": gate_proj,
+        "visual_disposition_required": bool(raw.get("visual_disposition_required")),
+        "disposition_hint": str(raw.get("disposition_hint") or "").strip() or None,
+        "visual_rework_guidance": _project_visual_defects(
+            raw.get("visual_rework_guidance"), max_items=max_defects, text_cap=text_cap
+        ),
+        "visual_polish_status": str(raw.get("visual_polish_status") or "").strip() or None,
+        "visual_polish_accepted": bool(raw.get("visual_polish_accepted")),
+        "visual_polish_rounds_attempted": int(raw.get("visual_polish_rounds_attempted") or 0),
+        "visual_polish_rollback_reason": _limits.clip_head_tail(
+            raw.get("visual_polish_rollback_reason") or "", text_cap
+        ) or None,
+        "before_after_frames": ba_proj,
+    }
+
+
 class QaFinalReport(BaseModel):
     """QA-FINAL report bound to the total-project head (scheme §5.4).
 
@@ -544,6 +767,8 @@ class QaFinalReport(BaseModel):
         if l2_report is None and isinstance(getattr(self, "model_extra", None), dict):
             l2_report = self.model_extra.get("l2_report")
         summary.update(_project_l2_report(l2_report))
+        if self.visual_report is not None:
+            summary["visual_report"] = _project_visual_report(self.visual_report)
         return summary
 
 

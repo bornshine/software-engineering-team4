@@ -696,6 +696,251 @@ const executionBoard = (() => {
     return _withEvidenceApiBase(path);
   }
 
+  const VISUAL_EVIDENCE_FILENAME_RE = /^[A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp)$/i;
+
+  const VISUAL_VLM_STATUS_LABELS_ZH = {
+    REVIEWED: "已完成多模态看图评审",
+    SKIPPED_L1_FAILED: "L1 硬门未通过（已跳过 VLM 省费）",
+    NO_VERDICT_UNAVAILABLE: "无可用视觉模型（建议人工目视抽检）",
+    NO_VERDICT_TRANSPORT: "视觉评审传输异常（建议重试或目视抽检）",
+    NOT_REVIEWED_AFTER_POLISH: "打磨后 L1 已通过",
+  };
+
+  const VISUAL_GATE_REASON_LABELS_ZH = {
+    visual_vlm_p0_blocker: "存在 P0 视觉硬伤，需修复后复验",
+    visual_non_converging: "视觉打磨未收敛，已触发防死循环熔断并转人工裁决",
+    visual_polish_budget_exhausted: "视觉打磨预算已耗尽，已转人工裁决",
+    visual_l1_failed: "L1 确定性像素/布局检查未通过",
+    visual_vlm_pass: "视觉评审通过",
+    visual_vlm_p2_only: "仅余主观审美建议（P2），不阻断发布",
+    visual_vlm_p1_optional_polish: "存在可选视觉打磨项（P1），不硬阻断",
+    visual_vlm_no_verdict: "未获 VLM 裁决（保留 L1 结论）",
+  };
+
+  function buildVisualEvidenceUrl(projectId, filename) {
+    const pid = String(projectId || "").trim();
+    const name = String(filename || "").trim();
+    if (
+      !pid
+      || !name
+      || name.length > 128
+      || name.includes("/")
+      || name.includes("\\")
+      || name.includes("..")
+      || name.includes("\0")
+      || !VISUAL_EVIDENCE_FILENAME_RE.test(name)
+    ) {
+      return "";
+    }
+    const path = `/api/projects/${encodeURIComponent(pid)}/visual-evidence/${encodeURIComponent(name)}`;
+    return _withEvidenceApiBase(path);
+  }
+
+  function formatVisualBbox(bbox) {
+    if (!Array.isArray(bbox) || bbox.length !== 4) return "";
+    const nums = bbox.map((x) => Number(x));
+    if (nums.some((n) => !Number.isFinite(n))) return "";
+    if (nums[0] < 0 || nums[1] < 0 || nums[2] > 1 || nums[3] > 1 || nums[0] >= nums[2] || nums[1] >= nums[3]) {
+      return "";
+    }
+    return `[${nums.map((n) => n.toFixed(2)).join(", ")}]`;
+  }
+
+  function _renderVisualDefectItemHtml(defect, idx) {
+    if (!defect || typeof defect !== "object") return "";
+    const sev = String(defect.severity || "P2_ADVISORY").trim().toUpperCase();
+    const isP0 = sev === "P0_BLOCKER";
+    const isP1 = sev === "P1_MAJOR";
+    const sevColor = isP0 ? "#ffb4a4" : isP1 ? "#f3dca8" : "var(--text-muted,#a8a69e)";
+    const dim = String(defect.dimension || "").trim();
+    const frame = String(defect.frame || "").trim();
+    const bboxText = formatVisualBbox(defect.region_bbox_norm);
+    const issue = String(defect.issue || "").trim();
+    const fileHint = String(defect.target_file_hint || "").trim();
+    const fixText = String(defect.concrete_fix || "").trim();
+    const downgraded = String(defect.downgraded_from_p0_reason || "").trim();
+    return `<li data-visual-defect-severity="${esc(sev)}" style="padding:6px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.08);background:rgba(12,14,18,0.45);">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;margin-bottom:3px;">
+        <span class="exec-inspect-chip ${isP0 ? "is-alert" : ""}" style="padding:0 6px;color:${sevColor};">#${idx + 1} ${esc(sev)}</span>
+        ${dim ? `<span class="exec-inspect-chip" style="padding:0 6px;">${esc(dim)}</span>` : ""}
+        ${frame ? `<code>${esc(frame)}</code>` : ""}
+        ${bboxText ? `<code data-visual-bbox="1">${esc(bboxText)}</code>` : ""}
+        ${fileHint ? `<code>${esc(fileHint)}</code>` : ""}
+        ${downgraded ? `<span class="exec-inspect-chip" style="padding:0 6px;">已自动降级</span>` : ""}
+      </div>
+      <div style="font-size:12px;line-height:1.45;color:var(--text,#f2efe8);">${esc(issue || "存在视觉表现待改进项")}</div>
+      ${fixText ? `<div style="margin-top:2px;font-size:11.5px;color:var(--text-muted,#a8a69e);"><strong>修改建议：</strong>${esc(fixText)}</div>` : ""}
+    </li>`;
+  }
+
+  function _renderVisualFrameThumbHtml(frame, projectId, labelPrefix = "") {
+    if (!frame || typeof frame !== "object") return "";
+    const url = buildVisualEvidenceUrl(projectId, frame.evidence_filename);
+    if (!url) return "";
+    const stateLabel = String(frame.state || frame.frame || "frame").trim();
+    const caption = labelPrefix ? `${labelPrefix} · ${stateLabel}` : stateLabel;
+    const dimLabel = frame.width && frame.height ? `${Number(frame.width)}×${Number(frame.height)}` : "";
+    return `<figure data-visual-frame="${esc(stateLabel)}" style="margin:0;padding:6px;border-radius:7px;border:1px solid rgba(255,255,255,0.1);background:rgba(10,12,16,0.55);">
+      <a href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="点击新窗口查看原图：${esc(caption)}" style="display:block;line-height:0;">
+        <img src="${esc(url)}" alt="${esc(caption)}" loading="lazy" style="width:100%;max-height:128px;object-fit:contain;border-radius:4px;background:#0d1015;" />
+      </a>
+      <figcaption style="margin-top:4px;font-size:11px;color:var(--text-muted,#a8a69e);display:flex;justify-content:space-between;gap:6px;">
+        <span>${esc(caption)}</span>
+        ${dimLabel ? `<span>${esc(dimLabel)}</span>` : ""}
+      </figcaption>
+    </figure>`;
+  }
+
+  function renderVisualReportHtml(visualReport, { projectId = "", compact = false } = {}) {
+    if (!visualReport || typeof visualReport !== "object") return "";
+    const pid = String(projectId || snapshot?.project_id || selection?.project || "").trim();
+    const captured = Boolean(visualReport.captured);
+    const l1Passed = visualReport.passed;
+    const failedChecks = Array.isArray(visualReport.failed_checks)
+      ? visualReport.failed_checks.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    const checksSummary = visualReport.checks_summary && typeof visualReport.checks_summary === "object"
+      ? visualReport.checks_summary
+      : null;
+    const totalChecks = Number(checksSummary?.total || 0);
+    const passedChecks = Number(checksSummary?.passed_count || 0);
+
+    const vlm = visualReport.visual_vlm_review && typeof visualReport.visual_vlm_review === "object"
+      ? visualReport.visual_vlm_review
+      : null;
+    const vlmStatus = String(
+      visualReport.visual_vlm_status || vlm?.visual_vlm_status || ""
+    ).trim().toUpperCase();
+    const gate = visualReport.visual_gate_decision && typeof visualReport.visual_gate_decision === "object"
+      ? visualReport.visual_gate_decision
+      : null;
+    const gateReason = String(gate?.reason || "").trim();
+    const gateReasonZh = VISUAL_GATE_REASON_LABELS_ZH[gateReason] || gateReason;
+
+    const rawDefects = Array.isArray(vlm?.defects) && vlm.defects.length
+      ? vlm.defects
+      : (Array.isArray(visualReport.visual_rework_guidance) ? visualReport.visual_rework_guidance : []);
+    const p0Defects = rawDefects.filter((d) => String(d?.severity || "").toUpperCase() === "P0_BLOCKER");
+    const minorDefects = rawDefects.filter((d) => String(d?.severity || "").toUpperCase() !== "P0_BLOCKER");
+    const p0Count = Number(vlm?.p0_count ?? gate?.p0_count ?? p0Defects.length);
+    const p1Count = Number(
+      vlm?.p1_count
+      ?? gate?.p1_count
+      ?? minorDefects.filter((d) => String(d?.severity || "").toUpperCase() === "P1_MAJOR").length
+    );
+    const p2Count = Number(
+      vlm?.p2_count
+      ?? gate?.p2_count
+      ?? minorDefects.filter((d) => String(d?.severity || "").toUpperCase() !== "P1_MAJOR").length
+    );
+    const meanScore = vlm?.mean_score ?? gate?.mean_score ?? null;
+    const hasScore = typeof meanScore === "number" && Number.isFinite(meanScore);
+
+    const l1BadgeHtml = !captured
+      ? `<span class="exec-inspect-chip" style="padding:0 6px;">未采图${visualReport.skip_reason ? `（${esc(visualReport.skip_reason)}）` : ""}</span>`
+      : l1Passed === true
+        ? `<span class="exec-inspect-chip" style="padding:0 6px;border-color:rgba(116,198,157,0.55);color:#9be7bf;">L1 视觉硬门通过${totalChecks > 0 ? `（${passedChecks}/${totalChecks}）` : ""}</span>`
+        : l1Passed === false
+          ? `<span class="exec-inspect-chip is-alert" style="padding:0 6px;">L1 视觉硬门失败（${failedChecks.length || Number(checksSummary?.failed_count || 0)} 项）</span>`
+          : `<span class="exec-inspect-chip" style="padding:0 6px;">L1 视觉已采集</span>`;
+
+    const failedChipsHtml = failedChecks.length
+      ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:5px;">
+          ${failedChecks.map((cid) => `<code style="font-size:11px;padding:1px 6px;border-radius:4px;background:rgba(224,108,85,0.18);color:#ffb4a4;">${esc(cid)}</code>`).join("")}
+        </div>`
+      : "";
+
+    const vlmLineBits = [];
+    if (vlmStatus) {
+      vlmLineBits.push(VISUAL_VLM_STATUS_LABELS_ZH[vlmStatus] || vlmStatus);
+    }
+    if (hasScore) {
+      vlmLineBits.push(`5 维均分 ${meanScore.toFixed(2)} / 5.0`);
+    }
+    if (vlmStatus === "REVIEWED" || p0Count || p1Count || p2Count) {
+      vlmLineBits.push(`P0:${p0Count} · P1:${p1Count} · P2:${p2Count}`);
+    }
+    if (vlm?.reviewer_model) {
+      vlmLineBits.push(`评审模型 ${vlm.reviewer_model}`);
+    }
+    const vlmSummaryHtml = vlmLineBits.length
+      ? `<div style="margin-top:5px;font-size:12px;color:var(--text-sub,#d8d4ca);">
+          <strong>VLM 看图评审：</strong>${esc(vlmLineBits.join(" · "))}
+          ${gateReasonZh ? `<div style="margin-top:2px;font-size:11.5px;color:${gate?.blocking || gate?.disposition_required ? "#ffb4a4" : "var(--text-muted,#a8a69e)"};">裁决说明：${esc(gateReasonZh)}${gate?.disposition_required || visualReport.visual_disposition_required ? "（WAITING_DISPOSITION）" : ""}</div>` : ""}
+          ${vlm?.summary ? `<div style="margin-top:2px;font-size:11.5px;color:var(--text-muted,#a8a69e);">${esc(vlm.summary)}</div>` : ""}
+          ${vlm?.human_spot_check_recommended ? `<div style="margin-top:2px;font-size:11.5px;color:#f3dca8;">⚠ 当前未获得多模态 VLM 裁决，建议人工打开下方截图或试玩窗口目视抽检。</div>` : ""}
+        </div>`
+      : "";
+
+    const p0ListHtml = p0Defects.length
+      ? `<div style="margin-top:7px;" data-visual-p0-list="1">
+          <div style="font-size:11.5px;font-weight:600;color:#ffb4a4;margin-bottom:4px;">阻断级视觉硬伤（P0 · ${p0Defects.length} 项）</div>
+          <ul style="margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:5px;">
+            ${p0Defects.map((d, i) => _renderVisualDefectItemHtml(d, i)).join("")}
+          </ul>
+        </div>`
+      : "";
+
+    const minorListHtml = minorDefects.length
+      ? `<details data-visual-minor-defects="1" style="margin-top:6px;font-size:11.5px;color:var(--text-muted,#a8a69e);">
+          <summary style="cursor:pointer;">查看非阻断视觉建议（P1/P2 · ${minorDefects.length} 项，默认折叠）</summary>
+          <ul style="margin:5px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:5px;">
+            ${minorDefects.map((d, i) => _renderVisualDefectItemHtml(d, i)).join("")}
+          </ul>
+        </details>`
+      : "";
+
+    const ba = visualReport.before_after_frames && typeof visualReport.before_after_frames === "object"
+      ? visualReport.before_after_frames
+      : null;
+    const beforeThumbs = Array.isArray(ba?.before)
+      ? ba.before.map((f) => _renderVisualFrameThumbHtml(f, pid, "打磨前")).filter(Boolean)
+      : [];
+    const afterThumbs = Array.isArray(ba?.after)
+      ? ba.after.map((f) => _renderVisualFrameThumbHtml(f, pid, "打磨后")).filter(Boolean)
+      : [];
+    const beforeAfterHtml = (beforeThumbs.length || afterThumbs.length)
+      ? `<div data-visual-before-after="1" style="margin-top:8px;">
+          <div style="font-size:11.5px;font-weight:600;color:var(--gold-bright,#e0b35c);margin-bottom:5px;">视觉打磨前后对比（点击图片可放大）${visualReport.visual_polish_rounds_attempted ? ` · 已尝试 ${Number(visualReport.visual_polish_rounds_attempted)} 轮` : ""}</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;">
+            ${beforeThumbs.join("")}
+            ${afterThumbs.join("")}
+          </div>
+        </div>`
+      : "";
+
+    const frameThumbs = Array.isArray(visualReport.frames)
+      ? visualReport.frames.map((f) => _renderVisualFrameThumbHtml(f, pid, "")).filter(Boolean)
+      : [];
+    const framesGridHtml = !beforeAfterHtml && frameThumbs.length
+      ? `<div data-visual-frames-grid="1" style="margin-top:8px;">
+          <div style="font-size:11.5px;font-weight:600;color:var(--text-sub,#d8d4ca);margin-bottom:5px;">关键帧截图预览（${frameThumbs.length} 张 · 点击新窗口放大）</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;">
+            ${frameThumbs.join("")}
+          </div>
+        </div>`
+      : "";
+
+    const borderTone = (l1Passed === false || gate?.blocking || visualReport.visual_disposition_required)
+      ? "rgba(224,108,85,0.48)"
+      : "rgba(116,198,157,0.35)";
+    return `<div data-visual-report="1" style="margin-top:8px;padding:${compact ? "8px 10px" : "9px 11px"};border-radius:8px;border:1px solid ${borderTone};background:rgba(16,19,26,0.52);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:12.5px;color:var(--text,#f2efe8);">视觉质检与看图评审</strong>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          ${l1BadgeHtml}
+          ${visualReport.engine ? `<span class="exec-inspect-chip" style="padding:0 6px;">${esc(visualReport.engine)}</span>` : ""}
+        </div>
+      </div>
+      ${failedChipsHtml}
+      ${vlmSummaryHtml}
+      ${p0ListHtml}
+      ${minorListHtml}
+      ${beforeAfterHtml}
+      ${framesGridHtml}
+    </div>`;
+  }
+
   function _collectRejectionLogPaths(rej) {
     const out = [];
     const push = (val) => {
@@ -2473,7 +2718,26 @@ const executionBoard = (() => {
     const snap = snapArg && typeof snapArg === "object" ? snapArg : snapshot;
     if (!snap) return "";
     const { entries: waitingDispositionItems } = collectDispositionEntries(snap);
-    if (!waitingDispositionItems.length) return "";
+    const qaVisualReport = snap?.integration?.qa_final?.visual_report || null;
+    const hasQaVisualDisposition = Boolean(
+      qaVisualReport
+      && typeof qaVisualReport === "object"
+      && (
+        qaVisualReport.visual_disposition_required
+        || qaVisualReport.visual_gate_decision?.disposition_required
+      )
+    );
+    if (!waitingDispositionItems.length && !hasQaVisualDisposition) return "";
+    const projectIdForVisual = String(snap.project_id || selection?.project || "").trim();
+    if (!waitingDispositionItems.length && hasQaVisualDisposition) {
+      return `<section class="game-card" data-visual-disposition-card="1" style="padding:14px 16px;margin-bottom:12px;border:1px solid rgba(224,108,85,0.78);background:rgba(196,90,69,0.12);" aria-label="终检视觉评审待人工裁决">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;flex-wrap:wrap;">
+          <strong style="font-size:14px;color:#ffb4a4;">⚠ 终检视觉评审待人工裁决（WAITING_DISPOSITION）— 请核对下方截图与带坐标视觉缺陷</strong>
+          <span class="exec-note">防死循环护栏已暂停自动返工，可查看前后对比图后选择打回返工或继续处理</span>
+        </div>
+        ${renderVisualReportHtml(qaVisualReport, { projectId: projectIdForVisual })}
+      </section>`;
+    }
     if (!opts.skipModelFetch) {
       _ensureModelOptionsForEntries(snap, waitingDispositionItems);
     }
@@ -2533,6 +2797,15 @@ const executionBoard = (() => {
                 ? renderLastTotalRejectionHtml(groupRejection, {
                     projectId: snap.project_id || selection?.project || "",
                     groupId: gid,
+                  })
+                : "";
+              const itemVisualReport = it?.visual_report
+                || groupRejection?.visual_report
+                || (hasQaVisualDisposition ? qaVisualReport : null);
+              const itemVisualHtml = itemVisualReport
+                ? renderVisualReportHtml(itemVisualReport, {
+                    projectId: projectIdForVisual,
+                    compact: true,
                   })
                 : "";
               const artifactVersion = Number(it?.artifact?.version || 0);
@@ -2676,6 +2949,7 @@ const executionBoard = (() => {
                 <p class="exec-note" style="color:#ffd3c9;margin:4px 0 8px;">${esc(plainSummary)}</p>
                 ${failedListHtml}
                 ${groupRejectionHtml}
+                ${itemVisualHtml}
                 ${scenarioHintHtml}
                 ${aiErrHtml}
                 ${techDetailsHtml}
@@ -4197,6 +4471,7 @@ const executionBoard = (() => {
           ${qaNotes.length ? `<br>补充说明：${esc(qaNotes.join("；"))}` : ""}
           ${realEntryText}
           ${qaFindingsHtml}
+          ${renderVisualReportHtml(qa.visual_report, { projectId: snap.project_id || selection?.project || "" })}
         </div>`
       : "";
     const fin = integ.final_delivery;
@@ -5979,6 +6254,9 @@ const executionBoard = (() => {
       _isSyncableAuthBlocker,
       deriveSuggestedRejectGroups,
       buildSuggestedRejectReason,
+      buildVisualEvidenceUrl,
+      formatVisualBbox,
+      renderVisualReportHtml,
       computeQaFinalSig,
       syncQaFinalDrafts,
       getTotalDraftStateForTest: () => ({

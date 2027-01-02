@@ -489,8 +489,23 @@ class DeliberationEngine:
 
     def get_model_library(self) -> Dict[str, Any]:
         from .adapters.cli_adapter import detect_local_runtimes
+        from model_library import resolve_visual_polish_model
+        from se_contracts.model_pool import PoolModeError
 
         snap = self.model_library.get_snapshot()
+        resolved_vc = None
+        for source in (self.model_library, self.model_pool):
+            if source is None:
+                continue
+            try:
+                cand = resolve_visual_polish_model(source, allow_cli=False)
+                if isinstance(cand, dict):
+                    resolved_vc = {k: v for k, v in cand.items() if k != "api_key"}
+                    break
+            except PoolModeError:
+                continue
+        if resolved_vc is not None:
+            snap["visual_craft_resolved"] = resolved_vc
         snap["local_env"] = detect_local_runtimes()
         return snap
 
