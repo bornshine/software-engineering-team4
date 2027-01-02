@@ -344,14 +344,28 @@ class TestProducerContractPrompt(unittest.TestCase):
         self.assertIsNotNone(pack_task_context)
 
 
-class TestSysRebuttalMetricAndGenericProfile(unittest.TestCase):
-    def test_rebuttal_metric_is_observable_and_generic_profile_refutes_without_legacy_names(self) -> None:
-        from se_contracts.level2_qa import _apply_grounding_review, get_sys_rebuttal_metrics
+class TestGroundingReviewGeneric(unittest.TestCase):
+    def test_evidence_grounding_refutes_missing_file_but_preserves_semantic_finding(self) -> None:
+        from se_contracts.level2_qa import _apply_grounding_review
         from se_contracts.schemas import VerifyFinding
 
-        before = get_sys_rebuttal_metrics()
-        self.assertEqual(before["schema_version"], "sys-rebuttal-metric/v1")
-        self.assertTrue(before["transitional"])
+        present = VerifyFinding(
+            ac_id="SYS-003-AC1", result="FAIL", defect_type="IMPLEMENTATION",
+            evidence="缺失 game/src/main.js")
+        reviewed, discarded, notes = _apply_grounding_review(
+            [present],
+            excerpts=[{
+                "path": "game/src/main.js", "kind": "text",
+                "content": "export {};\n", "truncated": False,
+            }],
+            changed_files=["game/src/main.js"],
+        )
+        self.assertTrue(discarded)
+        self.assertEqual(reviewed[0].result, "PASS")
+        self.assertTrue(any("[grounding]" in note for note in notes))
+
+        # Project-specific SYS refutation has been removed: a semantic finding is
+        # preserved as FAIL unless deterministically refuted by evidence grounding.
         generic_doc = {
             "req_id": "SYS-003",
             "inputs": ["IN_TURN"],
@@ -371,17 +385,11 @@ class TestSysRebuttalMetricAndGenericProfile(unittest.TestCase):
         finding = VerifyFinding(
             ac_id="SYS-003-AC1", result="FAIL", defect_type="IMPLEMENTATION",
             evidence="未记录真实时长，仅凭 mode 判断，缺少真实时刻比较。")
-        reviewed, discarded, notes = _apply_grounding_review(
+        reviewed2, discarded2, _notes2 = _apply_grounding_review(
             [finding], excerpts=excerpts,
-            changed_files=["game/src/systems/sys-003/sys-003_system.json"],
-            task_kind=TaskKind.SYS, numeric_grounding_mode="warn",
-            replay_passed=True, scenarios_frozen=True)
-        after = get_sys_rebuttal_metrics()
-        self.assertGreater(after["triggered_clauses"], before["triggered_clauses"])
-        self.assertGreater(after["triggered_findings"], before["triggered_findings"])
-        self.assertTrue(any("[sys_rebuttal_metric]" in n for n in notes))
-        self.assertTrue(discarded)
-        self.assertEqual(reviewed[0].result, "PASS")
+            changed_files=["game/src/systems/sys-003/sys-003_system.json"])
+        self.assertEqual(discarded2, [])
+        self.assertEqual(reviewed2[0].result, "FAIL")
 
 
 if __name__ == "__main__":

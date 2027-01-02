@@ -22,9 +22,6 @@ from uuid import uuid4
 
 from execution_plane import StandaloneExecutionRuntime
 from execution_plane.integ_runtime import (
-    ACCEPTANCE_CRITERIA,
-    PRODUCE_RULES,
-    REVIEW_NOTE,
     acceptance_criteria_for,
     guidance_note_for,
     integ_params,
@@ -456,36 +453,11 @@ class Generic2DIntegRubricTest(unittest.TestCase):
                         entry["text"]
                         for entry in l2_contract.acceptance_criteria_for(l2_params)
                     ),
-                    l2_contract.PRODUCE_RULES,
-                    l2_contract.REVIEW_NOTE,
                 )
             )
             for terms in RUBRIC_KEYWORDS:
                 for term in terms:
                     self.assertIn(term, l2_text, (engine, "l2_contract", term))
-            self.assertEqual(
-                l2_contract.GENERIC_2D_QUALITY_RULES,
-                __import__(
-                    "execution_plane.integ_runtime", fromlist=["GENERIC_2D_QUALITY_RULES"]
-                ).GENERIC_2D_QUALITY_RULES,
-            )
-            self.assertEqual(
-                l2_contract.GENERIC_2D_QUALITY_REVIEW,
-                __import__(
-                    "execution_plane.integ_runtime", fromlist=["GENERIC_2D_QUALITY_REVIEW"]
-                ).GENERIC_2D_QUALITY_REVIEW,
-            )
-
-        # Legacy HTML INTEG prompt/review/AC constants also carry the rubric.
-        legacy_blobs = (
-            PRODUCE_RULES,
-            REVIEW_NOTE,
-            " ".join(entry["text"] for entry in ACCEPTANCE_CRITERIA),
-        )
-        for blob in legacy_blobs:
-            for terms in RUBRIC_KEYWORDS:
-                for term in terms:
-                    self.assertIn(term, blob, ("legacy", term))
 
 
 if __name__ == "__main__":

@@ -16,7 +16,6 @@ from execution_plane.integ_runtime import (
     HTML5_MEDIA_RUNTIME_TEMPLATE,
     PLATFORM_HTML5_MEDIA_RUNTIME_REL,
     PLATFORM_RULE_RUNTIME_REL,
-    PRODUCE_RULES,
     RULE_RUNTIME_TEMPLATE,
     produce_rules_for,
     provision_html5_platform_runtime,
@@ -554,20 +553,19 @@ class TestIntegRuntimeProvisioningAndPrompts(unittest.TestCase):
                 "required_files": ["game/src/main.js"],
             }
         )
-        for text in (PRODUCE_RULES, html_rules):
-            for needle in (
-                "html5_media_runtime.mjs",
-                "createMediaAssetBank",
-                "createPlayableGameHost",
-                "canonInput",
-                "Image/drawImage",
-                "AudioContext",
-                "canvas.dataset.activeArt",
-                "canvas.dataset.activeAudio",
-                "requestAnimationFrame",
-                "RuntimeKernel",
-            ):
-                self.assertIn(needle, text, needle)
+        for needle in (
+            "html5_media_runtime.mjs",
+            "createMediaAssetBank",
+            "createPlayableGameHost",
+            "canonInput",
+            "Image/drawImage",
+            "AudioContext",
+            "canvas.dataset.activeArt",
+            "canvas.dataset.activeAudio",
+            "requestAnimationFrame",
+            "RuntimeKernel",
+        ):
+            self.assertIn(needle, html_rules, needle)
 
         for needle in (
             "min-height: 100vh",

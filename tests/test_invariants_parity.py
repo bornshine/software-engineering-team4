@@ -390,5 +390,39 @@ class CrossLayerParityTests(unittest.TestCase):
             self.assertIn("SE_SMOKE_REQ_IDS", src, f"{label} 缺少 SE_SMOKE_REQ_IDS 作用域隔离")
 
 
+class LegacyRuntimeCleanupParityTests(unittest.TestCase):
+    def test_integ_runtime_legacy_project_constants_and_hints_removed(self) -> None:
+        """Batch 4a: 顶层西游硬编码常量/遗留 SYS 反驳/领域提示已彻底移除并保持 L2/L3 同源。"""
+        from se_contracts import context, integ_runtime_contract, level2_qa
+        from execution_plane import integ_runtime
+
+        for module in (integ_runtime_contract, integ_runtime):
+            for name in (
+                "ACCEPTANCE_CRITERIA",
+                "PRODUCE_RULES",
+                "REVIEW_NOTE",
+                "REAL_SYSTEM_DECLARATIONS",
+                "SCOPE_OVERRIDE",
+                "GUIDANCE_NOTE",
+            ):
+                self.assertFalse(hasattr(module, name), f"{module.__name__} 仍残留 {name}")
+        self.assertEqual(integ_runtime.WRITE_SCOPE, integ_runtime_contract.WRITE_SCOPE)
+        self.assertEqual(
+            integ_runtime.build_task(["SYS-001"]).guidance_notes,
+            integ_runtime_contract.build_runtime_integration_task(["SYS-001"]).guidance_notes,
+        )
+        self.assertFalse(hasattr(level2_qa, "SYS_QA_GUIDANCE"))
+        self.assertFalse(hasattr(level2_qa, "get_sys_rebuttal_metrics"))
+        self.assertFalse(hasattr(context, "_FRAME_PRIORITY_SEMANTICS_HINT"))
+        self.assertFalse(hasattr(context, "_CONTRACT_ACTION_EVENT_MAPPING_HINTS"))
+        self.assertEqual(
+            context.contract_hints_for(
+                {"ST_WATER_CURSE_STAGE", "ST_COURT_SUSPICION"},
+                None,
+            ),
+            {},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -41,7 +41,6 @@ from .contract_checks import (
 )
 from . import integ_runtime_contract as _integ_contract
 from .model_pool import normalize_model_bare_name
-from .numeric_grounding import NumericGroundingConfig, extract_numbers
 from .state_owner import safe_temp_dir
 from .schemas import (
     FAILURE_CATEGORY_VALUES,
@@ -228,7 +227,6 @@ _L2_QA_RULE_SOURCE_FUNCS = (
     "_refute_package_script_claim",
     "_refute_missing_file_claim",
     "_refute_content_mismatch_claim",
-    "_refute_sys_contract_claim",
     "_split_claim_clauses",
     "_apply_grounding_review",
     "build_l2_review_messages",
@@ -2779,23 +2777,7 @@ def _refute_content_mismatch_claim(
     return f"声称文件内容包含 {refuted_literals!r}，但提供的摘录中未出现该片段"
 
 
-# SYS 契约口径单一事实源：build_l2_review_messages 的 sys_guidance 与下方
-# _refute_sys_contract_claim 程序化复核共用同一文本/数值，提示词口径与
-# 剔除口径不漂移。QA 模型无视提示词、按真实时刻/数值出处/场景覆盖反复
-# 误杀符合约定的 SYS 产物时，复核只剔除与明文约定直接矛盾的 clause；
-# 具体行为错误（未触发/数值不符等）一律保留 FAIL，不降验收标准。
-SYS_QA_GUIDANCE = (
-    "SYS 声明式系统验收口径（与生产者/QA 场景作者共享，2026-12-20）："
-    "system.json 的 transitions 是声明式规则，回放器不提供真实时刻/时长，"
-    "按压时长分支靠 on_input 的 mode 区分（mode=similar 触发惩罚、mode=dissimilar 或无 mode 不惩罚）；"
-    "历史按压序列/跨动作节奏判断同样由场景 mode 编码承载，声明式产物不维护真实历史序列，不得以未维护历史序列判 FAIL；"
-    "数值约定：阻力基线1.0、惩罚+1、推进量0.5/阻力（1->0.5、2->0.25、3->0.125，钳制[0,1]，达1转终局并发完成事件）。"
-    "符合该约定的常量赋值不是硬编码作弊，不得以未用真实时刻计算时长为由判 FAIL；"
-    "按回放行为与契约状态/事件是否正确判定。"
-    "注意：steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
-    "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出。"
-)
-#: 通用 SYS QA 口径（非遗留题材项目）：数值/阈值一律以编译验收契约与 requirement 为准。
+#: 通用 SYS QA 口径：数值/阈值一律以编译验收契约与 requirement 为准。
 SYS_QA_GUIDANCE_GENERIC = (
     "SYS 声明式系统验收口径（通用，契约驱动）："
     "system.json 的 transitions 是声明式规则，回放器不提供真实时刻/时长，"
@@ -2805,25 +2787,6 @@ SYS_QA_GUIDANCE_GENERIC = (
     "按批准场景回放行为与契约状态/事件是否正确判定，不得以未维护真实时长/历史序列判 FAIL。"
     "注意：steps[].actions[].inject_event 仅是测试框架注入的外部刺激事件，"
     "不是本系统发射的输出事件；严禁把 inject_event 误判为本系统产出。"
-)
-# 遗留 SYS 反驳子系统（xiyou / door_progress / se_drive 白名单）已隔离至
-# se_contracts/_legacy_sys_rebuttal.py；此处原样 re-export 以保持兼容，并确保
-# _L2_QA_RULE_SOURCE_FUNCS 中的 _refute_sys_contract_claim 仍可被
-# get_l2_rule_implementation_digest() 正常 inspect.getsource() 哈希。
-from ._legacy_sys_rebuttal import (
-    SYS_REBUTTAL_TRANSITIONAL,
-    _SYS_AGREED_INCREMENTS,
-    _SYS_AGREED_NUMBERS,
-    _SYS_CONCRETE_DEFECT_RE,
-    _SYS_COVERAGE_CLAIM_RE,
-    _SYS_DEPENDENT_CONCLUSION_RE,
-    _SYS_DURATION_CLAIM_RE,
-    _SYS_NUMERIC_PROVENANCE_RE,
-    _SYS_REBUTTAL_METRIC,
-    _is_legacy_xiyou_sys_context,
-    _refute_sys_contract_claim,
-    _sys_artifact_facts,
-    get_sys_rebuttal_metrics,
 )
 
 
@@ -2854,11 +2817,6 @@ def _apply_grounding_review(
     *,
     excerpts: List[Dict[str, Any]],
     changed_files: List[str],
-    task_kind: Any = None,
-    numeric_grounding_mode: Optional[str] = None,
-    replay_passed: bool = False,
-    scenarios_frozen: bool = False,
-    structured_verdict_acs: Optional[set[str]] = None,
 ) -> Tuple[List[VerifyFinding], List[Dict[str, Any]], List[str]]:
     """程序化复核 L2 QA 确定性指控，剔除无根据的 FAIL 依据，保留有根据的 FAIL。"""
     known_paths = {_norm_rel_path(p) for p in changed_files if _norm_rel_path(p)}
@@ -2889,34 +2847,14 @@ def _apply_grounding_review(
             continue
         evaluated: List[List[Any]] = []
         refuted_package_any = False
-        refuted_sys_any = False
         package_tokens: List[str] = []
-        sys_facts = _sys_artifact_facts(text_excerpts, finding.ac_id)
         for clause in clauses:
             pkg_reason = _refute_package_script_claim(clause, package_entries, known_paths)
-            sys_reason = None if finding.ac_id in (structured_verdict_acs or ()) else _refute_sys_contract_claim(
-                clause,
-                ac_id=finding.ac_id,
-                task_kind=task_kind,
-                facts=sys_facts,
-                numeric_grounding_mode=numeric_grounding_mode,
-                replay_passed=replay_passed,
-                scenarios_frozen=scenarios_frozen,
-            )
-            if sys_reason:
-                _SYS_REBUTTAL_METRIC["triggered_clauses"] += 1
-                bucket = str(sys_reason)[:80]
-                _SYS_REBUTTAL_METRIC["triggered_by_reason"][bucket] = (
-                    _SYS_REBUTTAL_METRIC["triggered_by_reason"].get(bucket, 0) + 1)
             reason = (
                 pkg_reason
                 or _refute_missing_file_claim(clause, package_entries, known_paths)
                 or _refute_content_mismatch_claim(clause, text_excerpts)
-                or sys_reason
             )
-            if sys_reason and reason == sys_reason:
-                refuted_sys_any = True
-                _SYS_REBUTTAL_METRIC["triggered_findings"] += 1
             if pkg_reason:
                 refuted_package_any = True
                 for token in _extract_claimed_script_names(clause) + _extract_claimed_script_targets(clause):
@@ -2932,15 +2870,6 @@ def _apply_grounding_review(
                     token and token in clause for token in package_tokens
                 ):
                     item[1] = "与已被证伪的 package.json scripts 指控存在依赖关系"
-        if refuted_sys_any:
-            for item in evaluated:
-                if item[1]:
-                    continue
-                clause = item[0]
-                if _SYS_DEPENDENT_CONCLUSION_RE.search(clause) and not (
-                    _SYS_CONCRETE_DEFECT_RE.search(clause)
-                ):
-                    item[1] = "与已被 SYS 契约口径反驳的指控存在依赖关系的泛化结论"
         kept: List[str] = []
         dropped: List[Tuple[str, str]] = []
         for clause, reason in evaluated:
@@ -2983,7 +2912,6 @@ def _apply_grounding_review(
             )
     if discarded:
         notes.append("[grounding] discarded_findings=" + json.dumps(discarded, ensure_ascii=False))
-    notes.append("[sys_rebuttal_metric] " + json.dumps(get_sys_rebuttal_metrics(), ensure_ascii=False))
     return reviewed, discarded, notes
 
 
@@ -3143,7 +3071,7 @@ def build_l2_review_messages(
                 "不得仅因 initial_state 或规则引用此类内部键而判契约外状态或接口不合契约。"
             )
     if task.kind == TaskKind.SYS:
-        sys_guidance = SYS_QA_GUIDANCE if _is_legacy_xiyou_sys_context(ctx) else SYS_QA_GUIDANCE_GENERIC
+        sys_guidance = SYS_QA_GUIDANCE_GENERIC
     else:
         sys_guidance = ""
     if payload_obj.get("deterministic_verified_acs"):
@@ -3828,26 +3756,6 @@ def run_level2_qa(
     # （与 level1 同一配置解析；L1 未记录模式时按环境默认 warn），场景是否
     # 批准冻结由调用方显式断言（默认 False，不凭空放行覆盖类指控）。
     l1_details = l1_report.details if isinstance(l1_report.details, dict) else {}
-    numeric_detail = l1_details.get("numeric_grounding")
-    numeric_mode = (
-        str(numeric_detail.get("mode") or "").strip().lower()
-        if isinstance(numeric_detail, dict)
-        else str(ctx.get("numeric_grounding_mode") or "")
-    ) or NumericGroundingConfig.from_env().mode
-    replay_detail = l1_details.get("sys_replay")
-    per_scenario = (
-        replay_detail.get("per_scenario_results")
-        if isinstance(replay_detail, dict)
-        else None
-    )
-    replay_passed = bool(
-        isinstance(replay_detail, dict)
-        and str(replay_detail.get("run_mode") or "") != "NONE"
-        and not replay_detail.get("errors")
-        and isinstance(per_scenario, list)
-        and per_scenario
-        and all(isinstance(item, dict) and item.get("passed") for item in per_scenario)
-    )
     contract_items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
     contract_evidence = collect_contract_evidence(ctx, l1_details) if contract_items else {}
     contract_eval = evaluate_contract_items(contract_items, contract_evidence) if contract_items else None
@@ -3855,11 +3763,6 @@ def run_level2_qa(
         norm_findings,
         excerpts=api_excerpts,
         changed_files=effective_files,
-        task_kind=task.kind,
-        numeric_grounding_mode=numeric_mode,
-        replay_passed=replay_passed,
-        scenarios_frozen=approved_scenarios_frozen,
-        structured_verdict_acs={v["ac_id"] for v in (contract_eval or {}).get("verdicts", [])},
     )
     remaining_fail = any(f.result == "FAIL" for f in norm_findings)
     decision = "FAIL" if remaining_fail else decision_values
@@ -3869,27 +3772,6 @@ def run_level2_qa(
         grounding_override = True
     # L2-4：确定性契约预检 + 结构化 contract_checks 校验（仅真实 API 审阅；无
     # output_contract 的旧手写上下文 gate_active=False，保持旧行为）。
-    _sys_facts = _sys_artifact_facts(
-        {
-            _norm_rel_path(e.get("path")): {
-                "content": str(e.get("content") or ""),
-                "truncated": bool(e.get("truncated")),
-            }
-            for e in api_excerpts
-            if isinstance(e, dict) and e.get("kind") == "text"
-        },
-        f"{task.req_id}-AC1",
-    )
-    _sys_verified = bool(
-        task.kind == TaskKind.SYS
-        and replay_passed
-        and approved_scenarios_frozen
-        and _sys_facts
-        and _sys_facts["mode_similar"]
-        and _sys_facts["increments_agreed"]
-        and _sys_facts["terminal"]
-        and _sys_facts["has_se_drive"]
-    )
     decision, norm_findings, gate_notes, _contract_gate = _apply_l2_contract_gate(
         task=task,
         ctx=ctx,
@@ -3900,7 +3782,6 @@ def run_level2_qa(
         findings=norm_findings,
         decision=decision,
         acs=acs,
-        sys_facts_verified=_sys_verified,
         contract_evaluation=contract_eval,
         bundle=bundle,
     )
@@ -4807,7 +4688,6 @@ def _apply_l2_contract_gate(
     findings: List[VerifyFinding],
     decision: str,
     acs: List[Dict[str, Any]],
-    sys_facts_verified: bool = False,
     contract_evaluation: Optional[Dict[str, Any]] = None,
     bundle: Any = None,
 ) -> Tuple[str, List[VerifyFinding], str, Dict[str, Any]]:
@@ -4832,13 +4712,6 @@ def _apply_l2_contract_gate(
                 "overridden_by": "deterministic_evidence",
             }
             checks[key] = det_value
-    # 波36 实证：确定性回放+产物事实确证落地时，可覆盖 requirement_landed 自述。
-    if sys_facts_verified and checks.get("requirement_landed") is False:
-        checks["requirement_landed"] = True
-        self_report_overrides.setdefault("requirement_landed", {
-            "qa_self_report": False, "deterministic": True,
-            "overridden_by": "sys_artifact_facts_and_replay",
-        })
     false_keys = [k for k, v in checks.items() if v is False]
     if false_keys:
         problems.append("QA 自述 contract_checks 未通过项: " + ", ".join(false_keys))

@@ -37,14 +37,11 @@ INTEG_RUNTIME_AC4_TEXT = (
     "等字眼机械判 FAIL；真正骨架残留或运行时未实现占位仍须拒绝。"
 )
 
-#: 与 execution_plane.integ_runtime.WRITE_SCOPE 逐项一致（精确到文件/目录）。
+#: 与 execution_plane.integ_runtime.WRITE_SCOPE 逐项一致（通用 2D 运行时入口与
+#: 写域目录；具体模块目录可由 runtime_write_scope 按项目 GDD 收窄）。
 WRITE_SCOPE: List[str] = [
     "game/src/main.js",
     "game/index.html",
-    "game/src/modules/input_handler.js",
-    "game/src/modules/contract_registry.js",
-    "game/src/modules/game_state.js",
-    "game/src/modules/renderer.js",
     "game/src/modules/",
     "game/tests/integration/",
 ]
@@ -155,16 +152,16 @@ HTML_PLAYABILITY_PROBE_CONTRACT = (
     + HTML_REPEAT_TO_TERMINAL_REQUIREMENT
 )
 
-#: 联调生产/审校提示的通用 2D 质量硬要求（与 L3 同源镜像）。
-PRODUCE_RULES = GENERIC_2D_QUALITY_RULES
-REVIEW_NOTE = GENERIC_2D_QUALITY_REVIEW
-
-GUIDANCE_NOTE = (
-    "INTEG-RUNTIME 正式联调包：把全部已合入 SYS 系统声明与叙事/美术/音频 "
-    "generated 索引真正接入运行时入口（main.js 不再是 TECH 骨架占位）。"
-    "只消费 *_system.json / generated 索引 / module_binding，禁止改写它们；"
-    "反馈选择按索引 binds/when 通用解析，禁止硬编码 line/asset id。"
-    + GENERIC_2D_QUALITY_GUIDANCE
+#: SYS 任务 build_output_contract 专属声明编写规则键；INTEG-RUNTIME 禁写
+#: *_system.json，enrich_context 必须清除这些残留规则。
+_SYS_DECLARATION_CONTRACT_KEYS = (
+    "initial_state_rule",
+    "transitions_rule",
+    "frame_policy_rule",
+    "contract_grounding_rule",
+    "contract_id_array_rule",
+    "scenario_vocabulary",
+    "symbol_rule",
 )
 
 GODOT_WRITE_SCOPE: List[str] = [
@@ -419,12 +416,17 @@ def integ_params(session: Any = None, bundle: Any = None) -> Dict[str, Any]:
 
 
 def guidance_note_for(params: Dict[str, Any]) -> str:
-    sys_ids = params.get("system_req_ids") or []
+    raw_sys_ids = params.get("system_req_ids")
+    sys_ids = list(raw_sys_ids or [])
     if params.get("engine_family") == "godot":
         entry = "Godot 主场景（game/scenes/main.tscn + game/src/main.gd）"
     else:
         entry = "运行时入口（game/src/main.js）"
-    if sys_ids:
+    if raw_sys_ids is None:
+        systems = (
+            f"按项目实际需求与契约面，把已合入 SYS 系统声明（如有）与叙事/美术/音频 "
+            f"generated 索引真正接入{entry}。")
+    elif sys_ids:
         systems = f"把已合入 SYS 系统声明（{'、'.join(sys_ids)}）与叙事/美术/音频 generated 索引真正接入{entry}。"
     else:
         systems = (
@@ -436,6 +438,15 @@ def guidance_note_for(params: Dict[str, Any]) -> str:
         "反馈选择按索引 binds/when 通用解析，禁止硬编码 line/asset id。"
         + GENERIC_2D_QUALITY_GUIDANCE
     )
+
+
+def default_guidance_for(engine: Any = None) -> str:
+    """任务记录模板（尚无 session/bundle）使用的通用 guidance 文本。"""
+    return guidance_note_for({
+        "engine": engine,
+        "engine_family": engine_family(engine),
+        "system_req_ids": None,
+    })
 
 
 def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
@@ -499,8 +510,9 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
             f"集成测试闭环：必交付 {test_file}，构造纯运行时核心后注入开局"
             "事件（以 state_event_contract/需求为准）并喂入输入序列，断言"
             f"共享状态真实变化且{media}反馈由 generated 索引解析选出（非空、"
-            "来自索引条目），失败以非零退出码结束；改版整包替换漏交该文件"
-            "即删除旧测试，静态门整包拒绝。systems 只能用真实声明：该测试"
+            "来自索引条目），失败以非零退出码结束；静态门按平台合并后的整包"
+            "校验必备文件（增量返工模式下未改动写域文件由平台自动保留合并，"
+            "可显式 delete_paths 删除），缺必备文件整包拒绝。systems 只能用真实声明：该测试"
             "须加载 " + " 与 ".join(declarations) + " 原文件，集成测试文件"
             "禁止内嵌 transitions/on_input/on_event 自造声明定义（静态门"
             "整包拒绝并点名）；按真实声明逐条断言 "
@@ -516,8 +528,9 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
             f"集成测试闭环：必交付 {test_file}，断言入口可加载、已合入内容"
             f"（叙事需求 {'、'.join(nar_ids) if nar_ids else '无'} 等）经 "
             f"generated 索引解析选出{media}反馈（非空、来自索引条目），失败"
-            "以非零退出码结束；改版整包替换漏交该文件即删除旧测试，静态门"
-            "整包拒绝。本项目无 SYS：测试不得内嵌 transitions/on_input/"
+            "以非零退出码结束；静态门按平台合并后的整包校验必备文件"
+            "（增量返工模式下未改动写域文件由平台自动保留合并，可显式 "
+            "delete_paths 删除），缺必备文件整包拒绝。本项目无 SYS：测试不得内嵌 transitions/on_input/"
             "on_event 自造系统声明，也不得断言不存在的系统状态变化。")
         ac5 = (
             "索引数据驱动接入：本项目无 SYS 系统需求，不得编造系统声明/"
@@ -576,6 +589,8 @@ def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, 
             "inputs": [{"id": i.id, "req_id": i.req_id} for i in contract.inputs],
         }
     out = dict(ctx.get("output_contract") or {})
+    for key in _SYS_DECLARATION_CONTRACT_KEYS:
+        out.pop(key, None)
     out["required_files"] = list(params["required_files"])
     out["max_files"] = max(int(out.get("max_files") or 0), 16)
     out.pop("transitions_rule", None)
@@ -591,12 +606,14 @@ def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, 
             "自造系统声明，不得编造系统逻辑。")
     out["notes"] = (
         "必交付 " + "、".join(params["required_files"])
-        + "；整包替换漏交即删除旧文件、静态门整包拒绝。"
+        + "；静态门按平台合并后的整包校验，缺必备文件整包拒绝"
+        + "（增量返工模式下未改动写域文件由平台自动保留合并，可显式 "
+        "delete_paths 删除旧文件）。"
         + declaration_note
         + "核心放写域内（" + "、".join(params["write_scope"]) + "）。")
     ctx["output_contract"] = out
-    notes = [n for n in (ctx.get("guidance_notes") or []) if n != GUIDANCE_NOTE]
     guidance = guidance_note_for(params)
+    notes = [n for n in (ctx.get("guidance_notes") or []) if n != guidance]
     if guidance not in notes:
         notes.append(guidance)
     ctx["guidance_notes"] = notes
@@ -632,5 +649,5 @@ def build_runtime_integration_task(production_ids: Iterable[str], engine=None) -
         priority="P0",
         depends_on=production_task_ids(production_ids),
         writable_paths=list(runtime_write_scope(engine)),
-        guidance_notes=[GUIDANCE_NOTE],
+        guidance_notes=[default_guidance_for(engine)],
     )

@@ -482,14 +482,13 @@ class MatcherRegistryAndVerdictOwnerT4Test(unittest.TestCase):
             self.assertIn("AUD-001-AC2", payload2.get("deterministic_verified_acs", []))
             self.assertIn("已由确定性门验真", messages2[0]["content"])
 
-        # 结构化 verdict AC 不走 _refute_sys_contract_claim 过渡兜底。
+        # 通用 grounding 复核只剔除可由证据证伪的指控，保留语义判断。
         finding = VerifyFinding(
             ac_id="AUD-001-AC2", result="FAIL",
             evidence="单次循环时长 3 秒不满足要求，因为实现用了文件缓存而非实时解码。",
             fix_hint="改为实时解码")
         reviewed, discarded, _notes = _apply_grounding_review(
-            [finding], excerpts=[], changed_files=[],
-            task_kind=TaskKind.AUD, structured_verdict_acs={"AUD-001-AC2"})
+            [finding], excerpts=[], changed_files=[])
         self.assertEqual(len(discarded), 0)
         self.assertEqual(reviewed[0].result, "FAIL")
 

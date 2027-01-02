@@ -23,7 +23,6 @@ from execution_plane.ai import (
     default_reasoning_guard_chars,
 )
 from execution_plane.integ_runtime import (
-    PRODUCE_RULES,
     collect_reference,
     produce_rules_for,
 )
@@ -46,12 +45,11 @@ class TestIntegContractGuidanceAndReference(unittest.TestCase):
                 "game/tests/integration/main_dom_smoke.test.mjs",
             ],
         })
-        for rules in (PRODUCE_RULES, html_rules):
-            self.assertIn("canonInput(str)", rules)
-            self.assertIn("[object Object]", rules)
-            self.assertIn("emitted", rules)
-            self.assertIn("rt.tick(state, dtMs)", rules)
-            self.assertIn("stepFrame", rules)
+        self.assertIn("canonInput(str)", html_rules)
+        self.assertIn("[object Object]", html_rules)
+        self.assertIn("emitted", html_rules)
+        self.assertIn("rt.tick(state, dtMs)", html_rules)
+        self.assertIn("stepFrame", html_rules)
 
     def test_collect_reference_includes_readonly_rule_runtime(self) -> None:
         with tempfile.TemporaryDirectory(prefix="se-ref-rr-") as tmp:

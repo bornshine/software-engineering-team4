@@ -1,9 +1,9 @@
 """正式运行时联调包（INTEG-RUNTIME）定义：组/任务/写域/提示/上下文注入。
 
-背景：TECH-001 骨架的 main.js 是占位接线，SYS-001/SYS-002 系统声明与
+背景：TECH-001 骨架的 main.js 是占位接线，已合入的 SYS 系统声明与
 叙事/美术/音频 generated 索引从未真正接入运行时，QA-FINAL 因此打回
-「运行时未联调」。既有 INTEG-GDD-M01/M02 只是控制面接收边界（写域只有
-modules/<gdd>/ 与 tests/integration/<gdd>/），没有生产组能改运行时入口。
+「运行时未联调」。既有 INTEG-GDD-* 控制面任务只覆盖模块边界，没有生产组
+能改运行时入口。
 
 本模块把联调做成正式任务包：TG-INTEG-RUNTIME 组 + INTEG-RUNTIME 任务
 （system 工种），走与其它组完全相同的 生产 -> 审校 -> 候选 -> 总合流
@@ -13,9 +13,9 @@ modules/<gdd>/ 与 tests/integration/<gdd>/），没有生产组能改运行时�
 - gdd_ref=None 使总合流不重写 module_binding、不跑 INTEG-<module> L1
   （那两个控制面节点保持原样），generated 索引照常由合流器再生。
 
-写域精确到文件：运行时入口与四个运行时模块文件 + gdd-m01 模块目录 +
-集成测试目录。系统声明（*_system.json）、generated 索引、module_binding
-与 contracts 明确禁写——联调只消费它们，不改它们。
+写域：运行时入口文件 + modules/ 运行时模块目录 + 集成测试目录。系统声明
+（*_system.json）、generated 索引、module_binding 与 contracts 明确禁写——
+联调只消费它们，不改它们。
 """
 
 from __future__ import annotations
@@ -38,6 +38,11 @@ from se_contracts.integ_runtime_contract import (
     CHECKPOINT,
     ENTRY_INITIAL_STATE_CONTRACT,
     FORBIDDEN_PATHS,
+    GENERIC_2D_QUALITY_AC_SUMMARY,
+    GENERIC_2D_QUALITY_GUIDANCE,
+    GENERIC_2D_QUALITY_REVIEW,
+    GENERIC_2D_QUALITY_RULES,
+    GODOT_FINISH_RULE,
     GODOT_FORBIDDEN_PATHS,
     GODOT_REQUIRED_FILES,
     GODOT_REQUIRED_TEST_FILES,
@@ -52,8 +57,15 @@ from se_contracts.integ_runtime_contract import (
     TASK_ID,
     TITLE,
     WRITE_SCOPE,
+    acceptance_criteria_for,
+    default_guidance_for,
+    declaration_paths_for as _declaration_paths,
     engine_family,
+    enrich_context,
     forbidden_paths_for,
+    guidance_note_for,
+    integ_acceptance_criteria,
+    integ_params,
     is_runtime_managed_forbidden,
     required_files_for,
     required_test_files_for,
@@ -144,245 +156,8 @@ def provision_html5_platform_runtime(workspace: Path) -> List[str]:
         written.append(rel)
     return written
 
-#: 真实系统声明（集成测试唯一合法声明来源）：runtime_integration 必须
-#: 加载这两个原文件注入纯核心，禁止在测试里内嵌自造 transitions/
-#: on_input/on_event 声明。2026-12-17 实证：内嵌假声明把
-#: IN_SPRING_SAMPLE_SAMPLE（T04/T05）写成涨阶，与真实 SYS-001
-#: （T04 隐瞒 +1、T07 真品试样破咒归 0 锁定）矛盾，node 门
-#: stage 3!==0，且生产模型改版时反复复制旧测试里的假声明——
-#: 靠提示自觉挡不住，静态门确定性拒绝。
-REAL_SYSTEM_DECLARATIONS: List[str] = [
-    "game/src/systems/sys-001/sys-001_system.json",
-    "game/src/systems/sys-002/sys-002_system.json",
-]
-
 INTEGRATION_TEST_DIR = "game/tests/integration/"
 RUNTIME_TEST_FILE = REQUIRED_TEST_FILES[0]
-
-ACCEPTANCE_CRITERIA: List[Dict[str, str]] = [
-    {"ac_id": f"{TASK_ID}-AC1", "text": (
-        "构建/冒烟不回归：总合流 INTEG.BUILD.SMOKE 实跑通过，"
-        "game/index.html 以 script 标签引用 ./src/main.js，现有 build/smoke "
-        "脚本断言的骨架事实（契约 ID 声明等）保持等价成立。")},
-    {"ac_id": f"{TASK_ID}-AC2", "text": (
-        "Node 集成测试闭环：必交付 game/tests/integration/"
-        "runtime_integration.test.mjs（可直接 node 运行），构造纯运行时核心"
-        "后注入开局事件并喂入输入序列，断言共享状态真实变化且叙事/美术/"
-        "音频反馈由 generated 索引解析选出（非空、来自索引条目），失败以"
-        "非零退出码结束；改版整包替换漏交该文件即删除旧测试，静态门整包"
-        "拒绝。systems 只能用真实声明：该测试须 fs read+JSON.parse（或 "
-        "import）加载 game/src/systems/sys-001/sys-001_system.json 与 "
-        "game/src/systems/sys-002/sys-002_system.json 原文件，集成测试"
-        "文件禁止内嵌 transitions/on_input/on_event 自造声明定义（静态门"
-        "整包拒绝并点名）；按真实声明断言 SYS-001 语义（隐瞒涨阶、真品"
-        "试样破咒归 0 锁定）与 SYS-002 疑心算术。")},
-    {"ac_id": f"{TASK_ID}-AC3", "text": (
-        "入口可加载：main.js 顶层 DOM 访问带 typeof document/window 环境"
-        "守卫，Node 直接 import 不崩；必交付 game/tests/integration/"
-        "main_dom_smoke.test.mjs，带 DOM 桩（document/window/canvas/"
-        "fetch）冒烟 import 并初始化不抛错；漏交静态门整包拒绝；"
-        "并满足真实入口契约 real-entry/v1（game-start 按钮 + data-game-state "
-        "精确 5 值，业务阶段写 data-game-phase，点击驱动真实玩法推进到 won/lost）。"
-        + ENTRY_INITIAL_STATE_CONTRACT
-        + HTML_MAIN_EXPORT_CONTRACT
-        + HTML_PLAYABILITY_PROBE_CONTRACT)},
-    {"ac_id": f"{TASK_ID}-AC4", "text": INTEG_RUNTIME_AC4_TEXT},
-    {"ac_id": f"{TASK_ID}-AC5", "text": (
-        "全系统与索引数据驱动接入：全部已合入 SYS 系统声明（SYS-001 与 "
-        "SYS-002 都在内）注册进统一 systems 数组并在同一共享状态上推进；"
-        "叙事/美术/音频反馈按 generated 索引的 binds/when 通用解析，"
-        "不硬编码任何具体 line_id/asset_id/台词文本。 "
-        "通用 2D 质量硬要求（HTML5 / Godot 均适用）：独立视觉图层分离与退出态清层（含退出瞬态）；"
-        "待机提示与输入设备模式一致；音频模块真实接入与多声道门控（重开/静音 stop() 截断尾音）；"
-        "主循环帧步进与原始按键边沿解耦（含倒计时与空闲帧）；生成索引同时兼容字典型与数组型 binds 及 variant。")},
-    {"ac_id": f"{TASK_ID}-AC6", "text": (
-        "输入适配与路径正确：玩家输入经统一适配层转换为契约输入 "
-        "{input: id, seq}（按 integ_reference 实际契约/输入模块形状适配，"
-        "禁止臆造不存在的导出名），seq 单调递增且由状态推导；索引 file 路径剥掉 "
-        "game/ 前缀后相对 index.html 解析。"
-        + ENTRY_INITIAL_STATE_CONTRACT
-        + HTML_MAIN_EXPORT_CONTRACT)},
-]
-
-#: 通用 2D 联调生产质量硬要求（HTML5 / Godot 均适用，零项目特判）。
-GENERIC_2D_QUALITY_RULES = (
-    "【通用 2D 联调质量硬要求（HTML5 / Godot 均适用，必须全部满足）】"
-    "1) 独立视觉图层防遮挡与退出态清层：背景、主视觉/指示器、动效/残影、状态特效覆盖层、结算徽标必须使用独立节点或独立图层，"
-    "严禁将全部非背景资产混写进同一覆盖层精灵或按宽泛路径子串匹配误覆写主视觉节点；"
-    "退出瞬态、危险态、结算态时必须显式隐藏或清空对应覆盖层，确保特效与结果文案不遮挡核心判定/读数区。"
-    "2) 待机提示与输入设备模式一致：待机提示文案仅在待机阶段显示，进入玩法阶段立即清空且不与叙事标签重复；"
-    "键盘与触屏/鼠标输入必须在事件入口实时维护设备模式状态，按当前设备差异渲染按钮与提示文案。"
-    "3) 音频模块真实接入与多声道门控：若项目已交付独立音频反馈系统模块（如 src/systems/ 下的音频模块），主入口必须真实加载接入而不得漏接；"
-    "循环音须拆分背景/持续操作/警报独立声道，并受音频解锁门控、静音开关与玩法阶段约束；"
-    "重开或静音时必须立即调用一次性音效播放器的 stop() 截断残余尾音。"
-    "4) 主循环帧步进与原始按键边沿解耦：持续时间推进、固定视觉抽帧节拍与原始按下/松手/短按边沿事件必须解耦，"
-    "严禁在每次原始按下或松手时重复整秒扣减倒计时，严禁在空闲帧伪造松手事件；视觉抽帧须随节拍真实推进，快速连点不得异常加速倒计时。"
-    "5) 生成索引 binds 兼容：消费 game/src/generated/*_index.json 时必须同时兼容字典型与数组型 binds 以及 variant 条件表达。"
-)
-
-#: 通用 2D 联调单组审校清单（AI.REVIEW.v1，HTML5 / Godot 均适用）。
-GENERIC_2D_QUALITY_REVIEW = (
-    "【通用 2D 联调质量审校清单（HTML5 / Godot 均适用，逐项核对，任一缺失判 FAIL）】"
-    "1) 独立视觉图层与退出态清层：背景、主视觉/指示器、动效/残影、状态特效覆盖层、结算徽标是否各用独立节点/图层，"
-    "有无把全部非背景资产混写进同一覆盖层精灵或按宽泛路径子串匹配误覆写主视觉节点；"
-    "退出瞬态、危险态、结算态时是否显式隐藏或清空对应覆盖层，特效与结果词是否遮挡核心判定/读数区。"
-    "2) 待机提示与输入设备模式：待机提示文案是否仅在待机阶段显示、进入玩法阶段立即清空且不与叙事标签重复；"
-    "键盘与触屏/鼠标输入是否在事件入口实时维护设备模式状态并按当前设备差异渲染按钮与提示文案。"
-    "3) 音频模块真实接入与多声道门控：若已交付独立音频反馈系统模块（如 src/systems/ 下的音频模块），主入口是否真实加载接入；"
-    "循环音是否拆分背景/持续操作/警报独立声道并受音频解锁门控、静音开关与玩法阶段约束；"
-    "重开或静音时是否立即调用一次性音效播放器 stop() 截断残余尾音。"
-    "4) 主循环帧步进与按键边沿解耦：持续时间推进、固定视觉抽帧节拍与原始按下/松手/短按边沿是否解耦，"
-    "有无在每次原始按下或松手时重复整秒扣减倒计时或在空闲帧伪造松手事件；视觉抽帧是否随节拍真实推进、快速连点是否异常加速倒计时。"
-    "5) 生成索引 binds 兼容：消费 game/src/generated/*_index.json 时是否同时兼容字典型与数组型 binds 以及 variant 条件表达。"
-)
-
-#: 通用 2D 质量要求在 guidance 中的精简摘要。
-GENERIC_2D_QUALITY_GUIDANCE = (
-    "并逐条满足通用 2D 联调质量硬要求：独立视觉图层分离与退出态清层（含退出瞬态）；待机提示与输入设备模式一致；"
-    "音频模块真实接入与多声道门控（重开/静音 stop() 截断尾音）；主循环帧步进与原始按键边沿解耦（含倒计时与空闲帧）；"
-    "生成索引同时兼容字典型与数组型 binds 及 variant 条件表达。"
-)
-
-#: 通用 2D 质量要求在验收条款中的精简摘要。
-GENERIC_2D_QUALITY_AC_SUMMARY = (
-    "通用 2D 质量硬要求（HTML5 / Godot 均适用）：独立视觉图层分离与退出态清层（含退出瞬态）；"
-    "待机提示与输入设备模式一致；音频模块真实接入与多声道门控（重开/静音 stop() 截断尾音）；"
-    "主循环帧步进与原始按键边沿解耦（含倒计时与空闲帧）；生成索引同时兼容字典型与数组型 binds 及 variant。"
-)
-
-GUIDANCE_NOTE = (
-    "INTEG-RUNTIME 正式联调包：把全部已合入 SYS 系统声明与叙事/美术/音频 "
-    "generated 索引真正接入运行时入口（main.js 不再是 TECH 骨架占位）。"
-    "只消费 *_system.json / generated 索引 / module_binding，禁止改写它们；"
-    "反馈选择按索引 binds/when 通用解析，禁止硬编码 line/asset id。"
-    + GENERIC_2D_QUALITY_GUIDANCE
-)
-
-#: 生产提示（精简版：AC/写域要点保留，重复上下文注入已剥——参考摘录改
-#: 结构摘要+降上限、审校侧不再重复注入摘录，见 collect_reference 与
-#: service 审校组装；精简前 PRODUCE_RULES 2455 字符）。
-PRODUCE_RULES = (
-    GENERIC_2D_QUALITY_RULES
-    + "硬性要求（INTEG-RUNTIME 联调，全部满足）：把已合入的全部系统声明与 "
-    "generated 索引接进运行时入口，不再写 SYS 系统。integ_reference 是总工程 "
-    "head 只读摘录（JS/HTML 原文、JSON 结构摘要），以它核对接口形状，不臆造"
-    "文件/导出名；未覆盖接口按契约与索引形状通用处理。"
-    "1. 纯运行时核心：写域内（如 game/src/modules/<模块ID>/）抽零 DOM 核心，"
-    "main.js 只做薄装配（取 DOM、fetch、绑事件、渲染）；核心以依赖注入接收 "
-    "systems 声明与 generated 数据（浏览器 fetch、Node 测试传对象），浏览器与"
-    "集成测试共用同一核心。"
-    "2. systems 数组：game/src/systems/ 下每个 *_system.json（SYS-001 与 "
-    "SYS-002 都在内）逐个注册进统一 systems 数组，同一共享状态按确定性顺序"
-    "推进 inputs 与 inject_event（EVT_*）；初始值取契约/声明默认值，业务规则"
-    "由声明 transitions 数据驱动，不在运行时重写 SYS 分支、不改声明本身。"
-    "规则求值必须 import 平台共享规则运行时 game/src/platform/rule_runtime.mjs "
-    "（如 `import { createRuntime, canonInput } from '../platform/rule_runtime.mjs'`，"
-    "main.js 用 `./platform/rule_runtime.mjs`）：createRuntime(spec) 后 "
-    "init(overrideState)、step(state, action, dtMs = 0)、tick(state, dtMs) 与 "
-    "stepFrame(state, actions, dtMs = 0) 执行 transitions/tick_rules；"
-    "严格遵守 rule_runtime.mjs 真实 API 契约："
-    "(a) canonInput(str) 只接受字符串输入 ID（严禁传 action 对象，否则变 \"[object Object]\"），"
-    "rt.step() 内部已自动对 action.input 调用 canonInput；"
-    "(b) step/tick/stepFrame 返回值固定为 { state, emitted, diagnostics, dt_ms }，"
-    "事件数组字段名是 emitted（不是 events/emitted_events）；"
-    "(c) 实时时间推进（tick_rules/on_tick）必须调用 rt.tick(state, dtMs) 或 "
-    "rt.stepFrame(state, actions, dtMs)（rt.step 仅执行单动作 on_input/on_event，不跑 tick_rules）。"
-    "禁止在联调代码里手写 when_state 算子匹配器（eq/ne/lt/lte/gt/gte/in/mode/clamp）"
-    "或另一套顺序求值。game/src/platform/ 是平台受管只读文件，禁止产出/修改/删除。"
-    + _plugin_media_guidance("html5-web")
-    + "3. generated 反馈：加载 game/src/generated/ 的 narrative/art/audio "
-    "索引与 modules_registry，状态/事件变化后按 binds/when 通用解析——"
-    "when.state_condition{state_id,values}、when.event_trigger{event_id}、"
-    "binds{state_id,value}、binds.event_trigger{event_id} 都兼容（字段缺失跳过"
-    "不抛错），选中条目交 renderer；严禁硬编码 line_id/asset_id/台词/资源"
-    "文件名，反馈只来自索引条目。"
-    "4. 开局注入 EVT_DRINK_RIVER_WATER：经普通事件通道（不直接改 ST_ 字段），"
-    "重复初始化/读档不重复注入。"
-    "5. 输入适配：input_handler.poll() 的 [{id, seq}] 逐条转 {input: id, seq} "
-    "再喂 contract_registry.processInput（形状以摘录为准，禁止原样传 {id,seq}、"
-    "禁止改 processInput 契约迁就 poll）；seq 全局单调递增、由共享状态推导"
-    "（如 nextSeq），禁止模块级可变计数器。"
-    "6. 路径：索引 file 带 game/ 前缀时剥掉该前缀、相对 index.html 解析；"
-    "fetch 声明/索引相对 game/ 根，无盘符/绝对路径/../ 逃逸。"
-    "7. 去骨架：产物禁止 SKELETON、placeholder、占位、TODO、未实现与常量空桩；"
-    "build/smoke 断言的骨架事实（契约 ID、index.html 引 ./src/main.js）保持"
-    "等价成立、不回归。"
-    "8. 守卫与确定性：顶层访问 document/window/canvas 前加 typeof 守卫，Node "
-    "import 全部产物不崩；禁止 Date.now、new Date、Math.random、"
-    "performance.now、crypto.randomUUID、localeCompare 字面量，排序用数值 "
-    "seq+稳定并列规则。"
-    "9. 集成测试（必交付两个精确文件名，缺一静态门整包拒绝）："
-    "game/tests/integration/runtime_integration.test.mjs 与 "
-    "game/tests/integration/main_dom_smoke.test.mjs，node 可直跑（无第三方包、"
-    "禁 jsdom、禁 import.meta patch/globalThis.import 改写模块解析，"
-    "不改 package.json）。前者构造纯核心，systems 只能用真实声明：fs "
-    "readFileSync+JSON.parse（或 import）加载 "
-    "game/src/systems/sys-001/sys-001_system.json 与 "
-    "game/src/systems/sys-002/sys-002_system.json 原文件注入（相对测试"
-    "文件路径写全、文件名逐字出现），generated 索引数据可注入；两个集成"
-    "测试文件都禁止内嵌 transitions/on_input/on_event 自造声明定义"
-    "（对象字面量/JSON 字符串/赋值改写都不行，静态门扫描整包拒绝并点名），"
-    "后者 fetch 桩对 *_system.json 也须回真实文件内容（fs 读）、不得内嵌"
-    "自造声明充当响应。按真实声明断言语义：SYS-001 隐瞒 "
-    "IN_CONCEAL_DISGUISE 才涨阶（饮水1->隐瞒2->隐瞒3->再隐瞒暴露），"
-    "真品试样 IN_SPRING_SAMPLE_SAMPLE（phase=NIGHT 且 is_genuine=true）"
-    "破咒 stage 归 0 且 curseLocked 锁定、绝不涨阶（另开 core 断言）；"
-    "SYS-002 疑心算术按声明断言（伪证 20->45->70->95 不暴露、再提交才 "
-    "100 暴露）。开局事件后喂至少两步输入，断言共享状态真实变化、叙事/"
-    "美术/音频反馈被索引选出（非空、id 来自注入索引）；后者 main.js DOM "
-    "桩冒烟（stub document/window/canvas/fetch 后 import+初始化不抛错）；"
-    "失败非零退出，不弱化断言、不在测试重写业务。交付是整包替换：改版/返工也必须完整重交"
-    "这两个测试文件（连同全部运行时文件），漏交即删除上一版对应文件、整包"
-    "被拒，不得只交改动的那一个。"
-    "10. 写域：files[].path 全在授权写域内；禁产 *_system.json、"
-    "game/src/generated/*、module_binding.json、contracts/、"
-    "game/contracts/、game/package.json、game/data/、game/assets/。"
-    "11. 改版/返工最小修改（整包重写是回归主因，2026-12-17 多轮实证）："
-    "integ_reference 已含当前 head 全部联调写域文件原文（main.js/index.html/"
-    "四 modules/<模块ID> 目录含 runtime_core/两集成测试，未标 truncated 即"
-    "完整原文）。改版=在上一版原文基础上只改 previous_feedback 点名的问题，"
-    "反馈未提及的文件逐字保留原文重交，不得重写/重构/改名/删减断言；点名"
-    "文件也只做最小修改、其余部分逐字保留。禁止凭记忆重写 runtime_core 与"
-    "集成测试——上一版已通过的断言与行为（如破咒后 stage 归 0、疑心算术）"
-    "不得退化；修运行时缺陷时改运行时、不改测试断言迎合缺陷。唯一例外："
-    "旧集成测试里的内嵌 transitions/on_input/on_event 自造声明不属逐字"
-    "保留范围，必须删除改加载真实 sys-001/sys-002 *_system.json（静态门"
-    "整包拒绝），其余断言逐字保留。"
-    + ENTRY_INITIAL_STATE_CONTRACT
-    + HTML_MAIN_EXPORT_CONTRACT
-    + HTML_PLAYABILITY_PROBE_CONTRACT
-    + "web-canvas-ts 改写 game/src/main.js 时不要保留自动生成头注释"
-    "（// Generated from src/main.ts by tools/build.mjs）；build.mjs 只在 main.js "
-    "缺失或与 main.ts 产物逐字节完全一致时才生成写入。"
-    "输出前逐条自检与 previous_feedback；不返回摘录/省略号/不完整文件。"
-)
-
-REVIEW_NOTE = (
-    GENERIC_2D_QUALITY_REVIEW
-    + "本任务是 INTEG-RUNTIME 运行时联调包（静态审阅口径）：逐项核对——"
-    "全部 SYS 系统声明是否都注册进 systems 数组并在同一共享状态推进；"
-    "叙事/美术/音频反馈是否按 generated 索引 binds/when 通用解析且无硬编码 "
-    "line_id/asset_id/台词；开局饮水事件是否经事件通道注入；"
-    "input_handler.poll() 的 [{id,seq}] 是否适配为 {input:id,seq} 再喂 "
-    "processInput 且 seq 单调；资源路径是否剥 game/ 前缀；main.js 是否带 "
-    "Node 环境守卫；产物是否无 SKELETON/placeholder/占位/TODO/未实现残留；"
-    "game/tests/integration/runtime_integration.test.mjs 与 "
-    "main_dom_smoke.test.mjs 是否都在交付清单内（整包替换漏交即删旧测试，"
-    "缺一必判 FAIL，不得以运行时文件齐全为由放行）且真实断言输入->状态->"
-    "反馈闭环与 DOM 桩冒烟；集成测试是否只用真实声明——"
-    "runtime_integration 须加载 game/src/systems/sys-001/"
-    "sys-001_system.json 与 sys-002/sys-002_system.json 原文件，任一集成"
-    "测试文件内嵌 transitions/on_input/on_event 自造声明定义（把真品试样"
-    "写成涨阶之类）必判 FAIL 并点名文件。任一不满足判 FAIL 并指明文件与位置。"
-)
-
-SCOPE_OVERRIDE = (
-    "【写域覆盖规则，优先级最高，与上文冲突时以本条为准】"
-    f"本任务授权写域仅为：{'、'.join(WRITE_SCOPE)}。"
-    "返回的每个 files[].path 必须位于上述写域内（文件项只允许该文件本身）；"
-    "系统声明 *_system.json、generated 索引、module_binding、contracts、"
-    "package.json 等写域外文件一律不要产出，只读取消费。"
-)
 
 #: 静态残留扫描（生产侧检查 + 总合流确定性门共用）。
 RESIDUE_MARKERS = ("SKELETON", "placeholder", "占位", "TODO", "FIXME", "未实现")
@@ -426,220 +201,6 @@ def strip_json_metadata_notes(text: str) -> str:
         return json.dumps(_clean(data), ensure_ascii=False)
     except (TypeError, ValueError):
         return text
-
-# ---------------------------------------------------------------------------
-# 参数化联调面（2026-12-19 Godot 全链路子任务 B）
-#
-# 上面的模块常量是西游夹具时代的 HTML 口径，保留作向后兼容（既有测试与
-# 未传参调用方）；真实生产/审校/静态门一律走下面的参数化函数：AC/提示按
-# 项目实际 SYS/NAR 需求推导，无 SYS 时不要求编造系统逻辑，写域/必备文件
-# 按引擎区分（html 原样，godot 给 project.godot/scenes/scripts/src/main.gd）。
-# ---------------------------------------------------------------------------
-
-#: 真实入口 finish 别名（2026-12-22 batch2 实证）：发布门 godot_cases 固定
-#: step action="finish" 期望 playing->won，但 SYS 声明的真实输入可能是
-#: IN_BTN_PRESS/IN_BTN_RELEASE 这类玩法输入、根本没有 finish/mode=finish
-#: 规则；生产者只写通用转移引擎、不实现 finish 别名时，finish 派发落空、
-#: 状态停在 playing，QA-FINAL real_entry_failed。finish 是入口契约的完成
-#: 别名，不是声明输入：必须在联调层把别名翻译成声明的真实转移序列。
-GODOT_FINISH_RULE = (
-    "真实入口 finish 别名硬规矩：发布门固定以 se_drive(\"finish\") 驱动、"
-    "期望 se_state 由 playing 变为 won，se_drive 必须显式处理 action==\"finish\"。"
-    "finish 必须经真实转移序列到达 won：按 SYS 声明 transitions 推导一条合法"
-    "输入序列（如 IN_BTN_PRESS 重复推进使张力/进度达到阈值、再 "
-    "IN_BTN_RELEASE 命中终局转移），逐个以声明原始 on_input 推进同一共享"
-    "状态（有界循环或声明推导的固定序列均可，终局只能由 transitions 的 "
-    "set_state 产生）；声明已有 mode=finish 规则时命中该规则推进即可。"
-    "禁止 finish 分支直接 se_state=\"won\"、直接写 ST_GAME_STATE=\"won\" 或"
-    "跳过 when_state 绕玩法（静态门扫描、审校判 FAIL）；也禁止只认声明输入、"
-    "对 finish 无分支——无 finish 处理静态门整包拒绝，处理存在但序列不达 "
-    "won 仍由真实入口运行门拒绝。集成测试须断言 se_drive(\"finish\") 后 "
-    "se_state==\"won\"（经上述真实序列，非测试内直写状态）。"
-)
-
-
-def _req_ids_from_bundle(bundle: Any, attr: str) -> List[str]:
-    table = getattr(bundle, attr, None) if bundle is not None else None
-    deliverables = getattr(table, "stage_deliverables", None) if table is not None else None
-    if not deliverables:
-        return []
-    return sorted({str(d.req_id) for d in deliverables if getattr(d, "req_id", None)})
-
-
-def _req_ids_from_session(session: Any, kind: TaskKind) -> List[str]:
-    tasks = getattr(session, "tasks", None) or {}
-    return sorted({
-        str(task.req_id) for task in tasks.values()
-        if getattr(task, "kind", None) == kind and getattr(task, "req_id", None)
-    })
-
-
-def integ_params(session: Any = None, bundle: Any = None) -> Dict[str, Any]:
-    """从 session/bundle 推导联调参数（引擎、SYS/NAR/ART/AUD 需求、契约事件）。
-
-    SYS 以 bundle.system_requirements 为准、session 任务兜底；无 SYS 时
-    system_req_ids=[]，下游 AC/提示/静态门据此走「不适用」口径，绝不
-    回退到西游 SYS-001/002。
-    """
-    profile = getattr(session, "tech_profile", None) if session is not None else None
-    engine = getattr(profile, "engine_plugin_id", None)
-    def _ids(attr: str, kind: TaskKind) -> List[str]:
-        # bundle 给出该需求表（含空清单）时以 bundle 为准；只有 bundle
-        # 缺失/形状异常才回退 session 任务，避免无 SYS 被猜出 SYS。
-        if bundle is not None and getattr(bundle, attr, None) is not None:
-            return _req_ids_from_bundle(bundle, attr)
-        return _req_ids_from_session(session, kind)
-
-    sys_ids = _ids("system_requirements", TaskKind.SYS)
-    nar_ids = _ids("narrative_requirements", TaskKind.NAR)
-    art_ids = _ids("art_requirements", TaskKind.ART)
-    aud_ids = _ids("audio_requirements", TaskKind.AUD)
-    contract = getattr(session, "state_events", None) if session is not None else None
-    event_ids = [str(e.id) for e in (getattr(contract, "events", None) or []) if getattr(e, "id", None)]
-    input_ids = [str(i.id) for i in (getattr(contract, "inputs", None) or []) if getattr(i, "id", None)]
-    return {
-        "engine": engine,
-        "engine_family": engine_family(engine),
-        "system_req_ids": sys_ids,
-        "narrative_req_ids": nar_ids,
-        "art_req_ids": art_ids,
-        "audio_req_ids": aud_ids,
-        "event_ids": event_ids,
-        "input_ids": input_ids,
-        "write_scope": write_scope_for(engine),
-        "required_files": required_files_for(engine),
-        "required_test_files": required_test_files_for(engine),
-        "forbidden_paths": forbidden_paths_for(engine),
-    }
-
-
-def _declaration_paths(sys_req_ids: Sequence[str]) -> List[str]:
-    return [
-        f"game/src/systems/{rid.lower()}/{rid.lower()}_system.json"
-        for rid in sys_req_ids
-    ]
-
-
-def guidance_note_for(params: Dict[str, Any]) -> str:
-    sys_ids = params.get("system_req_ids") or []
-    if params.get("engine_family") == "godot":
-        entry = "Godot 主场景（game/scenes/main.tscn + game/src/main.gd）"
-    else:
-        entry = "运行时入口（game/src/main.js）"
-    if sys_ids:
-        systems = f"把已合入 SYS 系统声明（{'、'.join(sys_ids)}）与叙事/美术/音频 generated 索引真正接入{entry}。"
-    else:
-        systems = (
-            f"本项目无 SYS 系统需求：只把叙事/美术/音频 generated 索引与已合入内容接入{entry}，"
-            "不得编造系统声明、状态机或业务规则。")
-    return (
-        "INTEG-RUNTIME 正式联调包：" + systems
-        + "只消费 *_system.json / generated 索引 / module_binding，禁止改写它们；"
-        "反馈选择按索引 binds/when 通用解析，禁止硬编码 line/asset id。"
-        + GENERIC_2D_QUALITY_GUIDANCE
-    )
-
-
-def integ_acceptance_criteria(params: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
-    """联调验收条款入口（含真实入口契约 real-entry/v1 条款）。"""
-    return acceptance_criteria_for(params or {})
-
-
-def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
-    """按项目实际需求推导的联调 AC（6 条，id 与旧口径一致）。"""
-    sys_ids = list(params.get("system_req_ids") or [])
-    nar_ids = list(params.get("narrative_req_ids") or [])
-    declarations = _declaration_paths(sys_ids)
-    godot = params.get("engine_family") == "godot"
-    media = "叙事/美术/音频"
-    if godot:
-        ac1 = (
-            "构建/冒烟不回归：总合流 INTEG.BUILD.SMOKE 实跑通过，"
-            "game/project.godot 含 config_version=5 且 run/main_scene 指向 "
-            "res://scenes/main.tscn，主场景以 ext_resource 引用 "
-            "res://src/main.gd，现有骨架事实保持等价成立。")
-        ac3 = (
-            "入口可加载：game/scenes/main.tscn 为合法 [gd_scene]，"
-            "game/src/main.gd 为实质 GDScript 入口（extends 节点类、"
-            "_ready 初始化联调接线），Godot 无头导入/冒烟不报错；"
-            "并满足真实入口契约 real-entry/v1：主场景根节点暴露 var se_state: String"
-            "（只允许精确取 ready/playing/paused/won/lost，禁止 :后缀，业务阶段写 "
-            "se_phase）与 func se_drive(action: String) -> void，驱动真实玩法推进到 "
-            "won/lost，禁止只翻状态造假。" + ENTRY_INITIAL_STATE_CONTRACT)
-        ac6 = (
-            "输入与路径正确：玩家输入经统一适配层转换为契约输入 "
-            "{input: id, seq} 再推进共享状态，seq 单调递增且由状态推导；"
-            "资源/索引路径用 res:// 相对 game/ 根解析，无盘符/绝对路径/"
-            "../ 逃逸。" + GODOT_FINISH_RULE + ENTRY_INITIAL_STATE_CONTRACT)
-    else:
-        ac1 = (
-            "构建/冒烟不回归：总合流 INTEG.BUILD.SMOKE 实跑通过，"
-            "game/index.html 以 script 标签引用 ./src/main.js，现有 build/smoke "
-            "脚本断言的骨架事实（契约 ID 声明等）保持等价成立。")
-        ac3 = (
-            "入口可加载：main.js 顶层 DOM 访问带 typeof document/window 环境"
-            "守卫，Node 直接 import 不崩；必交付 game/tests/integration/"
-            "main_dom_smoke.test.mjs，带 DOM 桩（document/window/canvas/"
-            "fetch）冒烟 import 并初始化不抛错；漏交静态门整包拒绝；"
-            "并满足真实入口契约 real-entry/v1：game/index.html 含可点击 "
-            "<button data-testid=\"game-start\" type=\"button\"> 与 <output "
-            "data-testid=\"game-state\" data-game-state=\"<派生入口初值>\">，"
-            "data-game-state 只允许精确取 ready/playing/paused/won/lost"
-            "（禁止 :后缀，业务阶段写 data-game-phase），点击驱动真实核心玩法"
-            "推进到 won/lost（禁止空壳硬写终局字面量）。"
-            + ENTRY_INITIAL_STATE_CONTRACT
-            + HTML_MAIN_EXPORT_CONTRACT
-            + HTML_PLAYABILITY_PROBE_CONTRACT)
-        ac6 = (
-            "输入适配与路径正确：玩家输入经统一适配层转换为契约输入 "
-            "{input: id, seq}（按 integ_reference 中实际契约/输入模块形状适配，"
-            "顺序为入队/轮询后转换为 {input, seq} 再交规则运行时推进，禁止臆造"
-            "不存在的导出名），seq 单调递增且由状态推导；索引 file 路径剥掉 "
-            "game/ 前缀后相对 index.html 解析。"
-            + ENTRY_INITIAL_STATE_CONTRACT
-            + HTML_MAIN_EXPORT_CONTRACT)
-    test_file = required_test_files_for(params.get("engine"))[0]
-    if sys_ids:
-        ac2 = (
-            f"集成测试闭环：必交付 {test_file}，构造纯运行时核心后注入开局"
-            "事件（以 state_event_contract/需求为准）并喂入输入序列，断言"
-            f"共享状态真实变化且{media}反馈由 generated 索引解析选出（非空、"
-            "来自索引条目），失败以非零退出码结束；改版整包替换漏交该文件"
-            "即删除旧测试，静态门整包拒绝。systems 只能用真实声明：该测试"
-            "须加载 " + " 与 ".join(declarations) + " 原文件，集成测试文件"
-            "禁止内嵌 transitions/on_input/on_event 自造声明定义（静态门"
-            "整包拒绝并点名）；按真实声明逐条断言 "
-            + "、".join(sys_ids) + " 的 transitions 语义（方向以声明原文为准，"
-            "不得凭记忆改写期望）。")
-        ac5 = (
-            "全系统与索引数据驱动接入：全部已合入 SYS 系统声明（"
-            + "、".join(sys_ids) + "）注册进统一 systems 数组并在同一共享"
-            f"状态上推进；{media}反馈按 generated 索引的 binds/when 通用"
-            "解析，不硬编码任何具体 line_id/asset_id/台词文本。")
-    else:
-        ac2 = (
-            f"集成测试闭环：必交付 {test_file}，断言入口可加载、已合入内容"
-            f"（叙事需求 {'、'.join(nar_ids) if nar_ids else '无'} 等）经 "
-            f"generated 索引解析选出{media}反馈（非空、来自索引条目），失败"
-            "以非零退出码结束；改版整包替换漏交该文件即删除旧测试，静态门"
-            "整包拒绝。本项目无 SYS：测试不得内嵌 transitions/on_input/"
-            "on_event 自造系统声明，也不得断言不存在的系统状态变化。")
-        ac5 = (
-            "索引数据驱动接入：本项目无 SYS 系统需求，不得编造系统声明/"
-            f"状态机/业务规则；{media}反馈按 generated 索引的 binds/when "
-            "通用解析，不硬编码任何具体 line_id/asset_id/台词文本；无索引"
-            "条目时反馈为空但不抛错。")
-    ac5 = ac5 + " " + GENERIC_2D_QUALITY_AC_SUMMARY
-    texts = [
-        ac1,
-        ac2,
-        ac3,
-        INTEG_RUNTIME_AC4_TEXT,
-        ac5,
-        ac6,
-    ]
-    return [{"ac_id": f"{TASK_ID}-AC{i + 1}", "text": text} for i, text in enumerate(texts)]
-
 
 def produce_rules_for(
     params: Dict[str, Any], incremental_rework: bool = False,
@@ -720,7 +281,8 @@ def produce_rules_for(
             "默认值，业务规则由声明 transitions 数据驱动，不在运行时重写 "
             "SYS 分支、不改声明本身。集成测试只能用真实声明：加载 "
             + " 与 ".join(declarations)
-            + " 原文件注入（文件名逐字出现），禁止内嵌 transitions/on_input/"
+            + " 原文件注入（文件名逐字出现；HTML 用 fs readFileSync/readFile + JSON.parse 或 import，"
+            "Godot 用 FileAccess + JSON.parse_string），禁止内嵌 transitions/on_input/"
             "on_event 自造声明定义（对象字面量/JSON 字符串/赋值改写都不行，"
             "静态门扫描整包拒绝并点名）；按真实声明逐条断言 transitions "
             "语义，期望方向以声明原文为准。")
@@ -747,7 +309,7 @@ def produce_rules_for(
             "无 mode 的规则与回放器同语义：on_input 规范化后为 se_drive 且无 mode 的"
             "when_state 转移是状态驱动规则，每次 se_drive(any action) 都必须按声明顺序"
             "求值（只看 when_state 是否满足），禁止要求 mode==action 才命中——否则"
-            "door_progress 满值后 se_state->won 的终局转移永不触发，真实入口 finish"
+            "进度量满值后终局状态转移永不触发，真实入口 finish"
             "后状态停在 playing。无 on_input 只有 when_state 的转移同理每次驱动求值。"
             "when_state 的键即状态 id 本身，逐键取共享状态同名值比较，禁止把键写死为 "
             "se_state 或找不到操作符就默认 true。开局禁止注入终局/完成类事件"
@@ -923,7 +485,7 @@ def build_task(production_task_ids: Sequence[str], engine: Any = None) -> TaskRe
         priority="P0",
         depends_on=sorted(set(production_task_ids)),
         writable_paths=write_scope_for(engine),
-        guidance_notes=[GUIDANCE_NOTE],
+        guidance_notes=[default_guidance_for(engine)],
     )
 
 
@@ -953,106 +515,6 @@ def group_entry(*, business_milestones: Sequence[str], engine: Any = None) -> Di
     }
 
 
-#: SYS 任务 ``build_output_contract`` 专属的系统声明编写规则字段；INTEG-RUNTIME
-#: 的写域禁止产 ``*_system.json``（见 scope_override_for），这些规则若残留在
-#: output_contract 中会与写域覆盖规则直接冲突，enrich_context 必须彻底清除。
-_SYS_DECLARATION_CONTRACT_KEYS = (
-    "initial_state_rule",
-    "transitions_rule",
-    "frame_policy_rule",
-    "contract_grounding_rule",
-    "contract_id_array_rule",
-    "scenario_vocabulary",
-    "symbol_rule",
-)
-
-
-def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, Any]:
-    """给 pack_task_context 的空 SYS 上下文补联调需求/AC/契约面（原地修改）。
-
-    pack_task_context 对 req_id=None 的 SYS 不产 requirement/AC/契约 ID，
-    联调生产者/审校/L2 QA 都需要这些面；在此统一注入，三处共用同一口径。
-    AC/写域/必备文件按项目实际 SYS/NAR 与引擎参数化推导（integ_params），
-    无 SYS 时不要求编造系统逻辑，Godot 时给 Godot 入口面。
-    """
-    contract = getattr(session, "state_events", None)
-    params = integ_params(session, bundle)
-    modules: List[str] = []
-    try:
-        modules = list(dict.fromkeys(m.gdd_id for m in bundle.gdd_index.modules))
-    except Exception:  # 合成 bundle 形状异常时不阻断，提示仍自洽
-        pass
-    ctx["acceptance_criteria"] = acceptance_criteria_for(params)
-    ctx["requirement"] = {
-        "task_id": TASK_ID,
-        "title": TITLE,
-        # summary 不再复制 guidance（guidance_notes 已带一份，避免重复注入）。
-        "summary": TITLE,
-        "engine": params["engine"],
-        "engine_family": params["engine_family"],
-        "write_scope": list(params["write_scope"]),
-        "forbidden_paths": list(params["forbidden_paths"]),
-        "system_req_ids": list(params["system_req_ids"]),
-        "narrative_req_ids": list(params["narrative_req_ids"]),
-        "art_req_ids": list(params["art_req_ids"]),
-        "audio_req_ids": list(params["audio_req_ids"]),
-        "gdd_module_ids": modules,
-    }
-    if contract is not None:
-        ctx["state_event_contract"] = {
-            "states": [{"id": s.id} for s in contract.states],
-            "events": [{"id": e.id} for e in contract.events],
-            "inputs": [{"id": i.id, "req_id": i.req_id} for i in contract.inputs],
-        }
-    out = dict(ctx.get("output_contract") or {})
-    had_sys_declaration_rules = any(
-        key in out for key in _SYS_DECLARATION_CONTRACT_KEYS
-    )
-    for key in _SYS_DECLARATION_CONTRACT_KEYS:
-        out.pop(key, None)
-    out["required_files"] = list(params["required_files"])
-    out["max_files"] = max(int(out.get("max_files") or 0), 16)
-    declarations = _declaration_paths(params["system_req_ids"])
-    if declarations:
-        declaration_note = (
-            "集成测试禁止内嵌 transitions/on_input/on_event 自造声明，"
-            "runtime_integration 必须加载真实 " + " 与 ".join(declarations)
-            + " 原文件，违者静态门整包拒绝并点名。")
-    else:
-        declaration_note = (
-            "本项目无 SYS：集成测试禁止内嵌 transitions/on_input/on_event "
-            "自造系统声明，不得编造系统逻辑。")
-    if had_sys_declaration_rules:
-        out["notes"] = (
-            "必交付 " + "、".join(params["required_files"])
-            + "；缺一静态门整包拒绝（返工增量模式下未改动写域文件由平台"
-            "自动保留合并，不会删除旧文件）。"
-            + declaration_note
-            + "核心放写域内（" + "、".join(params["write_scope"]) + "）。")
-    else:
-        # 与 L2 共享契约 enrich_context 保持逐字段一致（最小上下文路径）。
-        out["notes"] = (
-            "必交付 " + "、".join(params["required_files"])
-            + "；整包替换漏交即删除旧文件、静态门整包拒绝。"
-            + declaration_note
-            + "核心放写域内（" + "、".join(params["write_scope"]) + "）。")
-    ctx["output_contract"] = out
-    # 旧通用 guidance 与参数化 guidance 二选一，避免无 SYS/Godot 时口径打架。
-    notes = [n for n in (ctx.get("guidance_notes") or []) if n != GUIDANCE_NOTE]
-    guidance = guidance_note_for(params)
-    if guidance not in notes:
-        notes.append(guidance)
-    ctx["guidance_notes"] = notes
-    ctx["integ_params"] = {
-        key: params[key] for key in (
-            "engine", "engine_family", "system_req_ids", "narrative_req_ids",
-            "art_req_ids", "audio_req_ids", "event_ids", "input_ids",
-            "write_scope", "required_files", "required_test_files",
-            "forbidden_paths")
-    }
-    return ctx
-
-
 #: 参考摘录：写域文件（原文优先） + 只读消费面（package/系统声明/
 #: generated/binding，JSON 结构摘要殿后）。
 _REFERENCE_GLOBS = (
@@ -1060,13 +522,11 @@ _REFERENCE_GLOBS = (
     "game/src/generated/*.json",
     "game/src/modules/*/module_binding.json",
 )
-#: 写域目录项：目录下全部文件进摘录原文（gdd-m01/runtime_core.js 与
-#: tests/integration 两测试曾不在摘录/被 8000 上限截断，改版整包重写
-#: 凭记忆重产反复回归——2026-12-17 最新版 runtime_integration 破咒后
-#: stage 3!==0）。module_binding.json 是合流器受管文件、禁写，只以
-#: JSON 摘要出现在只读消费面，不进写域原文清单。
+#: 写域目录项：目录下全部文件进摘录原文（模块 runtime_core 与集成测试
+#: 曾因上限被截断/漏出，改版凭记忆重产反复回归）。module_binding.json 是
+#: 合流器受管文件、禁写，只以 JSON 摘要出现在只读消费面，不进写域原文清单。
 _REFERENCE_WRITE_DIRS = ("game/src/modules/", "game/tests/integration/")
-_REFERENCE_FIXED = [*WRITE_SCOPE[:6]]
+_REFERENCE_FIXED = ["game/src/main.js", "game/index.html"]
 #: 参考摘录上限：此前单文件 16000 / 总量 110000 且 JSON 整份注入是联调
 #: 生产超时（reasoning 近 10 万字符）主因；精简版单文件 8000/总量 48000
 #: 又把 runtime_core（20350 字符）与两集成测试（17203/8745）截断/漏掉，
@@ -1408,7 +868,7 @@ _DIRECT_WON_PATTERNS = (
 def _loads_real_declaration(text: str, rel: str) -> bool:
     """集成测试是否加载真实声明原文件：文件名逐字出现 + 加载机制。
 
-    合法形态：import ... from '.../sys-001_system.json'（含动态 import /
+    合法形态：import ... from '.../<req>_system.json'（含动态 import /
     createRequire require），或 fs readFileSync/readFile + JSON.parse
     （路径可为相对字符串、new URL(..., import.meta.url)、path.join 拼接，
     文件名须逐字出现以便静态核对，提示已要求写全）。
@@ -1507,14 +967,14 @@ def system_declarations_for(
 ) -> List[str]:
     """Derive the runtime-consumed SYS declaration paths from the real handoff.
 
-    The original validation only knew the xiyou fixture's ``sys-001`` /
-    ``sys-002`` names.  Callers with session/bundle pass the derived list so
+    The original validation only knew a fixed pair of declaration names.
+    Callers with session/bundle pass the derived list so
     the same static gate works for any project's SYS requirements.
 
     existing_paths 给出时（总工程真实存在的 *_system.json 清单，见
     existing_system_declarations）只保留真实存在的声明：handoff 有 SYS
     需求但声明文件从未生产/合流时，要求联调测试加载不存在的文件会让
-    INTEG 永远无法通过（2026-12-22 batch2 SYS-002 实证）。被过滤的
+    INTEG 永远无法通过。被过滤的
     声明记 warning 日志留痕；existing_paths=None 保持旧口径全要求。
     """
     req_ids: List[str] = []
@@ -1692,8 +1152,9 @@ def static_violations(
 
     engine 决定写域/必备文件/入口检查（godot: project.godot/main.tscn/
     main.gd；html 原样）。system_declarations 传空列表表示本项目无 SYS：
-    不要求加载任何声明（但仍禁内嵌自造声明）；传 None 保持旧默认
-    （西游 sys-001/002）向后兼容，真实调用方应传推导结果。
+    不要求加载任何声明（但仍禁内嵌自造声明）；传 None 且未提供
+    session/bundle 时同样视为未推导到 SYS 声明（不要求加载任何声明），
+    真实调用方应传推导结果。
 
     existing_paths 是总工程/合流树中真实存在的 *_system.json 清单
     （existing_system_declarations 产出）：推导声明不在清单内 = 该 SYS
@@ -1709,7 +1170,7 @@ def static_violations(
     elif session is not None or bundle is not None:
         declarations = system_declarations_for(session, bundle, existing_paths=existing_paths)
     else:
-        declarations = list(REAL_SYSTEM_DECLARATIONS)
+        declarations = []
     declarations, missing_declarations = filter_existing_declarations(
         declarations, existing_paths)
     if missing_declarations and warnings is not None:
@@ -1728,7 +1189,7 @@ def static_violations(
             if rel in required_tests:
                 violations.append(
                     f"联调包缺少必备集成测试文件 {rel}"
-                    "（整包替换漏交即删除上一版测试，整包拒绝）")
+                    "（静态门按平台合并后的整包校验，缺必备文件整包拒绝）")
             else:
                 violations.append(f"联调包缺少必备文件 {rel}")
     for entry in file_list:

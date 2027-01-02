@@ -416,8 +416,8 @@ BOOTSTRAP_REVIEW_INSTRUCTIONS = REVIEW_INSTRUCTIONS + BOOTSTRAP_SKELETON_REVIEW_
 #: 一字不变，只改下发条件：TECH 走本常量，SYS 走原全量文本。
 _TECH_COMMON_RULES = (
     "硬性要求（bootstrap/TECH-001 骨架口径，必须全部满足）：本任务只搭工程骨架，不实现 SYS 业务。"
-    "上下文 requirement.system_deliverables 中的 business_rules/edge_cases/acceptance_criteria、"
-    "frame_priority_semantics 与 contract_action_event_mapping 仅供核对契约面（契约 ID 与归属），"
+    "上下文 requirement.system_deliverables 中的 business_rules/edge_cases/acceptance_criteria "
+    "仅供核对契约面（契约 ID 与归属），"
     "不是本任务的实现清单；本骨架口径优先于上下文中与 SYS 业务实现相关的表述。"
     "具体玩法事件处理、同帧并发优先级、业务日志、数值结算/钳位、阶段前置校验、胜负/终局判定等 "
     "SYS 业务实现明确不在 TECH-001 范围内，由后续 SYS 任务完成；不要为凑 SYS 规则堆代码、"
@@ -496,5 +496,4 @@ def _add_godot_metadata(result, ctx, project_id):
     metadata = {"name": project_id, "private": True,
                 "godot": {"main_scene": "res://scenes/main.tscn", "language": "gdscript"}}
     files.append({"path": path, "content": json.dumps(metadata)})
-
 

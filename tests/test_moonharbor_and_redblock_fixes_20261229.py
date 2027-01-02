@@ -21,7 +21,7 @@ from se_contracts.acceptance_contract import (
 )
 from se_contracts.context import scenario_prompt_section
 from se_contracts.hashing import stable_json_sha256
-from se_contracts.level2_qa import SYS_QA_GUIDANCE, SYS_QA_GUIDANCE_GENERIC
+from se_contracts.level2_qa import SYS_QA_GUIDANCE_GENERIC
 from se_contracts.scenario_runner import (
     AUTHORITATIVE_REPLAY_TEMPLATE,
     MANAGED_REPLAY_HARNESS_MARKER,
@@ -123,7 +123,6 @@ class TestRepairAndPromptContracts(unittest.TestCase):
                     audience="review",
                 ),
             ),
-            ("SYS_QA_GUIDANCE", SYS_QA_GUIDANCE),
             ("SYS_QA_GUIDANCE_GENERIC", SYS_QA_GUIDANCE_GENERIC),
         ):
             with self.subTest(prompt=name):

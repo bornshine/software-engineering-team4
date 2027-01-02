@@ -449,10 +449,6 @@ class TestOrchestratorV1(unittest.TestCase):
                 self.assertEqual(runtime["writable_paths"], [
                     "game/src/main.js",
                     "game/index.html",
-                    "game/src/modules/input_handler.js",
-                    "game/src/modules/contract_registry.js",
-                    "game/src/modules/game_state.js",
-                    "game/src/modules/renderer.js",
                     "game/src/modules/",
                     "game/tests/integration/",
                 ])

@@ -50,10 +50,6 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
         self.assertEqual(WRITE_SCOPE, [
             "game/src/main.js",
             "game/index.html",
-            "game/src/modules/input_handler.js",
-            "game/src/modules/contract_registry.js",
-            "game/src/modules/game_state.js",
-            "game/src/modules/renderer.js",
             "game/src/modules/",
             "game/tests/integration/",
         ])
@@ -101,14 +97,37 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
 
     def test_produce_rules_and_ac_cover_contract_points(self):
         from execution_plane.integ_runtime import (
-            ACCEPTANCE_CRITERIA, PRODUCE_RULES, REVIEW_NOTE, SCOPE_OVERRIDE,
+            FORBIDDEN_PATHS,
+            REQUIRED_FILES,
+            REQUIRED_TEST_FILES,
+            WRITE_SCOPE,
+            acceptance_criteria_for,
+            produce_rules_for,
+            review_note_for,
+            scope_override_for,
         )
 
+        params = {
+            "engine": "html5-web",
+            "engine_family": "html",
+            "engine_plugin_id": "html5-web",
+            "system_req_ids": ["SYS-001", "SYS-002"],
+            "narrative_req_ids": ["NAR-001", "NAR-002"],
+            "art_req_ids": [],
+            "audio_req_ids": [],
+            "event_ids": ["EVT_DRINK_RIVER_WATER"],
+            "input_ids": ["IN_CONCEAL_DISGUISE", "IN_SPRING_SAMPLE_SAMPLE"],
+            "write_scope": list(WRITE_SCOPE),
+            "required_files": list(REQUIRED_FILES),
+            "required_test_files": list(REQUIRED_TEST_FILES),
+            "forbidden_paths": list(FORBIDDEN_PATHS),
+        }
+        rules = produce_rules_for(params)
         for needle in (
             "纯运行时核心", "systems 数组", "SYS-001", "SYS-002",
             "binds/when", "when.state_condition", "when.event_trigger",
             "binds.event_trigger", "EVT_DRINK_RIVER_WATER",
-            "{input: id, seq}", "input_handler.poll()", "processInput",
+            "{input: id, seq}",
             "单调", "剥掉", "game/ 前缀", "SKELETON", "placeholder",
             "typeof", "DOM 桩", "game/tests/integration/",
             "runtime_integration.test.mjs", "main_dom_smoke.test.mjs",
@@ -116,41 +135,47 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
             "严禁硬编码", "module_binding", "generated",
             # 改版最小修改（整包重写回归修复）：上一版原文基础上改、
             # 未提及文件逐字保留；禁 jsdom / import.meta patch。
-            "最小修改", "逐字保留", "runtime_core", "jsdom", "import.meta",
+            "最小修改", "逐字保留", "jsdom", "import.meta",
             # 假声明静态门同步：测试只能加载真实 *_system.json、禁内嵌
             # transitions/on_input/on_event；SYS-001 隐瞒涨阶/真品试样
             # 破咒、SYS-002 疑心算术按真实声明断言；旧内嵌声明不属
             # 逐字保留范围。
             "sys-001_system.json", "sys-002_system.json", "禁止内嵌",
             "transitions/on_input/on_event", "readFileSync", "JSON.parse",
-            "隐瞒", "真品试样", "破咒", "疑心算术", "不属逐字",
+            "按真实声明逐条断言 transitions",
         ):
-            self.assertIn(needle, PRODUCE_RULES, needle)
+            self.assertIn(needle, rules, needle)
         # 通用解析：不得硬编码具体叙事/美术/音频条目 id。
-        self.assertIsNone(re.search(r"\b(?:NAR|ART|AUD)-\d{3}\b", PRODUCE_RULES))
-        self.assertIn("binds/when", REVIEW_NOTE)
-        self.assertIn("game/src/main.js", SCOPE_OVERRIDE)
-        ac_text = " ".join(a["text"] for a in ACCEPTANCE_CRITERIA)
-        for needle in ("BUILD.SMOKE", "Node 集成测试", "DOM 桩",
+        self.assertIsNone(re.search(r"\b(?:NAR|ART|AUD)-\d{3}\b", rules))
+        review = review_note_for(params)
+        self.assertIn("binds/when", review)
+        self.assertIn("game/src/main.js", scope_override_for("html5-web"))
+        ac_text = " ".join(a["text"] for a in acceptance_criteria_for(params))
+        for needle in ("BUILD.SMOKE", "集成测试闭环", "DOM 桩",
                        "SKELETON", "binds/when", "{input: id, seq}",
                        "runtime_integration.test.mjs",
                        "main_dom_smoke.test.mjs",
                        "sys-001_system.json", "sys-002_system.json",
                        "禁止内嵌", "transitions/on_input/on_event",
-                       "隐瞒涨阶", "真品试样破咒", "疑心算术"):
+                       "按真实声明逐条断言",
+                       "增量返工模式下未改动写域文件由平台自动保留合并"):
             self.assertIn(needle, ac_text, needle)
-        self.assertIn("runtime_integration.test.mjs", REVIEW_NOTE)
-        self.assertIn("main_dom_smoke.test.mjs", REVIEW_NOTE)
-        self.assertIn("sys-001_system.json", REVIEW_NOTE)
-        self.assertIn("内嵌 transitions/on_input/on_event", REVIEW_NOTE)
+        self.assertIn("runtime_integration.test.mjs", review)
+        self.assertIn("main_dom_smoke.test.mjs", review)
+        self.assertIn("sys-001_system.json", review)
+        self.assertIn("内嵌 transitions/on_input/on_event", review)
         self.assertEqual(
-            [a["ac_id"] for a in ACCEPTANCE_CRITERIA],
+            [a["ac_id"] for a in acceptance_criteria_for(params)],
             [f"INTEG-RUNTIME-AC{i}" for i in range(1, 7)])
 
     def test_static_violations_gate(self):
         from execution_plane.integ_runtime import (
             REQUIRED_FILES, REQUIRED_TEST_FILES, static_violations,
         )
+        declarations = [
+            "game/src/systems/sys-001/sys-001_system.json",
+            "game/src/systems/sys-002/sys-002_system.json",
+        ]
 
         self.assertEqual(REQUIRED_TEST_FILES, [
             "game/tests/integration/runtime_integration.test.mjs",
@@ -202,7 +227,7 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
             {"path": "game/tests/integration/main_dom_smoke.test.mjs",
              "text": "console.log('ok');\n"},
         ]
-        self.assertEqual(static_violations(ok), [])
+        self.assertEqual(static_violations(ok, system_declarations=declarations), [])
         # import 形态加载真实声明同样合法。
         import_real = [
             ok[0], ok[1],
@@ -216,7 +241,7 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
                       "console.log(sys001, sys002);\n")},
             ok[3],
         ]
-        self.assertEqual(static_violations(import_real), [])
+        self.assertEqual(static_violations(import_real, system_declarations=declarations), [])
         # 内嵌假声明回归（2026-12-17：T04/T05 把试样写成涨阶，与真实
         # SYS-001 T07 破咒矛盾）：整包拒绝，点名文件 + 内嵌定义，且两个
         # 真实声明未加载也被点名。
@@ -233,7 +258,7 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
                       "console.log(SYS001, SYS002);\n")},
             ok[3],
         ]
-        violations = static_violations(fake_decl)
+        violations = static_violations(fake_decl, system_declarations=declarations)
         self.assertTrue(any(
             "runtime_integration.test.mjs" in v and "内嵌自造系统声明" in v
             and "transitions" in v and "on_input/on_event" in v
@@ -251,7 +276,7 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
              + "console.log(sys001);\n"},
             ok[3],
         ]
-        violations = static_violations(only_sys001)
+        violations = static_violations(only_sys001, system_declarations=declarations)
         self.assertTrue(any("sys-002_system.json" in v
                             and "未加载真实系统声明" in v
                             for v in violations), violations)
@@ -267,7 +292,7 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
                       "({ transitions: [{ id: 'T04', "
                       "on_input: 'IN_SPRING_SAMPLE_SAMPLE' }] }) });\n")},
         ]
-        violations = static_violations(smoke_fake)
+        violations = static_violations(smoke_fake, system_declarations=declarations)
         self.assertTrue(any(
             "main_dom_smoke.test.mjs" in v and "内嵌自造系统声明" in v
             for v in violations), violations)
@@ -279,14 +304,14 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
         revise_no_tests = ok[:2] + [
             {"path": "game/src/modules/gdd-m01/runtime_core.js",
              "text": "export {};\n"}]
-        violations = static_violations(revise_no_tests)
+        violations = static_violations(revise_no_tests, system_declarations=declarations)
         for rel in REQUIRED_TEST_FILES:
             self.assertTrue(
                 any(rel in v and "必备集成测试" in v for v in violations),
                 (rel, violations))
         # 只交一个测试文件同样拒绝，且只点名缺的那个。
         one_test = ok[:3]
-        violations = static_violations(one_test)
+        violations = static_violations(one_test, system_declarations=declarations)
         self.assertTrue(any("main_dom_smoke.test.mjs" in v
                             for v in violations))
         self.assertFalse(any("runtime_integration.test.mjs" in v
@@ -295,7 +320,7 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
             {"path": "game/src/main.js", "text": "// SKELETON placeholder\n"},
             {"path": "game/src/generated/narrative_index.json", "text": "{}"},
         ]
-        violations = static_violations(bad)
+        violations = static_violations(bad, system_declarations=declarations)
         self.assertTrue(any("SKELETON" in v for v in violations))
         self.assertTrue(any("placeholder" in v for v in violations))
         self.assertTrue(any("超出写域" in v for v in violations))

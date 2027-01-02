@@ -222,7 +222,7 @@ def task_owned_contract_symbols(
     - ``states``：本任务允许在 ``expect.final_state`` 与 ``state_event_contract.states`` 使用的状态 ID；
     - ``events``：本任务拥有且允许在 ``expect.events_include`` 断言发射的事件 ID（无自有事件时为 ``[]``）；
     - ``context_events``：``events`` 并上本任务在契约 ``referenced_by`` 中引用的事件（用于
-      ``state_event_contract.events`` / ``frame_policy`` / ``inject_event`` 兼容，如西游破咒压制外事件）；
+      ``state_event_contract.events`` / ``frame_policy`` / ``inject_event`` 兼容）；
     - ``consumer_only``：当且仅当系统自身无暴露状态且无自有/引用事件（如纯表现/构图编排型
       ``SYS-004``）时为 ``True``；此时 ``events`` 严格为空 ``[]``，``states`` 确定性推导为
       共享其 ``owned_inputs`` 的上游/同辈系统所拥有的状态（若无共享输入则回退全契约状态），
@@ -457,80 +457,17 @@ def build_symbol_rule() -> str:
     )
 
 
-#: TECH 契约语义提示（项目领域提示，仅在真实契约确实声明了所引用 ID 时才呈现）。
-#: 每条文本引用的契约 ID 由 find_contract_identifiers 自动提取，渲染时逐条与真实
-#: 契约白名单取交集：不存在的 ID 既不出现在提示里，也不会凭空新造状态。
-_FRAME_PRIORITY_SEMANTICS_HINT = (
-    "破咒后 ST_WATER_CURSE_STAGE 归 0 并锁定不可再升（“锁定”是状态的取值语义，"
-    "不是额外的契约状态，不得为此新造 ST_ 标识符）；"
-    "SYS-002 的 ST_COURT_SUSPICION 结算与 EVT_DEBATE_EXPOSED 触发在后续帧独立生效。"
-    "仅在同一结算帧同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，按契约强制优先结算 "
-    "EVT_BREAK_CURSE、丢弃该帧的 EVT_DEBATE_EXPOSED；不得永久抑制之后帧的疑心结算与暴露事件。"
-)
+def contract_hints_for(allowed_ids: Any, bundle: Any = None) -> Dict[str, Any]:
+    """返回契约面通用提示（零项目特判）。
 
-_CONTRACT_ACTION_EVENT_MAPPING_HINTS: List[Dict[str, str]] = [
-    {
-        "term_in_requirements": "误饮子母河水",
-        "contract_ref": "EVT_DRINK_RIVER_WATER",
-        "kind": "event",
-        "guidance": "通过 scenario steps[].actions[].inject_event 注入；状态 ST_WATER_CURSE_STAGE 由 0 变为 1；不是 input，不得新造 IN_ 标识符。",
-    },
-    {
-        "term_in_requirements": "隐瞒/伪装",
-        "contract_ref": "IN_CONCEAL_DISGUISE",
-        "kind": "input",
-        "guidance": "通过 scenario steps[].actions[].input 触发；未被拆穿时 ST_WATER_CURSE_STAGE +1（上限 3）；阶段 3 再隐瞒立即触发 EVT_DEBATE_EXPOSED。",
-    },
-    {
-        "term_in_requirements": "宵禁阶段使用落胎泉试样",
-        "contract_ref": "IN_SPRING_SAMPLE_SAMPLE",
-        "kind": "input",
-        "guidance": "仅当处于宵禁阶段且 action.context.is_genuine === true（核验为真品落胎泉）时成功触发 EVT_BREAK_CURSE，ST_WATER_CURSE_STAGE 归 0 并锁定不可再升；伪造或未核验不得破咒。",
-    },
-    {
-        "term_in_requirements": "向案台呈递证物卡（伪证/实证）",
-        "contract_ref": "IN_SUBMIT_EVIDENCE_SUBMIT",
-        "kind": "input",
-        "guidance": "真伪通过共享状态或动作上下文的显式确定性字段区分；伪证 +25、实证 -15，结果钳位到 [0,100]；不得新造 IN_ 标识符。",
-    },
-    {
-        "term_in_requirements": "昼夜阶段切换",
-        "contract_ref": "IN_ADVANCE_PHASE_SWITCH_PHASE",
-        "kind": "input",
-        "guidance": "驱动第 1 日至第 7 日及昼夜/宵禁阶段确定性切换，并处理第 7 日终局边界。",
-    },
-]
-
-
-def contract_hints_for(allowed_ids: Any) -> Dict[str, Any]:
-    """按真实契约白名单过滤领域提示：只呈现引用 ID 全部已声明的条目。
-
-    ``allowed_ids`` 可为 contract_id_whitelist 的结果、裸 ID 集合，或任意含
-    states/events/inputs 的契约字典/对象。没有真实契约时返回 {}，绝不把某个
-    项目（西游）的领域 ID 注入其它项目的提示。
+    历史版本曾在此硬编码单个项目的领域状态机语义与自然语言动作映射；现已彻底
+    移除。项目自身的契约、ADR 与需求原文已分别通过 ``state_event_contract``、
+    ``adr_entries`` 与 ``requirement.system_deliverables`` 注入，无需也不得再由
+    某个项目的领域常量向其它项目提示里注入语义。``allowed_ids``/``bundle`` 保留
+    参数位以兼容调用方；没有通用领域提示可生成时安全返回空映射。
     """
-    if isinstance(allowed_ids, (set, frozenset)):
-        allowed = {str(x).strip() for x in allowed_ids if str(x).strip()}
-    elif isinstance(allowed_ids, dict) and "states" in allowed_ids and "events" in allowed_ids:
-        allowed = flatten_contract_ids(allowed_ids)
-    elif isinstance(allowed_ids, (list, tuple)):
-        allowed = {str(x).strip() for x in allowed_ids if str(x).strip()}
-    else:
-        allowed = flatten_contract_ids(contract_id_whitelist(allowed_ids))
-    hints: Dict[str, Any] = {}
-    if not allowed:
-        return hints
-    frame_refs = set(find_contract_identifiers(_FRAME_PRIORITY_SEMANTICS_HINT))
-    if frame_refs and frame_refs <= allowed:
-        hints["frame_priority_semantics"] = _FRAME_PRIORITY_SEMANTICS_HINT
-    mapping: List[Dict[str, str]] = []
-    for entry in _CONTRACT_ACTION_EVENT_MAPPING_HINTS:
-        refs = set(find_contract_identifiers(json.dumps(entry, ensure_ascii=False)))
-        if entry.get("contract_ref") in allowed and refs <= allowed:
-            mapping.append(copy.deepcopy(entry))
-    if mapping:
-        hints["contract_action_event_mapping"] = mapping
-    return hints
+    del allowed_ids, bundle
+    return {}
 
 
 def _replace_unauthorized_symbols(value: Any, allowed_ids: Set[str]) -> Any:
@@ -650,8 +587,7 @@ def skeleton_review_requirement(requirement_obj: Any) -> Dict[str, Any]:
     """把 TECH requirement 收窄为骨架审校视图：剥掉 SYS 业务规则注入。
 
     pack_task_context 的 TECH 分支把每个 SYS 的 business_rules / edge_cases /
-    acceptance_criteria、frame_priority_semantics 与 contract_action_event_mapping
-    全量塞进 requirement，审校 AI 据此按 SYS 全业务规则打回骨架。这里只保留
+    acceptance_criteria 全量塞进 requirement，审校 AI 据此按 SYS 全业务规则打回骨架。这里只保留
     骨架审校需要的契约面：每个 deliverable 的 req_id/title 与 exposed/emitted
     契约 ID（核对契约完整一致），业务散文一律去掉。非 dict 输入原样返回 {}。
     """
@@ -1262,7 +1198,7 @@ def pack_task_context(
                 for d in bundle.system_requirements.stage_deliverables
             ],
         }
-        tech_hints = contract_hints_for(contract_id_whitelist(contract))
+        tech_hints = contract_hints_for(contract_id_whitelist(contract), bundle)
         if tech_hints:
             requirement_obj.update(tech_hints)
         # GDD 原文的 business_rules/edge_cases 等可能手写未声明的契约 ID；

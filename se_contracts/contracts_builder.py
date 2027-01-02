@@ -24,18 +24,9 @@ STATE_OR_EVENT_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:ST|EVT)_[A-Z0-9][A-Za-z0-9_]*(?![A-Za-z0-9_])"
 )
 
-#: 遗留题材词典白名单（仅用于旧需求自然语言动作的中文关键词映射）。
-#: 通用项目不依赖该词典：ASCII 词元或摘要哈希兜底可派生稳定契约 ID。
-LEGACY_INPUT_LEXICON_PROFILE = "legacy-natural-language-input-lexicon/v1"
+#: 通用 2D 动作中文关键词映射（仅做稳定 ID 派生提示）；
+#: 非通用动作不依赖该词典，未命中时由 ASCII 词元或摘要哈希兜底派生稳定契约 ID。
 KNOWN_INPUT_TOKENS = {
-    "隐瞒": "CONCEAL",
-    "伪装": "DISGUISE",
-    "落胎泉": "SPRING_SAMPLE",
-    "试样": "SAMPLE",
-    "证物": "SUBMIT_EVIDENCE",
-    "呈递": "SUBMIT",
-    "昼夜": "ADVANCE_PHASE",
-    "切换": "SWITCH_PHASE",
     "跳过": "SKIP",
     "重开": "RESTART",
     "倒计时": "TICK",
@@ -44,8 +35,12 @@ KNOWN_INPUT_TOKENS = {
     "开局": "START",
     "开始": "START",
     "暂停": "PAUSE",
-    "锤击": "HAMMER",
-    "落锤": "HAMMER",
+    "继续": "RESUME",
+    "确认": "CONFIRM",
+    "取消": "CANCEL",
+    "移动": "MOVE",
+    "跳跃": "JUMP",
+    "攻击": "ATTACK",
     "升级": "UPGRADE",
 }
 

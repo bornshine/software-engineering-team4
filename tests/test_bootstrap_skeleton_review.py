@@ -349,6 +349,9 @@ class TestSysProducePromptContractDriven(unittest.TestCase):
                 review_lock=threading.Lock(),
             )
         instructions = calls.contexts[0][0]
+        dynamic_input_id = next(
+            i.id for i in session.state_events.inputs if i.req_id == "SYS-001"
+        )
         # 验收段来自本任务上下文/契约：含本任务真实验收条款与契约 ID。
         for marker in (
             "【验收契约",
@@ -356,7 +359,7 @@ class TestSysProducePromptContractDriven(unittest.TestCase):
             "给定初始态 0",
             "本任务契约 ID",
             "ST_WATER_CURSE_STAGE",
-            "IN_SPRING_SAMPLE_SAMPLE",
+            dynamic_input_id,
             "回放必须完全确定性",
             "HARD 条款必须全部满足",
             "TARGET 条款按 range 数值判定",
