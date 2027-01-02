@@ -748,11 +748,24 @@ func _init() -> void:
 				var parsed = JSON.parse_string(FileAccess.get_file_as_string(file_rel))
 				if typeof(parsed) != TYPE_DICTIONARY:
 					errors.append("系统实现 JSON 无效: %s" % file_rel)
+	var scoped_ids: Array[String] = _smoke_scope_ids()
+	var scoped_set: Dictionary = {}
+	for req_id in scoped_ids:
+		scoped_set[req_id.to_upper()] = true
 	var test_files: Array[String] = []
+	var discovered := 0
+	var skipped_out_of_scope := 0
 	for root in TEST_ROOTS:
-		_collect_gd_files(root, test_files)
+		var root_files: Array[String] = []
+		_collect_gd_files(root, root_files)
+		var category := "integration" if root == "res://tests/integration" else "systems"
+		for res_path in root_files:
+			discovered += 1
+			if _test_in_smoke_scope(category, res_path, scoped_ids, scoped_set):
+				test_files.append(res_path)
+			else:
+				skipped_out_of_scope += 1
 	test_files.sort()
-	var discovered := test_files.size()
 	var passed := 0
 	var failed := 0
 	var skipped := 0
@@ -784,7 +797,7 @@ func _init() -> void:
 		if str(result_item.get("reason", "")) != "":
 			line += " :: " + str(result_item.get("reason", ""))
 		print(line)
-	print(JSON.stringify({
+	var payload: Dictionary = {
 		"passed": errors.is_empty() and failed == 0,
 		"checked_systems": checked,
 		"discovered": discovered,
@@ -792,10 +805,68 @@ func _init() -> void:
 		"passed_count": passed,
 		"failed_count": failed,
 		"skipped_count": skipped,
+		"skipped_out_of_scope": skipped_out_of_scope,
 		"errors": errors,
 		"results": results,
-	}))
+	}
+	if not scoped_ids.is_empty():
+		payload["scoped_req_ids"] = scoped_ids
+	print(JSON.stringify(payload))
 	quit(0 if (errors.is_empty() and failed == 0) else 1)
+
+
+func _smoke_scope_ids() -> Array[String]:
+	# 与 HTML5 run_smoke_tests.mjs / web-canvas-ts run_tests.mjs 完全一致的
+	# SE_SMOKE_REQ_IDS 语义：逗号分隔、去重、大小写不敏感；未设置/为空时跑全量。
+	var raw := OS.get_environment("SE_SMOKE_REQ_IDS").strip_edges()
+	var ids: Array[String] = []
+	if raw == "":
+		return ids
+	var seen: Dictionary = {}
+	for part in raw.split(","):
+		var clean := str(part).strip_edges()
+		if clean == "":
+			continue
+		var key := clean.to_upper()
+		if seen.has(key):
+			continue
+		seen[key] = true
+		ids.append(clean)
+	return ids
+
+
+func _path_contains_req_id(rel_path: String, req_id: String) -> bool:
+	var token := str(req_id).strip_edges().to_lower()
+	if token == "":
+		return false
+	var lowered := str(rel_path).to_lower()
+	var start := 0
+	while true:
+		var idx := lowered.find(token, start)
+		if idx < 0:
+			return false
+		var before_ok := idx == 0 or "/._-".find(lowered.substr(idx - 1, 1)) >= 0
+		var end_idx := idx + token.length()
+		var after_ok := end_idx >= lowered.length() or "/._-".find(lowered.substr(end_idx, 1)) >= 0
+		if before_ok and after_ok:
+			return true
+		start = idx + 1
+	return false
+
+
+func _test_in_smoke_scope(category: String, res_path: String, scoped_ids: Array[String], scoped_set: Dictionary) -> bool:
+	if scoped_ids.is_empty():
+		return true
+	if category == "systems":
+		for req_id in scoped_ids:
+			if _path_contains_req_id(res_path, req_id):
+				return true
+		return false
+	# tests/integration/：与 HTML5/web-canvas-ts 一致，只有作用域显式包含
+	# INTEG-RUNTIME 或路径本身指向 integ-runtime 的集成测试才运行。
+	if scoped_set.has("INTEG-RUNTIME"):
+		return true
+	return res_path.to_lower().find("integ-runtime") >= 0
 
 
 func _list_dirs(dir_path: String) -> Array[String]:

@@ -10,7 +10,7 @@ E8 返回 TECH_REJECTED / E8_BUILD_SMOKE_FAILED。
 2. ``run_build_and_smoke`` 只给 smoke 子进程注入 ``SE_SMOKE_REQ_IDS``，build 不注入，
    未传 ``smoke_req_ids`` 的调用方行为不变；
 3. E8 对 TG-GDD-M01 组计算出 ``["SYS-001"]`` 并传给 ``run_build_and_smoke``，
-   bootstrap 组不设作用域；
+   bootstrap 组使用显式隔离令牌（``["TECH-001"]``，绝不退化为全量冒烟）；
 4. E8 把受管 ``game/tools/run_smoke_tests.mjs`` 刷新为当前插件模板并纳入
    expected_files / managed_outputs。
 """
@@ -32,6 +32,7 @@ import yaml
 from engine_plugins.registry import EnginePluginRegistry
 from orchestrator import e8_receiver
 from orchestrator.e8_receiver import _group_smoke_req_ids, receive_e8_package
+from se_contracts.integration_workspace import SMOKE_SCOPE_ISOLATION_TOKEN
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from orchestrator.state_store import StateStore
@@ -353,9 +354,16 @@ class TestE8GroupSmokeScope(unittest.TestCase):
             _group_smoke_req_ids(self.session, {"task_ids": ["ART-001", "AUD-001", "NAR-001", "SYS-001"]}),
             ["SYS-001"],
         )
-        self.assertEqual(_group_smoke_req_ids(self.session, {"task_ids": ["TECH-001"]}), [])
-        self.assertEqual(_group_smoke_req_ids(self.session, {"task_ids": ["ART-001", "NAR-002"]}), [])
-        self.assertEqual(_group_smoke_req_ids(self.session, {}), [])
+        self.assertEqual(
+            _group_smoke_req_ids(self.session, {"task_ids": ["TECH-001"]}), ["TECH-001"]
+        )
+        self.assertEqual(
+            _group_smoke_req_ids(self.session, {"task_ids": ["ART-001", "NAR-002"]}),
+            ["ART-001", "NAR-002"],
+        )
+        self.assertEqual(
+            _group_smoke_req_ids(self.session, {}), [SMOKE_SCOPE_ISOLATION_TOKEN]
+        )
 
     def _seed_main_workspace(self) -> None:
         ws = self.engine.workspace_mgr.main_workspace(PROJECT)
@@ -500,7 +508,7 @@ class TestE8GroupSmokeScope(unittest.TestCase):
         main_smoke = self.engine.workspace_mgr.main_workspace(PROJECT) / SMOKE_REL
         self.assertIn("stale smoke harness", main_smoke.read_text(encoding="utf-8"))
 
-    def test_bootstrap_group_has_no_smoke_scope(self) -> None:
+    def test_bootstrap_group_uses_explicit_isolation_scope(self) -> None:
         files_raw = {
             "game/package.json": json.dumps(
                 {
@@ -568,7 +576,7 @@ class TestE8GroupSmokeScope(unittest.TestCase):
             )
 
         self.assertEqual(receipt["verdict"], "TECH_ACCEPTED", receipt)
-        self.assertIsNone(captured.get("smoke_req_ids"))
+        self.assertEqual(captured.get("smoke_req_ids"), ["TECH-001"])
         _plugin, tools = _plugin_tools()
         self.assertEqual(captured["smoke_harness"], tools[SMOKE_REL])
 

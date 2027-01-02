@@ -1397,6 +1397,8 @@ class _TotalMergerQaFinalMixin:
                     is_mock_mode=is_mock,
                     candidate_commit=head_commit, candidate_tree=head_tree_value,
                     integration_base=head_commit,
+                    # QA-FINAL 是总工程全量验证：恒传 None，绝不按单组作用域跳过测试。
+                    smoke_req_ids=None,
                 )
                 self._emit_qa_final_progress(
                     {

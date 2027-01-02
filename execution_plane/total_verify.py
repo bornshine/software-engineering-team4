@@ -79,7 +79,7 @@ from se_contracts.integration import (
     PackageFailure,
     candidate_ref_for,
 )
-from se_contracts.integration_workspace import WorkspaceManager
+from se_contracts.integration_workspace import WorkspaceManager, group_smoke_req_ids
 from se_contracts.level1 import run_level1_checks
 from se_contracts.level2_qa import (
     classify_single_package_l2_finding,
@@ -1313,19 +1313,220 @@ def match_failed_candidate_path(raw: Any, candidate_paths: Sequence[str]) -> Opt
     return None
 
 
-def extract_failed_candidate_files(
-    output_text: Any, candidate_paths: Sequence[str]
-) -> List[str]:
-    """Extract candidate file paths referenced by Node/pytest/Godot/generic build output."""
-    text = str(output_text or "")
-    if not text.strip():
-        return []
-    scan = re.sub(r"res://", "game/", text, flags=re.IGNORECASE)
-    found: List[str] = []
+_JSON_PASS_ENTRY_RE = re.compile(
+    r'\{[^{}]*"(?:passed)"\s*:\s*true[^{}]*\}|'
+    r'\{[^{}]*"status"\s*:\s*"passed"[^{}]*\}',
+    re.IGNORECASE,
+)
+_PASS_LINE_PATTERNS = (
+    re.compile(r"^\s*ok\s+\d+\b", re.IGNORECASE),
+    re.compile(r"\[passed\]", re.IGNORECASE),
+    re.compile(r"[✓✔]"),
+    re.compile(r'"passed"\s*:\s*true', re.IGNORECASE),
+    re.compile(r'"status"\s*:\s*"passed"', re.IGNORECASE),
+    re.compile(r"^\s*PASS(?:ED)?\b"),
+)
+_FAILURE_LINE_RE = re.compile(
+    r"(?:"
+    r"\bnot ok\b|\bfailed\b|\bfailure\b|\bfail\b|\bfailures?\b|"
+    r"\berrors?\b|\bstderr\b|\bexception\b|\btraceback\b|\bassert(?:ion)?\b|"
+    r"parse error|script error|✖|失败|错误|"
+    r"(?:^|\s)at\s+(?:file:///|[A-Za-z]:[\\/]|/|\.{1,2}/|[^ \t]+[/.])|"
+    r'^\s*File\s+"'
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _add_candidate_match(
+    raw: Any, candidate_paths: Sequence[str], found: List[str]
+) -> None:
+    token = str(raw or "").strip()
+    if not token:
+        return
+    if token.lower().startswith("res://"):
+        token = "game/" + token[6:]
+    mapped = match_failed_candidate_path(token, candidate_paths)
+    if mapped and mapped not in found:
+        found.append(mapped)
+
+
+def _scan_text_for_candidate_paths(
+    text: Any, candidate_paths: Sequence[str], found: List[str]
+) -> None:
+    scan = re.sub(r"res://", "game/", str(text or ""), flags=re.IGNORECASE)
     for match in _FAILED_FILE_TOKEN_RE.finditer(scan):
         mapped = match_failed_candidate_path(match.group("path"), candidate_paths)
         if mapped and mapped not in found:
             found.append(mapped)
+
+
+def _iter_json_dict_spans(text: str) -> List[Tuple[Dict[str, Any], int, int]]:
+    """Find top-level JSON objects embedded in arbitrary test/build output."""
+    spans: List[Tuple[Dict[str, Any], int, int]] = []
+    decoder = json.JSONDecoder()
+    idx = 0
+    attempts = 0
+    length = len(text)
+    while idx < length and attempts < 4000:
+        pos = text.find("{", idx)
+        if pos < 0:
+            break
+        attempts += 1
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except ValueError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict):
+            spans.append((obj, pos, end))
+            idx = max(end, pos + 1)
+        else:
+            idx = pos + 1
+    return spans
+
+
+def _collect_structured_failed_paths(
+    node: Any,
+    candidate_paths: Sequence[str],
+    found: List[str],
+    depth: int = 0,
+) -> None:
+    if depth > 4:
+        return
+    if isinstance(node, dict):
+        looks_like_test_payload = any(
+            key in node for key in ("test_results", "results", "errors", "passed")
+        )
+        if looks_like_test_payload:
+            test_results = node.get("test_results")
+            if isinstance(test_results, list):
+                for item in test_results:
+                    if isinstance(item, dict) and item.get("passed") is False:
+                        _add_candidate_match(
+                            item.get("file") or item.get("path"), candidate_paths, found
+                        )
+            results = node.get("results")
+            if isinstance(results, list):
+                for item in results:
+                    if not isinstance(item, dict):
+                        continue
+                    status = str(item.get("status") or "").strip().lower()
+                    if status and status != "passed":
+                        _add_candidate_match(
+                            item.get("path") or item.get("file"), candidate_paths, found
+                        )
+            errors = node.get("errors")
+            if isinstance(errors, list):
+                for item in errors:
+                    if isinstance(item, str):
+                        _scan_text_for_candidate_paths(item, candidate_paths, found)
+                    elif isinstance(item, dict):
+                        _scan_text_for_candidate_paths(
+                            json.dumps(item, ensure_ascii=False), candidate_paths, found
+                        )
+            elif isinstance(errors, str):
+                _scan_text_for_candidate_paths(errors, candidate_paths, found)
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                _collect_structured_failed_paths(value, candidate_paths, found, depth + 1)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                _collect_structured_failed_paths(item, candidate_paths, found, depth + 1)
+
+
+def _blank_span(text: str, start: int, end: int) -> str:
+    removed = text[start:end]
+    return "".join("\n" if ch == "\n" else " " for ch in removed)
+
+
+def _strip_json_array_field(text: str, field_name: str) -> str:
+    """Remove a JSON ``"<field_name>": [...]`` block (balanced brackets)."""
+    pattern = re.compile(r'"%s"\s*:\s*\[' % re.escape(field_name), re.IGNORECASE)
+    out: List[str] = []
+    pos = 0
+    for match in pattern.finditer(text):
+        if match.start() < pos:
+            continue
+        out.append(text[pos:match.start()])
+        idx = match.end()
+        depth = 1
+        in_string = False
+        escaped = False
+        while idx < len(text) and depth > 0:
+            ch = text[idx]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+            idx += 1
+        block = _blank_span(text, match.start(), idx)
+        out.append(block)
+        pos = idx
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def extract_failed_candidate_files(
+    output_text: Any, candidate_paths: Sequence[str]
+) -> List[str]:
+    """Extract candidate file paths referenced by Node/pytest/Godot/generic build output.
+
+    Two-stage parser (item 45 / 2e):
+
+    1. Structured JSON first: only ``test_results`` entries with
+       ``passed is False`` and Godot ``results`` entries with
+       ``status != "passed"`` (plus ``errors`` stacks) may contribute candidate
+       paths; ``passed: true`` entries are never collected.
+    2. Fallback text scan: strip JSON test_results/results blocks and explicit
+       PASS lines, then scan only failure blocks (``not ok`` / ``FAILED`` /
+       ``Error:`` / stack ``at ...``) for candidate paths.
+
+    Fail-safe: unknown/ambiguous/non-candidate failures return an empty list.
+    """
+    text = str(output_text or "")
+    if not text.strip():
+        return []
+    spans = _iter_json_dict_spans(text)
+    structured: List[str] = []
+    for obj, _start, _end in spans:
+        _collect_structured_failed_paths(obj, candidate_paths, structured, depth=0)
+    if structured:
+        return structured
+
+    residual = text
+    # Blank parsed JSON payloads so pass entries cannot leak into the fallback.
+    for _obj, start, end in sorted(spans, key=lambda item: item[1], reverse=True):
+        residual = (
+            residual[:start]
+            + _blank_span(residual, start, end)
+            + residual[end:]
+        )
+    # Also drop structurally truncated JSON arrays (unparseable payloads).
+    for field in ("test_results", "results"):
+        residual = _strip_json_array_field(residual, field)
+    residual = _JSON_PASS_ENTRY_RE.sub(" ", residual)
+
+    found: List[str] = []
+    for line in residual.splitlines():
+        if not line.strip():
+            continue
+        if any(pattern.search(line) for pattern in _PASS_LINE_PATTERNS):
+            continue
+        if not _FAILURE_LINE_RE.search(line):
+            continue
+        _scan_text_for_candidate_paths(line, candidate_paths, found)
     return found
 
 
@@ -1585,6 +1786,7 @@ def run_integ_preflight_build_smoke(
                 force_run=True,
                 integration_base=base,
                 require_both=True,
+                smoke_req_ids=group_smoke_req_ids(session, group_entry),
             )
             overwritten: List[Any] = []
             guard_error = ""
@@ -2318,6 +2520,7 @@ def _verify_in_worktree(
             session, target_dir=workdir, stage="TOTAL_MERGE", target_id=group_id,
             attempt=_smoke_attempt, is_mock_mode=is_mock, force_run=delegated or not is_mock,
             integration_base=base, require_both=delegated or not is_mock,
+            smoke_req_ids=group_smoke_req_ids(session, group_entry),
         )
         outcome.build_smoke = bs_rec.model_dump(mode="json")
         outcome.build_smoke_log_path = bs_log

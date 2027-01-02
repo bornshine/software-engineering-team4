@@ -1,10 +1,10 @@
-"""Item 44/45 Wave 0 行为 parity 护栏（L2/L3 冒烟作用域、入口初始状态三方口径）。
+"""Item 44/45 行为 parity 护栏（L2/L3 冒烟作用域、入口初始状态三方口径）。
 
 当前状态：
 a) L2 ``orchestrator/e8_receiver.py`` 与 L3 ``execution_plane/total_verify.py`` 对同一
-   分组合成冒烟作用域 ``smoke_req_ids`` 的传递必须一致 —— 现状 L3 不传
-   （Item44 D-01/F-01、Item45 INV-2/R1，预计 Wave 2 共享
-   ``se_contracts.integration_workspace.group_smoke_req_ids`` 后摘除）；
+   分组合成冒烟作用域 ``smoke_req_ids`` 的传递必须一致 —— 已共享
+   ``se_contracts.integration_workspace.group_smoke_req_ids`` 单一事实源，
+   ``expectedFailure`` 标记已摘除，现为常驻硬门禁；
 d) web-canvas-ts / html5-web 脚手架的 replay 测试、``se_contracts/entry_contract.py``
    默认初始状态、``integ_runtime`` 提示词/AC 对入口初始状态的口径必须一致 —— 现状
    三方硬编码 ``playing``/要求特定导出（Item44 A-01/A-02、Item45 INV-11，轨道 A 本波
@@ -239,14 +239,12 @@ class CrossLayerParityTests(unittest.TestCase):
         self.assertGreater(get_limit("INTEG_REF_PER_FILE_CHARS"), 0)
         self.assertGreater(get_limit("FEEDBACK_TOTAL_REJECTION_CHARS"), 0)
 
-    @unittest.expectedFailure
     def test_l2_l3_smoke_scope_parity(self) -> None:
         """a) 同一分组合成冒烟作用域在 L2/L3 必须一致。
 
-        已知违反：Item44 D-01/F-01、Item45 INV-2/R1 —— L3
-        ``execution_plane/total_verify.py`` 调 ``run_build_and_smoke`` 未传
-        ``smoke_req_ids``（L2 传入）。预计 Wave 2 将
-        ``group_smoke_req_ids`` 下沉共享模块并让 L3 传入后摘除本标记。
+        Item45 Batch 1 已将 ``group_smoke_req_ids`` 下沉至
+        ``se_contracts.integration_workspace``，L2/L3 共用同一实现并传入
+        ``run_build_and_smoke``；本测试为常驻绿灯硬门禁。
         """
         session = _sys_session()
         group_entry = {

@@ -166,10 +166,135 @@ class _EngineProjectionMixin:
             bool(ok_s and not status_out.strip()),
         )
 
+    def _settle_released_projection_groups(
+        self,
+        project_id: str,
+        session: SessionState,
+        state: Dict[str, Any],
+        snap_groups: Optional[Dict[str, Any]],
+        target: ProjectState,
+        now_iso: str,
+    ) -> bool:
+        """Settle valid pending L3 deliveries once L2 projects authoritative completion.
+
+        When L3 has already reached ``AWAITING_TOTAL_ACCEPTANCE``/``RELEASED``
+        and its ``qa_final_report`` + ``release_receipt`` passed L2 validation,
+        any group whose L3 delivery is ``MILESTONE_ACTIVE`` and whose pending
+        E8 delivery is a valid ``_activation_settleable_pending`` (e.g. the
+        last ``TG-INTEG-RUNTIME`` group) is projected to ``MILESTONE_ACTIVE``
+        and its stale ``activation_pending_e8_settlement`` marker removed.
+
+        Non-authoritative states never call this helper, so real unsettled
+        deliveries outside completion still escalate/report as before.
+        """
+        if target not in (ProjectState.AWAITING_RELEASE, ProjectState.RELEASED):
+            return False
+        if not isinstance(snap_groups, dict) or not snap_groups:
+            return False
+        dispatched = state.get("dispatched") if isinstance(state.get("dispatched"), dict) else {}
+        pending_map = (
+            state.get("pending_deliveries")
+            if isinstance(state.get("pending_deliveries"), dict)
+            else {}
+        )
+        issues = state.get("l3_projection_issues") if isinstance(state.get("l3_projection_issues"), dict) else {}
+        changed = False
+        settled: List[str] = []
+        tasks_map = getattr(session, "tasks", None)
+        tasks_map = tasks_map if isinstance(tasks_map, dict) else {}
+        for raw_gid, group in snap_groups.items():
+            gid = str(raw_gid)
+            if not isinstance(group, dict):
+                continue
+            grant = dispatched.get(gid)
+            if not isinstance(grant, dict):
+                continue
+            delivery = group.get("delivery") if isinstance(group.get("delivery"), dict) else {}
+            if str(delivery.get("status") or "") != "MILESTONE_ACTIVE":
+                continue
+            current_issue = issues.get(gid)
+            if isinstance(current_issue, dict) and str(current_issue.get("reason") or "") not in (
+                "", "activation_pending_e8_settlement",
+            ):
+                # Never erase a real drift/rework projection issue here.
+                continue
+            if not self._activation_settleable_pending(gid, grant, group, state):
+                continue
+            if str(grant.get("status") or "") != "MILESTONE_ACTIVE":
+                grant["status"] = "MILESTONE_ACTIVE"
+                grant["activated_at"] = now_iso
+                grant["approved_by"] = "l3_authoritative_completion"
+                grant["audit_id"] = f"milestone-{gid}-{now_iso}"
+                grant["activation_projection"] = {
+                    "source": "l3_authoritative_release",
+                    "package_sha256": delivery.get("package_sha256"),
+                    "projected_at": now_iso,
+                }
+                changed = True
+            pending_rec = pending_map.get(gid) if isinstance(pending_map.get(gid), dict) else {}
+            pending_payload = pending_rec.get("delivery_payload") if isinstance(pending_rec, dict) else {}
+            merge_receipt = (
+                pending_payload.get("merge_audit_receipt")
+                if isinstance(pending_payload, dict)
+                else None
+            )
+            if not isinstance(merge_receipt, dict) and isinstance(
+                delivery.get("merge_audit_receipt"), dict
+            ):
+                merge_receipt = delivery.get("merge_audit_receipt")
+            merged_commit = str(
+                (merge_receipt or {}).get("git_commit_sha")
+                or (merge_receipt or {}).get("candidate_commit")
+                or delivery.get("candidate_commit")
+                or ""
+            )
+            group_entry = ((state.get("plan") or {}).get("groups") or {}).get(gid) or {}
+            for raw_tid in group_entry.get("task_ids") or []:
+                task = tasks_map.get(str(raw_tid))
+                if task is None:
+                    continue
+                if getattr(task, "state", None) != TaskStatus.SUCCEEDED:
+                    task.state = TaskStatus.SUCCEEDED
+                    changed = True
+                if getattr(task, "decision_kind", None) is not None:
+                    task.decision_kind = None
+                    changed = True
+                if merged_commit and getattr(task, "last_commit", None) != merged_commit:
+                    task.last_commit = merged_commit
+                    changed = True
+            try:
+                self._release_group_budget_reservation(session, state, gid)
+            except Exception as exc:  # pragma: no cover - defensive projection cleanup
+                _eng().logger.warning(
+                    "结算已发布组预算预留失败 [group=%s]: %s", gid, exc
+                )
+            if pending_map.pop(gid, None) is not None:
+                changed = True
+            if self._resolve_projection_escalations_locked(session, state, gid, now_iso):
+                changed = True
+            settled.append(gid)
+        if settled:
+            if isinstance(state.get("l3_projection_issues"), dict):
+                for gid in settled:
+                    if state["l3_projection_issues"].pop(gid, None) is not None:
+                        changed = True
+            pending_settlement = state.get("projection_pending_settlement")
+            if isinstance(pending_settlement, dict):
+                for gid in settled:
+                    for key in [
+                        k for k in pending_settlement if str(k).startswith(f"{gid}:")
+                    ]:
+                        pending_settlement.pop(key, None)
+                        changed = True
+                if not pending_settlement:
+                    state.pop("projection_pending_settlement", None)
+        return changed
+
     def _project_l3_completion(
         self, project_id: str, session: SessionState, state: Dict[str, Any],
         integration: Dict[str, Any], qa: Optional[Dict[str, Any]],
         summary: Dict[str, Any], now_iso: str,
+        snap_groups: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """把 L3 完成态投影回 L2（只读投影 + 报告引用，L3 报告为完成权威）。"""
         integ_state = str(integration.get("state") or "")
@@ -220,6 +345,12 @@ class _EngineProjectionMixin:
         previous = state.get("l3_completion") \
             if isinstance(state.get("l3_completion"), dict) else {}
         if previous.get("dedup") == dedup and session.project_state == target:
+            settle_changed = self._settle_released_projection_groups(
+                project_id, session, state, snap_groups, target, now_iso
+            )
+            if settle_changed:
+                self._save_e1_e8_state(project_id, state)
+                self.store.save_session(session)
             state["l3_integration"] = {**summary, "qa_final_passed": True,
                                        "completion_projected": True}
             return {"changed": False, "failed": False, "completed": True,
@@ -353,6 +484,9 @@ class _EngineProjectionMixin:
             if head_commit:
                 qa_task.last_commit = head_commit
         session.qa_final_report_ref = report_ref
+        self._settle_released_projection_groups(
+            project_id, session, state, snap_groups, target, now_iso
+        )
         self.store.save_session(session)
         self._save_e1_e8_state(project_id, state)
         self._emit(session, "QA_FINAL_PASSED", task_id="QA-FINAL", payload={
@@ -1264,7 +1398,9 @@ class _EngineProjectionMixin:
             # 单纯 passed 但仍 COLLECTING 保持旧行为（不假完成）。
             if integ_state in ("AWAITING_TOTAL_ACCEPTANCE", "RELEASED") and qa.get("passed") is True:
                 _comp = self._project_l3_completion(
-                    project_id, session, state, integration, qa, summary, now_iso)
+                    project_id, session, state, integration, qa, summary, now_iso,
+                    snap_groups=snap_groups,
+                )
                 if isinstance(_comp, dict):
                     return {**_comp, **_recovery_meta}
                 return _comp

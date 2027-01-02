@@ -33,6 +33,11 @@ import yaml
 
 from .check_registry import CHECK_VERSION
 from .hashing import compute_file_sha256
+from .integ_runtime_contract import (
+    GROUP_ID as INTEG_RUNTIME_GROUP_ID,
+    TASK_ID as INTEG_RUNTIME_TASK_ID,
+    is_integ_task as is_runtime_integ_task,
+)
 from .process_runner import run_configured_command
 from .schemas import (
     SAFE_IDENTIFIER_RE,
@@ -74,9 +79,104 @@ def build_smoke_log_filename(
 
 from .git_sandbox import GitSandbox
 
-__all__ = ["WorkspaceManager", "IntegrationWorkspace", "_format_smoke_failure_summary"]
+__all__ = [
+    "WorkspaceManager",
+    "IntegrationWorkspace",
+    "_format_smoke_failure_summary",
+    "group_smoke_req_ids",
+    "SMOKE_SCOPE_ISOLATION_TOKEN",
+    "SYS_TASK_ID_RE",
+]
 
 logger = logging.getLogger(__name__)
+
+# E8 冒烟作用域（SE_SMOKE_REQ_IDS）单一事实源：
+# - `SYS-*` 任务 -> 该组 SYS 任务的 req_id；
+# - `TG-INTEG-RUNTIME` / 含 `INTEG-RUNTIME` 任务的联调组 -> `INTEG-RUNTIME` +
+#   已声明/已合入的 SYS req_id；
+# - bootstrap（TECH-001）或纯资产组（ART/AUD/NAR）没有 SYS/INTEG 任务时，
+#   绝不返回空列表（空列表会退化为全量冒烟并误跑下游 `tests/integration/`），
+#   而是返回该组任务 ID 列表或安全哨兵作为显式隔离令牌。
+SYS_TASK_ID_RE = re.compile(r"^SYS-\d{3}$")
+SMOKE_SCOPE_ISOLATION_TOKEN = "SMOKE-SCOPE-ISOLATED"
+
+
+def _task_is_sys(task_id: str, task: Any) -> bool:
+    if SYS_TASK_ID_RE.fullmatch(task_id):
+        return True
+    return getattr(task, "kind", None) == TaskKind.SYS
+
+
+def _task_is_integ(task_id: str, task: Any) -> bool:
+    if is_runtime_integ_task(task_id) or task_id == INTEG_RUNTIME_TASK_ID:
+        return True
+    return getattr(task, "kind", None) == TaskKind.INTEG
+
+
+def group_smoke_req_ids(session: Any, group_entry: Optional[Dict[str, Any]]) -> List[str]:
+    """Return the single-source smoke scope (``SE_SMOKE_REQ_IDS``) for one group.
+
+    Shared by L2 (``orchestrator/e8_receiver.py``) and L3
+    (``execution_plane/total_verify.py``) so both layers always pass the same
+    scope to ``WorkspaceManager.run_build_and_smoke``:
+
+    - SYS groups -> the group's SYS ``req_id`` list (uppercased, deduped);
+    - ``TG-INTEG-RUNTIME`` (or any group containing an INTEG task) ->
+      ``["INTEG-RUNTIME", *declared/merged SYS req_ids]``;
+    - bootstrap / pure asset groups with no SYS/INTEG task -> their task ID
+      list (e.g. ``["TECH-001"]``) or a safe isolation sentinel, never an
+      empty list.  Empty ``smoke_req_ids`` would be treated as "no scope" and
+      run the whole tree, including downstream ``tests/integration/``.
+
+    ``QA-FINAL`` full-project verification never uses this helper; callers
+    must pass ``smoke_req_ids=None`` there to keep full coverage.
+    """
+    entry = group_entry if isinstance(group_entry, dict) else {}
+    task_ids = [str(t).strip() for t in (entry.get("task_ids") or []) if str(t).strip()]
+    tasks_map = getattr(session, "tasks", None) if session is not None else None
+    if not isinstance(tasks_map, dict):
+        tasks_map = {}
+
+    sys_req_ids: List[str] = []
+    seen_req: set[str] = set()
+
+    def _add_sys_req(raw_task_id: Any, task: Any) -> None:
+        req_id = str(getattr(task, "req_id", None) or raw_task_id or "").strip().upper()
+        if req_id and req_id not in seen_req:
+            seen_req.add(req_id)
+            sys_req_ids.append(req_id)
+
+    has_integ = str(entry.get("group_id") or "").strip() == INTEG_RUNTIME_GROUP_ID
+    for tid in task_ids:
+        task = tasks_map.get(tid)
+        if _task_is_integ(tid, task):
+            has_integ = True
+            continue
+        if _task_is_sys(tid, task):
+            _add_sys_req(tid, task)
+
+    if has_integ:
+        # Include SYS req ids declared in the session (merged or declared), so
+        # the integration group's smoke covers the system tests it depends on.
+        for tid in sorted(str(t) for t in tasks_map):
+            task = tasks_map.get(tid)
+            if _task_is_sys(tid, task):
+                _add_sys_req(tid, task)
+        return [INTEG_RUNTIME_TASK_ID, *sorted(sys_req_ids)]
+
+    if sys_req_ids:
+        return sys_req_ids
+
+    tokens: List[str] = []
+    seen_tokens: set[str] = set()
+    for tid in task_ids:
+        clean = tid.upper()
+        if clean and clean not in seen_tokens:
+            seen_tokens.add(clean)
+            tokens.append(clean)
+    if tokens:
+        return tokens
+    return [SMOKE_SCOPE_ISOLATION_TOKEN]
 
 _SMOKE_NOISE_RE = re.compile(
     r"(?:^\s*npm notice\b|"

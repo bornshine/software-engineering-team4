@@ -30,6 +30,9 @@ from se_contracts.integ_runtime_contract import (
     is_integ_task as is_runtime_integ_task,
 )
 from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256, stable_json_sha256
+from se_contracts.integration_workspace import (
+    group_smoke_req_ids as _group_smoke_req_ids,
+)
 from se_contracts import level2_qa as l2_qa
 from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import ArtifactBlobStore, IntegrationError, decode_artifact_entry
@@ -48,8 +51,8 @@ GENERATED_PATHS = tuple(
 TREE_CHECK_VERSION = "orchestrator-e8/v4"
 logger = logging.getLogger("orchestrator.e8_receiver")
 
-# E8 冒烟作用域：执行组只负责本组 SYS 任务的场景，其余模块场景属于尚未生产的组。
-SYS_TASK_ID_RE = re.compile(r"^SYS-\d{3}$")
+# E8 冒烟作用域：单一事实源在 se_contracts.integration_workspace.group_smoke_req_ids
+# （本模块经 _group_smoke_req_ids 别名直接复用，避免 L2/L3 双份漂移）。
 MANAGED_SMOKE_TOOL_RELS = ("game/tools/run_smoke_tests.mjs", "game/tools/build_check.mjs")
 BUILD_CACHE_RELS = (
     "game/.godot",
@@ -155,29 +158,6 @@ def _checked_target(root: Path, path: str, scope: List[str]) -> Path:
         if node.is_symlink() or (callable(is_junction) and is_junction()):
             raise IntegrationError("PATH_LINK", f"集成路径包含链接：{path}")
     return target
-
-
-def _group_smoke_req_ids(session: SessionState, group_entry: Dict[str, Any]) -> List[str]:
-    """计算执行组的冒烟作用域：该组 task_ids 中 SYS 任务对应的 req ids。
-
-    bootstrap / 纯美术组没有 SYS 任务时返回空列表（调用方据此不设作用域，
-    冒烟按既有行为跑全部场景）。
-    """
-    req_ids: List[str] = []
-    seen: set[str] = set()
-    for tid in group_entry.get("task_ids") or []:
-        task_id = str(tid)
-        task = session.tasks.get(task_id)
-        is_sys = bool(SYS_TASK_ID_RE.fullmatch(task_id)) or (
-            task is not None and getattr(task, "kind", None) == TaskKind.SYS
-        )
-        if not is_sys:
-            continue
-        req_id = str(getattr(task, "req_id", None) or task_id).strip().upper()
-        if req_id and req_id not in seen:
-            seen.add(req_id)
-            req_ids.append(req_id)
-    return req_ids
 
 
 def _refresh_managed_smoke_harness(session: SessionState, workdir: Path) -> List[str]:
@@ -1047,8 +1027,9 @@ def receive_e8_package(
                         )
 
             # 6. Run build + smoke (honors require_real_e8 in BOTH local and remote modes!)
-            # 冒烟按执行组作用域过滤：M01 只跑 SYS-001 的场景，避免把 M02..M08 尚未生产
-            # 的模块场景算成本组冒烟失败（bootstrap/纯美术组无 SYS 任务 -> 不设作用域）。
+            # 冒烟按执行组作用域过滤（与 L3 共用 group_smoke_req_ids 单一事实源）：
+            # M01 只跑 SYS-001 的场景；bootstrap/纯资产组使用显式非空隔离令牌，
+            # 严格跳过尚未生产的下游 tests/integration/。
             smoke_req_ids = _group_smoke_req_ids(session, group_entry)
             bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
                 session,
@@ -1060,7 +1041,7 @@ def receive_e8_package(
                 force_run=require_real_e8,
                 integration_base=base,
                 require_both=require_real_e8,
-                smoke_req_ids=smoke_req_ids or None,
+                smoke_req_ids=smoke_req_ids,
             )
             if bs_rec.result == "NOT_RUN" and not is_mock_mode:
                 raise IntegrationError(

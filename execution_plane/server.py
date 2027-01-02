@@ -1600,7 +1600,10 @@ class StandaloneExecutionRuntime:
                 total_root, self.state_root, evidence_log_writer=self._write_total_evidence_log)
             ok, rec, log_path = manager.run_build_and_smoke(
                 sess, target_dir=workdir, stage="SEAM", target_id="BUILD_ENTRY_STATIC",
-                attempt=1, is_mock_mode=False, force_run=True, timeout_sec=180)
+                attempt=1, is_mock_mode=False, force_run=True, timeout_sec=180,
+                # 接缝检查点覆盖总工程跨模块范围，没有单组 task 上下文，
+                # 必须按全量作用域（smoke_req_ids=None）执行，不得套用单组隔离令牌。
+                smoke_req_ids=None)
             result = str(getattr(rec, "result", "") or ("PASS" if ok else "FAIL")).upper()
             evidence = getattr(rec, "evidence", None)
             if not isinstance(evidence, dict):
