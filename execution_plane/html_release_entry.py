@@ -15,18 +15,22 @@ from __future__ import annotations
 from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from threading import Thread
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 from urllib.request import build_opener, ProxyHandler
 
+from engine_plugins.contracts import VisualCaptureBundle, VisualFrameRecord
 from se_contracts.entry_contract import (
     HTML_START_SELECTOR,
     HTML_STATE_ATTRIBUTE,
@@ -35,10 +39,27 @@ from se_contracts.entry_contract import (
     format_entry_contract_errors,
 )
 from se_contracts.limits import (
+    VISUAL_CAPTURE_DOM_MAX_BACKGROUNDS,
+    VISUAL_CAPTURE_DOM_MAX_CONTROLS,
+    VISUAL_CAPTURE_DOM_MAX_TEXTS,
+    VISUAL_CAPTURE_FEEDBACK_WAIT_MS,
+    VISUAL_CAPTURE_MAX_FRAMES,
+    VISUAL_CAPTURE_MAX_INTERACTION_STEPS,
+    VISUAL_CAPTURE_SETTLE_WAIT_MS,
+    VISUAL_CAPTURE_SHORT_WAIT_MS,
+    VISUAL_CAPTURE_STEP_WAIT_MS,
+    VISUAL_CAPTURE_TEXT_CHARS,
+    VISUAL_CAPTURE_TIMEOUT_SEC_DEFAULT,
+    VISUAL_CAPTURE_VIEWPORT_HEIGHT,
+    VISUAL_CAPTURE_VIEWPORT_WIDTH,
+    VISUAL_DRAWIMAGE_PROBE_MAX,
+    VISUAL_NON_BLANK_MAX_RATIO_PERMILLE,
+    VISUAL_NON_BLANK_MIN_RATIO_PERMILLE,
     MAX_BROWSER_CASE_TIMEOUT_SEC,
     MAX_BROWSER_STEP_REPEAT,
     MAX_BROWSER_STEP_WAIT_MS,
 )
+from se_contracts.visual_checks import analyze_png_bytes, analyze_png_data_url
 
 _ART_SUFFIXES = frozenset({".svg", ".png", ".jpg", ".jpeg", ".webp"})
 _AUDIO_SUFFIXES = frozenset({".wav", ".mp3", ".ogg", ".m4a"})
@@ -810,6 +831,10 @@ _PROBE_MEDIA_JS = r"""
   const telemetry = window.__SE_RUNTIME_TELEMETRY__ || {};
   const imgs = Array.from(document.querySelectorAll('img'));
   const loadedDomImgs = imgs.filter((img) => img.complete && img.naturalWidth > 0).length;
+  const brokenDomImgs = imgs.filter((img) => {
+    const src = img.getAttribute('src') || img.currentSrc || img.src || '';
+    return Boolean(src) && img.complete && !(img.naturalWidth > 0);
+  }).length;
   const domAudios = document.querySelectorAll('audio').length;
   const renderedSvgCount = Number(telemetry.renderedSvgCount || 0);
   const loadedSvgCount = Number(telemetry.loadedSvgCount || 0);
@@ -817,6 +842,9 @@ _PROBE_MEDIA_JS = r"""
   const audioLoadedCount = Number(telemetry.audioLoadedCount || 0);
   const audioDecodedCount = Number(telemetry.audioDecodedCount || 0);
   const audioPlayedCount = Number(telemetry.audioPlayedCount || 0);
+  const drawnAssets = Array.isArray(telemetry.drawnAssets)
+    ? telemetry.drawnAssets.filter((item) => item && typeof item === 'object')
+    : [];
   return {
     telemetry: {
       renderedSvgCount,
@@ -827,6 +855,8 @@ _PROBE_MEDIA_JS = r"""
       audioPlayedCount,
     },
     loadedDomImgs,
+    brokenDomImgs,
+    drawnAssets,
     domAudios,
     svg_or_image_rendered: Boolean(renderedSvgCount > 0 || loadedSvgCount > 0 || loadedDomImgs > 0),
     audio_wired: Boolean(
@@ -847,18 +877,691 @@ def _diff_hud_snapshots(before: List[Dict[str, Any]], after: List[Dict[str, Any]
     return changes
 
 
+_VISUAL_TERMINAL_STATES = frozenset({"won", "lost"})
+
+
+def _build_drawimage_probe_js() -> str:
+    max_entries = int(VISUAL_DRAWIMAGE_PROBE_MAX)
+    return (
+        "(() => {"
+        "  if (window.__SE_DRAWIMAGE_PROBE_INSTALLED__) return;"
+        "  window.__SE_DRAWIMAGE_PROBE_INSTALLED__ = true;"
+        "  window.__SE_DRAWIMAGE_PROBE__ = [];"
+        "  window.__SE_DRAWIMAGE_PROBE_SEEN__ = new Set();"
+        f"  const MAX = {max_entries};"
+        "  const proto = (typeof CanvasRenderingContext2D !== 'undefined')"
+        "    ? CanvasRenderingContext2D.prototype : null;"
+        "  if (!proto || typeof proto.drawImage !== 'function') return;"
+        "  const orig = proto.drawImage;"
+        "  proto.drawImage = function(...args) {"
+        "    try {"
+        "      const img = args[0];"
+        "      if (img && typeof img === 'object') {"
+        "        const nw = Number(img.naturalWidth || img.videoWidth || img.width || 0);"
+        "        const nh = Number(img.naturalHeight || img.videoHeight || img.height || 0);"
+        "        let dw = 0, dh = 0;"
+        "        if (args.length >= 9) { dw = Number(args[7] || 0); dh = Number(args[8] || 0); }"
+        "        else if (args.length >= 5) { dw = Number(args[3] || 0); dh = Number(args[4] || 0); }"
+        "        else { dw = nw; dh = nh; }"
+        "        let src = '';"
+        "        try { src = String(img.currentSrc || img.src || (typeof img.getAttribute === 'function' ? img.getAttribute('src') : '') || ''); } catch (e) { src = ''; }"
+        "        const key = src + '|' + nw + 'x' + nh + '|' + dw + 'x' + dh;"
+        "        if (!window.__SE_DRAWIMAGE_PROBE_SEEN__.has(key)"
+        "            && window.__SE_DRAWIMAGE_PROBE__.length < MAX) {"
+        "          window.__SE_DRAWIMAGE_PROBE_SEEN__.add(key);"
+        "          window.__SE_DRAWIMAGE_PROBE__.push({"
+        "            src, naturalW: nw, naturalH: nh, drawnW: dw, drawnH: dh,"
+        "            layer: 'core_entities', lifecycle: 'unknown'"
+        "          });"
+        "        }"
+        "      }"
+        "    } catch (e) {}"
+        "    return orig.apply(this, args);"
+        "  };"
+        "})();"
+    )
+
+
+def _build_capture_dom_js() -> str:
+    limits_payload = {
+        "TEXT_MAX": int(VISUAL_CAPTURE_DOM_MAX_TEXTS),
+        "CONTROLS_MAX": int(VISUAL_CAPTURE_DOM_MAX_CONTROLS),
+        "BG_MAX": int(VISUAL_CAPTURE_DOM_MAX_BACKGROUNDS),
+        "TEXT_CHARS": int(VISUAL_CAPTURE_TEXT_CHARS),
+        "PROBE_MAX": int(VISUAL_DRAWIMAGE_PROBE_MAX),
+    }
+    template = r"""
+(() => {
+  const LIMITS = __LIMITS__;
+  const toHex = (css) => {
+    if (!css) return null;
+    const text = String(css).trim();
+    if (text.startsWith('#')) {
+      let t = text.slice(1);
+      if (t.length === 3) t = t.split('').map((c) => c + c).join('');
+      if (/^[0-9a-fA-F]{6}$/.test(t)) return ('#' + t).toUpperCase();
+      return null;
+    }
+    const m = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$/.exec(text);
+    if (!m) return null;
+    const a = m[4] !== undefined ? parseFloat(m[4]) : 1;
+    if (!(a > 0)) return null;
+    const c = (v) => ('0' + Math.max(0, Math.min(255, Math.round(Number(v)))).toString(16)).slice(-2);
+    return ('#' + c(m[1]) + c(m[2]) + c(m[3])).toUpperCase();
+  };
+  const isTransparent = (css) => {
+    if (!css) return true;
+    const t = String(css).replace(/\s+/g, '').toLowerCase();
+    if (t === 'transparent') return true;
+    const m = /^rgba\(([0-9.]+),([0-9.]+),([0-9.]+),([0-9.]+)\)$/.exec(t);
+    if (m && parseFloat(m[4]) <= 0) return true;
+    return false;
+  };
+  const isVisible = (el) => {
+    if (!el || el.hidden) return false;
+    let node = el;
+    while (node && node.nodeType === 1) {
+      if (node.hidden) return false;
+      if (node.classList && node.classList.contains('sr-only')) return false;
+      const cs = window.getComputedStyle(node);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+      if (Number.parseFloat(cs.opacity || '1') <= 0) return false;
+      node = node.parentElement;
+    }
+    const r = el.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return false;
+    if (r.width <= 1 && r.height <= 1) return false;
+    return true;
+  };
+  const effectiveBg = (el) => {
+    let node = el;
+    while (node && node.nodeType === 1) {
+      const cs = window.getComputedStyle(node);
+      const bg = cs.backgroundColor;
+      if (bg && !isTransparent(bg)) {
+        const hex = toHex(bg);
+        if (hex) return hex;
+      }
+      node = node.parentElement;
+    }
+    return '#FFFFFF';
+  };
+  const selectorOf = (el) => {
+    if (el.id) return '#' + el.id;
+    const tid = el.getAttribute && el.getAttribute('data-testid');
+    if (tid) return '[data-testid="' + tid + '"]';
+    const iid = el.getAttribute && el.getAttribute('data-input-id');
+    if (iid) return '[data-input-id="' + iid + '"]';
+    const cls = (el.className && typeof el.className === 'string')
+      ? el.className.trim().split(/\s+/).slice(0, 2).join('.') : '';
+    const tag = (el.tagName || '').toLowerCase();
+    return cls ? (tag + '.' + cls) : tag;
+  };
+  const rectObj = (r) => ({
+    x: Math.round(r.x * 100) / 100,
+    y: Math.round(r.y * 100) / 100,
+    width: Math.round(r.width * 100) / 100,
+    height: Math.round(r.height * 100) / 100,
+    top: Math.round(r.top * 100) / 100,
+    left: Math.round(r.left * 100) / 100,
+    right: Math.round(r.right * 100) / 100,
+    bottom: Math.round(r.bottom * 100) / 100,
+  });
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
+  let stageRect = null;
+  const stageCandidates = [
+    document.querySelector('#game-canvas'),
+    document.querySelector('canvas'),
+    document.querySelector('.stage-wrap'),
+    document.querySelector('#stage'),
+    document.querySelector('[data-stage]'),
+  ];
+  for (const el of stageCandidates) {
+    if (!el || !isVisible(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      stageRect = {
+        x: r.x, y: r.y, width: r.width, height: r.height,
+        top: r.top, left: r.left, right: r.right, bottom: r.bottom,
+        source: el.id ? ('#' + el.id) : ((el.tagName || '').toLowerCase()),
+        backingWidth: Number(el.width || 0),
+        backingHeight: Number(el.height || 0),
+      };
+      break;
+    }
+  }
+  if (!stageRect) {
+    stageRect = {
+      x: 0, y: 0, width: vw, height: vh, top: 0, left: 0, right: vw, bottom: vh,
+      source: 'viewport', backingWidth: 0, backingHeight: 0,
+    };
+  }
+  const stateEl = document.querySelector('[data-testid="game-state"]');
+  const phaseEl = document.getElementById('game-phase') || document.querySelector('[data-testid="game-phase"]');
+  const texts = [];
+  const controls = [];
+  const backgrounds = [];
+  const all = Array.from(document.querySelectorAll('body, body *'));
+  for (const el of all) {
+    if (!el || el.nodeType !== 1) continue;
+    if (!isVisible(el)) continue;
+    const tag = (el.tagName || '').toLowerCase();
+    const r = el.getBoundingClientRect();
+    const cs = window.getComputedStyle(el);
+    let directText = '';
+    if (!['script', 'style', 'noscript', 'template', 'canvas', 'svg'].includes(tag)) {
+      for (const child of el.childNodes) {
+        if (child.nodeType === 3) directText += (child.nodeValue || '');
+      }
+    }
+    const text = directText.replace(/\s+/g, ' ').trim();
+    if (text && texts.length < LIMITS.TEXT_MAX) {
+      const clipped = (
+        (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0)
+        || (el.scrollHeight > el.clientHeight + 1 && el.clientHeight > 0)
+      );
+      texts.push({
+        tag,
+        selector: selectorOf(el),
+        text: text.slice(0, LIMITS.TEXT_CHARS),
+        color: toHex(cs.color),
+        colorRaw: cs.color,
+        backgroundColor: toHex(cs.backgroundColor),
+        backgroundColorRaw: cs.backgroundColor,
+        effectiveBackgroundColor: effectiveBg(el),
+        fontSize: parseFloat(cs.fontSize) || 0,
+        fontWeight: cs.fontWeight || '',
+        clipped,
+        rect: rectObj(r),
+      });
+    }
+    if (controls.length < LIMITS.CONTROLS_MAX) {
+      let isControl = false;
+      if (['button', 'input', 'select', 'textarea'].includes(tag)) isControl = true;
+      if (tag === 'a' && el.hasAttribute('href')) isControl = true;
+      if (el.getAttribute('data-testid') === 'game-start'
+          || el.hasAttribute('data-input-id')
+          || el.getAttribute('role') === 'button') {
+        isControl = true;
+      }
+      if (isControl) {
+        controls.push({
+          tag,
+          selector: selectorOf(el),
+          label: String(
+            el.id || el.getAttribute('data-input-id')
+            || el.getAttribute('data-testid') || text || tag
+          ),
+          disabled: Boolean(el.disabled),
+          rect: rectObj(r),
+        });
+      }
+    }
+    if (backgrounds.length < LIMITS.BG_MAX) {
+      const bgHex = toHex(cs.backgroundColor);
+      if (bgHex) {
+        const xx = Math.max(0, r.x), yy = Math.max(0, r.y);
+        const xx2 = Math.min(vw, r.x + r.width), yy2 = Math.min(vh, r.y + r.height);
+        const cw = Math.max(0, xx2 - xx), ch = Math.max(0, yy2 - yy);
+        if (cw > 0 && ch > 0) {
+          backgrounds.push({
+            tag,
+            selector: selectorOf(el),
+            color: bgHex,
+            rect: rectObj(r),
+            area_ratio: (cw * ch) / Math.max(1, vw * vh),
+            width_ratio: cw / Math.max(1, vw),
+            top_ratio: yy / Math.max(1, vh),
+            height: r.height,
+          });
+        }
+      }
+    }
+  }
+  const telemetry = window.__SE_RUNTIME_TELEMETRY__ || {};
+  const teleDrawn = Array.isArray(telemetry.drawnAssets)
+    ? telemetry.drawnAssets.slice(0, LIMITS.PROBE_MAX) : [];
+  const probe = Array.isArray(window.__SE_DRAWIMAGE_PROBE__)
+    ? window.__SE_DRAWIMAGE_PROBE__.slice(0, LIMITS.PROBE_MAX) : [];
+  return {
+    viewport: { width: vw, height: vh },
+    pageBackgroundColor: effectiveBg(document.body || document.documentElement),
+    stageRect,
+    game_state: stateEl ? stateEl.getAttribute('data-game-state') : null,
+    game_state_text: stateEl ? (stateEl.textContent || '').trim() : null,
+    game_phase: phaseEl ? (phaseEl.getAttribute('data-game-phase') || phaseEl.textContent || '').trim() : null,
+    texts,
+    controls,
+    background_regions: backgrounds,
+    telemetry_drawn_assets: teleDrawn,
+    drawimage_probe: probe,
+  };
+})()
+"""
+    return template.replace("__LIMITS__", json.dumps(limits_payload))
+
+
+def resolve_probe_visual_contract(
+    root: Path,
+    visual_style_contract: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Return explicit contract, or infer render_mode from theme_tokens.css."""
+    if isinstance(visual_style_contract, dict) and visual_style_contract:
+        return visual_style_contract
+    theme_path = Path(root) / "styles" / "theme_tokens.css"
+    if theme_path.is_file():
+        try:
+            text = theme_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        m = re.search(r"render_mode\s*:\s*([a-z_]+)", text)
+        if m and m.group(1) in ("procedural_vector", "raster_sprite", "hybrid"):
+            return {"render_mode": m.group(1)}
+    return None
+
+
+def _capture_merge_drawn_assets(dom: Dict[str, Any]) -> List[Dict[str, Any]]:
+    merged: List[Dict[str, Any]] = []
+    seen = set()
+
+    def _add(entry: Dict[str, Any], source: str) -> None:
+        if not isinstance(entry, dict):
+            return
+        nw = float(entry.get("naturalW", entry.get("natural_w", 0)) or 0)
+        nh = float(entry.get("naturalH", entry.get("natural_h", 0)) or 0)
+        dw = float(entry.get("drawnW", entry.get("drawn_w", 0)) or 0)
+        dh = float(entry.get("drawnH", entry.get("drawn_h", 0)) or 0)
+        distortion = 1.0
+        if nw > 0 and nh > 0 and dw > 0 and dh > 0:
+            nat_ratio = nw / nh
+            drawn_ratio = dw / dh
+            distortion = round(max(drawn_ratio / nat_ratio, nat_ratio / drawn_ratio), 4)
+        file_rel = str(entry.get("file") or entry.get("src") or entry.get("path") or "").strip()
+        asset_id = str(entry.get("id") or entry.get("asset_id") or "").strip()
+        if not asset_id and file_rel:
+            asset_id = file_rel.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        layer = str(entry.get("layer") or "core_entities").strip().lower()
+        lifecycle = str(entry.get("lifecycle") or entry.get("life_cycle") or "unknown").strip().lower()
+        key = (asset_id, file_rel, nw, nh, dw, dh, layer)
+        if key in seen:
+            return
+        seen.add(key)
+        merged.append({
+            "id": asset_id,
+            "file": file_rel,
+            "naturalW": nw,
+            "naturalH": nh,
+            "drawnW": dw,
+            "drawnH": dh,
+            "layer": layer,
+            "lifecycle": lifecycle,
+            "aspectDistortion": entry.get("aspectDistortion", distortion),
+            "source": source,
+        })
+
+    for item in dom.get("telemetry_drawn_assets") or []:
+        _add(item, "drawn_assets")
+    for item in dom.get("drawimage_probe") or []:
+        _add(item, "drawimage_probe")
+    return merged[: int(VISUAL_DRAWIMAGE_PROBE_MAX)]
+
+
+def _resolve_visual_game_root(game_dir: Any) -> Optional[Path]:
+    base = Path(game_dir)
+    if (base / "index.html").is_file():
+        return base
+    nested = base / "game"
+    if (nested / "index.html").is_file():
+        return nested
+    return None
+
+
+def _capture_read_state(page: Any) -> Dict[str, Any]:
+    try:
+        value = page.evaluate(
+            "(() => {"
+            "  const st = document.querySelector('[data-testid=\"game-state\"]');"
+            "  return {"
+            "    state: st ? String(st.getAttribute('data-game-state') || '').trim().toLowerCase() : '',"
+            "    text: st ? String(st.textContent || '').trim() : ''"
+            "  };"
+            "})()"
+        )
+        return value if isinstance(value, dict) else {"state": "", "text": ""}
+    except Exception:
+        return {"state": "", "text": ""}
+
+
+def _capture_trigger_input(page: Any, attempt_index: int = 0) -> str:
+    """Trigger a generic mouse interaction (prefer data-input-id controls)."""
+    point = None
+    try:
+        point = page.evaluate(
+            "(() => {"
+            "  const vw = window.innerWidth, vh = window.innerHeight;"
+            "  const skipRe = /(restart|reset|mute|unmute|audio|sound|重开|静音|音效)/i;"
+            "  const visible = (el) => {"
+            "    if (!el || el.hidden || el.disabled) return false;"
+            "    const cs = window.getComputedStyle(el);"
+            "    if (cs.display === 'none' || cs.visibility === 'hidden') return false;"
+            "    if (Number.parseFloat(cs.opacity || '1') <= 0) return false;"
+            "    return true;"
+            "  };"
+            "  const pick = (sel, skip) => {"
+            "    for (const el of document.querySelectorAll(sel)) {"
+            "      if (!visible(el)) continue;"
+            "      const label = [el.id || '', el.getAttribute('data-input-id') || '',"
+            "        el.getAttribute('aria-label') || '', (el.textContent || '').trim()].join(' ');"
+            "      if (skip && skipRe.test(label)) continue;"
+            "      const r = el.getBoundingClientRect();"
+            "      if (!r.width || !r.height) continue;"
+            "      if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;"
+            "      return {x: r.x + r.width / 2, y: r.y + r.height / 2, label};"
+            "    }"
+            "    return null;"
+            "  };"
+            "  return pick('[data-input-id]', true)"
+            "    || pick('[data-testid=\"game-start\"]', false)"
+            "    || pick('button', true)"
+            "    || pick('#game-canvas, canvas', false);"
+            "})()"
+        )
+    except Exception:
+        point = None
+    if isinstance(point, dict) and point.get("x") is not None and point.get("y") is not None:
+        x = float(point.get("x") or 0)
+        y = float(point.get("y") or 0)
+        page.call("Input.dispatchMouseEvent", type="mousePressed", button="left", clickCount=1, x=x, y=y)
+        page.call("Input.dispatchMouseEvent", type="mouseReleased", button="left", clickCount=1, x=x, y=y)
+        return str(point.get("label") or "mouse")
+    if attempt_index % 2 == 0:
+        page.press_key(" ", "Space", 32)
+        return "key:Space"
+    page.press_key("ArrowRight", "ArrowRight", 39)
+    return "key:ArrowRight"
+
+
+def _case_steps_from_contract(contract: Any) -> List[Any]:
+    if contract is None:
+        return []
+    cases = getattr(contract, "html_cases", None)
+    if cases is None and isinstance(contract, dict):
+        cases = contract.get("html_cases")
+    if not isinstance(cases, list) or not cases:
+        return []
+    first = cases[0]
+    steps = getattr(first, "steps", None)
+    if steps is None and isinstance(first, dict):
+        steps = first.get("steps")
+    return list(steps) if isinstance(steps, list) else []
+
+
+def capture_html_visual_bundle(
+    game_dir: Any,
+    output_dir: Any = None,
+    *,
+    contract: Any = None,
+    visual_style_contract: Any = None,
+    timeout_sec: Optional[float] = None,
+    browser_executable: Any = None,
+    engine: Optional[str] = None,
+) -> VisualCaptureBundle:
+    """Capture 3-5 keyframe PNGs + DOM/draw/canvas telemetry via CDP (read-only)."""
+    started = time.monotonic()
+    engine_id = str(engine or "html5-web")
+    warnings: List[str] = []
+    root = _resolve_visual_game_root(game_dir)
+    if root is None:
+        return VisualCaptureBundle(
+            engine=engine_id,
+            captured=False,
+            skip_reason="missing_index_html",
+            warnings=["missing_index_html"],
+        )
+    out_dir = (
+        Path(output_dir)
+        if output_dir is not None
+        else Path(mkdtemp(prefix="se-visual-capture-"))
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    timeout = float(
+        timeout_sec
+        if timeout_sec is not None
+        else limits_get_visual_capture_timeout()
+    )
+    frames: List[VisualFrameRecord] = []
+    viewport: Dict[str, int] = {}
+    try:
+        with _open_html_session(root, browser_executable, timeout_sec=timeout) as (page, origin):
+            try:
+                page.call("Page.enable")
+            except Exception:
+                pass
+            try:
+                page.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    width=int(VISUAL_CAPTURE_VIEWPORT_WIDTH),
+                    height=int(VISUAL_CAPTURE_VIEWPORT_HEIGHT),
+                    deviceScaleFactor=1,
+                    mobile=False,
+                )
+            except Exception:
+                warnings.append("viewport_override_failed")
+            try:
+                page.call(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    source=_build_drawimage_probe_js(),
+                )
+            except Exception:
+                warnings.append("drawimage_probe_preload_failed")
+            navigation = page.call("Page.navigate", url=f"{origin}/index.html")
+            if navigation.get("errorText"):
+                raise RuntimeError("无法加载真实 HTML 入口。")
+            page.wait_ready()
+            page.wait_runtime_settled(max_wait=2.5, quiet_ms=200.0)
+            page.drain_events()
+            try:
+                page.evaluate(_build_drawimage_probe_js())
+            except Exception:
+                pass
+            _pump_wait(page, float(VISUAL_CAPTURE_SETTLE_WAIT_MS) / 1000.0)
+            capture_js = _build_capture_dom_js()
+
+            def snapshot(role: str) -> Optional[VisualFrameRecord]:
+                if len(frames) >= int(VISUAL_CAPTURE_MAX_FRAMES):
+                    return None
+                try:
+                    dom = page.evaluate(capture_js) or {}
+                except Exception as exc:
+                    warnings.append(f"dom_telemetry_failed:{role}:{exc}")
+                    dom = {}
+                try:
+                    shot = page.call("Page.captureScreenshot", format="png")
+                    raw = base64.b64decode(str(shot.get("data") or ""))
+                except Exception as exc:
+                    warnings.append(f"screenshot_failed:{role}:{exc}")
+                    return None
+                index = len(frames) + 1
+                frame_path = out_dir / f"{index:02d}_{role}.png"
+                frame_path.write_bytes(raw)
+                try:
+                    stats = analyze_png_bytes(
+                        raw,
+                        dom.get("stageRect"),
+                        dom.get("viewport"),
+                    )
+                except Exception as exc:
+                    warnings.append(f"png_stats_failed:{role}:{exc}")
+                    stats = {}
+                frame_viewport = dom.get("viewport") if isinstance(dom.get("viewport"), dict) else {}
+                if not viewport and frame_viewport:
+                    for key in ("width", "height"):
+                        try:
+                            viewport[key] = int(frame_viewport.get(key) or 0)
+                        except (TypeError, ValueError):
+                            viewport[key] = 0
+                frame = VisualFrameRecord(
+                    state=role,
+                    path=str(frame_path),
+                    width=int(stats.get("image_width") or 0),
+                    height=int(stats.get("image_height") or 0),
+                    sha256=hashlib.sha256(raw).hexdigest(),
+                    dom_telemetry=dom if isinstance(dom, dict) else {},
+                    drawn_assets=_capture_merge_drawn_assets(dom if isinstance(dom, dict) else {}),
+                    canvas_stats=stats,
+                )
+                frames.append(frame)
+                return frame
+
+            snapshot("ready")
+            steps = _case_steps_from_contract(contract)
+            terminal_seen = False
+            if steps:
+                for idx, raw_step in enumerate(steps):
+                    if len(frames) >= int(VISUAL_CAPTURE_MAX_FRAMES) or terminal_seen:
+                        break
+                    click_sel = getattr(raw_step, "click", None)
+                    key_spec = getattr(raw_step, "key", None)
+                    if click_sel is None and isinstance(raw_step, dict):
+                        click_sel = raw_step.get("click")
+                    if key_spec is None and isinstance(raw_step, dict):
+                        key_spec = raw_step.get("key")
+                    wait_ms = 0
+                    if isinstance(raw_step, dict):
+                        wait_ms = int(raw_step.get("wait_ms") or 0)
+                    else:
+                        wait_ms = int(getattr(raw_step, "wait_ms", 0) or 0)
+                    if click_sel:
+                        page.click(str(click_sel), allow_missing=True, scroll_into_view=False)
+                    elif key_spec:
+                        page.press_key_spec(str(key_spec))
+                    else:
+                        _capture_trigger_input(page, idx)
+                    _pump_wait(
+                        page,
+                        max(
+                            wait_ms,
+                            int(VISUAL_CAPTURE_STEP_WAIT_MS) if idx == 0 else int(VISUAL_CAPTURE_SHORT_WAIT_MS),
+                        ) / 1000.0,
+                    )
+                    state_info = _capture_read_state(page)
+                    raw_state = str(state_info.get("state") or "").lower()
+                    if idx == 0:
+                        role = "terminal" if raw_state in _VISUAL_TERMINAL_STATES else "playing"
+                    else:
+                        role = "terminal" if raw_state in _VISUAL_TERMINAL_STATES else "feedback"
+                    snapshot(role)
+                    if raw_state in _VISUAL_TERMINAL_STATES:
+                        terminal_seen = True
+            else:
+                clicked = page.click(HTML_START_SELECTOR, allow_missing=True, scroll_into_view=False)
+                if not clicked:
+                    clicked = page.click("#go", allow_missing=True, scroll_into_view=False)
+                if not clicked:
+                    clicked = page.click("button", allow_missing=True, scroll_into_view=False)
+                if not clicked:
+                    try:
+                        clicked = bool(_capture_trigger_input(page, 0))
+                    except Exception:
+                        clicked = False
+                _pump_wait(page, float(VISUAL_CAPTURE_STEP_WAIT_MS) / 1000.0)
+                state_info = _capture_read_state(page)
+                raw_state = str(state_info.get("state") or "").lower()
+                if raw_state in _VISUAL_TERMINAL_STATES:
+                    snapshot("terminal")
+                    terminal_seen = True
+                else:
+                    snapshot("playing")
+                feedback_captured = False
+                attempts = 0
+                while (
+                    not terminal_seen
+                    and len(frames) < int(VISUAL_CAPTURE_MAX_FRAMES)
+                    and attempts < int(VISUAL_CAPTURE_MAX_INTERACTION_STEPS)
+                ):
+                    attempts += 1
+                    try:
+                        _capture_trigger_input(page, attempts - 1)
+                    except Exception:
+                        pass
+                    _pump_wait(
+                        page,
+                        (
+                            int(VISUAL_CAPTURE_FEEDBACK_WAIT_MS)
+                            if attempts == 1
+                            else int(VISUAL_CAPTURE_SHORT_WAIT_MS)
+                        ) / 1000.0,
+                    )
+                    state_info = _capture_read_state(page)
+                    raw_state = str(state_info.get("state") or "").lower()
+                    if raw_state in _VISUAL_TERMINAL_STATES:
+                        snapshot("terminal")
+                        terminal_seen = True
+                        break
+                    if not feedback_captured:
+                        snapshot("feedback")
+                        feedback_captured = True
+            try:
+                page.drain_events()
+            except Exception:
+                pass
+    except RuntimeError as exc:
+        msg = str(exc)
+        reason = "browser_unavailable" if ("浏览器" in msg or "Chromium" in msg) else "capture_runtime_error"
+        warnings.append(msg)
+        return VisualCaptureBundle(
+            engine=engine_id,
+            captured=False,
+            skip_reason=reason,
+            viewport=viewport,
+            elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
+            warnings=warnings,
+        )
+    except Exception as exc:
+        warnings.append(f"capture_error:{type(exc).__name__}:{exc}")
+        return VisualCaptureBundle(
+            engine=engine_id,
+            captured=False,
+            skip_reason="capture_error",
+            viewport=viewport,
+            elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
+            warnings=warnings,
+        )
+    return VisualCaptureBundle(
+        engine=engine_id,
+        captured=bool(frames),
+        skip_reason="" if frames else "no_frames",
+        frames=frames,
+        viewport=viewport,
+        elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
+        warnings=warnings,
+    )
+
+
+def limits_get_visual_capture_timeout() -> float:
+    return float(VISUAL_CAPTURE_TIMEOUT_SEC_DEFAULT)
+
+
 def probe_html_playability(
     checkout,
     *,
     browser_executable=None,
     wait_after_input_ms: int = 900,
     timeout_sec: float = 25.0,
+    visual_style_contract: Any = None,
 ) -> Dict[str, Any]:
     """Probe a built HTML5 game in headless Chromium for real playability signals."""
     checkout_path = Path(checkout)
     root = checkout_path / "game"
     if not (root / "index.html").is_file():
         raise RuntimeError("总工程缺少真实 HTML 入口 game/index.html。")
+    resolved_visual_contract = resolve_probe_visual_contract(
+        root, visual_style_contract
+    )
+    render_mode = str(
+        (resolved_visual_contract or {}).get("render_mode") or ""
+    ).strip().lower()
 
     art_files = _collect_asset_files(root, "art", _ART_SUFFIXES)
     audio_files = _collect_asset_files(root, "audio", _AUDIO_SUFFIXES)
@@ -899,6 +1602,8 @@ def probe_html_playability(
         media_evidence = page.evaluate(_PROBE_MEDIA_JS) or {
             "telemetry": {},
             "loadedDomImgs": 0,
+            "brokenDomImgs": 0,
+            "drawnAssets": [],
             "domAudios": 0,
             "svg_or_image_rendered": False,
             "audio_wired": False,
@@ -926,7 +1631,72 @@ def probe_html_playability(
 
     has_art_assets = len(art_files) > 0
     has_audio_assets = len(audio_files) > 0
-    art_assets_rendered = bool(media_evidence.get("svg_or_image_rendered")) if has_art_assets else True
+    from se_contracts.limits import VISUAL_DRAWN_MIN_PX
+
+    drawn_assets = media_evidence.get("drawnAssets") or []
+    if not isinstance(drawn_assets, list):
+        drawn_assets = []
+    anti_pixel_guard_ok = True
+    for asset in drawn_assets:
+        if not isinstance(asset, dict):
+            continue
+        def _num(*keys: str) -> float:
+            for key in keys:
+                if asset.get(key) is None:
+                    continue
+                try:
+                    return float(asset.get(key))
+                except (TypeError, ValueError):
+                    continue
+            return 0.0
+        drawn_w = _num("drawnW", "drawn_w")
+        drawn_h = _num("drawnH", "drawn_h")
+        natural_w = _num("naturalW", "natural_w") or drawn_w
+        natural_h = _num("naturalH", "natural_h") or drawn_h
+        if (
+            drawn_w < VISUAL_DRAWN_MIN_PX
+            or drawn_h < VISUAL_DRAWN_MIN_PX
+            or natural_w < VISUAL_DRAWN_MIN_PX
+            or natural_h < VISUAL_DRAWN_MIN_PX
+        ):
+            anti_pixel_guard_ok = False
+            break
+    broken_external_images = int(media_evidence.get("brokenDomImgs") or 0) > 0
+    procedural_canvas_stats = None
+    if render_mode == "procedural_vector":
+        procedural_canvas_stats = analyze_png_data_url(canvas_after.get("png"))
+        canvas_non_bg = None
+        if procedural_canvas_stats is not None:
+            canvas_non_bg = float(procedural_canvas_stats.get("non_bg_ratio", 0.0))
+        min_ratio = float(VISUAL_NON_BLANK_MIN_RATIO_PERMILLE) / 1000.0
+        max_ratio = float(VISUAL_NON_BLANK_MAX_RATIO_PERMILLE) / 1000.0
+        canvas_substantive = bool(
+            procedural_canvas_stats is not None
+            and canvas_non_bg is not None
+            and min_ratio <= canvas_non_bg <= max_ratio
+        )
+        if has_canvas:
+            procedural_ok = bool(canvas_substantive and (canvas_changed or hud_or_state_changed))
+        else:
+            procedural_ok = bool(media_evidence.get("svg_or_image_rendered"))
+        external_drawn = bool(
+            media_evidence.get("svg_or_image_rendered")
+            or drawn_assets
+            or int(media_evidence.get("loadedDomImgs") or 0) > 0
+        )
+        broken_external = bool(failed_requests or broken_external_images)
+        # 向后兼容：默认 render_mode 为 procedural_vector，既有项目可能真实渲染
+        # 外部 SVG/DOM 美术（且无破图、无 1x1 假绘制），此时不应因 canvas 非背景
+        # 占比偏低被误杀；若既无实质 canvas 也无外部美术渲染，仍然失败。
+        external_ok = bool(
+            external_drawn and not broken_external and anti_pixel_guard_ok
+        )
+        art_assets_rendered = bool(
+            (procedural_ok and not broken_external) or external_ok
+        )
+    else:
+        external_ok = bool(media_evidence.get("svg_or_image_rendered")) if has_art_assets else True
+        art_assets_rendered = bool(external_ok and anti_pixel_guard_ok)
     network_audio_fetched = len(fetched_audio_urls) > 0
     audio_assets_wired = (
         bool(media_evidence.get("audio_wired") or network_audio_fetched)
@@ -962,9 +1732,19 @@ def probe_html_playability(
     if not hud_or_state_changed:
         failures.append("点击开始/画布并等待后，所有可见 HUD/状态读数均未发生变化（疑似逻辑未接线或冻结）")
     if not art_assets_rendered:
-        failures.append(
-            f"项目包含 {len(art_files)} 个美术资源（如 {art_files[0]}），但浏览器未检测到任何已加载/绘制的 SVG 或图片（疑似纯 fillRect 占位）"
-        )
+        if render_mode == "procedural_vector":
+            if not anti_pixel_guard_ok:
+                failures.append(
+                    "存在 1x1/过小绘制资产的隐形像素骗探针（drawnAssets 真实绘制/自然尺寸必须 >= 12px）"
+                )
+            else:
+                failures.append(
+                    "procedural_vector 项目检测到 Canvas 无实质非空视觉内容（非背景像素占比不在 [2%,96%] 区间或存在破图）"
+                )
+        else:
+            failures.append(
+                f"项目包含 {len(art_files)} 个美术资源（如 {art_files[0]}），但浏览器未检测到任何已加载/绘制的 SVG 或图片（疑似纯 fillRect 占位）"
+            )
     if not audio_assets_wired:
         failures.append(
             f"项目包含 {len(audio_files)} 个音频资源（如 {audio_files[0]}），但浏览器未检测到任何已加载/解码/播放音频、200 OK 音频请求或 <audio> 元素（疑似未真正接线音频）"
@@ -993,6 +1773,10 @@ def probe_html_playability(
             "art_asset_count": len(art_files),
             "audio_asset_count": len(audio_files),
             "media_evidence": media_evidence,
+            "visual_style_contract_render_mode": render_mode or None,
+            "procedural_canvas_stats": procedural_canvas_stats,
+            "anti_pixel_guard_ok": anti_pixel_guard_ok,
+            "broken_external_images": broken_external_images,
             "wait_after_input_ms": int(wait_after_input_ms),
         },
     }

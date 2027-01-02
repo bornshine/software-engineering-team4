@@ -516,6 +516,7 @@ class QaFinalReport(BaseModel):
     upstream_mock_groups: List[str] = Field(default_factory=list)
     stale_reason: Optional[str] = None
     verified_at: Optional[str] = None
+    visual_report: Optional[Dict[str, Any]] = None
 
     def summary(self) -> Dict[str, Any]:
         """Compact projection for ``snapshot.integration.qa_final``."""

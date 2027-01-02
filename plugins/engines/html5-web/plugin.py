@@ -943,17 +943,50 @@ class HTML5WebPlugin(GameEnginePlugin):
     def get_runtime_media_guidance(self) -> str:
         return RUNTIME_MEDIA_GUIDANCE
 
+    def capture_visual_frames(
+        self,
+        workspace: Path,
+        contract: Any = None,
+        output_dir: Optional[Path] = None,
+        timeout_sec: float = 30.0,
+    ):
+        from execution_plane.html_release_entry import capture_html_visual_bundle
+
+        visual_contract = None
+        release_contract = None
+        if isinstance(contract, dict) and (
+            contract.get("schema_version") == "visual_style_contract/v1"
+            or "palette_tokens" in contract
+            or "render_mode" in contract
+        ):
+            visual_contract = contract
+        else:
+            release_contract = contract
+        return capture_html_visual_bundle(
+            Path(workspace),
+            output_dir,
+            contract=release_contract,
+            visual_style_contract=visual_contract,
+            timeout_sec=timeout_sec,
+            engine="html5-web",
+        )
+
     def verify_playable_entry(
         self,
         workspace: Path,
         *,
         timeout_sec: float = 25.0,
+        visual_style_contract: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         # 延迟导入，避免 engine_plugins 在模块加载期耦合 execution_plane。
         from execution_plane.html_release_entry import probe_html_playability
 
         try:
-            report = probe_html_playability(workspace, timeout_sec=timeout_sec)
+            report = probe_html_playability(
+                workspace,
+                timeout_sec=timeout_sec,
+                visual_style_contract=visual_style_contract,
+            )
         except RuntimeError as exc:
             msg = str(exc)
             if "Chromium" in msg or "浏览器" in msg:

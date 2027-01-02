@@ -183,6 +183,36 @@ class DeliberationGuidance(BaseModel):
     notes: str = ""
 
 
+class VisualFrameRecord(BaseModel):
+    """One captured visual keyframe with DOM / draw / canvas telemetry."""
+
+    model_config = ConfigDict(extra="allow")
+
+    state: str = ""
+    path: str = ""
+    width: int = 0
+    height: int = 0
+    sha256: str = ""
+    dom_telemetry: Dict[str, Any] = Field(default_factory=dict)
+    drawn_assets: List[Dict[str, Any]] = Field(default_factory=list)
+    canvas_stats: Dict[str, Any] = Field(default_factory=dict)
+
+
+class VisualCaptureBundle(BaseModel):
+    """Cross-engine standard visual keyframe capture payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: str = "visual_capture/v1"
+    engine: str = ""
+    captured: bool = False
+    skip_reason: str = ""
+    frames: List[VisualFrameRecord] = Field(default_factory=list)
+    viewport: Dict[str, int] = Field(default_factory=dict)
+    elapsed_ms: float = 0.0
+    warnings: List[str] = Field(default_factory=list)
+
+
 class GameEnginePlugin(ABC):
     """
     游戏引擎插件抽象基类（供外部开发者实现 Unity / Godot / Unreal / Cocos / Phaser 等具体引擎插件）。
@@ -279,6 +309,20 @@ class GameEnginePlugin(ABC):
         默认返回空字符串，保持未覆盖该钩子的自定义/模板插件 100% 向后兼容。
         """
         return ""
+
+    def capture_visual_frames(
+        self,
+        workspace: Path,
+        contract: Any = None,
+        output_dir: Optional[Path] = None,
+        timeout_sec: float = 30.0,
+    ) -> VisualCaptureBundle:
+        """可选跨引擎关键帧采集钩子；默认返回未实现（向后兼容）。"""
+        return VisualCaptureBundle(
+            engine=self.manifest().plugin_id,
+            captured=False,
+            skip_reason="not_implemented",
+        )
 
     def verify_playable_entry(
         self,

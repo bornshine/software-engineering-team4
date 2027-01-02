@@ -589,6 +589,51 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
         self.assertEqual(sl_bad.get("run_mode"), "REAL", sl_bad)
         self.assertIs(sl_bad.get("passed"), False, sl_bad)
 
+    def test_03c_html_family_plugins_delegate_capture_visual_frames(self) -> None:
+        """HTML 家族插件必须把关键帧采集委托给共享 CDP 采集器，并透传引擎与视觉合同。"""
+        sentinel = object()
+        for plugin_id in ("html5-web", "web-canvas-ts"):
+            plugin = self.registry.resolve(plugin_id)
+            self.assertIsNotNone(plugin, plugin_id)
+            out_dir = self.tmp / f"visual_out_{plugin_id}"
+            with patch(
+                "execution_plane.html_release_entry.capture_html_visual_bundle",
+                return_value=sentinel,
+            ) as captured:
+                result = plugin.capture_visual_frames(
+                    self.tmp / "ws",
+                    contract={"render_mode": "procedural_vector"},
+                    output_dir=out_dir,
+                    timeout_sec=12,
+                )
+            self.assertIs(result, sentinel)
+            self.assertEqual(captured.call_count, 1)
+            kwargs = captured.call_args.kwargs
+            self.assertEqual(kwargs.get("engine"), plugin_id)
+            self.assertEqual(
+                kwargs.get("visual_style_contract"),
+                {"render_mode": "procedural_vector"},
+            )
+            self.assertIsNone(kwargs.get("contract"))
+            self.assertEqual(kwargs.get("timeout_sec"), 12)
+
+            # 发布合同字典（非视觉合同）必须走 contract 参数，而非视觉合同。
+            release_contract = {"schema_version": "release_contract/v1", "browser_cases": []}
+            with patch(
+                "execution_plane.html_release_entry.capture_html_visual_bundle",
+                return_value=sentinel,
+            ) as captured_release:
+                plugin.capture_visual_frames(
+                    self.tmp / "ws",
+                    contract=release_contract,
+                    output_dir=out_dir,
+                    timeout_sec=6,
+                )
+            kwargs = captured_release.call_args.kwargs
+            self.assertEqual(kwargs.get("engine"), plugin_id)
+            self.assertEqual(kwargs.get("contract"), release_contract)
+            self.assertIsNone(kwargs.get("visual_style_contract"))
+
     def test_04_enabling_plugin_auto_selects_tech_stack_for_new_projects(self) -> None:
         snap = self.registry.set_enabled("godot4-2d", True)
         self.assertEqual(snap["default_plugin_id"], "godot4-2d")

@@ -1321,6 +1321,139 @@ class _TotalMergerQaFinalMixin:
         bund, synthetic_bundle = _tm().ensure_bundle(project_id, spec_version, bundle, sess)
         return sess, bund, synthetic_session or synthetic_bundle
 
+    def _collect_visual_report(
+        self,
+        checkout: Path,
+        bundle: Optional[HandoffBundle],
+        engine: Optional[str],
+        output_dir: Path,
+        release_contract: Any = None,
+    ) -> Dict[str, Any]:
+        """Run real-mode visual keyframe capture + 8 deterministic L1 checks."""
+        from se_contracts import limits as _limits
+        from se_contracts.visual_checks import (
+            evaluate_visual_l1_checks,
+            visual_gate_v1_enabled,
+        )
+        from se_contracts.visual_contract import compile_visual_style_contract
+        from .html_release_entry import capture_html_visual_bundle
+
+        engine_id = str(engine or "").strip().lower()
+        art_gc = (
+            getattr(getattr(bundle, "art_requirements", None), "global_constraints", {})
+            if bundle is not None
+            else {}
+        )
+        if not isinstance(art_gc, dict):
+            art_gc = {}
+        explicit_contract = bool(
+            art_gc.get("palette_tokens") or art_gc.get("render_mode")
+        )
+        base_report: Dict[str, Any] = {
+            "schema_version": "visual_l1_report/v1",
+            "enabled": bool(visual_gate_v1_enabled()),
+            "explicit_contract": explicit_contract,
+            "engine": engine_id or None,
+            "captured": False,
+            "skip_reason": "",
+            "passed": None,
+            "failed_checks": [],
+            "warnings": [],
+        }
+        if not base_report["enabled"]:
+            base_report["skip_reason"] = "SE_VISUAL_GATE_V1_disabled"
+            return base_report
+        if engine_id not in ("html5-web", "web-canvas-ts"):
+            base_report["skip_reason"] = "engine_not_supported"
+            return base_report
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        gdd_summary: Dict[str, Any] = {}
+        try:
+            gdd_summary["scope_tier"] = getattr(getattr(bundle, "manifest", None), "scope_tier", "")
+            sys_gc = getattr(getattr(bundle, "system_requirements", None), "global_constraints", {}) or {}
+            nfr = sys_gc.get("non_functional_targets", {}) if isinstance(sys_gc, dict) else {}
+            if isinstance(nfr, dict):
+                for key in ("min_supported_resolution", "base_aspect_ratio"):
+                    if key in nfr:
+                        gdd_summary[key] = nfr[key]
+        except Exception:
+            gdd_summary = {}
+        contract = compile_visual_style_contract(
+            art_gc, gdd_summary=gdd_summary, engine=engine_id
+        )
+        art_index: Any = None
+        generated_dir = Path(checkout) / "game" / "src" / "generated"
+        art_json = generated_dir / "art_index.json"
+        art_yaml = generated_dir / "art_index.yaml"
+        try:
+            if art_json.is_file():
+                art_index = json.loads(art_json.read_text(encoding="utf-8", errors="replace"))
+            elif art_yaml.is_file():
+                import yaml  # local import keeps optional dependency surface small
+
+                art_index = yaml.safe_load(art_yaml.read_text(encoding="utf-8", errors="replace"))
+        except Exception as exc:
+            base_report["warnings"].append(f"art_index_read_failed:{type(exc).__name__}:{exc}")
+        capture = capture_html_visual_bundle(
+            Path(checkout) / "game",
+            output_dir,
+            contract=release_contract,
+            visual_style_contract=contract,
+            timeout_sec=float(_limits.VISUAL_CAPTURE_TIMEOUT_SEC_DEFAULT),
+            engine=engine_id,
+        )
+        capture_data = capture.model_dump(mode="json")
+        bundle_path = output_dir / "visual_capture_bundle.json"
+        try:
+            bundle_path.write_text(
+                json.dumps(capture_data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        base_report.update({
+            "captured": bool(capture.captured),
+            "skip_reason": capture.skip_reason or "",
+            "warnings": [*base_report["warnings"], *list(capture.warnings or [])],
+            "capture_bundle_path": str(bundle_path),
+            "elapsed_ms": capture.elapsed_ms,
+            "viewport": dict(capture.viewport or {}),
+            "frame_states": [f.state for f in capture.frames],
+            "frames": [
+                {
+                    "state": f.state,
+                    "path": f.path,
+                    "width": f.width,
+                    "height": f.height,
+                    "sha256": f.sha256,
+                    "canvas_stats": f.canvas_stats,
+                    "drawn_assets_count": len(f.drawn_assets),
+                }
+                for f in capture.frames[: int(_limits.VISUAL_QA_REPORT_MAX_FRAMES)]
+            ],
+            "visual_style_contract": {
+                "schema_version": contract.get("schema_version"),
+                "render_mode": contract.get("render_mode"),
+                "palette_tokens": contract.get("palette_tokens"),
+                "layout_spec": contract.get("layout_spec"),
+                "compiled_from_defaults": contract.get("compiled_from_defaults"),
+                "contrast_baseline": contract.get("contrast_baseline"),
+            },
+        })
+        if not capture.captured:
+            return base_report
+        l1 = evaluate_visual_l1_checks(
+            capture,
+            visual_style_contract=contract,
+            art_index=art_index,
+        )
+        base_report.update({
+            "passed": bool(l1.passed),
+            "failed_checks": list(l1.failed_checks),
+            "checks": l1.model_dump(mode="json"),
+        })
+        return base_report
+
     def _run_qa_final_locked(
         self, project_id: str, spec_version: str, *,
         triggered_by: str, session: Optional[SessionState], bundle: Optional[HandoffBundle],
@@ -1336,6 +1469,29 @@ class _TotalMergerQaFinalMixin:
         sess, bund, synthetic = self._qa_context(project_id, spec_version, session, bundle)
         qa_config = self._qa_config(project_id)
         is_mock = _tm().is_mock_qa_config(qa_config)
+        visual_report_data: Optional[Dict[str, Any]] = None
+        if is_mock:
+            from se_contracts.visual_checks import visual_gate_v1_enabled
+
+            art_gc_mock = (
+                getattr(getattr(bund, "art_requirements", None), "global_constraints", {})
+                if bund is not None
+                else {}
+            )
+            visual_report_data = {
+                "schema_version": "visual_l1_report/v1",
+                "enabled": bool(visual_gate_v1_enabled()),
+                "explicit_contract": bool(
+                    isinstance(art_gc_mock, dict)
+                    and (art_gc_mock.get("palette_tokens") or art_gc_mock.get("render_mode"))
+                ),
+                "engine": getattr(getattr(sess, "tech_profile", None), "engine_plugin_id", None),
+                "captured": False,
+                "skip_reason": "mock_mode",
+                "passed": None,
+                "failed_checks": [],
+                "warnings": [],
+            }
         context_error = None
         if not is_mock:
             try:
@@ -1409,6 +1565,7 @@ class _TotalMergerQaFinalMixin:
                     progress_cb=progress_cb,
                 )
                 if not is_mock:
+                    release_contract_for_visual = None
                     try:
                         if context_error is not None:
                             raise context_error
@@ -1417,6 +1574,7 @@ class _TotalMergerQaFinalMixin:
                             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "正式终检缺少引擎选择。",
                                                    {"reason": "release_engine_missing"})
                         contract, gate = self._release_gate(project_id, spec_version, git, head_commit, engine=engine)
+                        release_contract_for_visual = contract
                         self._emit_qa_final_progress(
                             {
                                 "stage": "real_entry",
@@ -1440,6 +1598,26 @@ class _TotalMergerQaFinalMixin:
                     if release_gate_error:
                         print(f"[qa-final] release_gate_error={str(release_gate_error)[:4000]}",
                               flush=True)
+                    else:
+                        try:
+                            visual_report_data = self._collect_visual_report(
+                                checkout,
+                                bund,
+                                getattr(sess.tech_profile, "engine_plugin_id", None),
+                                verify_root / "visual_capture",
+                                release_contract=release_contract_for_visual,
+                            )
+                        except Exception as exc:
+                            visual_report_data = {
+                                "schema_version": "visual_l1_report/v1",
+                                "enabled": True,
+                                "explicit_contract": False,
+                                "captured": False,
+                                "skip_reason": f"collect_error:{type(exc).__name__}:{exc}",
+                                "passed": None,
+                                "failed_checks": [],
+                                "warnings": [str(exc)],
+                            }
                 manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
                 self._emit_qa_final_progress(
                     {
@@ -1595,6 +1773,31 @@ class _TotalMergerQaFinalMixin:
                 blocking.append(reason)
 
         acceptance_evidence = self._acceptance_evidence(project_id, spec_version)
+        visual_report = visual_report_data
+        if visual_report is not None:
+            from se_contracts.visual_checks import should_block_qa_final_visual
+
+            legacy_plan = bool(
+                acceptance_evidence and acceptance_evidence.get("legacy_plan")
+            )
+            visual_report["legacy_plan"] = legacy_plan
+            block_visual = should_block_qa_final_visual(
+                visual_report,
+                verification_mode=verification_mode,
+                legacy_plan=legacy_plan,
+            )
+            visual_report["blocking_applied"] = bool(block_visual)
+            failed_visual = [
+                str(x) for x in (visual_report.get("failed_checks") or [])
+            ]
+            if block_visual:
+                blocking.append(
+                    "visual_l1_checks_failed:" + ",".join(failed_visual)
+                )
+            elif verification_mode == "real" and failed_visual:
+                notes.append(
+                    "visual_l1_recorded_only:" + ",".join(failed_visual)
+                )
         if acceptance_evidence and not acceptance_evidence["legacy_plan"] \
                 and not acceptance_evidence["acceptance_basis_valid"]:
             blocking.append("acceptance_basis_mismatch")
@@ -1724,6 +1927,7 @@ class _TotalMergerQaFinalMixin:
             l2_reviewed_files_count=len(reviewed_files),
             deliverable_audit=deliverable_audit,
             engine_selection=engine_selection,
+            visual_report=visual_report,
             triggered_by=triggered_by,
             synthetic_context=synthetic,
             scoped_out_sys_tasks=scoped_out_sys,
