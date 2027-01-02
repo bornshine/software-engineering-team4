@@ -31,12 +31,15 @@ from se_llm.http_client import (
     default_api_key_env_for_provider,
     extract_llm_content,
     extract_llm_finish_reason,
+    get_cached_vision_capability,
     get_local_gateway_semaphore,
     is_foreign_provider_default_base,
     is_foreign_provider_default_env,
     is_loopback_url,
+    mark_vision_capability,
     normalize_http_provider,
     open_http_request,
+    probe_vision_capability,
     resolve_provider_api_key,
 )
 from se_llm.http_limits import gateway_slot, read_body
@@ -2770,3 +2773,121 @@ class ModelPoolStore:
                 if not all_magpie_producers or not pool_has_qwen4:
                     out["escalation"] = _default_disabled_escalation()
             return out
+
+    def pick_vision_capable_fallback(
+        self,
+        *,
+        exclude_models: Tuple[str, ...] | List[str] = (),
+        exclude_families: Tuple[str, ...] | List[str] = (),
+        preferred_providers: Tuple[str, ...] | List[str] = (),
+        probe_unverified: bool = False,
+        probe_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        timeout_sec: float = 15.0,
+    ) -> Optional[Dict[str, Any]]:
+        """从模型池挑选可用且支持视觉（或待探测）的异构备用模型，保持 5 档简洁模型库不变。"""
+        with self._lock:
+            snapshot_models = [dict(m) for m in self.models]
+        return pick_vision_capable_fallback(
+            snapshot_models,
+            exclude_models=exclude_models,
+            exclude_families=exclude_families,
+            preferred_providers=preferred_providers,
+            probe_unverified=probe_unverified,
+            probe_fn=probe_fn,
+            timeout_sec=timeout_sec,
+        )
+
+
+def _vision_model_family(model_name: Any) -> str:
+    bare = normalize_model_bare_name(model_name)
+    if not bare:
+        return ""
+    for sep in ("-", "_", ".", "/"):
+        if sep in bare:
+            return bare.split(sep, 1)[0]
+    return bare
+
+
+def get_pool_entry_vision_status(entry: Dict[str, Any]) -> Optional[bool]:
+    """Read cached runtime vision capability first, falling back to persisted entry metadata."""
+    if not isinstance(entry, dict):
+        return None
+    if is_cli_pool_entry(entry) or str(entry.get("adapter") or "").strip().lower() == "mock":
+        return False
+    provider = normalize_http_provider(entry.get("provider") or "magpie")
+    api_base = str(entry.get("api_base") or "").strip().rstrip("/") or (
+        default_api_base_for_provider(provider) or ""
+    )
+    model = str(entry.get("model") or "").strip()
+    cached = get_cached_vision_capability(provider, api_base, model)
+    if cached is not None:
+        return cached
+    if isinstance(entry.get("vision_supported"), bool):
+        return bool(entry["vision_supported"])
+    return None
+
+
+def pick_vision_capable_fallback(
+    pool_models: List[Dict[str, Any]] | Tuple[Dict[str, Any], ...],
+    *,
+    exclude_models: Tuple[str, ...] | List[str] = (),
+    exclude_families: Tuple[str, ...] | List[str] = (),
+    preferred_providers: Tuple[str, ...] | List[str] = (),
+    probe_unverified: bool = False,
+    probe_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    timeout_sec: float = 15.0,
+) -> Optional[Dict[str, Any]]:
+    """Select a healthy heterogeneous vision-capable fallback from ``pool_models``.
+
+    Skips mock/CLI/banned/disabled entries and any endpoint already cached as
+    ``no_vision=True``. Prefers ``vision_supported=True`` + heterogeneous family first,
+    then unprobed healthy API models (optionally running a 1x1 PNG probe when
+    ``probe_unverified=True``).
+    """
+    excluded_exact = {str(x).strip().lower() for x in (exclude_models or ()) if str(x).strip()}
+    excluded_bare = {normalize_model_bare_name(x) for x in (exclude_models or ()) if str(x).strip()}
+    excluded_fam = {_vision_model_family(x) for x in (exclude_families or ()) if str(x).strip()}
+    pref_provs = {normalize_http_provider(p) for p in (preferred_providers or ()) if str(p).strip()}
+
+    scored: List[Tuple[int, int, int, int, Dict[str, Any], Optional[bool]]] = []
+    for raw in pool_models or ():
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("enabled") is False or raw.get("available") is False:
+            continue
+        if str(raw.get("modality") or "chat").strip().lower() != "chat":
+            continue
+        adapter = str(raw.get("adapter") or "api").strip().lower()
+        if adapter != "api" or is_cli_pool_entry(raw):
+            continue
+        model = str(raw.get("model") or "").strip()
+        if not model or is_banned_model(model):
+            continue
+        if str(raw.get("probe_status") or "").strip().lower() == "fail":
+            continue
+        bare = normalize_model_bare_name(model)
+        if model.lower() in excluded_exact or bare in excluded_bare:
+            continue
+        vis_status = get_pool_entry_vision_status(raw)
+        if vis_status is False:
+            continue
+        fam = _vision_model_family(model)
+        is_hetero = 0 if (not excluded_fam or fam not in excluded_fam) else 1
+        vis_rank = 0 if vis_status is True else 1
+        prov_rank = 0 if (not pref_provs or normalize_http_provider(raw.get("provider")) in pref_provs) else 1
+        health_rank = 0 if str(raw.get("probe_status") or "").strip().lower() == "ok" else 1
+        scored.append((vis_rank, is_hetero, health_rank, prov_rank, dict(raw), vis_status))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3], str(item[4].get("model") or "")))
+    for _vr, _hr, _ok, _pr, cand, vis_status in scored:
+        if vis_status is True or not probe_unverified:
+            return cand
+        probe_res = (
+            probe_fn(cand)
+            if probe_fn is not None
+            else probe_vision_capability(cand, timeout_sec=timeout_sec)
+        ) or {}
+        if probe_res.get("vision_supported") is True or probe_res.get("ok") is True:
+            cand["vision_supported"] = True
+            return cand
+    return None

@@ -1454,6 +1454,158 @@ class _TotalMergerQaFinalMixin:
         })
         return base_report
 
+    def _collect_previous_visual_vlm_rounds(
+        self, project_id: str, spec_version: str
+    ) -> List[Dict[str, Any]]:
+        """Extract prior REVIEWED VLM visual reviews from QA-FINAL history."""
+        from se_contracts import limits as _limits
+
+        try:
+            history = read_qa_final_history(
+                self.store,
+                project_id,
+                spec_version,
+                limit=int(_limits.VISUAL_VLM_HISTORY_SCAN_LIMIT),
+            )
+        except Exception:
+            return []
+        rounds: List[Dict[str, Any]] = []
+        for entry in history:
+            rep = entry.get("report") if isinstance(entry, dict) else None
+            if not isinstance(rep, dict):
+                continue
+            vrep = rep.get("visual_report")
+            if not isinstance(vrep, dict):
+                continue
+            vlm = vrep.get("visual_vlm_review")
+            if (
+                isinstance(vlm, dict)
+                and str(vlm.get("visual_vlm_status") or "").strip().upper() == "REVIEWED"
+            ):
+                rounds.append(vlm)
+        return rounds
+
+    def _vision_fallback_candidates(
+        self, qa_config: Optional[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Best-effort vision-capable fallback candidates from the local model pool."""
+        cfg = qa_config if isinstance(qa_config, dict) else {}
+        primary_model = str(cfg.get("model") or "").strip()
+        fallback_model = str(cfg.get("fallback_model") or "").strip()
+        exclude = [m for m in (primary_model, fallback_model) if m]
+        try:
+            import model_library as _ml
+
+            store = _ml.ModelPoolStore()
+            picked = store.pick_vision_capable_fallback(
+                exclude_models=exclude,
+                exclude_families=exclude,
+                probe_unverified=False,
+            )
+            return [picked] if isinstance(picked, dict) else []
+        except Exception:
+            return []
+
+    def _augment_visual_report_with_vlm(
+        self,
+        visual_report_data: Optional[Dict[str, Any]],
+        *,
+        project_id: str,
+        spec_version: str,
+        qa_config: Optional[Dict[str, Any]],
+        is_mock: bool,
+        legacy_plan: bool,
+        upstream_mock_groups: List[str],
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Run Phase 2 multimodal VLM visual review & 5-guardrail gate when L1 visual passes."""
+        if not isinstance(visual_report_data, dict):
+            return visual_report_data
+        if is_mock or upstream_mock_groups:
+            return visual_report_data
+        if not visual_report_data.get("enabled") or not visual_report_data.get("captured"):
+            return visual_report_data
+        if legacy_plan or not visual_report_data.get("explicit_contract"):
+            return visual_report_data
+
+        from se_contracts.visual_review import (
+            VISUAL_REVIEW_SCHEMA_VERSION,
+            evaluate_visual_review_gate,
+        )
+
+        # 省钱硬规则：L1 8 项 0-Token 视觉硬门已失败时，跳过 VLM 调用，直接以 L1 客观缺陷阻断。
+        if visual_report_data.get("passed") is False:
+            visual_report_data["visual_vlm_status"] = "SKIPPED_L1_FAILED"
+            visual_report_data["visual_vlm_review"] = {
+                "schema_version": VISUAL_REVIEW_SCHEMA_VERSION,
+                "visual_vlm_status": "SKIPPED_L1_FAILED",
+                "verdict": "NO_VERDICT",
+                "summary": "L1 确定性视觉硬门未通过，已跳过多模态 VLM 评审以节省费用。",
+            }
+            return visual_report_data
+
+        capture_bundle_obj: Any = None
+        bundle_path_str = str(visual_report_data.get("capture_bundle_path") or "").strip()
+        if bundle_path_str:
+            bp = Path(bundle_path_str)
+            try:
+                if bp.is_file():
+                    capture_bundle_obj = json.loads(bp.read_text(encoding="utf-8"))
+            except Exception:
+                capture_bundle_obj = None
+        if not isinstance(capture_bundle_obj, dict):
+            capture_bundle_obj = {
+                "captured": bool(visual_report_data.get("captured")),
+                "frames": list(visual_report_data.get("frames") or []),
+                "viewport": dict(visual_report_data.get("viewport") or {}),
+            }
+
+        self._emit_qa_final_progress(
+            {
+                "stage": "visual_vlm_review",
+                "status": "running",
+                "label": "正在运行多模态 VLM 视觉看图评审",
+            },
+            progress_cb=progress_cb,
+        )
+
+        previous_rounds = self._collect_previous_visual_vlm_rounds(project_id, spec_version)
+        visual_round = len(previous_rounds)
+        fallback_candidates = self._vision_fallback_candidates(qa_config)
+        vlm_result = _tm().run_visual_vlm_review(
+            capture_bundle_obj,
+            visual_style_contract=visual_report_data.get("visual_style_contract"),
+            l1_report=visual_report_data.get("checks"),
+            qa_config=qa_config or {},
+            fallback_candidates=fallback_candidates,
+            is_mock_mode=False,
+            game_context={
+                "project_id": project_id,
+                "spec_version": spec_version,
+                "engine": visual_report_data.get("engine"),
+            },
+        )
+        gate_decision = evaluate_visual_review_gate(
+            vlm_result,
+            visual_round=visual_round,
+            previous_rounds=previous_rounds,
+            l1_passed=True,
+        )
+        vlm_dict = (
+            vlm_result.model_dump(mode="json")
+            if hasattr(vlm_result, "model_dump")
+            else dict(vlm_result or {})
+        )
+        gate_dict = gate_decision.model_dump(mode="json")
+        visual_report_data["visual_vlm_status"] = str(vlm_dict.get("visual_vlm_status") or "")
+        visual_report_data["visual_vlm_review"] = vlm_dict
+        visual_report_data["visual_gate_decision"] = gate_dict
+        visual_report_data["visual_disposition_required"] = bool(gate_decision.disposition_required)
+        visual_report_data["visual_rework_guidance"] = list(gate_decision.rework_guidance)
+        if gate_decision.disposition_required:
+            visual_report_data["disposition_hint"] = "WAITING_DISPOSITION"
+        return visual_report_data
+
     def _run_qa_final_locked(
         self, project_id: str, spec_version: str, *,
         triggered_by: str, session: Optional[SessionState], bundle: Optional[HandoffBundle],
@@ -1618,6 +1770,29 @@ class _TotalMergerQaFinalMixin:
                                 "failed_checks": [],
                                 "warnings": [str(exc)],
                             }
+                        try:
+                            pre_acc = self._acceptance_evidence(project_id, spec_version)
+                            pre_legacy = bool(pre_acc and pre_acc.get("legacy_plan"))
+                            visual_report_data = self._augment_visual_report_with_vlm(
+                                visual_report_data,
+                                project_id=project_id,
+                                spec_version=spec_version,
+                                qa_config=qa_config,
+                                is_mock=is_mock,
+                                legacy_plan=pre_legacy,
+                                upstream_mock_groups=upstream_mock_groups,
+                                progress_cb=progress_cb,
+                            )
+                        except Exception as exc:
+                            if isinstance(visual_report_data, dict):
+                                visual_report_data["visual_vlm_status"] = "NO_VERDICT_TRANSPORT"
+                                visual_report_data["visual_vlm_review"] = {
+                                    "schema_version": "visual_review/v1",
+                                    "visual_vlm_status": "NO_VERDICT_TRANSPORT",
+                                    "verdict": "NO_VERDICT",
+                                    "summary": f"多模态视觉评审执行异常：{type(exc).__name__}: {exc}",
+                                    "human_spot_check_recommended": True,
+                                }
                 manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
                 self._emit_qa_final_progress(
                     {
@@ -1798,6 +1973,32 @@ class _TotalMergerQaFinalMixin:
                 notes.append(
                     "visual_l1_recorded_only:" + ",".join(failed_visual)
                 )
+            vlm_gate = visual_report.get("visual_gate_decision")
+            vlm_status = str(visual_report.get("visual_vlm_status") or "").strip().upper()
+            if (
+                verification_mode == "real"
+                and not legacy_plan
+                and visual_report.get("explicit_contract")
+                and isinstance(vlm_gate, dict)
+            ):
+                if vlm_gate.get("blocking"):
+                    vlm_reason = str(vlm_gate.get("reason") or "visual_vlm_p0_blocker")
+                    if vlm_reason not in blocking:
+                        blocking.append(vlm_reason)
+                    visual_report["blocking_applied"] = True
+                    if vlm_gate.get("disposition_required"):
+                        notes.append(
+                            f"visual_disposition_required: {vlm_reason}（已转人工裁决 WAITING_DISPOSITION）"
+                        )
+                elif vlm_status in ("NO_VERDICT_UNAVAILABLE", "NO_VERDICT_TRANSPORT"):
+                    vlm_summary = str(
+                        (visual_report.get("visual_vlm_review") or {}).get("summary") or ""
+                    ).strip()
+                    notes.append(
+                        f"visual_vlm_no_verdict_human_spot_check: {vlm_summary or vlm_status}"
+                    )
+                elif vlm_gate.get("action") == "optional_polish":
+                    notes.append("visual_vlm_p1_optional_polish")
         if acceptance_evidence and not acceptance_evidence["legacy_plan"] \
                 and not acceptance_evidence["acceptance_basis_valid"]:
             blocking.append("acceptance_basis_mismatch")

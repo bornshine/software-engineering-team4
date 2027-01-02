@@ -67,6 +67,7 @@ from se_llm.http_client import (
     DEFAULT_REASONING_GUARD_CHARS,
     HttpLlmClient,
     _reasoning_guard_chars_env_override,
+    build_messages_http_request,
     default_api_base_for_provider,
     default_api_key_env_for_provider,
     default_reasoning_guard_chars,
@@ -79,7 +80,9 @@ from se_llm.http_client import (
     is_loopback_url,
     is_retryable_http_error,
     is_truncated_finish_reason,
+    is_vision_unsupported_error,
     mark_stream_options_unsupported,
+    mark_vision_capability,
     normalize_http_provider,
     parse_max_tokens_limit_from_error,
     parse_retry_after,
@@ -1588,6 +1591,7 @@ class Calls:
         *,
         call_role: str = "",
         discipline: str = "",
+        image_attachments: list[dict] | None = None,
     ) -> dict:
         spec.check_ready()
         requested_model = spec.model or spec.provider
@@ -1664,7 +1668,12 @@ class Calls:
             elif circuit_mode == "half_open":
                 self._record_circuit_event("circuit_half_open_probe", circuit_key, spec)
         try:
-            result = self._call_with_configured_fallback(spec, instructions, context)
+            result = self._call_with_configured_fallback(
+                spec,
+                instructions,
+                context,
+                image_attachments=image_attachments,
+            )
         except OrchestratorError as exc:
             self._annotate_call_failure(
                 exc,
@@ -1961,7 +1970,14 @@ class Calls:
                 return candidate_spec
         return None
 
-    def _call_with_configured_fallback(self, spec: Model, instructions: str, context: dict) -> dict:
+    def _call_with_configured_fallback(
+        self,
+        spec: Model,
+        instructions: str,
+        context: dict,
+        *,
+        image_attachments: list[dict] | None = None,
+    ) -> dict:
         fallback = None
         fallback_name = (spec.fallback_model or "").strip()
         if fallback_name and fallback_name != spec.model:
@@ -1980,7 +1996,13 @@ class Calls:
                 except Exception:
                     fallback = None
         try:
-            return self._call_primary(spec, instructions, context, attempts=spec.max_attempts)
+            return self._call_primary(
+                spec,
+                instructions,
+                context,
+                attempts=spec.max_attempts,
+                image_attachments=image_attachments,
+            )
         except OrchestratorError as primary_exc:
             actual_attempts = self._actual_attempts(primary_exc, spec.max_attempts)
             if fallback is None:
@@ -2006,7 +2028,13 @@ class Calls:
             self.last_requested_model = fallback_name
             self.last_served_model = ""
             try:
-                return self._call_primary(fallback, instructions, context, attempts=1)
+                return self._call_primary(
+                    fallback,
+                    instructions,
+                    context,
+                    attempts=1,
+                    image_attachments=image_attachments,
+                )
             except OrchestratorError as fallback_exc:
                 self.last_used_fallback = False
                 details = dict(fallback_exc.details or {})
@@ -2035,12 +2063,26 @@ class Calls:
                 )
                 raise merged from None
 
-    def _call_primary(self, spec: Model, instructions: str, context: dict, *, attempts: int) -> dict:
+    def _call_primary(
+        self,
+        spec: Model,
+        instructions: str,
+        context: dict,
+        *,
+        attempts: int,
+        image_attachments: list[dict] | None = None,
+    ) -> dict:
         if spec.adapter == "cli":
             return self._call_cli(spec, instructions, context, attempts=attempts)
         if spec.adapter != "api":
             raise ValueError("Mock roles use the execution workflow's deterministic results")
-        return self._call_api(spec, instructions, context, attempts=attempts)
+        return self._call_api(
+            spec,
+            instructions,
+            context,
+            attempts=attempts,
+            image_attachments=image_attachments,
+        )
 
     def _error_entry(self, exc: BaseException, spec: Model, *, attempts: int, fallback_attempted: bool) -> dict:
         message = exc.message if isinstance(exc, OrchestratorError) else str(exc)
@@ -2073,6 +2115,59 @@ class Calls:
             fallback_value = 1
         return max(1, fallback_value)
 
+    def _build_api_request(
+        self,
+        client: HttpLlmClient,
+        secret: str,
+        instructions: str,
+        prompt_user: str,
+        *,
+        include_response_format: bool,
+        include_temperature: bool,
+        max_tokens: int | None,
+        image_attachments: list[dict] | None = None,
+    ):
+        """Build pure-text or multimodal HTTP request (100% backwards-compatible without images)."""
+        image_blocks: list[dict] = []
+        for item in image_attachments or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "image_url":
+                img_obj = item.get("image_url")
+                url = img_obj.get("url") if isinstance(img_obj, dict) else img_obj
+                if isinstance(url, str) and url.strip():
+                    image_blocks.append({"type": "image_url", "image_url": {"url": url.strip()}})
+                continue
+            url = str(item.get("data_url") or item.get("url") or "").strip()
+            if not url and item.get("base64"):
+                mime = str(item.get("mime_type") or "image/png").strip() or "image/png"
+                url = f"data:{mime};base64,{str(item['base64']).strip()}"
+            if url:
+                image_blocks.append({"type": "image_url", "image_url": {"url": url}})
+        if not image_blocks:
+            return client.build_request(
+                secret,
+                instructions,
+                prompt_user,
+                include_response_format=include_response_format,
+                include_temperature=include_temperature,
+                max_tokens=max_tokens,
+            )
+        api_base = client.raw_api_base or (client.api_base if client.provider == "magpie" else "")
+        return build_messages_http_request(
+            provider=client.provider,
+            model=client.model,
+            api_key=secret,
+            messages=[
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": [{"type": "text", "text": prompt_user}, *image_blocks]},
+            ],
+            api_base=api_base,
+            include_response_format=include_response_format,
+            include_temperature=include_temperature,
+            max_tokens=max_tokens,
+        )
+
     def _api_once(
         self,
         client,
@@ -2088,17 +2183,20 @@ class Calls:
         include_rf: bool,
         stream: bool,
         thinking_disable_param: dict | None = None,
+        image_attachments: list[dict] | None = None,
     ) -> dict | None:
         """单次整包（非流式）请求，仅用于流式响应 JSON 损坏时的回退。失败返回 None。"""
         native_provider = spec.provider in ("google", "anthropic")
         try:
-            request, protocol = client.build_request(
+            request, protocol = self._build_api_request(
+                client,
                 secret,
                 instructions,
                 prompt_user,
                 include_response_format=include_rf,
                 include_temperature=include_temp,
                 max_tokens=(max_tokens if max_tokens > 0 and native_provider else None),
+                image_attachments=image_attachments,
             )
             if protocol == "openai_compat" and (
                 effort or max_tokens > 0 or stream or thinking_disable_param
@@ -2136,7 +2234,15 @@ class Calls:
         except Exception:  # pragma: no cover - 回退路径失败时保留原始诊断
             return None
 
-    def _call_api(self, spec: Model, instructions: str, context: dict, *, attempts: int) -> dict:
+    def _call_api(
+        self,
+        spec: Model,
+        instructions: str,
+        context: dict,
+        *,
+        attempts: int,
+        image_attachments: list[dict] | None = None,
+    ) -> dict:
         _check_openai_model_endpoint_match(spec)
         secret = spec.access_key()
         provider = normalize_http_provider(spec.provider)
@@ -2280,13 +2386,15 @@ class Calls:
             attempt += 1
             raw_bytes = b""
             raw = None
-            request, protocol = client.build_request(
+            request, protocol = self._build_api_request(
+                client,
                 secret,
                 instructions,
                 prompt_user,
                 include_response_format=include_rf,
                 include_temperature=include_temp,
                 max_tokens=(max_tokens if include_max_tokens and native_provider else None),
+                image_attachments=image_attachments,
             )
             target = urlsplit(request.full_url)
             aliyun_qwen = (
@@ -2682,6 +2790,21 @@ class Calls:
                 except Exception:
                     pass
                 low = detail.lower()
+                if image_attachments and is_vision_unsupported_error(exc.code, detail):
+                    mark_vision_capability(provider, stream_options_base, spec.model, supported=False)
+                    raise OrchestratorError(
+                        "ERR_EXEC_AI_PROVIDER",
+                        f"模型 {spec.model} 不支持图像/多模态输入（HTTP {exc.code}）。",
+                        {
+                            "reason": "vision_unsupported",
+                            "upstream_status": int(exc.code),
+                            "attempts": attempt,
+                            "model": spec.model,
+                            "provider": provider,
+                            "retryable": False,
+                            "upstream_message": self.guard.redact_text(detail)[:240],
+                        },
+                    ) from None
                 rebuilt = False
                 cap_updates: dict = {}
                 if exc.code == 400 and protocol == "openai_compat":

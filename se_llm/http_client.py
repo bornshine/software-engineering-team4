@@ -258,6 +258,297 @@ def reset_stream_options_caps() -> None:
     reset_endpoint_param_caps()
 
 
+#: 合法 1x1 像素透明 PNG（68 字节，用于零依赖轻量视觉能力探针）。
+_TINY_1X1_PNG_BASE64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+_VISION_UNSUPPORTED_PATTERNS: Tuple[str, ...] = (
+    "image_url",
+    "image input",
+    "image_input",
+    "images are not supported",
+    "does not support image",
+    "doesn't support image",
+    "not support image",
+    "not support vision",
+    "does not support vision",
+    "doesn't support vision",
+    "vision is not supported",
+    "vision not supported",
+    "multimodal is not supported",
+    "multimodal not supported",
+    "does not support multimodal",
+    "no vision",
+    "unsupported content type",
+    "invalid content type",
+    "content must be a string",
+    "expected a string",
+    "invalid type: sequence",
+    "inline_data",
+    "unknown variant `image_url`",
+    "image is not supported",
+    "cannot process image",
+)
+
+
+def is_vision_unsupported_error(status_code: Optional[int], detail: str) -> bool:
+    """Return True when an upstream HTTP 400/422/415/501 clearly rejects image/vision inputs.
+
+    Avoids poisoning ``no_vision`` cache on transient 429/5xx, auth 401/403, or unrelated
+    parameter rejections (``max_tokens`` / ``temperature`` / ``reasoning_effort``).
+    """
+    if status_code is not None and int(status_code) not in (400, 404, 415, 422, 501):
+        return False
+    low = str(detail or "").strip().lower()
+    if not low:
+        return False
+    if any(pat in low for pat in _VISION_UNSUPPORTED_PATTERNS):
+        return True
+    if ("image" in low or "vision" in low or "multimodal" in low) and any(
+        tok in low for tok in ("unsupported", "not support", "invalid", "unrecognized", "cannot", "only text")
+    ):
+        return True
+    return False
+
+
+def is_vision_marked_unsupported(provider: Any, api_base: Any = "", model: Any = "") -> bool:
+    """Whether ``(provider, api_base, model)`` has been cached as ``no_vision=True``."""
+    return bool(get_endpoint_param_caps(provider, api_base, model).get("no_vision"))
+
+
+def get_cached_vision_capability(provider: Any, api_base: Any = "", model: Any = "") -> Optional[bool]:
+    """Return cached vision capability: ``True`` / ``False`` / ``None`` (unknown)."""
+    caps = get_endpoint_param_caps(provider, api_base, model)
+    if caps.get("no_vision"):
+        return False
+    if "vision_supported" in caps:
+        return bool(caps["vision_supported"])
+    return None
+
+
+def mark_vision_capability(
+    provider: Any,
+    api_base: Any = "",
+    model: Any = "",
+    *,
+    supported: bool,
+) -> Dict[str, Any]:
+    """Persist ``vision_supported`` / ``no_vision`` into the shared endpoint capability cache."""
+    flag = bool(supported)
+    return update_endpoint_param_caps(
+        provider,
+        api_base,
+        model,
+        vision_supported=flag,
+        no_vision=(not flag),
+    )
+
+
+def probe_vision_capability(
+    endpoint_or_secret: Any = None,
+    model: str = "",
+    *,
+    provider: str = "",
+    api_base: str = "",
+    api_key: str = "",
+    api_key_env: str = "",
+    timeout_sec: float = 15.0,
+    use_cache: bool = True,
+    opener: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Lightweight 1x1 PNG multimodal capability probe cached in ``_ENDPOINT_PARAM_CAPS``.
+
+    Accepts either an endpoint/entry dict as ``endpoint_or_secret`` or explicit keyword args
+    (``provider`` / ``api_base`` / ``api_key`` / ``model``). Runs through the exact same
+    :func:`build_messages_http_request` protocol adapter used in production (OpenAI-compat,
+    Google Gemini native, Anthropic native). Only caches ``no_vision=True`` when the
+    upstream explicitly rejects image/vision inputs (HTTP 400/422 etc.); transient network
+    or auth failures leave capability unknown (``None``).
+    """
+    cfg = endpoint_or_secret if isinstance(endpoint_or_secret, dict) else {}
+    raw_str = endpoint_or_secret.strip() if isinstance(endpoint_or_secret, str) else ""
+    eff_provider = normalize_http_provider(provider or cfg.get("provider") or "openai")
+    eff_model = str(model or cfg.get("model") or "").strip()
+    eff_base = str(api_base or cfg.get("api_base") or "").strip().rstrip("/")
+    if not eff_base and raw_str.startswith(("http://", "https://")):
+        eff_base = raw_str.rstrip("/")
+    if not eff_base:
+        eff_base = (default_api_base_for_provider(eff_provider) or DEFAULT_OPENAI_API_BASE).strip().rstrip("/")
+    eff_key_env = str(api_key_env or cfg.get("api_key_env") or "").strip() or default_api_key_env_for_provider(eff_provider)
+    inline_key = str(api_key or cfg.get("api_key") or "").strip()
+    if not inline_key and raw_str and not raw_str.startswith(("http://", "https://")):
+        inline_key = raw_str
+    secret = resolve_provider_api_key(
+        eff_provider,
+        api_key=inline_key,
+        api_key_env=eff_key_env,
+        api_base=eff_base,
+    )
+
+    if use_cache and eff_model:
+        cached = get_cached_vision_capability(eff_provider, eff_base, eff_model)
+        if cached is not None:
+            return {
+                "ok": cached,
+                "vision_supported": cached,
+                "cached": True,
+                "provider": eff_provider,
+                "api_base": eff_base,
+                "model": eff_model,
+                "status": None,
+                "reason": "cached",
+            }
+
+    if not eff_model or not secret:
+        return {
+            "ok": False,
+            "vision_supported": None,
+            "cached": False,
+            "provider": eff_provider,
+            "api_base": eff_base,
+            "model": eff_model,
+            "status": None,
+            "reason": "missing_model_or_api_key",
+        }
+
+    messages = [
+        {"role": "system", "content": 'Return JSON only: {"vision":"ok"}'},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": 'Confirm receipt of this 1x1 PNG as JSON: {"vision":"ok"}'},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{_TINY_1X1_PNG_BASE64}"},
+                },
+            ],
+        },
+    ]
+    bounded_timeout = clamp_http_timeout(timeout_sec, default=15.0, minimum=2.0, maximum=60.0)
+    req, protocol = build_messages_http_request(
+        provider=eff_provider,
+        model=eff_model,
+        api_key=secret,
+        messages=messages,
+        api_base=eff_base,
+        include_response_format=False,
+        include_temperature=False,
+        max_tokens=32,
+        stream=False,
+    )
+    use_sem = opener is None and is_loopback_url(req.full_url)
+    try:
+        guard = (
+            gateway_slot(lambda: get_local_gateway_semaphore(req.full_url), bounded_timeout)
+            if use_sem
+            else nullcontext()
+        )
+        with guard:
+            if opener is not None:
+                resp_cm = opener(req, timeout=bounded_timeout)
+            else:
+                resp_cm = open_http_request(req, timeout=bounded_timeout)
+            with resp_cm as resp:
+                body = read_body(resp, bounded_timeout, 65536)
+        raw_text = body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+        parsed: Any = None
+        if raw_text.strip():
+            try:
+                parsed = json.loads(raw_text)
+            except ValueError:
+                parsed = None
+        if isinstance(parsed, dict) and parsed.get("error"):
+            err_msg = _error_message_from_upstream(parsed.get("error"))
+            if is_vision_unsupported_error(400, err_msg):
+                mark_vision_capability(eff_provider, eff_base, eff_model, supported=False)
+                return {
+                    "ok": False,
+                    "vision_supported": False,
+                    "cached": False,
+                    "provider": eff_provider,
+                    "api_base": eff_base,
+                    "model": eff_model,
+                    "protocol": protocol,
+                    "status": 400,
+                    "reason": "vision_unsupported",
+                    "detail": _preserve_error_tail(err_msg, 240),
+                }
+            return {
+                "ok": False,
+                "vision_supported": None,
+                "cached": False,
+                "provider": eff_provider,
+                "api_base": eff_base,
+                "model": eff_model,
+                "protocol": protocol,
+                "status": 200,
+                "reason": "upstream_error",
+                "detail": _preserve_error_tail(err_msg, 240),
+            }
+        mark_vision_capability(eff_provider, eff_base, eff_model, supported=True)
+        return {
+            "ok": True,
+            "vision_supported": True,
+            "cached": False,
+            "provider": eff_provider,
+            "api_base": eff_base,
+            "model": eff_model,
+            "protocol": protocol,
+            "status": 200,
+            "reason": "ok",
+        }
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if is_vision_unsupported_error(exc.code, detail or str(exc.reason)):
+            mark_vision_capability(eff_provider, eff_base, eff_model, supported=False)
+            return {
+                "ok": False,
+                "vision_supported": False,
+                "cached": False,
+                "provider": eff_provider,
+                "api_base": eff_base,
+                "model": eff_model,
+                "protocol": protocol,
+                "status": int(exc.code),
+                "reason": "vision_unsupported",
+                "detail": _preserve_error_tail(detail or str(exc.reason), 240),
+            }
+        return {
+            "ok": False,
+            "vision_supported": None,
+            "cached": False,
+            "provider": eff_provider,
+            "api_base": eff_base,
+            "model": eff_model,
+            "protocol": protocol,
+            "status": int(exc.code),
+            "reason": "http_error",
+            "detail": _preserve_error_tail(detail or str(exc.reason), 240),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "vision_supported": None,
+            "cached": False,
+            "provider": eff_provider,
+            "api_base": eff_base,
+            "model": eff_model,
+            "protocol": protocol,
+            "status": None,
+            "reason": "transport_error",
+            "detail": str(exc)[:240],
+        }
+
+
 REASONING_EFFORTS: Tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 #: 默认推理字符护栏（共享传输层）：高速思考模型正常 30~90s 深度推理可达 4 万~10 万字符，
 #: 36k 会误杀正常推理；默认提高到 120000，仍保留 stall/总时长/真正的失控兜底。

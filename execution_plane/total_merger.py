@@ -127,7 +127,7 @@ from se_contracts.integration import (
 )
 from se_contracts.integration_workspace import WorkspaceManager
 from se_contracts.level1 import run_level1_checks
-from se_contracts.level2_qa import run_level2_qa
+from se_contracts.level2_qa import run_level2_qa, run_visual_vlm_review
 from se_contracts.schemas import (
     SAFE_IDENTIFIER_RE,
     ArtifactManifest,

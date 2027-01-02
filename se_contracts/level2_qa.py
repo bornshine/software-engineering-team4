@@ -24,6 +24,7 @@ from .context import (
     skeleton_review_context,
 )
 from .hashing import compute_file_sha256
+from . import limits as _limits
 from .limits import (
     L2_QA_FINAL_EXCERPT_TOTAL_CHARS,
     L2_QA_FINAL_TIER1_RESERVE_CHARS,
@@ -32,6 +33,13 @@ from .limits import (
     L2_QA_SVG_MAX_READ_BYTES,
     L2_QA_SVG_MAX_TEXT_LABELS,
     L2_QA_SVG_SUMMARY_SNIPPET_CHARS,
+)
+from .visual_review import (
+    VisualReviewResult,
+    build_visual_review_messages,
+    normalize_image_attachment_to_block,
+    parse_visual_review_response,
+    prepare_visual_frame_attachments,
 )
 from .contract_checks import (
     apply_contract_strength,
@@ -72,7 +80,10 @@ from se_llm.http_client import (
     default_api_key_env_for_provider,
     default_reasoning_guard_chars,
     get_endpoint_param_caps,
+    is_vision_marked_unsupported,
+    is_vision_unsupported_error,
     mark_stream_options_unsupported,
+    mark_vision_capability,
     normalize_http_provider,
     normalize_llm_response_to_choices,
     parse_max_tokens_limit_from_error,
@@ -198,6 +209,7 @@ __all__ = [
     "evaluate_l2_contract_grounding",
     "build_l2_review_messages",
     "run_level2_qa",
+    "run_visual_vlm_review",
 ]
 
 L2_QA_TIMEOUT_DEFAULT_SEC = 180.0
@@ -738,6 +750,18 @@ def _swap_max_tokens_key(req: urllib.request.Request) -> urllib.request.Request:
     )
 
 
+def _messages_contain_images(messages: Sequence[Dict[str, Any]]) -> bool:
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and str(item.get("type") or "").strip().lower() == "image_url":
+                    return True
+    return False
+
+
 def _call_l2_qa_model(
     model_name: str,
     *,
@@ -750,6 +774,7 @@ def _call_l2_qa_model(
     stream: bool = False,
     max_tokens: int = 24576,
     provider: str = "openai",
+    temperature: float = 0.1,
 ) -> Tuple[Dict[str, Any], int]:
     """Single bounded L2 QA HTTP call loop. Every loop iteration is one real request.
 
@@ -794,7 +819,7 @@ def _call_l2_qa_model(
             include_response_format=with_rf,
             include_temperature=with_temp,
             reasoning_effort=reasoning_effort,
-            temperature=0.1,
+            temperature=float(temperature),
             max_tokens=effective_max_tokens,
             stream=use_stream,
             include_stream_options=with_stream_options,
@@ -831,6 +856,24 @@ def _call_l2_qa_model(
             except Exception as close_exc:
                 logger.debug("L2 QA HTTPError close failed: %s", close_exc)
             low = detail.lower()
+            if _messages_contain_images(messages) and is_vision_unsupported_error(exc.code, detail or str(exc.reason)):
+                mark_vision_capability(prov, api_base, model_name, supported=False)
+                raise OrchestratorError(
+                    "ERR_L2_QA_VISION_UNSUPPORTED",
+                    f"L2 QA 模型 {model_name} 不支持多模态图像输入（HTTP {exc.code}）",
+                    {
+                        "reason": "vision_unsupported",
+                        "provider": prov,
+                        "model": model_name,
+                        "api_base": _redact_l2_qa_text(api_base),
+                        "upstream_status": int(exc.code),
+                        "attempts": requests_made,
+                        "upstream_detail": _clip_error_detail(
+                            detail or str(exc.reason),
+                            int(_limits.L2_QA_ERROR_DETAIL_CHARS),
+                        ),
+                    },
+                ) from None
             rebuilt = False
             cap_updates: Dict[str, Any] = {}
             if exc.code == 400:
@@ -2076,6 +2119,10 @@ def collect_artifact_excerpts(
                 entry["kind"] = "managed_platform_file"
                 entry["excerpt"] = managed_ex
                 continue
+            if entry["norm_rel"] in _managed_platform_template_hashes():
+                # 平台受管文件哈希不匹配（疑似被篡改）：提升至关键文件优先级，确保完整原文入审不被大模块挤占截断。
+                if entry["rank"] is None:
+                    entry["rank"] = -1
             if _is_svg_asset_path(entry["norm_rel"]):
                 entry["kind"] = "svg_summary"
                 entry["excerpt"] = _summarize_svg_asset(
@@ -2944,6 +2991,7 @@ def build_l2_review_messages(
     candidate_files: Optional[List[str]] = None,
     bundle: Any = None,
     review_scope: Optional[Dict[str, Any]] = None,
+    extra_image_attachments: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """构造带真实产出文件正文（及可选视觉预览图）的 L2 审阅消息体。
 
@@ -2965,6 +3013,22 @@ def build_l2_review_messages(
         include_images=vision_enabled,
         **_l2_excerpt_budget(ctx, workdir, changed_files),
     )
+    runtime_frame_meta: List[Dict[str, Any]] = []
+    if extra_image_attachments:
+        for att in extra_image_attachments:
+            block = normalize_image_attachment_to_block(att)
+            if block is None:
+                continue
+            image_blocks.append(block)
+            runtime_frame_meta.append(
+                {
+                    "label": str(att.get("label") or att.get("state") or f"frame_{len(runtime_frame_meta) + 1}"),
+                    "state": str(att.get("state") or ""),
+                    "width": int(att.get("width") or 0),
+                    "height": int(att.get("height") or 0),
+                    "canvas_stats": att.get("canvas_stats") or {},
+                }
+            )
     contract_grounding = evaluate_l2_contract_grounding(
         task, ctx, workdir, manifest_files, excerpts=excerpts, bundle=bundle
     )
@@ -2986,6 +3050,7 @@ def build_l2_review_messages(
         "deterministic_checks": _build_deterministic_checks(excerpts, changed_files),
         **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE} if is_bootstrap_tech else {}),
         **({"single_package_scope": review_scope} if review_scope else {}),
+        **({"runtime_visual_frames": runtime_frame_meta} if runtime_frame_meta else {}),
     }
     qa_final_checklist = ctx.get("qa_final_rework_checklist")
     qa_final_checklist_guidance = ""
@@ -3227,6 +3292,7 @@ def run_level2_qa(
     qa_config: Dict[str, Any] | None = None,
     approved_scenarios_frozen: bool = False,
     review_scope: Optional[Dict[str, Any]] = None,
+    extra_image_attachments: Optional[Sequence[Dict[str, Any]]] = None,
     _shard_depth: int = 0,
 ) -> Level2Report:
     """
@@ -3519,6 +3585,7 @@ def run_level2_qa(
                             qa_config=qa_config,
                             approved_scenarios_frozen=approved_scenarios_frozen,
                             review_scope=review_scope,
+                            extra_image_attachments=extra_image_attachments,
                             _shard_depth=_shard_depth + 1,
                         )
                         for shard in shards
@@ -3544,6 +3611,7 @@ def run_level2_qa(
         candidate_files=manifest_files,
         bundle=bundle,
         review_scope=review_scope,
+        extra_image_attachments=extra_image_attachments,
     )
 
     raw_stream = cfg.get("stream")
@@ -4787,3 +4855,288 @@ def _apply_l2_contract_gate(
         )[:1200]
     )
     return decision_out, new_findings, " ".join(notes_parts), gate
+
+
+def _resolve_visual_candidate_api_key(cand: Dict[str, Any], *, primary_api_key: str = "") -> str:
+    prov = normalize_http_provider(cand.get("provider") or "openai")
+    api_base = str(cand.get("api_base") or "").strip().rstrip("/")
+    key_env = str(cand.get("api_key_env") or "").strip()
+    explicit = str(cand.get("api_key") or "").strip()
+    if explicit:
+        return explicit
+    if key_env:
+        env_val = os.environ.get(key_env, "").strip()
+        if env_val:
+            return env_val
+    resolved = resolve_provider_api_key(prov, api_key="", api_key_env="", api_base=api_base)
+    if resolved:
+        return resolved
+    if cand.get("_inherit_primary_key") and primary_api_key:
+        return primary_api_key
+    return ""
+
+
+def _build_visual_vlm_candidates(
+    qa_config: Optional[Dict[str, Any]],
+    fallback_candidates: Optional[Sequence[Dict[str, Any]]],
+) -> Tuple[List[Dict[str, Any]], str]:
+    cfg = qa_config if isinstance(qa_config, dict) else {}
+    route = resolve_l2_qa_route(cfg, is_mock_mode=False)
+    candidates: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, str, str]] = set()
+
+    primary_key = ""
+    if route.get("adapter") != "cli" and route.get("provider") != "mock":
+        prov = normalize_http_provider(route.get("provider") or "openai")
+        api_base = str(route.get("api_base") or "").strip().rstrip("/")
+        key_env = str(cfg.get("api_key_env") or "").strip()
+        primary_key = (
+            str(cfg.get("api_key") or "").strip()
+            or (os.environ.get(key_env, "").strip() if key_env else "")
+            or os.environ.get("QA_API_KEY", "").strip()
+            or resolve_provider_api_key(prov, api_key="", api_key_env="", api_base=api_base)
+        )
+        for model_name in (route.get("model"), route.get("fallback_model")):
+            m = str(model_name or "").strip()
+            if not m:
+                continue
+            key = (prov, api_base.lower(), m.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(
+                {
+                    "provider": prov,
+                    "api_base": api_base,
+                    "model": m,
+                    "api_key": primary_key,
+                    "api_key_env": key_env,
+                    "_inherit_primary_key": True,
+                }
+            )
+
+    for raw in fallback_candidates or ():
+        if not isinstance(raw, dict):
+            continue
+        adapter = str(raw.get("adapter") or "api").strip().lower()
+        if adapter in ("cli", "mock"):
+            continue
+        prov = normalize_http_provider(raw.get("provider") or "openai")
+        model_name = str(raw.get("model") or "").strip()
+        if not model_name:
+            continue
+        api_base = str(raw.get("api_base") or "").strip().rstrip("/") or (
+            default_api_base_for_provider(prov) or ""
+        )
+        key = (prov, api_base.lower(), model_name.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(
+            {
+                "provider": prov,
+                "api_base": api_base,
+                "model": model_name,
+                "api_key": str(raw.get("api_key") or "").strip(),
+                "api_key_env": str(raw.get("api_key_env") or "").strip(),
+                "_inherit_primary_key": False,
+            }
+        )
+    return candidates, primary_key
+
+
+def run_visual_vlm_review(
+    capture_bundle: Any,
+    *,
+    visual_style_contract: Optional[Dict[str, Any]] = None,
+    l1_report: Optional[Any] = None,
+    qa_config: Optional[Dict[str, Any]] = None,
+    fallback_candidates: Optional[Sequence[Dict[str, Any]]] = None,
+    is_mock_mode: bool = False,
+    game_context: Optional[Dict[str, Any]] = None,
+    model_caller: Optional[Any] = None,
+) -> VisualReviewResult:
+    """Run multimodal VLM visual review over captured runtime keyframe PNGs.
+
+    Guardrail 5 (no-vision / transport resilience):
+    - Skips endpoints already cached as ``no_vision=True`` in ``_ENDPOINT_PARAM_CAPS``;
+    - On HTTP 400 image/vision rejection, immediately caches ``no_vision=True`` and falls
+      back to the next candidate in ``qa_config.fallback_model`` / ``fallback_candidates``;
+    - When no vision-capable model is available, honestly returns
+      ``visual_vlm_status="NO_VERDICT_UNAVAILABLE"`` with ``human_spot_check_recommended=True``
+      (never fake-PASS, never infinite loop).
+    """
+    if is_mock_mode:
+        return VisualReviewResult(
+            visual_vlm_status="SKIPPED_MOCK",
+            verdict="NO_VERDICT",
+            summary="mock 模式跳过多模态视觉评审。",
+        )
+
+    attachments = prepare_visual_frame_attachments(capture_bundle)
+    if not attachments:
+        return VisualReviewResult(
+            visual_vlm_status="NO_VERDICT_UNAVAILABLE",
+            verdict="NO_VERDICT",
+            summary="未获取到可供多模态评审的关键帧截图，保留 L1 视觉检查结论并建议人工目视抽检。",
+            human_spot_check_recommended=True,
+        )
+
+    screenshot_refs = [
+        {
+            "label": str(att.get("label") or ""),
+            "state": str(att.get("state") or ""),
+            "path": str(att.get("path") or ""),
+            "width": int(att.get("width") or 0),
+            "height": int(att.get("height") or 0),
+        }
+        for att in attachments
+    ]
+    valid_frames = [
+        tok
+        for att in attachments
+        for tok in (str(att.get("label") or ""), str(att.get("state") or ""))
+        if tok
+    ]
+    messages = build_visual_review_messages(
+        attachments,
+        visual_style_contract=visual_style_contract,
+        l1_report=l1_report,
+        game_context=game_context,
+    )
+
+    cfg = qa_config if isinstance(qa_config, dict) else {}
+    settings = resolve_l2_qa_call_settings(cfg)
+    timeout_sec = min(float(settings["timeout_sec"]), float(_limits.VISUAL_VLM_TIMEOUT_SEC))
+    max_tokens = min(int(settings["max_tokens"]), int(_limits.VISUAL_VLM_MAX_TOKENS))
+    temperature = float(_limits.VISUAL_VLM_TEMPERATURE_MILLIS) / 1000.0
+    base_sec = float(settings["base_sec"])
+
+    candidates, primary_key = _build_visual_vlm_candidates(cfg, fallback_candidates)
+    tried: List[str] = []
+    saw_transport_error = False
+    last_error_text = ""
+
+    for cand in candidates:
+        prov = str(cand["provider"])
+        api_base = str(cand["api_base"])
+        model_name = str(cand["model"])
+        if is_vision_marked_unsupported(prov, api_base, model_name):
+            tried.append(f"{model_name}:cached_no_vision")
+            continue
+        api_key = _resolve_visual_candidate_api_key(cand, primary_api_key=primary_key)
+        if not api_key and model_caller is None:
+            tried.append(f"{model_name}:missing_api_key")
+            continue
+        try:
+            if model_caller is not None:
+                raw_resp, _reqs = model_caller(
+                    model_name,
+                    provider=prov,
+                    api_base=api_base,
+                    api_key=api_key,
+                    messages=messages,
+                    timeout_sec=timeout_sec,
+                    attempts=1,
+                    base_sec=base_sec,
+                    stream=False,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+            else:
+                raw_resp, _reqs = _call_l2_qa_model(
+                    model_name,
+                    api_base=api_base,
+                    api_key=api_key,
+                    messages=messages,
+                    timeout_sec=timeout_sec,
+                    attempts=1,
+                    base_sec=base_sec,
+                    stream=False,
+                    max_tokens=max_tokens,
+                    provider=prov,
+                    temperature=temperature,
+                )
+            choice = (raw_resp.get("choices") or [{}])[0] if isinstance(raw_resp, dict) else {}
+            msg = choice.get("message") if isinstance(choice, dict) else {}
+            content = msg.get("content") if isinstance(msg, dict) else ""
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("VLM 返回空内容")
+            parsed = extract_json_object(content)
+            if not isinstance(parsed, dict):
+                raise ValueError("VLM 返回非 JSON 对象")
+            mark_vision_capability(prov, api_base, model_name, supported=True)
+            tried.append(f"{model_name}:ok")
+            return parse_visual_review_response(
+                parsed,
+                valid_frames=valid_frames,
+                reviewer_model=model_name,
+                screenshots=attachments,
+                fallback_models_tried=tried,
+            )
+        except OrchestratorError as exc:
+            details = exc.details if isinstance(exc.details, dict) else {}
+            err_reason = str(details.get("reason") or "").strip().lower()
+            upstream_status = details.get("upstream_status")
+            upstream_detail = str(details.get("upstream_detail") or exc.message or "")
+            if (
+                exc.code == "ERR_L2_QA_VISION_UNSUPPORTED"
+                or err_reason == "vision_unsupported"
+                or is_vision_unsupported_error(upstream_status, upstream_detail)
+            ):
+                mark_vision_capability(prov, api_base, model_name, supported=False)
+                tried.append(f"{model_name}:vision_unsupported")
+                last_error_text = _clip_error_detail(
+                    exc.message,
+                    int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+                )
+                continue
+            saw_transport_error = True
+            tried.append(f"{model_name}:{err_reason or 'error'}")
+            last_error_text = _clip_error_detail(
+                exc.message,
+                int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+            )
+            continue
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            if is_vision_unsupported_error(exc.code, detail or str(exc.reason)):
+                mark_vision_capability(prov, api_base, model_name, supported=False)
+                tried.append(f"{model_name}:vision_unsupported")
+            else:
+                saw_transport_error = True
+                tried.append(f"{model_name}:http_{exc.code}")
+            last_error_text = _clip_error_detail(
+                detail or str(exc),
+                int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+            )
+            continue
+        except Exception as exc:
+            saw_transport_error = True
+            tried.append(f"{model_name}:{type(exc).__name__}")
+            last_error_text = _clip_error_detail(
+                str(exc),
+                int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+            )
+            continue
+
+    status = "NO_VERDICT_TRANSPORT" if saw_transport_error else "NO_VERDICT_UNAVAILABLE"
+    if status == "NO_VERDICT_UNAVAILABLE":
+        summary = "模型池无可用多模态视觉模型（均已标记不支持图像或不可用），已保留 L1 视觉硬门结论并建议人工目视抽检。"
+    else:
+        summary = _limits.clip_head_tail(
+            f"多模态视觉评审传输/解析失败（{last_error_text or 'unknown'}），已保留 L1 视觉硬门结论并建议人工目视抽检。",
+            int(_limits.VISUAL_VLM_SUMMARY_CHARS),
+        )
+    return VisualReviewResult(
+        visual_vlm_status=status,
+        verdict="NO_VERDICT",
+        summary=summary,
+        screenshots=screenshot_refs,
+        human_spot_check_recommended=True,
+        fallback_models_tried=tried,
+    )
