@@ -2376,11 +2376,38 @@ class _ServiceReviewMixin:
             require(isinstance(task_id, str) and task_id in candidate["items"], "候选包没有该子项。")
         else:
             task_id = None
+        resolve_override_id = ""
+        resolve_override_record = None
+        if action == "resolve":
+            resolve_override_id = _validate_override_model_value(body)
+            if resolve_override_id:
+                require(
+                    scope == "item"
+                    and isinstance(task_id, str)
+                    and task_id in (group.get("items") or {}),
+                    "override_model 只能用于单子项返工。",
+                )
+                override_item = group["items"][task_id]
+                roster = self._roster(db, key[0])[1]
+                pool_entry = _model_pool_entry_for_id(
+                    resolve_override_id,
+                    state_root=getattr(self, "state_root", None),
+                )
+                resolve_override_record = validate_override_model_for_item(
+                    roster,
+                    override_item.get("discipline") or "system",
+                    resolve_override_id,
+                    pool_entry,
+                )
         if action == "resolve":
             pending = group.get("pending_review")
             require(pending and pending["review_id"] == body.get("review_id"), "待裁决的打回记录已变化。")
             require(scope in REWORK_SCOPES, "请明确裁定责任范围。")
             order = {**pending, "resolution_reason": reason, "confirmed_by": "human_director"}
+            if resolve_override_id:
+                order["override_model"] = resolve_override_id
+                if resolve_override_record is not None:
+                    order["override_audit"] = resolve_override_record
             group["pending_review"] = None
             decided = True
         else:
@@ -2478,6 +2505,8 @@ class _ServiceReviewMixin:
             self._invalidate_dependents(db, key, group, item)
             self._invalidate_candidate(db, key, group)
             self._record_human_reject(db, key, plan, group, session, item)
+            if resolve_override_id:
+                item["next_round_model_override"] = resolve_override_id
             if is_total_reject and failure_fp:
                 history = item.setdefault("failure_fingerprints", [])
                 versions = item.get("versions") if isinstance(item.get("versions"), list) else []

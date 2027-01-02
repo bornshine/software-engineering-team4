@@ -92,6 +92,20 @@ def _normalize_autorun_guidance(value: Any) -> str:
         raise OrchestratorError("ERR_SCHEMA_INVALID", "guidance 最多 2000 字符。")
     return text
 
+
+def _normalize_autorun_override_model(value: Any) -> str:
+    """Optional autorun/rework ``override_model`` (model_id string, <=256 chars)."""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise OrchestratorError("ERR_SCHEMA_INVALID", "override_model 必须是模型 ID 字符串。")
+    text = value.strip()
+    if not text:
+        return ""
+    if len(text) > 256:
+        raise OrchestratorError("ERR_SCHEMA_INVALID", "override_model 最多 256 字符。")
+    return text
+
 # ---- Customer-level diagnostic & model-override security helpers ----------
 
 _DIAG_DROP_KEYS = {
@@ -337,6 +351,10 @@ _AUTO_REWORKABLE_TOTAL_CODES = frozenset({
     "E8_BUILD_SMOKE_FAILED",
     "E8_UNIT_TEST_FAILED",
     "E8_SEAM_VERIFY_FAILED",
+    "E8_BUILD_OVERWROTE_CANDIDATE",
+    "E8_INTEG_RUNTIME_STATIC",
+    "E8_L1_FAILED",
+    "INTEG_L1_FAILED",
     "ERR_COMPILE",
     "BUILD.SMOKE",
     "CONTRACT.ID.CLOSED",
@@ -344,6 +362,10 @@ _AUTO_REWORKABLE_TOTAL_CODES = frozenset({
 _DETERMINISTIC_TOTAL_REJECT_CODES = frozenset({
     "E8_BUILD_SMOKE_FAILED",
     "E8_UNIT_TEST_FAILED",
+    "E8_BUILD_OVERWROTE_CANDIDATE",
+    "E8_INTEG_RUNTIME_STATIC",
+    "E8_L1_FAILED",
+    "INTEG_L1_FAILED",
     "ERR_COMPILE",
     "BUILD.SMOKE",
     "CONTRACT.ID.CLOSED",
@@ -351,6 +373,10 @@ _DETERMINISTIC_TOTAL_REJECT_CODES = frozenset({
 _DETERMINISTIC_TOTAL_REJECT_MARKERS = (
     "e8_build_smoke_failed",
     "e8_unit_test_failed",
+    "e8_build_overwrote_candidate",
+    "e8_integ_runtime_static",
+    "e8_l1_failed",
+    "integ_l1_failed",
     "syntaxerror",
     "referenceerror",
     "err_compile",
@@ -1300,6 +1326,7 @@ class StandaloneExecutionRuntime:
         self._wave_discipline_sems: Dict[Tuple[str, str], Tuple[int, threading.Semaphore]] = {}
         self._total_merge_locks: Dict[str, threading.Lock] = {}
         self._dispatch_locks: Dict[str, threading.Lock] = {}
+        self._model_failover_cooldowns: Dict[Tuple[str, str], float] = {}
         self._autorun_chain_replays: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._sessions: Dict[str, SessionState] = {}
         self._bundles: Dict[str, HandoffBundle] = {}
@@ -1552,6 +1579,9 @@ class StandaloneExecutionRuntime:
             blob_store=getattr(remote, "blob_store", None) if remote else None,
             event_sink=self._total_event_sink,
             release_contracts=self.config.get("total_release_contracts"),
+            # 2a：线上与 ExecutionService 懒构造共享同一工厂方法，避免
+            # deliverable_audit 在真实 QA-FINAL 阶段被静默跳过。
+            deliverable_auditor=ExecutionService._deliverable_auditor(),
             release_plan_provider=lambda project, spec: self.service.release_plan(project, spec),
             require_published_plan=True,
             check_config_provider=lambda session, bundle: build_project_check_config(
@@ -3631,9 +3661,11 @@ class StandaloneExecutionRuntime:
         project_id: str,
         group_id: Optional[str],
         reason: str = "",
+        override_model: str = "",
     ) -> int:
         """Unified reset path: invoke ``_service_review._reset_autorun_retries``."""
         reset_reason = str(reason or "").strip()[:2000] or "显式重置自动重试计数"
+        override_id = _normalize_autorun_override_model(override_model)
         reset_count = 0
         with self._lock:
             session, _bundle = self._require_project(project_id)
@@ -3679,10 +3711,18 @@ class StandaloneExecutionRuntime:
                             "task_id": tid,
                             "reason": reset_reason,
                         }
+                        if override_id:
+                            body["override_model"] = override_id
                         try:
                             self.service._reset_autorun_retries(db, key, grp, body)
                             reset_count += 1
-                        except OrchestratorError:
+                        except OrchestratorError as exc:
+                            if (
+                                override_id
+                                and str((exc.details or {}).get("reason") or "")
+                                == "override_model_rejected"
+                            ):
+                                raise
                             continue
                 if reset_count:
                     self.service._save(db, key, plan)
@@ -3834,6 +3874,51 @@ class StandaloneExecutionRuntime:
         redact = getattr(getattr(self, "guard", None), "redact_text", None)
         return scrub_diagnostic_value(payload, redact_text=redact)
 
+    def _validate_autorun_override_for_items(
+        self,
+        project_id: str,
+        task_ids: List[str],
+        items_map: Dict[str, Any],
+        override_model: str,
+    ) -> Dict[str, Any]:
+        """Fail-closed validation of an autorun/force-rework per-item model override.
+
+        Reuses the same healthy-pool whitelist and independence rules as the
+        retryround/reset override path; never mutates roster slots.
+        """
+        override_id = _normalize_autorun_override_model(override_model)
+        if not override_id:
+            return {}
+        from .ai import Roster
+        from ._service_review import (
+            _model_pool_entry_for_id,
+            validate_override_model_for_item,
+        )
+
+        settings = self.ai_settings(project_id)
+        roster_raw = settings.get("roster") if isinstance(settings, dict) else None
+        try:
+            roster = Roster.model_validate(roster_raw or {})
+        except Exception as exc:
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT",
+                f"无法校验 override_model：当前执行模型配置无效（{exc}）。",
+                {"reason": "override_model_roster_invalid"},
+            ) from exc
+        pool_entry = _model_pool_entry_for_id(
+            override_id,
+            state_root=getattr(self.service, "state_root", self.state_root),
+            base_dir=self.base_dir,
+        )
+        summaries: Dict[str, Any] = {}
+        for tid in task_ids:
+            item = items_map.get(str(tid)) if isinstance(items_map, dict) else None
+            discipline = str((item or {}).get("discipline") or "system")
+            summaries[str(tid)] = validate_override_model_for_item(
+                roster, discipline, override_id, pool_entry
+            )
+        return summaries
+
     def _force_rework_group_items(
         self,
         project_id: str,
@@ -3842,6 +3927,7 @@ class StandaloneExecutionRuntime:
         reason: str,
         *,
         clear_delivery: bool = False,
+        override_model: str = "",
     ) -> List[str]:
         """Resolve a rejected group into item rework, reset retry counters, and emit events."""
         reworked: List[str] = []
@@ -3872,6 +3958,8 @@ class StandaloneExecutionRuntime:
                     item.pop("last_ai_error", None)
                     item.pop("blocking", None)
                     item["claim"] = None
+                    if override_model:
+                        item["next_round_model_override"] = override_model
                     self.service._transition(
                         db, key, group, item, "REJECTED_BY_GOD", "human_director",
                         reason="human_triggered_rework",
@@ -3889,7 +3977,12 @@ class StandaloneExecutionRuntime:
                 if reworked or clear_delivery:
                     self.service._emit(
                         db, key, group, "human_triggered_rework",
-                        {"group_id": group_id, "task_ids": reworked, "reason": reason[:500]},
+                        {
+                            "group_id": group_id,
+                            "task_ids": reworked,
+                            "reason": reason[:500],
+                            **({"override_model": override_model} if override_model else {}),
+                        },
                         actor="human_director",
                     )
                     group["state_revision"] = int(group.get("state_revision") or 0) + 1
@@ -3908,6 +4001,7 @@ class StandaloneExecutionRuntime:
         reset_retries: bool = False,
         force_rework_pending: bool = False,
         guidance: str = "",
+        override_model: str = "",
         _job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         explicit_gid = str(group_id).strip() if group_id else ""
@@ -3945,6 +4039,7 @@ class StandaloneExecutionRuntime:
                         reset_retries=reset_retries,
                         force_rework_pending=force_rework_pending,
                         guidance=guidance,
+                        override_model=override_model,
                     )
                 finally:
                     self._gate_bypass_exit()
@@ -4483,6 +4578,98 @@ class StandaloneExecutionRuntime:
                 self._gate_bypass_exit()
                 self._autorun_exit(project_id, token)
 
+    def _model_failover_allow_cross_adapter(self, override: Optional[bool] = None) -> bool:
+        """Whether cross-adapter failover is explicitly opted in (default False)."""
+        if override is not None:
+            return bool(override)
+        cfg = self.config if isinstance(self.config, dict) else {}
+        section = cfg.get("auto_model_failover")
+        section = section if isinstance(section, dict) else {}
+        return bool(
+            section.get(
+                "allow_cross_adapter_failover",
+                cfg.get("allow_cross_adapter_failover", False),
+            )
+        )
+
+    def _model_failover_cooldown_table(self) -> Dict[Tuple[str, str], float]:
+        table = getattr(self, "_model_failover_cooldowns", None)
+        if not isinstance(table, dict):
+            table = {}
+            self._model_failover_cooldowns = table
+        return table
+
+    @staticmethod
+    def _model_failover_cooldown_identity(model: Any, provider: Any = "") -> str:
+        from se_contracts.model_pool import normalize_model_bare_name
+
+        bare = str(normalize_model_bare_name(str(model or "").strip()) or "").strip().lower()
+        prov = str(provider or "").strip().lower()
+        if bare:
+            return f"{prov}::{bare}" if prov else bare
+        return str(model or "").strip().lower()
+
+    def _prune_model_failover_cooldowns(self, now_ts: Optional[float] = None) -> None:
+        from se_contracts.limits import MODEL_FAILOVER_COOLDOWN_MAX_ENTRIES
+
+        table = self._model_failover_cooldown_table()
+        now = time.time() if now_ts is None else float(now_ts)
+        for key, until in list(table.items()):
+            if not isinstance(until, (int, float)) or until <= now:
+                table.pop(key, None)
+        max_entries = max(1, int(MODEL_FAILOVER_COOLDOWN_MAX_ENTRIES))
+        if len(table) > max_entries:
+            for key, _until in sorted(table.items(), key=lambda item: item[1])[: len(table) - max_entries]:
+                table.pop(key, None)
+
+    def _record_model_failover_cooldown(
+        self, project_id: str, model: Any, provider: Any = ""
+    ) -> Dict[str, Any]:
+        from se_contracts.limits import MODEL_FAILOVER_COOLDOWN_SEC
+
+        now = time.time()
+        self._prune_model_failover_cooldowns(now)
+        identity = self._model_failover_cooldown_identity(model, provider)
+        key = (str(project_id), identity)
+        cooldown_sec = int(MODEL_FAILOVER_COOLDOWN_SEC)
+        until = now + float(cooldown_sec)
+        self._model_failover_cooldown_table()[key] = until
+        self._prune_model_failover_cooldowns(now)
+        return {
+            "project_id": str(project_id),
+            "model_identity": identity,
+            "cooldown_until": until,
+            "cooldown_sec": cooldown_sec,
+        }
+
+    def _model_failover_cooldown_until(
+        self, project_id: str, model: Any, provider: Any = ""
+    ) -> float:
+        now = time.time()
+        self._prune_model_failover_cooldowns(now)
+        identity = self._model_failover_cooldown_identity(model, provider)
+        until = self._model_failover_cooldown_table().get((str(project_id), identity))
+        if isinstance(until, (int, float)) and until > now:
+            return float(until)
+        return 0.0
+
+    def _emit_auto_failover_event(
+        self, project_id: str, event_type: str, payload: Dict[str, Any]
+    ) -> None:
+        try:
+            sessions = getattr(self, "_sessions", None)
+            session = sessions.get(project_id) if isinstance(sessions, dict) else None
+            if session is None:
+                return
+            self._emit_execution_stage_event(session, event_type, payload)
+        except Exception as exc:
+            logger.debug(
+                "emit auto failover event failed (%s/%s): %s",
+                project_id,
+                event_type,
+                exc,
+            )
+
     def _try_pool_model_failover(
         self,
         project_id: str,
@@ -4493,6 +4680,7 @@ class StandaloneExecutionRuntime:
         allow_live: bool = True,
         group_id: Optional[str] = None,
         steps: Optional[List[Dict[str, Any]]] = None,
+        allow_cross_adapter_failover: Optional[bool] = None,
     ) -> bool:
         """Fail over a project's failing producer discipline slot to a verified heterogeneous pool model.
 
@@ -4511,7 +4699,6 @@ class StandaloneExecutionRuntime:
         if err_code not in ("ERR_EXEC_AI_PROVIDER", "ERR_EXEC_AI_RESPONSE"):
             return False
 
-        from datetime import datetime, timezone
         from .ai import Roster
         from .escalation import _model_family, effective_discipline
         from ._service_review import (
@@ -4556,7 +4743,12 @@ class StandaloneExecutionRuntime:
         disc = effective_discipline(discipline or "system")
         details = getattr(exc, "details", None) if isinstance(getattr(exc, "details", None), dict) else {}
         call_role = str(details.get("call_role") or "").strip().lower()
-        if call_role not in {"", "producer", "producer_repair", "repair_producer", "producer_escalated"}:
+        if call_role not in {
+            "producer",
+            "producer_repair",
+            "repair_producer",
+            "producer_escalated",
+        }:
             logger.warning(
                 "L3 auto model failover skipped: failing call role=%s is not the producer slot "
                 "[project=%s group=%s task=%s disc=%s failed_model=%s]",
@@ -4567,7 +4759,23 @@ class StandaloneExecutionRuntime:
                 disc,
                 str(details.get("model") or "-"),
             )
+            if not call_role:
+                self._emit_auto_failover_event(
+                    project_id,
+                    "auto_model_failover_skipped",
+                    {
+                        "reason": "missing_call_role",
+                        "project_id": project_id,
+                        "group_id": group_id,
+                        "task_id": task_id,
+                        "discipline": disc,
+                        "failed_model": str(details.get("model") or ""),
+                    },
+                )
             return False
+        allow_cross_adapter = self._model_failover_allow_cross_adapter(
+            allow_cross_adapter_failover
+        )
 
         try:
             from model_library import ModelPoolStore, _to_execution_model_spec, resolve_all_layer_routing
@@ -4652,6 +4860,27 @@ class StandaloneExecutionRuntime:
                 )
                 return False
 
+            current_adapter = str(cur_prod.get("adapter") or "").strip().lower() or "api"
+            cooldown_info = self._record_model_failover_cooldown(
+                project_id,
+                failed_model,
+                failed_provider or cur_prod_provider,
+            )
+            self._emit_auto_failover_event(
+                project_id,
+                "auto_model_failover_cooldown_recorded",
+                {
+                    "project_id": project_id,
+                    "group_id": group_id,
+                    "task_id": task_id,
+                    "discipline": disc,
+                    "failed_model": failed_model,
+                    "failed_provider": failed_provider or cur_prod_provider,
+                    "current_adapter": current_adapter,
+                    **cooldown_info,
+                },
+            )
+
             try:
                 roster_obj = Roster.model_validate(cur_ro)
             except Exception as fo_exc:
@@ -4680,6 +4909,8 @@ class StandaloneExecutionRuntime:
 
             # Filter pool entries: must be healthy, provider-compatible, strictly heterogeneous, and != failed/current.
             eligible: List[Dict[str, Any]] = []
+            cross_adapter_candidates: List[str] = []
+            cooldown_skipped_candidates: List[Dict[str, Any]] = []
             for entry in pool_entries:
                 eid = str(entry.get("id") or "").strip()
                 if not eid:
@@ -4701,6 +4932,22 @@ class StandaloneExecutionRuntime:
                     spec = _to_execution_model_spec(entry)
                 except Exception:
                     continue
+                spec_adapter = str(spec.get("adapter") or "").strip().lower()
+                if not allow_cross_adapter and spec_adapter != current_adapter:
+                    cross_adapter_candidates.append(eid)
+                    continue
+                cooldown_until = self._model_failover_cooldown_until(
+                    project_id, cand_model, cand_prov
+                )
+                if cooldown_until:
+                    cooldown_skipped_candidates.append(
+                        {
+                            "model_id": eid,
+                            "model": cand_model,
+                            "cooldown_until": cooldown_until,
+                        }
+                    )
+                    continue
                 spec_prov = _normalize_provider_name(spec.get("provider") or "")
                 spec_bare = normalize_model_bare_name(spec.get("model") or "")
                 spec_fam = _model_family(spec.get("model") or "")
@@ -4715,10 +4962,39 @@ class StandaloneExecutionRuntime:
                 eligible.append(entry)
 
             if not eligible:
+                skip_reason = (
+                    "no_same_adapter_candidate"
+                    if cross_adapter_candidates and not allow_cross_adapter
+                    else (
+                        "no_eligible_candidate_after_project_cooldown"
+                        if cooldown_skipped_candidates
+                        else "no_eligible_candidate"
+                    )
+                )
+                self._emit_auto_failover_event(
+                    project_id,
+                    "auto_model_failover_skipped",
+                    {
+                        "reason": skip_reason,
+                        "project_id": project_id,
+                        "group_id": group_id,
+                        "task_id": task_id,
+                        "discipline": disc,
+                        "failed_model": failed_model,
+                        "failed_provider": failed_provider or cur_prod_provider,
+                        "current_adapter": current_adapter,
+                        "allow_cross_adapter_failover": allow_cross_adapter,
+                        "cross_adapter_candidates": cross_adapter_candidates,
+                        "cooldown_skipped_candidates": cooldown_skipped_candidates,
+                        "project_cooldown": cooldown_info,
+                    },
+                )
                 logger.warning(
-                    "L3 auto model failover unavailable: no healthy heterogeneous substitute "
-                    "[project=%s group=%s task=%s disc=%s failed=%s/%s]",
+                    "L3 auto model failover unavailable: %s "
+                    "[project=%s group=%s task=%s disc=%s failed=%s/%s adapter=%s cross_allowed=%s]",
+                    skip_reason,
                     project_id, group_id, task_id, disc, failed_provider or cur_prod_provider, failed_model,
+                    current_adapter, allow_cross_adapter,
                 )
                 return False
 
@@ -4852,28 +5128,6 @@ class StandaloneExecutionRuntime:
                 )
                 return False
 
-        # Best-effort: mark the failed model in the pool store as fail (never touch _default_ai_roster.json).
-        try:
-            with pool_store._lock:
-                changed_pool = False
-                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                for m in pool_store.models:
-                    mid = str(m.get("id") or "")
-                    m_bare = normalize_model_bare_name(m.get("model") or "")
-                    m_prov = _normalize_provider_name(m.get("provider") or "")
-                    if (
-                        (failed_bare and m_bare == failed_bare and (not failed_provider or m_prov == failed_provider))
-                        or (failed_model and mid.endswith(f"::{failed_model}"))
-                    ):
-                        m["probe_status"] = "fail"
-                        m["probe_error"] = str(getattr(exc, "message", None) or exc)[:240]
-                        m["probed_at"] = now_iso
-                        changed_pool = True
-                if changed_pool:
-                    pool_store._save()
-        except Exception as pool_exc:
-            logger.debug("L3 auto model failover failed to mark pool entry fail: %s", pool_exc)
-
         if steps is not None:
             steps.append({
                 "action": "auto_model_failover",
@@ -4881,12 +5135,37 @@ class StandaloneExecutionRuntime:
                 "discipline": disc,
                 "slot": f"producer:{disc}",
                 "call_role": call_role or "producer",
+                "from_adapter": current_adapter,
                 "from_provider": failed_provider or cur_prod_provider,
                 "from_model": failed_model,
+                "to_adapter": target_adapter,
                 "to_provider": v_slot.get("provider"),
                 "to_model": v_model,
                 "to_model_id": winner_id,
+                "allow_cross_adapter_failover": allow_cross_adapter,
+                "project_cooldown": cooldown_info,
             })
+        self._emit_auto_failover_event(
+            project_id,
+            "auto_model_failover_applied",
+            {
+                "project_id": project_id,
+                "group_id": group_id,
+                "task_id": task_id,
+                "discipline": disc,
+                "slot": f"producer:{disc}",
+                "call_role": call_role,
+                "from_adapter": current_adapter,
+                "from_provider": failed_provider or cur_prod_provider,
+                "from_model": failed_model,
+                "to_adapter": target_adapter,
+                "to_provider": v_slot.get("provider"),
+                "to_model": v_model,
+                "to_model_id": winner_id,
+                "allow_cross_adapter_failover": allow_cross_adapter,
+                "project_cooldown": cooldown_info,
+            },
+        )
         logger.warning(
             "L3 auto model failover [project=%s group=%s task=%s disc=%s %s/%s -> %s/%s]",
             project_id, group_id, task_id, disc,
@@ -4906,6 +5185,7 @@ class StandaloneExecutionRuntime:
         reset_retries: bool = False,
         force_rework_pending: bool = False,
         guidance: str = "",
+        override_model: str = "",
         _auto_total_rework_depth: int = 0,
     ) -> Dict[str, Any]:
         """自动驱动已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver -> 总合流 receive。
@@ -4923,6 +5203,7 @@ class StandaloneExecutionRuntime:
 
         approve_pending, approval_source = self._autorun_auto_approve(approve_pending)
         guidance = _normalize_autorun_guidance(guidance)
+        override_model = _normalize_autorun_override_model(override_model)
         workers = self._autorun_max_workers(max_workers)
         errors: List[Dict[str, Any]] = []
         failed_tasks: set[str] = set()
@@ -5053,6 +5334,7 @@ class StandaloneExecutionRuntime:
         if reset_retries:
             self._reset_group_autorun_retries(
                 project_id, target_gid, "autorun 显式重置自动重试计数",
+                override_model=override_model,
             )
             self.invalidate_snapshot_cache(project_id)
             snap = self.get_snapshot(project_id)
@@ -5379,6 +5661,16 @@ class StandaloneExecutionRuntime:
                     "errors": errors,
                     "stopped_reason": stopped_reason,
                 }
+            override_audits: Dict[str, Any] = {}
+            if override_model:
+                # Fail-closed BEFORE any state mutation: invalid/unhealthy or
+                # reviewer-colliding models are rejected and the pending box stays.
+                override_audits = self._validate_autorun_override_for_items(
+                    project_id,
+                    target_ids,
+                    _initial_grp.get("items") or {},
+                    override_model,
+                )
             cand_obj = _initial_grp.get("candidate") or {}
             cand_items = cand_obj.get("items") or {}
             can_use_resolve = bool(
@@ -5407,6 +5699,8 @@ class StandaloneExecutionRuntime:
                 }
                 if pr_obj.get("proposed_evidence"):
                     resolve_body["evidence"] = pr_obj["proposed_evidence"]
+                if override_model:
+                    resolve_body["override_model"] = override_model
                 try:
                     snap = self.apply_command(project_id, "resolve", resolve_body, allow_live=allow_live)
                     reworked_ids.append(target_ids[0])
@@ -5425,6 +5719,7 @@ class StandaloneExecutionRuntime:
                 # mid-way cannot leave half the group reopened and half stuck in old state.
                 reworked_ids = self._force_rework_group_items(
                     project_id, target_gid, target_ids, rework_reason, clear_delivery=True,
+                    override_model=override_model,
                 )
             self._reset_group_autorun_retries(
                 project_id, target_gid, "人工触发返工重排，重置自动重试计数",
@@ -5435,6 +5730,7 @@ class StandaloneExecutionRuntime:
                 "group_id": target_gid,
                 "task_ids": reworked_ids,
                 "reason": rework_reason[:400],
+                **({"override_model": override_model, "override_audits": override_audits} if override_model else {}),
             })
             sub = self._autorun_group_impl(
                 project_id,
@@ -8144,6 +8440,9 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 raw_gid = body.get("group_id")
                 gid_str = str(raw_gid).strip() if raw_gid else ""
                 autorun_guidance = _normalize_autorun_guidance(body.get("guidance"))
+                autorun_override_model = _normalize_autorun_override_model(
+                    body.get("override_model")
+                )
                 status, res = self.server.autorun_jobs.submit(
                     rt.autorun_group,
                     m.group(1),
@@ -8154,6 +8453,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     reset_retries=bool(body.get("reset_retries", False)),
                     force_rework_pending=bool(body.get("force_rework_pending", False)),
                     guidance=autorun_guidance,
+                    override_model=autorun_override_model,
                     _job_kind="group" if gid_str else "project",
                     _job_group_id=gid_str or None,
                     _inject_job_id=True,

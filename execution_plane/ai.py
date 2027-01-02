@@ -4211,19 +4211,39 @@ class ExecutionAiRunner:
                 }
             else:
                 with self.workers.role(project, "dispatch"):
-                    result = calls.call(
-                        roster.dispatch,
+                    _dispatch_payload = {
+                        "project_id": project,
+                        "spec_version": session.spec_version,
+                        "groups": prepared["groups"],
+                        "producers": [{"id": agent.id, "discipline": agent.discipline} for agent in roster.producers],
+                    }
+                    _dispatch_prompt = (
                         "从符合规则的候选执行组中选一个，将该组每项任务分配给同工种执行 AI。"
-                        '返回 {"group_id":"...","reason":"...","assignments":{"任务 ID":"执行 AI ID"}}。',
-                        {
-                            "project_id": project,
-                            "spec_version": session.spec_version,
-                            "groups": prepared["groups"],
-                            "producers": [{"id": agent.id, "discipline": agent.discipline} for agent in roster.producers],
-                        },
-                        call_role="dispatch",
-                        discipline="dispatch",
+                        '返回 {"group_id":"...","reason":"...","assignments":{"任务 ID":"执行 AI ID"}}。'
                     )
+                    import inspect as _inspect
+
+                    try:
+                        _call_params = _inspect.signature(calls.call).parameters
+                    except (TypeError, ValueError):
+                        _call_params = {}
+                    _accepts_role = "call_role" in _call_params or any(
+                        getattr(param, "kind", None) == _inspect.Parameter.VAR_KEYWORD
+                        for param in _call_params.values()
+                    )
+                    if _accepts_role:
+                        result = calls.call(
+                            roster.dispatch,
+                            _dispatch_prompt,
+                            _dispatch_payload,
+                            call_role="dispatch",
+                            discipline="dispatch",
+                        )
+                    else:
+                        # Legacy test doubles keep the 3-argument call shape.
+                        result = calls.call(
+                            roster.dispatch, _dispatch_prompt, _dispatch_payload
+                        )
             group_id = result.get("group_id")
             chosen = next((group for group in prepared["groups"] if group_id == group["group_id"]), None)
             if not chosen:

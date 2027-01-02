@@ -1403,6 +1403,124 @@ def classify_single_package_l2_finding(
     return result
 
 
+def l2_group_write_scope(session: Any, group_entry: Dict[str, Any]) -> List[str]:
+    """Authoritative single-package write-scope union shared by L2/L3."""
+    entry = group_entry if isinstance(group_entry, dict) else {}
+    task_ids = [str(t) for t in (entry.get("task_ids") or [])]
+    policies = entry.get("item_policies")
+    policies = policies if isinstance(policies, dict) else {}
+    engine = getattr(getattr(session, "tech_profile", None), "engine_plugin_id", None)
+    tasks = getattr(session, "tasks", None)
+    tasks = tasks if isinstance(tasks, dict) else {}
+    scopes: List[str] = []
+
+    def _add(raw: Any) -> None:
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text:
+                scopes.append(text)
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    scopes.append(item.strip())
+
+    for tid in task_ids:
+        policy = policies.get(tid) if isinstance(policies.get(tid), dict) else {}
+        if str(policy.get("landing") or "none").lower() == "required":
+            _add(f"game/data/landings/{tid.lower()}/")
+        if _integ_contract.is_integ_task(tid):
+            _add(_integ_contract.runtime_write_scope(engine))
+            continue
+        task = tasks.get(tid)
+        if task is not None:
+            raw_scope = policy.get("write_scope") or getattr(task, "writable_paths", None)
+            _add(raw_scope)
+        elif policy:
+            _add(policy.get("write_scope") or policy.get("writable_paths"))
+    return list(dict.fromkeys(scopes))
+
+
+def l2_package_changed_paths(artifacts: Dict[str, Dict[str, Any]]) -> List[str]:
+    """Paths declared by one package's own artifacts (excludes managed outputs)."""
+    changed: List[str] = []
+    seen: set = set()
+    for artifact in (artifacts or {}).values():
+        if not isinstance(artifact, dict):
+            continue
+        for entry in artifact.get("files") or []:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            path = str(entry["path"]).replace("\\", "/").strip()
+            while path.startswith("./"):
+                path = path[2:]
+            path = path.lstrip("/")
+            if path and path not in seen:
+                seen.add(path)
+                changed.append(path)
+    return sorted(changed)
+
+
+def mark_report_finding_cross_scope(
+    report_entry: Dict[str, Any], finding: Any, record: Dict[str, Any]
+) -> None:
+    """Annotate the serialized QA finding as non-blocking cross-scope audit."""
+    findings = report_entry.get("findings")
+    if not isinstance(findings, list):
+        return
+    target_ac = str(getattr(finding, "ac_id", "") or "")
+    target_ev = str(getattr(finding, "evidence", "") or "")
+    target_path = str(getattr(finding, "failing_symbol_or_path", "") or "")
+    matched = False
+    for fd in findings:
+        if not isinstance(fd, dict) or fd.get("cross_scope_upstream"):
+            continue
+        if str(fd.get("result") or "").upper() != "FAIL":
+            continue
+        if (
+            str(fd.get("ac_id") or "") == target_ac
+            and str(fd.get("evidence") or "") == target_ev
+            and str(fd.get("failing_symbol_or_path") or "") == target_path
+        ):
+            matched = True
+        if not matched:
+            continue
+        fd["cross_scope_upstream"] = True
+        fd["non_blocking_cross_scope"] = True
+        fd["owner_group_id"] = record.get("owner_group_id")
+        fd["failing_path"] = record.get("failing_path")
+        if record.get("suspect_upstream_task_id"):
+            fd["suspect_upstream_task_id"] = record["suspect_upstream_task_id"]
+        return
+    # Fallback: match by ac_id + failing path, then first unmarked FAIL AC.
+    for fd in findings:
+        if not isinstance(fd, dict) or fd.get("cross_scope_upstream"):
+            continue
+        if str(fd.get("result") or "").upper() != "FAIL":
+            continue
+        if (
+            str(fd.get("ac_id") or "") == target_ac
+            and str(fd.get("failing_symbol_or_path") or "") == target_path
+        ):
+            matched = True
+            break
+    if not matched:
+        for fd in findings:
+            if not isinstance(fd, dict) or fd.get("cross_scope_upstream"):
+                continue
+            if str(fd.get("result") or "").upper() != "FAIL":
+                continue
+            if str(fd.get("ac_id") or "") == target_ac:
+                break
+        else:
+            return
+    fd["cross_scope_upstream"] = True
+    fd["non_blocking_cross_scope"] = True
+    fd["owner_group_id"] = record.get("owner_group_id")
+    fd["failing_path"] = record.get("failing_path")
+    if record.get("suspect_upstream_task_id"):
+        fd["suspect_upstream_task_id"] = record["suspect_upstream_task_id"]
+
+
 def _allocate_excerpt_budgets(
     lengths: List[int], *, per_file_limit: int, total_budget: int
 ) -> List[int]:

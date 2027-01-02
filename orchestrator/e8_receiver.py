@@ -466,6 +466,26 @@ def run_l2_group_reviews(
     l2_feedback: Dict[str, List[str]] = {}
     l2_reused: List[str] = []
     cache_decisions: Dict[str, Dict[str, Any]] = {}
+    cross_scope_upstream_findings: List[Dict[str, Any]] = []
+    group_task_ids = {str(t) for t in (group_entry.get("task_ids") or [])}
+    current_group_id = str(group_entry.get("group_id") or "")
+    group_write_scope = l2_qa.l2_group_write_scope(session, group_entry)
+    package_changed_paths = l2_qa.l2_package_changed_paths(artifacts)
+    extra_review_set = {
+        str(rel).replace("\\", "/").strip()
+        for rel in (extra_review_files or [])
+        if str(rel or "").strip()
+    }
+    review_scope = {
+        "review_mode": "single_package",
+        "group_id": current_group_id or None,
+        "task_ids": sorted(group_task_ids),
+        "write_scope": list(group_write_scope),
+        "changed_paths": list(package_changed_paths),
+        "readonly_managed_paths": sorted(
+            extra_review_set - set(package_changed_paths)
+        ),
+    }
     # R-04: per-task reuse when everything the reviewer saw/depended on is
     # unchanged. The key binds declared files, L1, extra managed files, the
     # sanitized QA config, the actual built prompt, prompt/rule versions and rule
@@ -617,6 +637,7 @@ def run_l2_group_reviews(
                 raise_on_invalid_checks=True,
                 is_mock_mode=is_mock_mode,
                 qa_config=qa_config or {},
+                review_scope=review_scope,
             )
         except Exception as exc:
             if isinstance(exc, OrchestratorError):
@@ -711,6 +732,9 @@ def run_l2_group_reviews(
         }
         if l2_rep.decision != "PASS":
             failed_findings = [f for f in l2_rep.findings if f.result == "FAIL"]
+            blocking_failed: List[Any] = []
+            scoped_records: List[Dict[str, Any]] = []
+            task_has_req_defect = False
             if not failed_findings:
                 l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
                 _feedback_bucket(tid).append(f"L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
@@ -719,31 +743,61 @@ def run_l2_group_reviews(
                     req_defect_findings.append(
                         {"task_id": tid, "finding": finding.model_dump(mode="json")}
                     )
+                    task_has_req_defect = True
+                    continue
+                classification = l2_qa.classify_single_package_l2_finding(
+                    finding,
+                    workdir=workdir,
+                    group_write_scope=group_write_scope,
+                    package_changed_paths=package_changed_paths,
+                    group_task_ids=group_task_ids,
+                    current_group_id=current_group_id or None,
+                    published_plan=published_plan,
+                )
+                if classification.get("cross_scope_upstream"):
+                    record = {
+                        "task_id": tid,
+                        **(classification.get("record") or {}),
+                    }
+                    cross_scope_upstream_findings.append(record)
+                    scoped_records.append(record)
+                    l2_qa.mark_report_finding_cross_scope(report_entry, finding, record)
+                    continue
+                blocking_failed.append(finding)
+            for finding in blocking_failed:
+                # v6.3: keep the legacy "[TID] ..." wire form (L3's existing
+                # parser routes it to the right item) but append fix_hint so
+                # the producer actually receives the actionable advice, not
+                # just the symptom evidence.
+                legacy_text = finding.evidence or finding.fix_hint or finding.ac_id
+                if finding.fix_hint and finding.fix_hint != legacy_text:
+                    legacy_text = f"{legacy_text}；修复建议：{finding.fix_hint}"
+                l2_failures.append(f"[{tid}] {legacy_text}")
+                parts: List[str] = []
+                if getattr(finding, "ac_id", None):
+                    parts.append(f"验收项 {finding.ac_id}")
+                if getattr(finding, "fix_hint", None):
+                    parts.append(f"修复建议：{finding.fix_hint}")
+                if getattr(finding, "evidence", None):
+                    parts.append(f"证据：{finding.evidence}")
+                message = "；".join(parts) or "L2 QA 未通过，请按验收标准修复。"
+                bucket = _feedback_bucket(tid)
+                if message not in bucket:
+                    bucket.append(message)
+            if scoped_records:
+                report_entry["cross_scope_upstream_findings"] = scoped_records
+                if blocking_failed or task_has_req_defect:
+                    report_entry["blocking_decision"] = "FAIL"
                 else:
-                    # v6.3: keep the legacy "[TID] ..." wire form (L3's existing
-                    # parser routes it to the right item) but append fix_hint so
-                    # the producer actually receives the actionable advice, not
-                    # just the symptom evidence.
-                    legacy_text = finding.evidence or finding.fix_hint or finding.ac_id
-                    if finding.fix_hint and finding.fix_hint != legacy_text:
-                        legacy_text = f"{legacy_text}；修复建议：{finding.fix_hint}"
-                    l2_failures.append(f"[{tid}] {legacy_text}")
-                    parts: List[str] = []
-                    if getattr(finding, "ac_id", None):
-                        parts.append(f"验收项 {finding.ac_id}")
-                    if getattr(finding, "fix_hint", None):
-                        parts.append(f"修复建议：{finding.fix_hint}")
-                    if getattr(finding, "evidence", None):
-                        parts.append(f"证据：{finding.evidence}")
-                    message = "；".join(parts) or "L2 QA 未通过，请按验收标准修复。"
-                    bucket = _feedback_bucket(tid)
-                    if message not in bucket:
-                        bucket.append(message)
+                    report_entry["original_decision"] = l2_rep.decision
+                    report_entry["decision"] = "PASS"
+                    report_entry["blocking_decision"] = "PASS"
     return {
         "reports": l2_reports,
         "errors": l2_errors,
         "requirement_defects": req_defect_findings,
         "failures": l2_failures,
+        "cross_scope_upstream_findings": cross_scope_upstream_findings,
         "feedback": {tid: msgs for tid, msgs in sorted(l2_feedback.items()) if msgs},
         "reused_task_ids": sorted(l2_reused),
         "cache_decisions": cache_decisions,
@@ -1103,6 +1157,7 @@ def receive_e8_package(
             l2_feedback = l2_review.get("feedback") or {}
             l2_reused_task_ids = list(l2_review.get("reused_task_ids") or [])
             l2_cache_decisions = l2_review.get("cache_decisions") or {}
+            l2_cross_scope = list(l2_review.get("cross_scope_upstream_findings") or [])
             failed_task_ids = sorted(l2_feedback)
 
             if req_defect_findings:
@@ -1142,6 +1197,10 @@ def receive_e8_package(
                         "l2_feedback": l2_feedback,
                         "failed_task_ids": failed_task_ids,
                         "failures": list(l2_failures),
+                        **(
+                            {"cross_scope_upstream_findings": l2_cross_scope}
+                            if l2_cross_scope else {}
+                        ),
                         "retryable": True,
                     },
                 )
@@ -1156,6 +1215,7 @@ def receive_e8_package(
                         "l2_reports": l2_reports,
                         "reused_task_ids": l2_reused_task_ids,
                         "l2_cache_decisions": l2_cache_decisions,
+                        "cross_scope_upstream_findings": l2_cross_scope,
                         "l2_errors": l2_errors,
                         "l2_feedback": l2_feedback,
                         "failed_task_ids": failed_task_ids,
@@ -1214,6 +1274,7 @@ def receive_e8_package(
                 "l2_reports": l2_reports,
                 "reused_task_ids": l2_reused_task_ids,
                 "l2_cache_decisions": l2_cache_decisions,
+                "cross_scope_upstream_findings": l2_cross_scope,
                 "build_smoke": bs_rec.model_dump(mode="json"),
                 "build_smoke_log_path": bs_log,
                 "deliverable_audit": deliverable_audit,

@@ -219,6 +219,16 @@ DEFAULT_BROWSER_REPEAT_WAIT_MS = 200
 MAX_BROWSER_CASE_TIMEOUT_SEC = 300
 
 # ---------------------------------------------------------------------------
+# 信息流 F：模型容错 / 授权自愈上限
+# ---------------------------------------------------------------------------
+#: 单次 producer 失败后项目内模型临时冷却时长（秒），不污染全局模型池
+MODEL_FAILOVER_COOLDOWN_SEC = 600
+#: 项目内模型冷却表最大条目数（有界内存表）
+MODEL_FAILOVER_COOLDOWN_MAX_ENTRIES = 256
+#: 授权过期且上游回执合法变更时的自动续签次数上限（F-04）
+MAX_AUTO_AUTHORIZATION_RENEWALS = 8
+
+# ---------------------------------------------------------------------------
 # 注册表与查询
 # ---------------------------------------------------------------------------
 #: 信息流上限注册表：名称 -> 上限值（与上方模块常量一一对应）。
@@ -307,6 +317,9 @@ LIMITS: Dict[str, int] = {
     "MAX_BROWSER_STEP_WAIT_MS": MAX_BROWSER_STEP_WAIT_MS,
     "DEFAULT_BROWSER_REPEAT_WAIT_MS": DEFAULT_BROWSER_REPEAT_WAIT_MS,
     "MAX_BROWSER_CASE_TIMEOUT_SEC": MAX_BROWSER_CASE_TIMEOUT_SEC,
+    "MODEL_FAILOVER_COOLDOWN_SEC": MODEL_FAILOVER_COOLDOWN_SEC,
+    "MODEL_FAILOVER_COOLDOWN_MAX_ENTRIES": MODEL_FAILOVER_COOLDOWN_MAX_ENTRIES,
+    "MAX_AUTO_AUTHORIZATION_RENEWALS": MAX_AUTO_AUTHORIZATION_RENEWALS,
 }
 
 
@@ -406,6 +419,9 @@ __all__ = [
     "MAX_BROWSER_CASE_TIMEOUT_SEC",
     "MAX_BROWSER_STEP_REPEAT",
     "MAX_BROWSER_STEP_WAIT_MS",
+    "MAX_AUTO_AUTHORIZATION_RENEWALS",
+    "MODEL_FAILOVER_COOLDOWN_MAX_ENTRIES",
+    "MODEL_FAILOVER_COOLDOWN_SEC",
     "REPAIR_PATCH_TOTAL_CHARS",
     "SMOKE_FAILURE_DETAIL_CHARS",
     "SMOKE_TEST_OUTPUT_CHARS",

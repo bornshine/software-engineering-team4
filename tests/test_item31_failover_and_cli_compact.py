@@ -237,7 +237,7 @@ class TestItem31PoolModelFailover(unittest.TestCase):
         exc = OrchestratorError(
             "ERR_EXEC_AI_PROVIDER",
             "CLI (agy-cli) 调用超时 (240s)",
-            {"provider": "agy-cli", "model": "gemini-4-neon-medium"},
+            {"provider": "agy-cli", "model": "gemini-4-neon-medium", "call_role": "producer"},
         )
         steps: list[dict] = []
         with patch.dict(os.environ, {"SE_MODEL_POOL_PATH": str(pool_path)}):
@@ -249,6 +249,7 @@ class TestItem31PoolModelFailover(unittest.TestCase):
                 allow_live=True,
                 group_id=BOOT,
                 steps=steps,
+                allow_cross_adapter_failover=True,
             )
 
         self.assertTrue(switched)
@@ -322,7 +323,7 @@ class TestItem31PoolModelFailover(unittest.TestCase):
         exc = OrchestratorError(
             "ERR_EXEC_AI_PROVIDER",
             "CLI timeout",
-            {"provider": "agy-cli", "model": "gemini-4-neon-medium"},
+            {"provider": "agy-cli", "model": "gemini-4-neon-medium", "call_role": "producer"},
         )
         steps: list[dict] = []
         with patch.dict(os.environ, {"SE_MODEL_POOL_PATH": str(pool_path)}), patch.object(
@@ -336,6 +337,7 @@ class TestItem31PoolModelFailover(unittest.TestCase):
                 allow_live=True,
                 group_id=BOOT,
                 steps=steps,
+                allow_cross_adapter_failover=True,
             )
 
         self.assertFalse(switched)
@@ -384,7 +386,7 @@ class TestItem31PoolModelFailover(unittest.TestCase):
         exc = OrchestratorError(
             "ERR_EXEC_AI_PROVIDER",
             "CLI timeout",
-            {"provider": "agy-cli", "model": "gemini-4-neon-medium"},
+            {"provider": "agy-cli", "model": "gemini-4-neon-medium", "call_role": "producer"},
         )
         steps: list[dict] = []
         with patch.dict(os.environ, {"SE_MODEL_POOL_PATH": str(pool_path)}):
@@ -396,6 +398,7 @@ class TestItem31PoolModelFailover(unittest.TestCase):
                 allow_live=True,
                 group_id="TG-INTEG-RUNTIME",
                 steps=steps,
+                allow_cross_adapter_failover=True,
             )
 
         self.assertFalse(switched)

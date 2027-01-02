@@ -438,8 +438,8 @@ class TestRosterAndAuthorizationRecovery(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertEqual(group3["recovery_audit"][-1]["reason"], "artifacts_changed")
 
-        # 同一问题自动续期上限 2 次（首次成功已计 1 次），第三次挂起等人工。
-        for _ in range(1):
+        # 同一问题自动续期上限 8 次（首次成功已计 1 次），第 9 次挂起等人工。
+        for _ in range(7):
             group["upstream"]["TG-UP"]["package_sha256"] = "oldpkg"
             new_receipt2 = copy.deepcopy(new_receipt)
             new_receipt2["package_sha256"] = "newpkg"

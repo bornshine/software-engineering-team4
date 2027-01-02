@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from se_contracts.hashing import delivery_index_matches, delivery_index_sha256, stable_json_sha256
 from se_contracts.integration import INTEGRATION_OWNER_EXECUTION
+from se_contracts.limits import MAX_AUTO_AUTHORIZATION_RENEWALS
 from se_contracts.release_plan import l3_task_edges
 from se_contracts.schemas import ArtifactFile, OrchestratorError, TaskKind, TaskStatus
 from se_contracts.write_scope import intersect_write_scopes, is_path_allowed
@@ -223,7 +224,7 @@ class _ServiceRemoteMixin:
                            actor="system_auto_recovery")
             return False
         count = int(attempts.get(key_name, 0))
-        if count >= 2:
+        if count >= MAX_AUTO_AUTHORIZATION_RENEWALS:
             record = {
                 "actor": "system_auto_recovery", "action": "escalate_human",
                 "reason": "auto_renewal_limit_exceeded", "group_id": gid,
