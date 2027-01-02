@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -9,15 +10,110 @@ from app.models.l2 import AcceptanceScenario, WaveTaskPackage
 
 
 RUNTIME_ACCEPTANCE_ENTRY_CHECK = "runtime_acceptance_entry"
+_ORDERING_COMPARISONS = frozenset({"gt", "gte", "lt", "lte"})
+# A runtime assertion is evaluated directly against the JSON snapshot in the
+# browser.  These shapes are source-level names (constants, dotted lookups),
+# not concrete JSON literals.  Accepting them would compare an actual number
+# against the *name* of a constant (for example 1 === "HINT_COUNT") and turn a
+# contract defect into endless candidate rework.
+_SYMBOLIC_EXPECTED_PATTERNS = (
+    re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"),
+    re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$"),
+)
+
+
+def runtime_expectation_issue(
+    comparison: str,
+    expected: Any,
+    *,
+    criterion: str = "",
+) -> str | None:
+    """Return why a frozen assertion expectation cannot be executed verbatim.
+
+    Runtime assertions are compared with strict JSON values by the browser
+    harness; they are never evaluated as JavaScript expressions.  Therefore:
+
+    * ordering comparisons require a finite numeric literal (booleans are not
+      numbers in JSON semantics);
+    * ``eq`` / ``ne`` may compare against concrete strings, but an unquoted
+      ALL_CAPS_CONSTANT or dotted.identifier used as the expected value is a
+      source reference that must be resolved to its frozen literal first.
+
+    The check is intentionally domain-agnostic: it never knows product names,
+    paths or specific constant names.  A title-cased/lowercase state name such
+    as ``ready`` or ``game_over`` remains a valid literal.  If an uppercase
+    token is genuinely a string literal, quoting it in the frozen criterion
+    makes that intent explicit and keeps it executable.
+    """
+    if comparison in _ORDERING_COMPARISONS:
+        if (
+            isinstance(expected, bool)
+            or not isinstance(expected, (int, float))
+            or not math.isfinite(float(expected))
+        ):
+            return (
+                f"比较符 {comparison!r} 的期望值必须为有限数值字面量，"
+                f"当前为 {expected!r}，无法作为可执行断言冻结"
+            )
+        return None
+    if isinstance(expected, str):
+        token = expected.strip()
+        if not token:
+            return None
+        quoted = bool(
+            re.search(
+                rf"['\"`“”‘’「」『』]{re.escape(token)}['\"`“”‘’「」『』]",
+                criterion or "",
+            )
+        )
+        if not quoted and any(pattern.fullmatch(token) for pattern in _SYMBOLIC_EXPECTED_PATTERNS):
+            return (
+                f"期望值 {token!r} 是未解析的符号引用，而不是具体字面量；"
+                "运行时断言只按冻结的值直接比较，不会解析源码常量"
+            )
+    return None
+
+
+def runtime_assertion_issue(step: Any) -> str | None:
+    """Validate one runtime assertion (Pydantic model or persisted dict)."""
+    if isinstance(step, dict):
+        if step.get("op") != "assert":
+            return None
+        comparison = str(step.get("comparison") or "")
+        expected = step.get("expected")
+        criterion = str(step.get("criterion") or "")
+    else:
+        if getattr(step, "op", "") != "assert":
+            return None
+        comparison = str(getattr(step, "comparison", "") or "")
+        expected = getattr(step, "expected", None)
+        criterion = str(getattr(step, "criterion", "") or "")
+    return runtime_expectation_issue(comparison, expected, criterion=criterion)
+
+
+def runtime_scenario_has_invalid_expectation(scenario: Any) -> bool:
+    steps = scenario.get("runtime_steps") if isinstance(scenario, dict) else getattr(scenario, "runtime_steps", [])
+    return any(runtime_assertion_issue(step) for step in steps or [])
 
 
 def frozen_runtime_scenarios(contract: dict[str, Any] | None) -> list[dict[str, Any]]:
     if contract is None:
         return []
-    return [
-        {"kind": "acceptance_replay", **AcceptanceScenario.model_validate(row).model_dump(mode="json")}
-        for row in contract.get("runtime_scenarios") or []
-    ]
+    scenarios: list[dict[str, Any]] = []
+    for row in contract.get("runtime_scenarios") or []:
+        scenario = AcceptanceScenario.model_validate(row)
+        # Defense in depth for already-frozen legacy contracts.  Normal state
+        # migration removes these steps from L2 and refreezes the contract; an
+        # unhealed snapshot still must never send a symbolic expression to the
+        # browser comparator or blame the candidate for a contract defect.
+        if runtime_scenario_has_invalid_expectation(scenario):
+            continue
+        if not any(step.op == "assert" for step in scenario.runtime_steps):
+            continue
+        scenarios.append(
+            {"kind": "acceptance_replay", **scenario.model_dump(mode="json")}
+        )
+    return scenarios
 
 
 def runtime_assertion_ids(scenarios: list[dict[str, Any]]) -> set[str]:

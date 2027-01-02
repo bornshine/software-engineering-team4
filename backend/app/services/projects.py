@@ -29,6 +29,7 @@ from app.models.common import (
 from app.models.l1 import HardConstraints, L1State, PillarSelection
 from app.models.l2 import L2State
 from app.models.l3 import L3State
+from app.services.governance import project_open_adjudication_options
 from app.services.locks import LockManager
 
 L1_STAGE_PROGRESS = {
@@ -310,6 +311,7 @@ class ProjectService:
                         )
                     )
         elif l2.status == "AWAITING_ADJUDICATION":
+            project_open_adjudication_options(l2, l1.frozen_bundle, l3.receipts)
             open_cases = [c for c in l2.adjudication_cases if c.status == "open"]
             for case in open_cases:
                 projected.append(

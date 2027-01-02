@@ -280,12 +280,16 @@ async def test_real_mode_adjudication_plans_are_generated_by_architect_ai(
     tmp_path: Path,
 ) -> None:
     llm = AdjudicationArchitectStubLLM()
-    pid, engine, _projects, _l1, _settings = _build_env(
+    pid, engine, projects, _l1, _settings = _build_env(
         tmp_path, execution_mode="real", llm_client=llm
     )
     engine.handshake_from_l1(pid)
     engine.select_engine(pid, L2GateEngineRequest(engine_id="html5_canvas"))
-    await engine.generate_plan(pid)
+    plan = await engine.generate_plan(pid)
+    # This test offers the architect one optional leaf. Human-highlighted
+    # slices in the standard fixture are all marked core by the planner.
+    next(node for node in plan.nodes if node.node_id == "grp_feature_ending").is_core = False
+    projects.save_l2(pid, plan)
     state = await engine.open_adjudication(
         pid,
         L2OpenAdjudicationRequest(
@@ -298,7 +302,7 @@ async def test_real_mode_adjudication_plans_are_generated_by_architect_ai(
     case = next(c for c in state.adjudication_cases if c.status == "open")
     by_id = {o.option_id: o for o in case.options}
     assert {"A_workaround", "B_revise_spec", "C_scope_tradeoff"} <= set(by_id)
-    assert by_id["A_workaround"].title == "AI 方案 A · 保工期绕行"
+    assert by_id["A_workaround"].title == "方案 A · 按现行策划重做"
     assert by_id["B_revise_spec"].keeps == "未受影响的已合流切片"
     assert by_id["C_scope_tradeoff"].cut_node_ids == ["grp_feature_ending"]
     assert "方案 B 的受控修订" in by_id["C_scope_tradeoff"].description

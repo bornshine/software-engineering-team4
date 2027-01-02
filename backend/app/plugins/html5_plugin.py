@@ -154,6 +154,26 @@ _ASSET_LOADER_JS = """(function () {
     jsonData: new Map(),
     loaded: false,
   };
+  const imageUsage = {
+    requested: [],
+    loaded: [],
+    failed: [],
+  };
+
+  function rememberImage(bucket, assetId) {
+    try {
+      if (bucket.indexOf(assetId) === -1) bucket.push(assetId);
+    } catch (e) {}
+  }
+
+  function syncImageUsage() {
+    try {
+      const t = window.__GAMECRAFT_TEST__;
+      if (!t) return;
+      t.asset_images_loaded = imageUsage.loaded.slice();
+      t.asset_images_failed = imageUsage.failed.slice();
+    } catch (e) {}
+  }
 
   function getEntry(assetId) {
     const assets = (state.manifest && state.manifest.assets) || {};
@@ -181,11 +201,21 @@ _ASSET_LOADER_JS = """(function () {
     if (state.images.has(assetId)) return state.images.get(assetId);
     const relPath = resolvePath(assetId);
     if (!relPath) throw new Error("未注册的图片 asset_id: " + assetId);
+    rememberImage(imageUsage.requested, assetId);
     const img = new Image();
     img.src = relPath;
     await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = () => reject(new Error("图片加载失败: " + relPath));
+      img.onload = () => {
+        img.__gamecraftAssetId = assetId;
+        rememberImage(imageUsage.loaded, assetId);
+        syncImageUsage();
+        resolve();
+      };
+      img.onerror = () => {
+        rememberImage(imageUsage.failed, assetId);
+        syncImageUsage();
+        reject(new Error("图片加载失败: " + relPath));
+      };
     });
     state.images.set(assetId, img);
     return img;
@@ -216,6 +246,14 @@ _ASSET_LOADER_JS = """(function () {
     return Object.keys(assets);
   }
 
+  function getImageUsage() {
+    return {
+      requested: imageUsage.requested.slice(),
+      loaded: imageUsage.loaded.slice(),
+      failed: imageUsage.failed.slice(),
+    };
+  }
+
   window.AssetLoader = {
     loadManifest,
     getEntry,
@@ -224,6 +262,7 @@ _ASSET_LOADER_JS = """(function () {
     playSound,
     getJson,
     listIds,
+    getImageUsage,
   };
 })();
 """
@@ -266,6 +305,10 @@ _ENGINE_LOOP_JS = """(function () {
   if (typeof telemetry.copy_assets_loaded !== "number") telemetry.copy_assets_loaded = 0;
   if (!Array.isArray(telemetry.copy_errors)) telemetry.copy_errors = [];
   if (!Array.isArray(telemetry.rendered_texts)) telemetry.rendered_texts = [];
+  if (!Array.isArray(telemetry.asset_images_loaded)) telemetry.asset_images_loaded = [];
+  if (!Array.isArray(telemetry.asset_images_failed)) telemetry.asset_images_failed = [];
+  if (!Array.isArray(telemetry.asset_images_drawn)) telemetry.asset_images_drawn = [];
+  if (typeof telemetry.asset_image_draw_calls !== "number") telemetry.asset_image_draw_calls = 0;
 
   // Capture the text actually painted to canvas so the hard gate can verify
   // that internal copy keys never reach the player-visible interface.
@@ -294,6 +337,41 @@ _ENGINE_LOOP_JS = """(function () {
         enumerable: false,
       });
     } catch (e) {}
+  }
+
+  // Record only images that came from the registered AssetLoader and were
+  // actually painted onto the game's primary canvas. This is runtime proof
+  // that gallery assets are connected to the playable rendering pipeline.
+  if (
+    typeof CanvasRenderingContext2D !== "undefined" &&
+    CanvasRenderingContext2D.prototype &&
+    !CanvasRenderingContext2D.prototype.__gamecraftImageProbe
+  ) {
+    const originalDrawImage = CanvasRenderingContext2D.prototype.drawImage;
+    if (typeof originalDrawImage === "function") {
+      CanvasRenderingContext2D.prototype.drawImage = function () {
+        try {
+          const image = arguments.length ? arguments[0] : null;
+          const assetId = image && image.__gamecraftAssetId;
+          const gameCanvas = document.getElementById("game-canvas") || document.querySelector("canvas");
+          const t = window.__GAMECRAFT_TEST__;
+          if (assetId && t && gameCanvas && this.canvas === gameCanvas) {
+            if (!Array.isArray(t.asset_images_drawn)) t.asset_images_drawn = [];
+            if (t.asset_images_drawn.indexOf(assetId) === -1 && t.asset_images_drawn.length < 500) {
+              t.asset_images_drawn.push(assetId);
+            }
+            t.asset_image_draw_calls = (Number(t.asset_image_draw_calls) || 0) + 1;
+          }
+        } catch (e) { /* telemetry must never break rendering */ }
+        return originalDrawImage.apply(this, arguments);
+      };
+      try {
+        Object.defineProperty(CanvasRenderingContext2D.prototype, "__gamecraftImageProbe", {
+          value: true,
+          enumerable: false,
+        });
+      } catch (e) {}
+    }
   }
 
   // Thin runtime module contract: generated game modules register themselves
@@ -2079,6 +2157,27 @@ class Html5CanvasPlugin(GameEnginePlugin):
             return [f"assets/data/{mod}/{req}.json"]
         return [f"src/ext/{mod}/{req}.js"]
 
+    def _registered_image_asset_ids(self, workspace: Path) -> list[str]:
+        """Return image/SVG asset ids that represent visible gallery artwork."""
+        manifest_path = workspace / "asset_manifest.json"
+        if not manifest_path.exists():
+            return []
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        assets = data.get("assets") if isinstance(data, dict) else None
+        if not isinstance(assets, dict):
+            return []
+        image_suffixes = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+        ids: list[str] = []
+        for asset_id, entry in assets.items():
+            rel = entry if isinstance(entry, str) else (entry or {}).get("path") or (entry or {}).get("file")
+            if not isinstance(rel, str) or Path(rel).suffix.lower() not in image_suffixes:
+                continue
+            ids.append(str(asset_id))
+        return sorted(set(ids))
+
     def _validate_manifest_assets(self, workspace: Path) -> tuple[bool, list[str], int]:
         manifest_path = workspace / "asset_manifest.json"
         if not manifest_path.exists():
@@ -2596,6 +2695,59 @@ class Html5CanvasPlugin(GameEnginePlugin):
                 )
                 if not c12:
                     errors.append(c12_detail)
+
+                expected_image_ids = self._registered_image_asset_ids(workspace)
+                if expected_image_ids:
+                    loaded_ids = {
+                        str(item) for item in (after_tel_map.get("asset_images_loaded") or [])
+                        if isinstance(item, (str, int))
+                    }
+                    drawn_ids = {
+                        str(item) for item in (after_tel_map.get("asset_images_drawn") or [])
+                        if isinstance(item, (str, int))
+                    }
+                    failed_ids = sorted(
+                        str(item) for item in (after_tel_map.get("asset_images_failed") or [])
+                        if isinstance(item, (str, int))
+                    )
+                    missing_loaded = sorted(set(expected_image_ids) - loaded_ids)
+                    valid_drawn = sorted(set(expected_image_ids) & drawn_ids)
+                    # State-specific artwork (animations, result panels) need
+                    # not all appear in the short boot probe, but at least half
+                    # of the registered visual library must have been actually
+                    # painted onto the playable canvas.
+                    required_drawn = max(1, (len(expected_image_ids) + 1) // 2)
+                    draw_calls = int(after_tel_map.get("asset_image_draw_calls") or 0)
+                    c13 = not missing_loaded and not failed_ids and len(valid_drawn) >= required_drawn and draw_calls >= required_drawn
+                    if c13:
+                        c13_detail = (
+                            f"画廊实物已接入试玩画布：加载 {len(expected_image_ids)}/{len(expected_image_ids)} 个登记图像资产，"
+                            f"在主 Canvas 实际绘制 {len(valid_drawn)} 个不同资产（要求至少 {required_drawn} 个），"
+                            f"drawImage 调用 {draw_calls} 次。"
+                        )
+                    else:
+                        parts = [
+                            f"已加载 {len(set(expected_image_ids) & loaded_ids)}/{len(expected_image_ids)}",
+                            f"实际绘制 {len(valid_drawn)} 个不同资产（要求至少 {required_drawn} 个）",
+                            f"drawImage 调用 {draw_calls} 次",
+                        ]
+                        if missing_loaded:
+                            parts.append("未加载=" + "、".join(missing_loaded[:8]))
+                        if failed_ids:
+                            parts.append("加载失败=" + "、".join(failed_ids[:8]))
+                        if len(valid_drawn) < required_drawn:
+                            not_drawn = sorted(set(expected_image_ids) - set(drawn_ids))
+                            parts.append("未在主 Canvas 实际绘制=" + "、".join(not_drawn[:8]))
+                        c13_detail = (
+                            "画廊登记的图像/SVG 实物未真正接入试玩画布（禁止只画几何图元替代实物）；"
+                            + "，".join(parts)
+                            + "。"
+                        )
+                    checks.append(
+                        BuildVerifyCheck(name="registered_assets_rendered", passed=c13, detail=c13_detail)
+                    )
+                    if not c13:
+                        errors.append(c13_detail)
 
         for result in gate_data.get("wave_replay_results", []):
             check = BuildVerifyCheck.model_validate(result)

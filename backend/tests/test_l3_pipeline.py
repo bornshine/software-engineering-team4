@@ -1421,8 +1421,9 @@ async def test_interrupted_merge_journal_restores_workspace_on_restart(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("malformed_first_attempt", [False, True])
 async def test_real_multi_file_art_task_produces_and_registers_every_planned_svg(
-    tmp_path: Path,
+    tmp_path: Path, malformed_first_attempt: bool,
 ) -> None:
     """[HUM-08] 多规范文件美术任务须按规范路径逐份产出并登记全部资产，
     避免真实模型一次只返回一个 SVG 导致同一“未登记”错误反复返工直到熔断。"""
@@ -1438,6 +1439,7 @@ async def test_real_multi_file_art_task_produces_and_registers_every_planned_svg
         for index, aid in enumerate(assets, start=4)
     ]
     art_prompts: list[str] = []
+    requested_paths: list[str] = []
 
     async def multi_svg_llm(slot: str, **kwargs: Any) -> Any:
         if slot == "content_design":
@@ -1446,13 +1448,18 @@ async def test_real_multi_file_art_task_produces_and_registers_every_planned_svg
             target_match = re.search(r"本次规范文件路径：([^\n]+)", prompt)
             assert target_match is not None
             target = target_match.group(1).strip()
+            duplicate_attribute = (
+                ' r="23"' if malformed_first_attempt and target == scopes[2] and target not in requested_paths
+                else ""
+            )
+            requested_paths.append(target)
             ids_match = re.search(r"目标 asset_ids：\[(.*?)\]", prompt)
             assert ids_match is not None
             aid = ids_match.group(1).split(",")[0].strip().strip("'\"")
             # The real model returns exactly one SVG per structured call.
             svg = (
                 '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-                '<circle cx="32" cy="32" r="22" fill="#ffd54f"/>'
+                f'<circle cx="32" cy="32" r="22"{duplicate_attribute} fill="#ffd54f"/>'
                 f"<title>{aid}</title></svg>"
             )
             return FakeLLMResult(
@@ -1493,5 +1500,6 @@ async def test_real_multi_file_art_task_produces_and_registers_every_planned_svg
         assert manifest["assets"][aid]["path"] == scope
         assert (workspace / scope).is_file()
         assert aid in (workspace / scope).read_text(encoding="utf-8")
-    assert len(art_prompts) == len(assets)
+    assert len(art_prompts) == len(assets) + int(malformed_first_attempt)
+    assert all(requested_paths.count(path) == 1 + int(malformed_first_attempt and path == scopes[2]) for path in scopes)
     assert len(llm.calls) >= len(assets)

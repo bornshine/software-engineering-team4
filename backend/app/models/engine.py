@@ -52,6 +52,11 @@ class EngineManifest(BaseModel):
                 "{ device: 'pointer', event: 'pointerdown', button: 0, action: 'shoot' }]；"
                 "真实键鼠事件会由运行时光桥接到同一套 handleInput 语义动作，玩家操作必须真正改变玩法状态；"
                 "禁止只支持验收 facade.act() 而无法用真实键鼠操作，也禁止只轮询 game.keys/pointer 而不实现 inputBindings+handleInput；"
+                "必须把 asset_manifest.json 登记的全部图像/SVG 实物资产真正接入玩法画面：程序模块的 init（可为 async）须通过 "
+                "game.assets.getImage('<asset_id>') 预加载所有已登记图像资产（可用 game.assets.listIds()/getEntry() 识别图像类资产），"
+                "render 中须用 game.ctx.drawImage(已加载图像, ...) 绘制角色、场景、目标圈、特效、道具、界面等对应的真实实物；"
+                "不得仅用 fillRect/arc/路径等几何图元重画替代已提供的角色或场景实物，不得直接写未登记的图片路径绕过 asset_id，"
+                "也不得只加载不绘制；画廊实物与试玩画布必须使用同一批登记资产；"
                 "index.html 用普通 <script src=\"...\"> 按顺序加载模块，禁止 type=\"module\"；"
                 f"运行入口为 {entry}；资源通过 {loader} 的 asset_id 间接加载。"
             )

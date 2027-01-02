@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from app.db import utc_now_iso
@@ -20,11 +21,210 @@ from app.models.governance import (
     BudgetLedger,
     ImpactPreview,
 )
-from app.models.l2 import L2State, TimeScheduleSummary
+from app.models.l1 import FrozenPlanBundle
+from app.models.l2 import (
+    AdjudicationCase,
+    AdjudicationOption,
+    AdjudicationTrigger,
+    L2State,
+    TaskGraphNode,
+    TimeScheduleSummary,
+)
+from app.models.l3 import MergeAndVerifyReceipt
 
 # Node statuses that still imply scheduled (not yet paid for) work.
 PENDING_WORK_STATUSES = {"pending", "ready", "dirty", "blocked"}
 DONE_WORK_STATUSES = {"merged", "awaiting_inspect", "cut"}
+
+
+def is_technical_adjudication(
+    trigger: AdjudicationTrigger,
+    target: TaskGraphNode | None,
+    receipt: MergeAndVerifyReceipt | None,
+) -> bool:
+    if receipt is None:
+        return trigger == "l3_circuit_breaker"
+    budget_with_blocker = (
+        trigger == "time_budget_overrun" and target is not None and target.status in ("blocked", "dirty")
+        and (receipt.is_technical_block or receipt.circuit_breaker_tripped)
+    )
+    if trigger != "l3_circuit_breaker" and not budget_with_blocker:
+        return False
+    return any(not check.passed for check in receipt.mechanical_checks) or not (
+        receipt.independent_qa and receipt.independent_qa.spec_defect_suspected
+    )
+
+
+def _timestamp(value: str) -> datetime | None:
+    """Parse a stored ISO timestamp without depending on the host timezone."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def is_authoritative_merged_receipt(
+    receipt: MergeAndVerifyReceipt, spec_version: str,
+) -> bool:
+    """Whether a receipt proves that implementation, not the frozen spec, now passes.
+
+    A failed technical attempt can only be closed by a later merge of the same
+    frozen spec that passed every hard check and independent QA.  Estimates,
+    placeholders, rollback receipts, failed checks and QA suspicions never
+    qualify.
+    """
+    if receipt.receipt_kind not in ("merge", "reverify"):
+        return False
+    if not receipt.merged or receipt.circuit_breaker_tripped:
+        return False
+    if not receipt.source_spec_version or receipt.source_spec_version.strip() != spec_version.strip():
+        return False
+    if not receipt.mechanical_checks or any(not check.passed for check in receipt.mechanical_checks):
+        return False
+    if (
+        not receipt.independent_qa
+        or not receipt.independent_qa.passed
+        or receipt.independent_qa.spec_defect_suspected
+    ):
+        return False
+    if receipt.seam_check is not None and not receipt.seam_check.passed:
+        return False
+    return not (receipt.technical_block or "").strip()
+
+
+def superseding_merged_receipt(
+    case: AdjudicationCase,
+    receipts: list[MergeAndVerifyReceipt],
+    spec_version: str,
+) -> MergeAndVerifyReceipt | None:
+    """Find a later authoritative merge that makes a technical case obsolete."""
+    if case.status != "open" or case.trigger != "l3_circuit_breaker":
+        return None
+    case_time = _timestamp(case.created_at)
+    if case_time is None:
+        return None
+    candidates: list[tuple[datetime, MergeAndVerifyReceipt]] = []
+    for receipt in receipts:
+        if receipt.group_id != case.target_group_id:
+            continue
+        if not is_authoritative_merged_receipt(receipt, spec_version):
+            continue
+        receipt_time = _timestamp(receipt.completed_at)
+        if receipt_time is None or receipt_time <= case_time:
+            continue
+        candidates.append((receipt_time, receipt))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def resolve_superseded_technical_adjudications(
+    l2: L2State,
+    receipts: list[MergeAndVerifyReceipt],
+    *,
+    now: str | None = None,
+) -> list[tuple[AdjudicationCase, MergeAndVerifyReceipt]]:
+    """Resolve only implementation-caused circuit breakers superseded by success.
+
+    Human-owned decisions (budget, planning, pause/stop and any case whose
+    target/spec did not succeed) are never changed.  The decision is recorded
+    as automatic reconciliation, not as a fabricated user option selection.
+    """
+    resolved_at = now or utc_now_iso()
+    resolved: list[tuple[AdjudicationCase, MergeAndVerifyReceipt]] = []
+    for case in l2.adjudication_cases:
+        receipt = superseding_merged_receipt(case, receipts, l2.spec_version)
+        if receipt is None:
+            continue
+        case.status = "resolved"
+        case.resolved_at = resolved_at
+        case.last_updated_at = resolved_at
+        case.decided_by = "L2 自动核销"
+        case.decision_note = (
+            f"技术复验成功自动核销：后续回执 {receipt.receipt_id or '(未编号)'} "
+            f"已合流并通过全部机械检查与独立 QA（{receipt.group_id} / 规格 "
+            f"{receipt.source_spec_version}）；无需重复裁决。"
+        )
+        resolved.append((case, receipt))
+    return resolved
+
+
+def eligible_adjudication_cut_ids(l2: L2State, target_id: str) -> set[str]:
+    # A cut must not strand another active feature or the pilot. The
+    # integration/final gates deliberately consume the surviving graph.
+    dependents = {
+        node.node_id for node in l2.nodes
+        if node.status != "cut" and node.kind not in ("integration_check", "final_release")
+    }
+    required = {edge.source for edge in l2.edges if edge.target in dependents}
+    return {
+        node.node_id for node in l2.nodes
+        if node.kind == "feature_slice" and not node.is_core
+        and node.status in ("pending", "ready")
+        and node.node_id != target_id and node.node_id not in required
+    }
+
+
+def available_adjudication_options(
+    l2: L2State,
+    case: AdjudicationCase,
+    bundle: FrozenPlanBundle | None,
+    receipt: MergeAndVerifyReceipt | None,
+) -> list[AdjudicationOption]:
+    known_req_ids = {
+        req.req_id for reqs in (
+            bundle.system_requirements, bundle.scene_requirements,
+            bundle.art_requirements, bundle.audio_requirements,
+        ) for req in reqs
+    } if bundle else set()
+    target = next((node for node in l2.nodes if node.node_id == case.target_group_id), None)
+    technical = is_technical_adjudication(case.trigger, target, receipt)
+    can_revise = bool(target and target.status != "cut" and known_req_ids.intersection(target.req_ids))
+    cut_ids = eligible_adjudication_cut_ids(l2, case.target_group_id)
+    options = []
+    for option in case.options:
+        if option.option_id in ("B_revise_spec", "C_scope_tradeoff"):
+            if technical or not can_revise:
+                continue
+            if option.option_id == "C_scope_tradeoff" and (
+                not option.cut_node_ids or not set(option.cut_node_ids).issubset(cut_ids)
+            ):
+                continue
+        if option.option_id == "A_workaround":
+            if not target or target.status == "cut" or not target.tasks or target.node_id not in option.dirty_node_ids:
+                continue
+            if technical:
+                option = option.model_copy(update={
+                    "title": "方案 A · 重试受阻切片",
+                    "description": "按现行冻结契约重新排队执行此切片，并重新校验产物。",
+                    "tradeoff_note": "本次重试会占用工期，切片通过验收后才能合流。",
+                    "keeps": "冻结策划案、资产登记和已合流切片",
+                    "loses": "投入本次重试的时间",
+                    "workaround_mode": False,
+                })
+        elif technical and option.option_id == "D_add_budget":
+            option = option.model_copy(update={
+                "title": "方案 D · 追加预算",
+                "description": "补足预算授权后，受阻切片仍需按现行冻结契约重试并通过校验。",
+            })
+        options.append(option)
+    return options
+
+
+def project_open_adjudication_options(
+    l2: L2State, bundle: FrozenPlanBundle | None, receipts: list[MergeAndVerifyReceipt],
+) -> None:
+    latest = {receipt.group_id: receipt for receipt in receipts if receipt.receipt_kind != "placeholder"}
+    for case in l2.adjudication_cases:
+        if case.status == "open":
+            case.options = available_adjudication_options(l2, case, bundle, latest.get(case.target_group_id))
 
 
 def now_iso() -> str:

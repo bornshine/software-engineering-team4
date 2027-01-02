@@ -284,3 +284,131 @@ window.__GAMECRAFT_WAVE_REPLAY__ = {
     assert checks["runtime_upgrade_fire_rate"].passed == (fault != "repeated_wave")
     assert checks["runtime_upgrade_repair"].passed == (fault not in {"repeated_wave", "fake_repair"})
     assert result.passed == (fault == ""), result.errors
+
+
+@pytest.mark.parametrize(
+    "mode,expected_drawn",
+    [
+        ("shapes_only", 0),
+        ("loaded_not_drawn", 0),
+        ("partial_load", 0),
+        ("partial_draw", 1),
+        ("full_binding", 2),
+    ],
+)
+def test_registered_gallery_assets_must_be_loaded_and_painted_with_draw_image(
+    tmp_path: Path, mode: str, expected_drawn: int
+) -> None:
+    """[TWK-04][CON-07] 画廊登记实物必须经 AssetLoader 加载并真实画到主 Canvas，
+    不能只用几何图元重画或只加载不绘制。"""
+    import json
+
+    plugin = Html5CanvasPlugin()
+    if not plugin.detect_environment().headless_browser_found:
+        pytest.skip("Headless browser unavailable")
+    plugin.scaffold_project(tmp_path, {"title": "Gallery binding fixture"})
+    image_ids = ["ART_A", "ART_B", "ART_C"]
+    manifest = {"version": "1.0", "assets": {}}
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+        '<rect x="4" y="4" width="56" height="56" fill="#e0a040"/>'
+        '<circle cx="32" cy="32" r="10" fill="#0a1830"/></svg>'
+    )
+    for index, asset_id in enumerate(image_ids, start=1):
+        rel = f"assets/svg/gallery_fixture/{index:02d}-{asset_id}.svg"
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(svg, encoding="utf-8")
+        manifest["assets"][asset_id] = {
+            "asset_id": asset_id,
+            "path": rel,
+            "kind": "svg",
+            "label": f"gallery fixture {asset_id}",
+        }
+    (tmp_path / "asset_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    loads = [] if mode == "shapes_only" else list(image_ids)
+    if mode == "partial_load":
+        loads = ["ART_A"]
+    draws = [] if mode in ("shapes_only", "loaded_not_drawn") else ["ART_A"]
+    if mode == "full_binding":
+        draws = ["ART_A", "ART_B"]
+    module = tmp_path / "src/modules/gallery_fixture.js"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text(
+        f"""
+(function () {{
+  const LOAD_IDS = {json.dumps(loads)};
+  const DRAW_IDS = {json.dumps(draws)};
+  let state = null;
+  let images = {{}};
+  function reset(game) {{
+    state = {{charges: 2, elapsed: 0}};
+    if (game && game.shared) game.shared.gallery_fixture = state;
+  }}
+  async function init(game) {{
+    reset(game);
+    for (const assetId of LOAD_IDS) {{
+      images[assetId] = await game.assets.getImage(assetId);
+    }}
+  }}
+  function update(dt, game) {{
+    state.elapsed += dt;
+    if (game && game.shared) game.shared.gallery_fixture = state;
+  }}
+  function handleInput(action, payload, game) {{
+    if (action === "use_charge") state.charges -= 1;
+    if (game && game.shared) game.shared.gallery_fixture = state;
+  }}
+  function snapshot() {{
+    return {{charges: state.charges, elapsed: state.elapsed}};
+  }}
+  function render(game) {{
+    const ctx = game.ctx;
+    ctx.fillStyle = "#0a1830";
+    ctx.fillRect(0, 0, game.canvas.width, game.canvas.height);
+    DRAW_IDS.forEach(function (assetId, index) {{
+      if (images[assetId]) ctx.drawImage(images[assetId], 24 + index * 72, 36, 56, 56);
+    }});
+    ctx.fillStyle = "#f5c96a";
+    ctx.beginPath();
+    ctx.arc(140 + state.charges * 12, 140, 22, 0, Math.PI * 2);
+    ctx.fill();
+    game.setHud("charges=" + state.charges, "fixture");
+  }}
+  window.GAMECRAFT_REGISTER_MODULE({{
+    module_id: "gallery_fixture",
+    init: init,
+    update: update,
+    render: render,
+    handleInput: handleInput,
+    inputBindings: {{keyboard: {{Space: "use_charge"}}}},
+    reset: reset,
+    snapshot: snapshot
+  }});
+}})();
+""",
+        encoding="utf-8",
+    )
+    wire_html5_module_scripts(tmp_path / "index.html", tmp_path)
+    report = plugin.verify_build_and_replay(tmp_path, [])
+    checks = {check.name: check for check in report.checks}
+    binding = checks.get("registered_assets_rendered")
+    assert binding is not None, report.errors
+    if mode == "full_binding":
+        assert binding.passed, binding.detail
+        assert "实际绘制 2 个不同资产（要求至少 2 个）" in binding.detail
+        assert report.passed, report.errors
+    else:
+        assert binding.passed is False, binding.detail
+        assert "禁止只画几何图元替代实物" in binding.detail
+        if mode == "shapes_only":
+            assert "已加载 0/3" in binding.detail and "实际绘制 0 个" in binding.detail
+        elif mode == "loaded_not_drawn":
+            assert "已加载 3/3" in binding.detail and "实际绘制 0 个" in binding.detail
+        elif mode == "partial_load":
+            assert "已加载 1/3" in binding.detail
+        elif mode == "partial_draw":
+            assert "实际绘制 1 个不同资产（要求至少 2 个）" in binding.detail
+        assert not report.passed

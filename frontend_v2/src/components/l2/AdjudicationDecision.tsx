@@ -41,6 +41,8 @@ export function AdjudicationDecision({ data, busy, onDecide }: AdjudicationDecis
 
   const snapshot = data.snapshot;
   const budget = data.budget;
+  const revisionChoices = data.options.filter((option) => option.option_id === "B_revise_spec" || option.option_id === "C_scope_tradeoff");
+  const revisionSelected = revisionChoices.some((option) => option.option_id === selectedOption);
   const budgetUnlimited = Boolean(budget?.unlimited);
   const authorizedTotal =
     budget?.authorized_minutes ?? budget?.original_budget_minutes ?? null;
@@ -53,8 +55,8 @@ export function AdjudicationDecision({ data, busy, onDecide }: AdjudicationDecis
       setError("方案 D 需要填写大于 0 的授权分钟，或勾选不限时授权。");
       return;
     }
-    if (optionId === "B_revise_spec" && !note.trim()) {
-      setError("请在裁决备注中填写方案 B 的修订要求。");
+    if ((optionId === "B_revise_spec" || optionId === "C_scope_tradeoff") && !note.trim()) {
+      setError("请在裁决备注中填写具体改法和改完后的验收标准。");
       return;
     }
     setPendingOption(optionId);
@@ -131,10 +133,10 @@ export function AdjudicationDecision({ data, busy, onDecide }: AdjudicationDecis
 
       <div className="gov-form-grid" style={{ marginTop: 0, marginBottom: 8 }}>
         <label>
-          裁决备注（方案 B 必填）
+          {revisionChoices.length ? "裁决备注（受控改案必填）" : "裁决备注"}
           <input
             value={note}
-            placeholder="填写裁决说明；方案 B 将作为受控改案要求"
+            placeholder={revisionSelected ? "填写具体改法和改完后的验收标准" : "填写本次裁决的说明"}
             onChange={(e) => {
               setNote(e.target.value);
               setError("");

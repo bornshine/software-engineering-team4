@@ -15,11 +15,13 @@ import pytest
 
 from app.errors import WorkbenchError
 from app.models.l2 import (
+    AdjudicationOption,
     L2AdjudicationDecideRequest,
     L2ControlRequest,
     L2GateEngineRequest,
     L2GatePlanRequest,
 )
+from app.models.l3 import MechanicalCheckItem
 from app.services.governance import (
     budget_context,
     ensure_budget_ledger,
@@ -402,6 +404,39 @@ async def test_bud05_inquiry_offers_five_real_choices_with_consequences(tmp_path
     assert still_open.budget.authorizations == []
 
 
+async def test_technical_adjudication_filters_legacy_revision_options(tmp_path: Path) -> None:
+    pid, eng, projects = await _running(tmp_path)
+    await _merge(eng, pid, "grp_foundation")
+    receipt = _make_receipt("grp_pilot_slice", 1, merged=False, circuit_breaker_tripped=True)
+    receipt.mechanical_checks = [MechanicalCheckItem(
+        name="svg_structure_check", passed=False, detail="assets/svg/scene.svg: duplicate attribute",
+    )]
+    _, _, _, l3 = projects.load_all(pid)
+    l3.receipts.append(receipt)
+    projects.save_l3(pid, l3)
+
+    state = await eng.ingest_l3_receipt(pid, receipt)
+    case = state.adjudication_cases[0]
+    assert [opt.option_id for opt in case.options] == ["A_workaround", "E_pause_or_stop"]
+    case.options.append(AdjudicationOption(
+        option_id="B_revise_spec", title="旧版方案 B", description="迁移资产路径",
+        delta_minutes=1, tradeoff_note="", dirty_node_ids=[receipt.group_id],
+    ))
+    projects.save_l2(pid, state)
+
+    assert not _option(eng.get_state(pid).adjudication_cases[0], "A_workaround").workaround_mode
+    item = next(i for i in projects.get_overview(pid).attention_items if i.kind == "l2_adjudication")
+    assert [opt["option_id"] for opt in item.payload["options"]] == ["A_workaround", "E_pause_or_stop"]
+    with pytest.raises(WorkbenchError, match="无效的裁决方案编号"):
+        await eng.decide_adjudication(pid, case.case_id, L2AdjudicationDecideRequest(
+            option_id="B_revise_spec", decision_note="迁移资产路径",
+        ))
+    resumed = await eng.decide_adjudication(pid, case.case_id, L2AdjudicationDecideRequest(option_id="A_workaround"))
+    assert resumed.spec_version == state.spec_version
+    assert _node(resumed, receipt.group_id).status == "dirty"
+    assert _node(resumed, receipt.group_id).human_outcome != "workaround"
+
+
 async def test_bud06_related_cases_merged_into_one_decision(tmp_path: Path) -> None:
     """[BUD-06] when budget pressure surfaces while another case is already open, facts/choices merge into that same case and a single decision resolves it."""
     pid, eng, projects = await _running(tmp_path, budget=60.0)
@@ -422,7 +457,7 @@ async def test_bud06_related_cases_merged_into_one_decision(tmp_path: Path) -> N
     assert case.trigger == "l3_circuit_breaker"
     ids = [o.option_id for o in case.options]
     assert ids.count("D_add_budget") == 1 and ids.count("E_pause_or_stop") == 1
-    assert ids[:3] == ["A_workaround", "B_revise_spec", "C_scope_tradeoff"]
+    assert ids == ["A_workaround", "D_add_budget", "E_pause_or_stop"]
     assert len(case.budget_updates) >= 2
     assert case.budget_inquiry_reason
     assert case.new_gap_minutes > 0

@@ -435,7 +435,11 @@ async def test_rev07_commit_failure_rolls_back_l1_l2_l3_atomically(
 ) -> None:
     """[REV-07][CON-05] if the cross-layer commit fails, l1/l2/l3 stay on the old version and can be retried."""
     pid, eng, projects, _, _ = await _to_running(tmp_path, mutating_l1=True)
-    await _merge_all(eng, pid)
+    if option == "C_scope_tradeoff":
+        for group_id in ("grp_foundation", "grp_pilot_slice", "grp_feature_slice_1"):
+            await _merge(eng, pid, group_id)
+    else:
+        await _merge_all(eng, pid)
     state, case_id = await _open_revision_case(eng, pid)
     before = eng.get_state(pid)
 

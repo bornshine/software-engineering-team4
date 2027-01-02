@@ -501,7 +501,7 @@ def test_project_isolation_preview_and_idle_states(client: TestClient) -> None:
     assert l3_b.status_code == 200 and l3_b.json()["status"] == "IDLE"
 
 
-def test_l2_emergency_adjudication_option_b_bumps_spec_and_records_reuse(
+def test_l2_structural_adjudication_only_exposes_executable_options(
     client: TestClient,
 ) -> None:
     project_id = client.post(
@@ -529,7 +529,7 @@ def test_l2_emergency_adjudication_option_b_bumps_spec_and_records_reuse(
     assert awaiting, "应在亮点切片处停靠"
     target_group = awaiting[0]["node_id"]
 
-    # Out-of-scope micro tweak triggers L2 adjudication with 3 options
+    # A structural request cannot be executed as a controlled text revision.
     tweak = client.post(
         f"/api/v1/projects/{project_id}/l2/slices/{target_group}/inspect",
         json={"action": "micro_tweak", "tweak_request": "新增模块并改成3D多人联机对战"},
@@ -541,15 +541,15 @@ def test_l2_emergency_adjudication_option_b_bumps_spec_and_records_reuse(
     open_cases = [c for c in l2_adj["adjudication_cases"] if c["status"] == "open"]
     assert len(open_cases) == 1
     case = open_cases[0]
-    assert len(case["options"]) == 3
+    expected_ids = ["A_workaround", "E_pause_or_stop"]
+    assert [option["option_id"] for option in case["options"]] == expected_ids
 
-    # Verify projected attention item carries 3 options
     ov = client.get(f"/api/v1/projects/{project_id}").json()
     adj_items = [a for a in ov["attention_items"] if a["kind"] == "l2_adjudication"]
     assert len(adj_items) == 1
-    assert len(adj_items[0]["payload"]["options"]) == 3
+    assert [option["option_id"] for option in adj_items[0]["payload"]["options"]] == expected_ids
 
-    # Decide Option B (B_revise_spec)
+    # A stale client also cannot submit the unavailable option.
     decided = client.post(
         f"/api/v1/projects/{project_id}/l2/adjudication/{case['case_id']}/decide",
         json={
@@ -558,18 +558,9 @@ def test_l2_emergency_adjudication_option_b_bumps_spec_and_records_reuse(
             "director_name": "测试导演",
         },
     )
-    assert decided.status_code == 200, decided.text
-    l2_after = decided.json()
-
-    # Check L1 spec version bumped to 1.1.0
+    assert decided.status_code == 422, decided.text
     l1_after = client.get(f"/api/v1/projects/{project_id}/l1/state").json()
-    assert l1_after["frozen_bundle"]["spec_version"] == "1.1.0"
-    assert l2_after["spec_version"] == "1.1.0"
-
-    # Check reuse ledger recorded saved minutes
-    assert len(l2_after["reuse_ledger"]) >= 1
-    assert l2_after["reuse_ledger"][0]["saved_minutes"] >= 0.0
-    assert l2_after["reuse_ledger"][0]["spec_version"] == "1.1.0"
+    assert l1_after["frozen_bundle"]["spec_version"] == "1.0.0"
 
 
 @pytest.mark.parametrize("legacy_state", [False, True], ids=["new-project", "pre-fix-project"])
@@ -1085,7 +1076,7 @@ def test_e2e_rev_controlled_revision_via_adjudication_b(client: TestClient) -> N
 def test_e2e_bud_d_add_budget_and_repeat_overrun_reason(client: TestClient) -> None:
     """[BUD-01][BUD-02][BUD-03][BUD-04][BUD-05][BUD-06][BUD-08].
 
-    规划预计超预算 → 五选项案件（说明/keep/lose/预计总耗/新增授权）→ D 追加授权（含不足时的新案件与新理由），
+    规划预计超预算 → 可执行方案（说明/keep/lose/预计总耗/新增授权）→ D 追加授权（含不足时的新案件与新理由），
     案件解决、台账更新、不重复询问、L3 可继续；同一 client_request_id 不重复授权。
     """
     budget = 5.0
@@ -1108,19 +1099,20 @@ def test_e2e_bud_d_add_budget_and_repeat_overrun_reason(client: TestClient) -> N
     assert plan_state["spec_version"] == "1.0.0"
 
     option_ids = [o["option_id"] for o in case["options"]]
-    assert set(option_ids) == {
+    assert {
         "A_workaround",
         "B_revise_spec",
-        "C_scope_tradeoff",
         "D_add_budget",
         "E_pause_or_stop",
-    }, "预算案件必须给出 A/B/C/D/E 五套方案"
+    }.issubset(option_ids)
     projected = case["budget"]["projected_total_minutes"]
     for option in case["options"]:
         assert option["title"].strip(), option["option_id"]
         assert option["description"].strip(), option["option_id"]
         assert option["keeps"].strip(), option["option_id"]
         assert option["loses"].strip(), option["option_id"]
+        if option["option_id"] == "C_scope_tradeoff":
+            assert option["cut_node_ids"]
         assert option["projected_total_minutes"] > 0, option["option_id"]
         if option["option_id"] in ("D_add_budget", "E_pause_or_stop"):
             assert option["projected_total_minutes"] == pytest.approx(projected), option["option_id"]

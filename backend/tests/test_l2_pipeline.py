@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -36,7 +38,7 @@ from app.models.l2 import (
     TaskGraphNode,
     TaskSpec,
 )
-from app.models.l3 import IndependentQAResult, MergeAndVerifyReceipt
+from app.models.l3 import IndependentQAResult, MechanicalCheckItem, MergeAndVerifyReceipt
 from app.services.l2_engine import (
     L2Engine,
     compute_cpm_schedule,
@@ -45,6 +47,7 @@ from app.services.l2_engine import (
     self_check_acceptance_scenarios,
     validate_dag_kahn,
 )
+from app.services.governance import resolve_superseded_technical_adjudications
 from app.services.locks import LockManager
 from app.services.projects import ProjectService
 
@@ -644,8 +647,8 @@ async def test_cpm_calibration_and_auto_overrun_adjudication(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_pilot_dispatch_expands_a_legacy_audio_scope_per_asset(tmp_path: Path) -> None:
-    """[REV-05][TWK-03] 分发的波次任务包按最终任务写域展开旧版 audio 通配范围，并携带来源版本。"""
+async def test_pilot_dispatch_replaces_unregistered_legacy_audio_scopes(tmp_path: Path) -> None:
+    """[REV-05][TWK-03] 历史写域在派单时按项目级音频登记解析。"""
     project_id, engine, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
     engine.handshake_from_l1(project_id)
     engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
@@ -659,11 +662,9 @@ async def test_pilot_dispatch_expands_a_legacy_audio_scope_per_asset(tmp_path: P
     package = engine.build_wave_task_package(project_id, pilot.node_id)
     packaged_audio = next(task for task in package.tasks if task.discipline == "audio")
     packed_paths = packaged_audio.write_scopes
-    assert packed_paths == [
-        "assets/audio/pilot.wav",
-        "assets/audio/pilot/02-sfx_2.wav",
-        "assets/audio/pilot/03-sfx_3.wav",
-    ]
+    assert len(set(packed_paths)) == 3
+    assert set(packed_paths) == {item["path"] for item in package.slice_contract["audio_assets"]}
+    assert all(path.startswith("assets/audio/shared/") for path in packed_paths)
     assert set(packed_paths) <= set(package.write_scopes)
 
 
@@ -854,22 +855,20 @@ async def test_adjudication_option_b_transitive_reuse_and_option_c_cut(tmp_path:
     assert set(ledger.reused_node_ids) == {"grp_foundation", "grp_pilot_slice", "grp_feature_slice_2"}
 
     # Option C test in a fresh project: cuts non-core feature slice to protect budget.
-    proj_c, l2_c, _, l1_c, _ = _build_env(tmp_path / "opt_c", time_budget_minutes=60.0)
+    proj_c, l2_c, projects_c, l1_c, _ = _build_env(tmp_path / "opt_c", time_budget_minutes=60.0)
     l2_c.handshake_from_l1(proj_c)
     l2_c.select_engine(proj_c, L2GateEngineRequest(engine_id="html5_canvas"))
     await l2_c.generate_plan(proj_c)
     l2_c.approve_plan(proj_c, L2GatePlanRequest(approved=True, slice_inspect_mode="direct_passthrough"))
     await l2_c.ingest_l3_receipt(proj_c, _make_receipt("grp_foundation", 0))
-    state_c = await l2_c.ingest_l3_receipt(
-        proj_c,
-        _make_receipt(
-            "grp_pilot_slice",
-            1,
-            merged=False,
-            circuit_breaker_tripped=True,
-            error_summary="连续两次命中同一碰撞错误指纹",
-        ),
+    receipt = _make_receipt(
+        "grp_pilot_slice", 1, merged=False, spec_defect_suspected=True,
+        error_summary="审校发现冻结碰撞验收标准互相矛盾",
     )
+    _, _, _, l3_c = projects_c.load_all(proj_c)
+    l3_c.receipts.append(receipt)
+    projects_c.save_l3(proj_c, l3_c)
+    state_c = await l2_c.ingest_l3_receipt(proj_c, receipt)
     assert state_c.status == "AWAITING_ADJUDICATION"
     case_c = state_c.adjudication_cases[-1]
     assert case_c.trigger == "l3_circuit_breaker"
@@ -879,7 +878,7 @@ async def test_adjudication_option_b_transitive_reuse_and_option_c_cut(tmp_path:
     state_c = await l2_c.decide_adjudication(
         proj_c,
         case_c.case_id,
-        L2AdjudicationDecideRequest(option_id="C_scope_tradeoff", decision_note="裁减支线保总期"),
+        L2AdjudicationDecideRequest(option_id="C_scope_tradeoff", decision_note="球体与障碍接触时应只计分一次"),
     )
     assert state_c.status == "RUNNING"
     cut_nodes = [n for n in state_c.nodes if n.status == "cut"]
@@ -888,6 +887,7 @@ async def test_adjudication_option_b_transitive_reuse_and_option_c_cut(tmp_path:
     assert len(l1_c.received_orders) == 1
     assert state_c.spec_version == "v1.1.0"
     assert state_c.adjudication_cases[-1].revision_order.status == "applied"
+    assert state_c.adjudication_cases[-1].revision_order.revision_requirement == "球体与障碍接触时应只计分一次"
     resumed = next(node for node in state_c.nodes if node.node_id == "grp_pilot_slice")
     assert resumed.slice_contract["spec_version"] == state_c.spec_version
 
@@ -971,3 +971,368 @@ def test_acceptance_scenario_self_check_operators_negations_and_empty_steps() ->
 
     assert by_id["scn_forbidden_conflict"].self_check_passed is False
     assert any("相互矛盾" in n for n in by_id["scn_forbidden_conflict"].self_check_notes)
+
+
+# ---------------------------------------------------------------------------
+# 8. Technical adjudication reconciliation after a successful retry/inspection
+# ---------------------------------------------------------------------------
+
+
+async def test_successful_retry_and_inspection_resolve_stale_technical_case(tmp_path: Path) -> None:
+    """A merged retry receipt supersedes a technical breaker; later human
+    inspection is linked as evidence and downstream slices become dispatchable.
+    """
+    project_id, engine, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
+    engine.handshake_from_l1(project_id)
+    engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
+    plan = await engine.generate_plan(project_id)
+    state = engine.approve_plan(
+        project_id,
+        L2GatePlanRequest(approved=True, slice_inspect_mode="dock_on_highlight"),
+    )
+    foundation = next(n for n in state.nodes if n.kind == "foundation")
+    pilot = next(n for n in state.nodes if n.kind == "pilot_slice")
+    foundation_receipt = _make_receipt(foundation.node_id, 0).model_copy(update={
+        "source_spec_version": state.spec_version,
+        "mechanical_checks": [MechanicalCheckItem(name="foundation_check", passed=True, detail="ok")],
+    })
+    state = await engine.ingest_l3_receipt(project_id, foundation_receipt)
+    assert state.status == "RUNNING"
+
+    failed = _make_receipt(
+        pilot.node_id, 1, merged=False, circuit_breaker_tripped=True,
+        error_summary="SVG duplicate attribute",
+    ).model_copy(update={
+        "source_spec_version": state.spec_version,
+        "mechanical_checks": [MechanicalCheckItem(
+            name="svg_structure_check", passed=False, detail="duplicate attribute",
+        )],
+    })
+    state = await engine.ingest_l3_receipt(project_id, failed)
+    case = next(c for c in state.adjudication_cases if c.trigger == "l3_circuit_breaker" and c.status == "open")
+    assert case.target_group_id == pilot.node_id
+    assert state.status == "AWAITING_ADJUDICATION"
+
+    later = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+    successful = _make_receipt(pilot.node_id, 1, merged=True).model_copy(update={
+        "receipt_id": "rcpt_retry_success",
+        "source_spec_version": state.spec_version,
+        "mechanical_checks": [MechanicalCheckItem(name="all_hard_checks", passed=True, detail="ok")],
+        "artifact_version": 1,
+        "workspace_fingerprint": "sha256:test-snapshot-v1",
+        "completed_at": later,
+    })
+    state = await engine.ingest_l3_receipt(project_id, successful)
+    resolved = next(c for c in state.adjudication_cases if c.case_id == case.case_id)
+    assert resolved.status == "resolved"
+    assert resolved.decided_by == "L2 自动核销"
+    assert not resolved.chosen_option_id
+    assert "rcpt_retry_success" in resolved.decision_note
+    assert state.status == "AWAITING_SLICE_INSPECT"
+    # The merged receipt is persisted by real L3; mirror that for this L2-only test.
+    _, _, _, l3 = projects.load_all(project_id)
+    l3.receipts.append(successful)
+    l3.artifact_version = 1
+    l3.workspace_fingerprint = "sha256:test-snapshot-v1"
+    projects.save_l3(project_id, l3)
+
+    snap = _bind_snapshot(projects, project_id)
+    state = await engine.inspect_slice(
+        project_id,
+        pilot.node_id,
+        L2SliceInspectRequest(
+            action="approve",
+            snapshot_version=int(snap["snapshot_version"]),
+            snapshot_fingerprint=str(snap["snapshot_fingerprint"]),
+        ),
+    )
+    assert state.status == "RUNNING"
+    resolved = next(c for c in state.adjudication_cases if c.case_id == case.case_id)
+    assert resolved.status == "resolved"
+    assert "人工验收记录" in resolved.decision_note
+    ready = engine.next_ready_wave_packages(project_id)
+    assert ready and all(p.group_id != pilot.node_id for p in ready)
+
+    # Simulate a legacy/partially written database: the merge and inspection
+    # exist, but the case/status were never reconciled. A single state read
+    # must repair it without a real run or hard-coded project/node ids.
+    _, _, stored, _ = projects.load_all(project_id)
+    legacy = next(c for c in stored.adjudication_cases if c.case_id == case.case_id)
+    legacy.status = "open"
+    legacy.resolved_at = ""
+    legacy.decided_by = ""
+    legacy.decision_note = ""
+    stored.status = "AWAITING_ADJUDICATION"
+    projects.save_l2(project_id, stored)
+    healed = engine.get_state(project_id)
+    assert healed.status == "RUNNING"
+    healed_case = next(c for c in healed.adjudication_cases if c.case_id == case.case_id)
+    assert healed_case.status == "resolved"
+    assert healed_case.decided_by == "L2 自动核销"
+    assert "人工验收记录" in healed_case.decision_note
+    assert engine.next_ready_wave_packages(project_id)
+
+
+def test_superseded_technical_case_requires_authoritative_later_same_spec_success() -> None:
+    """Only a later, same-spec, fully passing merge can auto-resolve a breaker."""
+    def open_case(trigger: str = "l3_circuit_breaker") -> SimpleNamespace:
+        return SimpleNamespace(
+            case_id="adj_test", trigger=trigger, target_group_id="grp_slice", status="open",
+            created_at="2027-01-01T00:00:00+00:00", chosen_option_id="", decision_note="",
+            decided_by="", resolved_at="", last_updated_at="",
+        )
+
+    def valid_receipt() -> MergeAndVerifyReceipt:
+        return _make_receipt("grp_slice", 1, merged=True).model_copy(update={
+            "receipt_id": "rcpt_ok",
+            "source_spec_version": "v1.0.0",
+            "mechanical_checks": [MechanicalCheckItem(name="hard_gate", passed=True, detail="ok")],
+            "completed_at": "2027-01-01T00:01:00+00:00",
+        })
+
+    case = open_case()
+    l2 = SimpleNamespace(spec_version="v1.0.0", adjudication_cases=[case])
+    resolved = resolve_superseded_technical_adjudications(l2, [valid_receipt()])
+    assert [c.case_id for c, _ in resolved] == ["adj_test"]
+    assert case.status == "resolved"
+    assert case.decided_by == "L2 自动核销"
+    assert case.chosen_option_id == ""
+    assert "rcpt_ok" in case.decision_note
+
+    mutations = [
+        {"merged": False},
+        {"circuit_breaker_tripped": True},
+        {"receipt_kind": "placeholder"},
+        {"receipt_kind": "rollback"},
+        {"source_spec_version": "v1.1.0"},
+        {"source_spec_version": ""},
+        {"completed_at": "2026-12-31T23:59:59+00:00"},
+        {"completed_at": "2027-01-01T00:00:00+00:00"},
+        {"mechanical_checks": []},
+        {"mechanical_checks": [MechanicalCheckItem(name="hard_gate", passed=False, detail="bad")]},
+        {"independent_qa": None},
+        {"independent_qa": valid_receipt().independent_qa.model_copy(update={"passed": False})},
+        {"independent_qa": valid_receipt().independent_qa.model_copy(update={"spec_defect_suspected": True})},
+        {"technical_block": "naming_repair_exhausted"},
+        {"group_id": "another_group"},
+    ]
+    for update in mutations:
+        candidate = open_case()
+        model = SimpleNamespace(spec_version="v1.0.0", adjudication_cases=[candidate])
+        receipt = valid_receipt().model_copy(update=update)
+        assert resolve_superseded_technical_adjudications(model, [receipt]) == [], update
+        assert candidate.status == "open"
+        assert not candidate.decided_by
+
+    # Budget/planning decisions are human-owned and never auto-resolved by execution.
+    budget_case = open_case("time_budget_overrun")
+    budget_model = SimpleNamespace(spec_version="v1.0.0", adjudication_cases=[budget_case])
+    assert resolve_superseded_technical_adjudications(budget_model, [valid_receipt()]) == []
+    assert budget_case.status == "open"
+
+
+# ---------------------------------------------------------------------------
+# 9. Runtime assertions must freeze concrete JSON literals, never symbols
+# ---------------------------------------------------------------------------
+
+
+def test_runtime_expectation_rules_are_generic_and_strict() -> None:
+    from app.services.runtime_acceptance import (
+        frozen_runtime_scenarios,
+        runtime_expectation_issue,
+    )
+
+    # Ordering comparisons require finite numeric JSON literals.  Booleans are
+    # not numbers, and a source constant name can never be ordered against an
+    # actual browser value.
+    for comparison in ("gt", "gte", "lt", "lte"):
+        assert runtime_expectation_issue(comparison, 600) is None
+        assert runtime_expectation_issue(comparison, 0.25) is None
+        assert runtime_expectation_issue(comparison, "DELAY_MS")
+        assert runtime_expectation_issue(comparison, True)
+        assert runtime_expectation_issue(comparison, float("nan"))
+        assert runtime_expectation_issue(comparison, float("inf"))
+        assert runtime_expectation_issue(comparison, None)
+
+    # Equality may compare against concrete string literals, including common
+    # lowercase state names.  Unresolved ALL_CAPS constants / dotted symbols are
+    # rejected unless the criterion explicitly quotes the token as a literal.
+    assert runtime_expectation_issue("eq", "ready") is None
+    assert runtime_expectation_issue("ne", "game_over") is None
+    assert runtime_expectation_issue("eq", 1) is None
+    assert runtime_expectation_issue("eq", "RESTART_HINT_COUNT")
+    assert runtime_expectation_issue("ne", "GameState.READY")
+    assert runtime_expectation_issue("eq", "STATE_READY")
+    assert runtime_expectation_issue(
+        "eq", "STATE_READY", criterion="提示文案原文为“STATE_READY”"
+    ) is None
+
+    clean = {
+        "scenario_id": "clean", "title": "可执行",
+        "target_req_ids": ["R1"],
+        "runtime_steps": [{
+            "op": "assert", "requirement_id": "R1", "criterion": "提示恰好 1 次",
+            "path": "hint.count", "comparison": "eq", "expected": 1,
+        }],
+    }
+    symbolic = {
+        "scenario_id": "symbolic", "title": "符号期望",
+        "target_req_ids": ["R1"],
+        "runtime_steps": [{
+            "op": "assert", "requirement_id": "R1", "criterion": "提示恰好 1 次",
+            "path": "hint.count", "comparison": "eq", "expected": "HINT_COUNT",
+        }],
+    }
+    only_human = {
+        "scenario_id": "manual", "title": "仅人工确认",
+        "target_req_ids": ["R1"], "runtime_steps": [],
+    }
+    scenarios = frozen_runtime_scenarios({
+        "runtime_scenarios": [clean, symbolic, only_human],
+    })
+    assert [row["scenario_id"] for row in scenarios] == ["clean"]
+    assert scenarios[0]["kind"] == "acceptance_replay"
+
+
+def test_runtime_scenario_self_check_blocks_symbolic_expected() -> None:
+    from app.models.l2 import RuntimeAssertion
+
+    symbolic = AcceptanceScenario(
+        scenario_id="scn_symbolic",
+        title="符号常量不是字面量",
+        steps=["打开结算并重新开始"],
+        assertions=["重新开始提示次数等于 HINT_COUNT"],
+        runtime_steps=[
+            RuntimeAssertion(
+                op="assert", requirement_id="REQ_SYS_03", criterion="重新开始提示次数",
+                path="hint.count", comparison="eq", expected="HINT_COUNT",
+            ),
+            RuntimeAssertion(
+                op="assert", requirement_id="REQ_SYS_03", criterion="重启延迟不超过阈值",
+                path="restart.delay_ms", comparison="lte", expected="RESTART_DELAY_MS",
+            ),
+        ],
+    )
+    checked = self_check_acceptance_scenarios([symbolic], ["重新开始同一局"])
+    assert checked[0].self_check_passed is False
+    assert any("无法直接执行" in note for note in checked[0].self_check_notes)
+    assert any("未解析的符号引用" in note for note in checked[0].self_check_notes)
+
+
+async def test_generated_symbolic_runtime_expectation_is_withdrawn(tmp_path: Path) -> None:
+    project_id, engine, projects, _, _ = _build_env(tmp_path)
+    bundle = projects.load_all(project_id)[1].frozen_bundle
+    requirement = bundle.system_requirements[0]
+    criterion = "重新开始后提示次数等于当前冻结要求"
+    bundle.system_requirements[0] = requirement.model_copy(
+        update={"acceptance_criteria": criterion}
+    )
+
+    class SymbolicScenarioLLM:
+        async def invoke_structured(self, **kwargs: Any) -> tuple[Any, None]:
+            return kwargs["schema"].model_validate({"scenarios": [{
+                "scenario_id": "restart_symbolic",
+                "title": "重新开始",
+                "target_req_ids": [requirement.req_id],
+                "steps": ["打开结算并重新开始"],
+                "assertions": [criterion],
+                "runtime_steps": [{
+                    "op": "assert",
+                    "requirement_id": requirement.req_id,
+                    "criterion": criterion,
+                    "path": "hint.count",
+                    "comparison": "eq",
+                    "expected": "HINT_COUNT",
+                }],
+            }]}), None
+
+    engine.llm_client = SymbolicScenarioLLM()
+    scenarios = await engine._generate_acceptance_scenarios(
+        project_id=project_id, execution_mode="real", bundle=bundle,
+    )
+    assert scenarios[0].target_req_ids == [requirement.req_id]
+    assert scenarios[0].runtime_steps == []
+    assert any("未解析符号或类型不匹配" in n for n in scenarios[0].self_check_notes)
+
+
+async def test_get_state_heals_frozen_symbolic_runtime_expectation(tmp_path: Path) -> None:
+    from app.models.l2 import RuntimeAssertion
+    from app.services.runtime_acceptance import runtime_assertion_issue
+
+    project_id, engine, projects, _, _ = _build_env(tmp_path, time_budget_minutes=60.0)
+    engine.handshake_from_l1(project_id)
+    engine.select_engine(project_id, L2GateEngineRequest(engine_id="html5_canvas"))
+    l2 = await engine.generate_plan(project_id)
+    bundle = projects.load_all(project_id)[1].frozen_bundle
+    node = next(
+        n for n in l2.nodes
+        if n.kind in ("pilot_slice", "feature_slice")
+        and any(task.discipline == "system" for task in n.tasks)
+    )
+    req_id = next(iter(node.req_ids))
+    valid = AcceptanceScenario(
+        scenario_id="valid_kept",
+        title="合法字面量仍保留",
+        target_req_ids=[req_id],
+        steps=["打开游戏"],
+        assertions=["提示次数为 1"],
+        runtime_steps=[RuntimeAssertion(
+            op="assert", requirement_id=req_id, criterion="提示次数为 1",
+            path="hint.count", comparison="eq", expected=1,
+        )],
+        self_check_passed=True,
+    )
+    legacy_invalid = AcceptanceScenario(
+        scenario_id="legacy_invalid",
+        title="遗留符号期望",
+        target_req_ids=[req_id],
+        steps=["重新开始"],
+        assertions=["提示次数等于 HINT_COUNT，重启延迟不超过 RESTART_DELAY_MS"],
+        runtime_steps=[
+            RuntimeAssertion(
+                op="assert", requirement_id=req_id, criterion="提示次数",
+                path="hint.count", comparison="eq", expected="HINT_COUNT",
+            ),
+            RuntimeAssertion(
+                op="assert", requirement_id=req_id, criterion="重启延迟",
+                path="restart.delay_ms", comparison="lte", expected="RESTART_DELAY_MS",
+            ),
+        ],
+        self_check_passed=True,
+    )
+    l2.acceptance_scenarios = [valid, legacy_invalid]
+    old_version = int((node.slice_contract or {}).get("contract_version") or 0)
+    # Simulate a legacy snapshot already frozen with the broken scenario.  The
+    # digest is deliberately left untouched: a plain state read must detect the
+    # unexecutable assertion by inspecting content rather than trusting a flag.
+    node.slice_contract = dict(node.slice_contract or {})
+    node.slice_contract["runtime_scenarios"] = [
+        legacy_invalid.model_dump(mode="json"),
+    ]
+    l2 = projects.save_l2(project_id, l2, expected_revision=l2.revision)
+    old_revision = l2.revision
+
+    healed = engine.get_state(project_id)
+    by_id = {s.scenario_id: s for s in healed.acceptance_scenarios}
+    assert len(by_id["valid_kept"].runtime_steps) == 1
+    assert by_id["legacy_invalid"].runtime_steps == []
+    assert any("自动运行验收已撤回" in n for n in by_id["legacy_invalid"].self_check_notes)
+    healed_node = next(n for n in healed.nodes if n.node_id == node.node_id)
+    rows = (healed_node.slice_contract or {}).get("runtime_scenarios") or []
+    assert rows
+    for row in rows:
+        for step in row.get("runtime_steps") or []:
+            assert runtime_assertion_issue(step) is None
+    assert all(row["scenario_id"] != "legacy_invalid" for row in rows)
+    assert int((healed_node.slice_contract or {}).get("contract_version") or 0) > old_version
+    assert healed.revision > old_revision
+
+    # A second read is idempotent: no additional revision bump or duplicate note.
+    again = engine.get_state(project_id)
+    again_by_id = {s.scenario_id: s for s in again.acceptance_scenarios}
+    assert again.revision == healed.revision
+    assert sum(
+        "自动运行验收已撤回" in n
+        for n in again_by_id["legacy_invalid"].self_check_notes
+    ) == 1
+    assert again.adjudication_cases == healed.adjudication_cases

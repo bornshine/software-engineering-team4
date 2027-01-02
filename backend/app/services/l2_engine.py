@@ -7,7 +7,7 @@ import re
 import uuid
 import copy
 from collections import defaultdict, deque
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -45,24 +45,34 @@ from app.models.l2 import (
     TimeScheduleSummary,
     WaveTaskPackage,
 )
-from app.models.l3 import MergeAndVerifyReceipt
+from app.models.l3 import L3State, MergeAndVerifyReceipt
 from app.services.audio_contract import (
     audio_kind_for_id,
     build_audio_contract,
 )
 from app.services.governance import (
     authorize_budget,
+    available_adjudication_options,
     budget_context,
     compute_impact_preview,
     compute_plan_fingerprint,
     ensure_budget_ledger,
+    eligible_adjudication_cut_ids,
     init_budget_ledger,
+    is_authoritative_merged_receipt,
+    is_technical_adjudication,
+    project_open_adjudication_options,
     project_budget_blocked,
+    resolve_superseded_technical_adjudications,
     sync_budget_ledger,
 )
-from app.services.l1_engine import compute_canonical_sha256
+from app.services.l1_engine import _revision_structural_intent, compute_canonical_sha256
 from app.services.locks import LockManager
 from app.services.projects import ProjectService
+from app.services.runtime_acceptance import (
+    runtime_assertion_issue,
+    runtime_scenario_has_invalid_expectation,
+)
 from app.services.task_context import build_task_minimal_context
 
 PILOT_GATE_LOCKED_KINDS = frozenset({"feature_slice", "integration_check", "final_release"})
@@ -550,6 +560,19 @@ def self_check_acceptance_scenarios(
                 passed = False
                 notes.append(f"阻断：比较运算符缺少右侧数值：{assertion}")
 
+        # Runtime assertions are executed by the browser comparator against
+        # literal JSON values.  A symbolic constant name in ``expected`` is a
+        # contract defect, not a candidate failure; reject it before freezing.
+        for index, step in enumerate(scenario.runtime_steps or [], start=1):
+            if getattr(step, "op", "") != "assert":
+                continue
+            issue = runtime_assertion_issue(step)
+            if issue:
+                passed = False
+                notes.append(
+                    f"阻断：运行验收第 {index} 步断言「{step.path}」无法直接执行：{issue}。"
+                )
+
         # Positive assertion vs explicit forbidden_events contradiction.
         for forb in scenario.forbidden_events:
             f_clean = forb.strip()
@@ -699,8 +722,285 @@ class L2Engine:
 
     # ---- Reads ----
 
+    def _latest_acceptance_inspection(
+        self, l2: L2State, receipt: MergeAndVerifyReceipt,
+    ) -> SliceInspectRecord | None:
+        """Find the positive human inspection bound to this exact merged artifact."""
+        receipt_version = int(receipt.artifact_version or receipt.snapshot_version or 0)
+        receipt_fingerprint = receipt.workspace_fingerprint or ""
+        for record in reversed(l2.slice_inspections):
+            if record.group_id != receipt.group_id or record.stale:
+                continue
+            if record.action not in ("approve", "skip", "switch_direct"):
+                continue
+            if receipt_version and record.snapshot_version != receipt_version:
+                continue
+            if (
+                receipt_fingerprint
+                and record.snapshot_fingerprint
+                and record.snapshot_fingerprint != receipt_fingerprint
+            ):
+                continue
+            return record
+        return None
+
+    def _resolve_superseded_technical_cases(
+        self,
+        project_id: str,
+        l2: L2State,
+        l3: Any,
+        *,
+        extra_receipts: list[MergeAndVerifyReceipt] | None = None,
+    ) -> list[AdjudicationCase]:
+        """Reconcile technical cases already superseded by successful execution.
+
+        This is deliberately driven by receipts and frozen-spec identity, not by
+        project/node names or timestamps inferred from UI state.
+        """
+        receipts = list(l3.receipts)
+        known_ids = {receipt.receipt_id for receipt in receipts if receipt.receipt_id}
+        for receipt in extra_receipts or []:
+            if not receipt.receipt_id or receipt.receipt_id not in known_ids:
+                receipts.append(receipt)
+                if receipt.receipt_id:
+                    known_ids.add(receipt.receipt_id)
+        resolved = resolve_superseded_technical_adjudications(l2, receipts)
+        changed: list[AdjudicationCase] = [case for case, _receipt in resolved]
+        resolved_ids = {case.case_id for case in changed}
+        for case, receipt in resolved:
+            self.event_bus.emit_event(
+                project_id=project_id,
+                layer="l2",
+                kind="adjudication_auto_resolved",
+                actor="L2 状态核销",
+                title="技术裁决已自动核销",
+                message=case.decision_note,
+                payload={
+                    "case_id": case.case_id,
+                    "trigger": case.trigger,
+                    "target_group_id": case.target_group_id,
+                    "receipt_id": receipt.receipt_id,
+                    "artifact_version": receipt.artifact_version,
+                    "workspace_fingerprint": receipt.workspace_fingerprint,
+                },
+            )
+        # Docked slices become mergeable before the human inspects them. When
+        # that inspection later arrives, append bound evidence to the already
+        # auto-resolved case (idempotently) without changing its resolution.
+        for case in l2.adjudication_cases:
+            if case.status != "resolved" or case.decided_by != "L2 自动核销":
+                continue
+            if "人工验收记录" in (case.decision_note or ""):
+                continue
+            for receipt in reversed(receipts):
+                if receipt.group_id != case.target_group_id:
+                    continue
+                if not is_authoritative_merged_receipt(receipt, l2.spec_version):
+                    continue
+                inspection = self._latest_acceptance_inspection(l2, receipt)
+                if inspection is None:
+                    continue
+                case.decision_note = (
+                    f"{case.decision_note} 人工验收记录 {inspection.record_id}"
+                    f"（{inspection.action}，版本 v{inspection.snapshot_version}）。"
+                )
+                case.last_updated_at = utc_now_iso()
+                if case.case_id not in resolved_ids:
+                    changed.append(case)
+                self.event_bus.emit_event(
+                    project_id=project_id,
+                    layer="l2",
+                    kind="adjudication_reconciliation_evidence",
+                    actor="L2 状态核销",
+                    title="技术裁决核销已关联人工复验",
+                    message=case.decision_note,
+                    payload={
+                        "case_id": case.case_id,
+                        "target_group_id": case.target_group_id,
+                        "receipt_id": receipt.receipt_id,
+                        "inspection_record_id": inspection.record_id,
+                    },
+                )
+                break
+        return changed
+
+    def reconcile_superseded_technical_adjudications(self, project_id: str) -> L2State:
+        """Self-heal stored L2 state left behind by an already successful L3 run."""
+        _, _, l2, l3 = self.projects.load_all(project_id)
+        resolved = self._resolve_superseded_technical_cases(project_id, l2, l3)
+        if not resolved:
+            return l2
+        if l2.status == "AWAITING_ADJUDICATION" and not any(
+            case.status == "open" for case in l2.adjudication_cases
+        ):
+            if any(node.status == "awaiting_inspect" for node in l2.nodes):
+                l2.status = "AWAITING_SLICE_INSPECT"
+            else:
+                l2.status = "AWAITING_RELEASE" if self._all_active_merged(l2) else "RUNNING"
+        return self.projects.save_l2(project_id, l2, expected_revision=l2.revision)
+
+    def _reconcile_shared_art_ownership_state(
+        self,
+        project_id: str,
+        l2: L2State,
+        l3: L3State,
+        bundle: Any,
+        *,
+        now: str | None = None,
+    ) -> L2State:
+        """Persist global art-asset ownership before contracts are dispatched.
+
+        A duplicate created by an older planner is repaired by making the
+        already materialised owner authoritative, removing the reused ID and
+        its conflicting scope from later editable art tasks, then refreezing
+        only the changed slice contracts. Re-running is a no-op.
+        """
+        if bundle is None:
+            return l2
+        removed = self._normalize_shared_art_asset_ownership(l2.nodes)
+        if not removed:
+            return l2
+        changed_ids = {item["reused_by_node_id"] for item in removed}
+        reconciled_at = now or utc_now_iso()
+        self._freeze_slice_contracts(
+            l2,
+            bundle,
+            now=reconciled_at,
+            registered_audio=self._project_audio_paths(project_id, l3),
+            node_ids=changed_ids,
+        )
+        l2 = self.projects.save_l2(
+            project_id, l2, current_layer="l2", expected_revision=l2.revision
+        )
+        contract_versions = {
+            node.node_id: int((node.slice_contract or {}).get("contract_version") or 0)
+            for node in l2.nodes if node.node_id in changed_ids
+        }
+        self.event_bus.emit_event(
+            project_id=project_id,
+            layer="l2",
+            kind="l2_shared_asset_ownership_reconciled",
+            actor="L2 资产归属核验器",
+            title="跨切片复用资产已归并到唯一产出切片",
+            message=(
+                "同一资产 ID 只保留一个冻结产出路径；后续切片按登记路径复用，"
+                "不再重复写入或改名。"
+            ),
+            payload={"reused_assets": removed, "contract_versions": contract_versions},
+        )
+        return l2
+
+    def _reconcile_unresolved_runtime_expectations(
+        self,
+        project_id: str,
+        l2: L2State,
+        l3: L3State,
+        bundle: Any,
+        *,
+        now: str | None = None,
+    ) -> L2State:
+        """Heal stale runtime scenarios whose expected values are not literals.
+
+        Runtime assertions compare the browser snapshot with the frozen JSON
+        value directly; they cannot evaluate a JavaScript constant name.  A
+        contract containing such a symbolic ``expected`` is therefore a
+        planning/freezing defect.  Re-running a candidate can never satisfy it.
+        Remove only those unrunnable runtime steps, keep the human-readable
+        steps and assertions for review, and re-freeze the affected slice
+        contracts so a fresh dispatch cannot inherit the broken assertion.
+        """
+        if bundle is None:
+            return l2
+        removed: list[dict[str, Any]] = []
+        affected_ids: set[str] = set()
+        for scenario in l2.acceptance_scenarios:
+            invalid_steps: list[dict[str, Any]] = []
+            for index, step in enumerate(scenario.runtime_steps or [], start=1):
+                issue = runtime_assertion_issue(step)
+                if issue:
+                    invalid_steps.append(
+                        {
+                            "index": index,
+                            "path": str(getattr(step, "path", "") or ""),
+                            "comparison": str(getattr(step, "comparison", "") or ""),
+                            "expected": getattr(step, "expected", None),
+                            "issue": issue,
+                        }
+                    )
+            if not invalid_steps:
+                continue
+            removed.append(
+                {
+                    "scenario_id": scenario.scenario_id,
+                    "title": scenario.title,
+                    "invalid_steps": invalid_steps,
+                }
+            )
+            scenario.runtime_steps = []
+            message = (
+                "运行验收断言包含未解析的符号或非数值期望，自动运行验收已撤回；"
+                "请将条款与冻结比较值确认为具体字面量，或改为人工/QA 验收。"
+            )
+            if message not in scenario.self_check_notes:
+                scenario.self_check_notes.append(message)
+            target_req_ids = set(scenario.target_req_ids or [])
+            for node in l2.nodes:
+                node_req_ids = set(node.req_ids)
+                for task in node.tasks:
+                    node_req_ids.update(task.req_ids or [])
+                if target_req_ids and target_req_ids & node_req_ids:
+                    affected_ids.add(node.node_id)
+        # Defense in depth: also detect a previously frozen copy that no longer
+        # matches (or predates) the healed top-level scenario list.
+        for node in l2.nodes:
+            for row in (node.slice_contract or {}).get("runtime_scenarios") or []:
+                try:
+                    frozen_scenario = AcceptanceScenario.model_validate(row)
+                except Exception:
+                    continue
+                if any(
+                    runtime_assertion_issue(step)
+                    for step in frozen_scenario.runtime_steps or []
+                ):
+                    affected_ids.add(node.node_id)
+                    break
+        if not removed and not affected_ids:
+            return l2
+        reconciled_at = now or utc_now_iso()
+        if affected_ids:
+            self._freeze_slice_contracts(
+                l2,
+                bundle,
+                now=reconciled_at,
+                registered_audio=self._project_audio_paths(project_id, l3),
+                node_ids=affected_ids,
+            )
+        l2 = self.projects.save_l2(
+            project_id, l2, current_layer="l2", expected_revision=l2.revision
+        )
+        self.event_bus.emit_event(
+            project_id=project_id,
+            layer="l2",
+            kind="l2_unresolved_runtime_expectations_reconciled",
+            actor="L2 运行验收条款核验器",
+            title="已撤回不可执行的符号期望并重冻受影响切片契约",
+            message=(
+                "运行验收期望值必须是可由浏览器直接比较的具体字面量；"
+                "未解析的源码常量不再下发，也不再作为候选返工证据。"
+            ),
+            payload={
+                "scenarios": removed,
+                "affected_node_ids": sorted(affected_ids),
+            },
+        )
+        return l2
+
+    def reconcile_before_dispatch(self, project_id: str) -> L2State:
+        """Return the authoritative, self-healed L2 state before any dispatch."""
+        return self.get_state(project_id)
+
     def get_state(self, project_id: str) -> L2State:
-        _, _, l2, _ = self.projects.load_all(project_id)
+        _, l1, l2, l3 = self.projects.load_all(project_id)
         # ST-02: an approved plan is the only valid basis for RUNNING. Legacy
         # rows that were forced back to RUNNING without gate-2 approval heal to
         # the approval gate instead of letting execution bypass the human gate.
@@ -712,6 +1012,20 @@ class L2Engine:
         ):
             l2.status = "AWAITING_PLAN_APPROVAL"
             l2 = self.projects.save_l2(project_id, l2, expected_revision=l2.revision)
+        # A poll can arrive after L3 finished a retry whose writeback was lost or
+        # persisted before this rule existed. Reconcile before projecting state.
+        l2 = self.reconcile_superseded_technical_adjudications(project_id)
+        # Older plans could freeze the same SVG asset under two slices with
+        # different local write scopes. That is a planning conflict, not an
+        # art-rework loop: heal it once at the authoritative source.
+        if l1.frozen_bundle is not None:
+            l2 = self._reconcile_shared_art_ownership_state(
+                project_id, l2, l3, l1.frozen_bundle
+            )
+            l2 = self._reconcile_unresolved_runtime_expectations(
+                project_id, l2, l3, l1.frozen_bundle
+            )
+        project_open_adjudication_options(l2, l1.frozen_bundle, l3.receipts)
         return l2
 
     # ---- 0-Token Handshake Security Check ----
@@ -880,7 +1194,7 @@ class L2Engine:
             operation="垂直切片排期规划",
             actor="L2 架构师",
         ):
-            row, l1, l2, _ = self.projects.load_all(project_id)
+            row, l1, l2, l3 = self.projects.load_all(project_id)
             if l1.frozen_bundle is None or not l2.handshake_passed:
                 raise WorkbenchError("L2_HANDSHAKE_FAILED", meaning="请先通过 L1 冻结包交接安检。")
             if not l2.selected_engine:
@@ -926,6 +1240,16 @@ class L2Engine:
                     bundle, plugin, slot_calibrations
                 )
 
+            # Preserve previously frozen slice contracts so an unchanged slice
+            # keeps its contract_version/digest/frozen_at across plan rebuilds.
+            old_slice_contracts = {
+                n.node_id: copy.deepcopy(n.slice_contract)
+                for n in l2.nodes
+                if isinstance(n.slice_contract, dict)
+            }
+            # Asset IDs are global manifest keys. Keep one canonical producer
+            # across all slices; later slices reuse it by registered path.
+            self._normalize_shared_art_asset_ownership(nodes, old_slice_contracts)
             # Verify zero unauthorized write scope overlap (except shared asset_manifest.json).
             self._verify_exclusive_write_scopes(nodes)
 
@@ -983,13 +1307,6 @@ class L2Engine:
                 nodes=nodes,
             )
 
-            # Preserve previously frozen slice contracts so an unchanged slice
-            # keeps its contract_version/digest/frozen_at across plan rebuilds.
-            old_slice_contracts = {
-                n.node_id: copy.deepcopy(n.slice_contract)
-                for n in l2.nodes
-                if isinstance(n.slice_contract, dict)
-            }
             l2.nodes = nodes
             l2.edges = edges
             l2.schedule = schedule
@@ -1005,6 +1322,7 @@ class L2Engine:
                 bundle,
                 now=utc_now_iso(),
                 previous_contracts=old_slice_contracts,
+                registered_audio=self._project_audio_paths(project_id, l3),
             )
             # ST-02: regenerating a plan always invalidates any previous gate-2 approval
             # and any earlier human decision bound to the old plan snapshot.
@@ -1152,7 +1470,11 @@ class L2Engine:
         # (legacy plans without one get contract_version=1 at approval time;
         # unchanged slices reuse their previously frozen contract).
         if l1.frozen_bundle is not None:
-            self._freeze_slice_contracts(l2, l1.frozen_bundle, now=l2.plan_approved_at)
+            self._normalize_shared_art_asset_ownership(l2.nodes)
+            self._freeze_slice_contracts(
+                l2, l1.frozen_bundle, now=l2.plan_approved_at,
+                registered_audio=self._project_audio_paths(project_id, l3),
+            )
 
         # Strictly unlock ONLY Wave 0 foundation; keep Wave 2+ locked behind pilot slice gate.
         for node in l2.nodes:
@@ -1509,6 +1831,7 @@ class L2Engine:
                     )
                 self._unlock_ready_nodes(l2)
                 l2.slice_inspections.append(record)
+                self._resolve_superseded_technical_cases(project_id, l2, l3)
                 self._recompute_schedule(l2, time_budget)
                 sync_budget_ledger(l2, time_budget, event_kind="checkpoint", source=f"slice_inspect:{req.action}")
                 emitted_kind = "slice_inspected"
@@ -1846,7 +2169,8 @@ class L2Engine:
         # The raw tweak requirement and its clause are part of the frozen slice
         # contract: the digest/version must change with this substantive edit.
         node.slice_contract = self._freeze_slice_contract(
-            l2, node, bundle, node.tasks, order.created_at
+            l2, node, bundle, node.tasks, order.created_at,
+            self._project_audio_paths(project_id, l3),
         )
         node.status = "dirty"
         node.execution_mode = "micro_tweak"
@@ -1970,10 +2294,11 @@ class L2Engine:
             operation="发起紧急裁决",
             actor="紧急裁决室",
         ):
-            row, _, l2, _ = self.projects.load_all(project_id)
+            row, l1, l2, l3 = self.projects.load_all(project_id)
             base_revision = l2.revision
             time_budget = float(row["time_budget_minutes"])
             if req.client_request_id and self.projects.find_decision_by_request(project_id, req.client_request_id) is not None:
+                project_open_adjudication_options(l2, l1.frozen_bundle, l3.receipts)
                 return l2
             if req.expected_revision is not None and int(req.expected_revision) != int(l2.revision):
                 raise WorkbenchError("STATE_CONFLICT", layer="l2", meaning="项目状态已变化，请刷新后重试。")
@@ -1982,6 +2307,7 @@ class L2Engine:
                 l2.status = "AWAITING_ADJUDICATION"
                 if project_budget_blocked(l2, time_budget):
                     await self._ensure_budget_adjudication(project_id, l2, time_budget)
+                project_open_adjudication_options(l2, l1.frozen_bundle, l3.receipts)
                 return self.projects.save_l2(project_id, l2, expected_revision=base_revision)
             await self._open_adjudication_case(
                 project_id=project_id,
@@ -2030,6 +2356,7 @@ class L2Engine:
         base_revision = l2.revision
         base_l3_revision = l3.revision
         time_budget = float(row["time_budget_minutes"])
+        project_open_adjudication_options(l2, l1.frozen_bundle, l3.receipts)
         # CON-06: identical retry with the same client_request_id returns the
         # original result even when expected_revision is stale after the commit.
         if req.client_request_id:
@@ -2056,11 +2383,11 @@ class L2Engine:
                     layer="l2",
                     meaning="方案 D 必须由人类明确填写大于 0 的追加预算（authorized_extra_minutes），或勾选不限额（unlimited）。",
                 )
-        if req.option_id == "B_revise_spec" and not note:
+        if req.option_id in ("B_revise_spec", "C_scope_tradeoff") and not note:
             raise WorkbenchError(
                 "VALIDATION_ERROR",
                 layer="l2",
-                meaning="方案 B 必须在 decision_note 中写明受控改案的修订要求。",
+                meaning="受控改案必须在裁决批注中写明修订要求和验收标准。",
             )
 
         node_map = {n.node_id: n for n in l2.nodes}
@@ -2079,10 +2406,11 @@ class L2Engine:
                 if node is None or node.status == "cut":
                     continue
                 node.status = "dirty"
-                node.requirement_summary = self._append_requirement_note(
-                    node.requirement_summary, f"[绕行方案] {note or option.description}"
-                )
-                node.human_outcome = "workaround"
+                if option.workaround_mode:
+                    node.requirement_summary = self._append_requirement_note(
+                        node.requirement_summary, f"[绕行方案] {note or option.description}"
+                    )
+                    node.human_outcome = "workaround"
                 node.human_decision_at = now
                 node.human_decision_actor = req.director_name
                 touched_node_ids.add(nid)
@@ -2091,13 +2419,8 @@ class L2Engine:
         elif req.option_id in ("B_revise_spec", "C_scope_tradeoff"):
             revision_note = note
             if req.option_id == "C_scope_tradeoff":
-                # C authorizes the same controlled revision as B and pays
-                # for it by cutting the listed side slices. Both changes
-                # become visible together after the revision is validated.
-                repair = next((o.description for o in case.options if o.option_id == "B_revise_spec"), "")
-                revision_note = "\n".join(filter(None, [
-                    case.problem_statement, f"采用配套的定向修订：{repair}" if repair else "", note,
-                ]))
+                # The selected cut list is already authorized separately.
+                # Pass only the director's concrete revision to L1.
                 for nid in option.cut_node_ids:
                     node = node_map.get(nid)
                     if node is None:
@@ -2112,19 +2435,10 @@ class L2Engine:
             target = node_map.get(case.target_group_id)
             affected_req_ids: list[str] = []
             if target is not None:
+                known_req_ids = self._bundle_reqs_by_id(l1.frozen_bundle)
                 for rid in target.req_ids:
-                    if rid not in affected_req_ids:
+                    if rid in known_req_ids and rid not in affected_req_ids:
                         affected_req_ids.append(rid)
-            if not affected_req_ids:
-                for nid in option.dirty_node_ids:
-                    if nid not in node_map or node_map[nid].status == "cut":
-                        continue
-                    node = node_map.get(nid)
-                    if node is None:
-                        continue
-                    for rid in node.req_ids:
-                        if rid not in affected_req_ids:
-                            affected_req_ids.append(rid)
             if not affected_req_ids:
                 raise WorkbenchError(
                     "VALIDATION_ERROR",
@@ -2164,6 +2478,7 @@ class L2Engine:
             l2.spec_version = new_version
             l2.spec_sha256 = new_sha
             l2.acceptance_scenarios = scenarios
+            registered_audio = self._project_audio_paths(project_id, l3)
             if not plan_was_approved:
                 l2.plan_approved_at = ""
                 l2.plan_approved_by = ""
@@ -2184,11 +2499,6 @@ class L2Engine:
                 # REV-04: refresh the node requirement summary from the new bundle
                 # so downstream prompts/tests see the new requirement text in full.
                 self._refresh_node_requirement_summary(node, bundle)
-                # Freeze the revised slice contract against the new spec/revision
-                # and rebuilt tasks (version/digest change with substantive edits).
-                node.slice_contract = self._freeze_slice_contract(
-                    l2, node, bundle, node.tasks, now
-                )
                 if node.status in ("merged", "awaiting_inspect", "blocked"):
                     node.status = "dirty"
                 elif node.status in ("ready",):
@@ -2211,6 +2521,24 @@ class L2Engine:
                     l2.pilot_gate_passed = False
                 touched_node_ids.add(nid)
                 l3_dirty_node_ids.add(nid)
+            # Revision may rebuild art tasks from L1 references. Re-apply the
+            # global single-producer rule before freezing, then freeze every
+            # dirty/affected node against the new spec/revision.
+            normalized_reuse = self._normalize_shared_art_asset_ownership(l2.nodes)
+            refreeze_ids = {
+                nid for nid in (
+                    set(dirty_ids) | {item["reused_by_node_id"] for item in normalized_reuse}
+                )
+                if nid in node_map and node_map[nid].status != "cut"
+            }
+            for item in normalized_reuse:
+                l3_dirty_node_ids.add(item["reused_by_node_id"])
+                touched_node_ids.add(item["reused_by_node_id"])
+            for nid in refreeze_ids:
+                node = node_map[nid]
+                node.slice_contract = self._freeze_slice_contract(
+                    l2, node, bundle, node.tasks, now, registered_audio,
+                )
             # Affected merged nodes are re-executed; untouched merged nodes stay merged.
             self._mark_l3_records_stale(l3, l3_dirty_node_ids, stale_reason, now)
             if l3_dirty_node_ids:
@@ -2318,7 +2646,7 @@ class L2Engine:
             sync_budget_ledger(l2, time_budget)
             limit_now = ledger_now.effective_authorized()
             target_total = float(option.new_authorized_minutes)
-            if limit_now is None or target_total > limit_now:
+            if limit_now is not None and target_total > limit_now:
                 authorize_budget(
                     l2,
                     time_budget,
@@ -2856,12 +3184,16 @@ class L2Engine:
             raise WorkbenchError("INVALID_STATE", layer="l2", meaning="尚未选择交付引擎，无法执行构建冒烟校验。")
         plugin = self.plugins.get_engine(l2.selected_engine)
         workspace = Path(l3.workspace_dir) if l3.workspace_dir else (self.settings.workspaces_dir / project_id)
-        return plugin.verify_build_and_replay(workspace, l2.acceptance_scenarios)
+        executable = [
+            scenario for scenario in l2.acceptance_scenarios
+            if not runtime_scenario_has_invalid_expectation(scenario)
+        ]
+        return plugin.verify_build_and_replay(workspace, executable)
 
     # ---- Cross-layer methods for L3 ----
 
     def next_ready_wave_packages(self, project_id: str) -> list[WaveTaskPackage]:
-        row, l1, l2, _ = self.projects.load_all(project_id)
+        row, l1, l2, l3 = self.projects.load_all(project_id)
         if l2.status != "RUNNING":
             return []
 
@@ -2884,12 +3216,27 @@ class L2Engine:
                 ready_nodes.append(node)
 
         ready_nodes.sort(key=lambda n: (n.priority_rank, n.wave_index, n.node_id))
-        return [self._build_package_from_state(row, l1, l2, node) for node in ready_nodes]
+        workspace = self._project_workspace(project_id, l3)
+        registered = self._registered_audio_paths(workspace)
+        available_ids = {aid for aid, path in registered.items() if (workspace / path).is_file()}
+        claimed_ids: set[str] = set()
+        packages: list[WaveTaskPackage] = []
+        for node in ready_nodes:
+            package = self._build_package_from_state(row, l1, l2, node, registered)
+            audio_ids = {item["asset_id"] for item in (package.slice_contract or {}).get("audio_assets", [])}
+            needs_registration = audio_ids - available_ids
+            # Sandboxes are forked before any merge. Only one of the ready
+            # packages may produce a missing shared asset in this batch.
+            if needs_registration & claimed_ids:
+                continue
+            claimed_ids.update(needs_registration)
+            packages.append(package)
+        return packages
 
     def build_wave_task_package(self, project_id: str, group_id: str) -> WaveTaskPackage:
-        row, l1, l2, _ = self.projects.load_all(project_id)
+        row, l1, l2, l3 = self.projects.load_all(project_id)
         node = self._require_node(l2, group_id)
-        return self._build_package_from_state(row, l1, l2, node)
+        return self._build_package_from_state(row, l1, l2, node, self._project_audio_paths(project_id, l3))
 
     def _bind_merged_candidate(
         self,
@@ -2957,7 +3304,7 @@ class L2Engine:
         *,
         persist: bool = True,
     ) -> L2State:
-        row, _, l2, l3_loaded = self.projects.load_all(project_id)
+        row, l1, l2, l3_loaded = self.projects.load_all(project_id)
         receipt_key = self._receipt_dedup_key(receipt)
         if receipt_key in l2.applied_receipt_ids:
             # Idempotency (CON-06): the same receipt may arrive twice (the atomic
@@ -2987,6 +3334,7 @@ class L2Engine:
             )
             if pending:
                 pending.problem_statement = pending.snapshot.error_summary = err_summary
+                pending.options = available_adjudication_options(l2, pending, l1.frozen_bundle, receipt)
                 pending.last_updated_at = utc_now_iso()
                 l2.status = "AWAITING_ADJUDICATION"
             else:
@@ -2998,6 +3346,7 @@ class L2Engine:
                     problem_statement=err_summary,
                     target_group_id=node.node_id,
                     time_budget_minutes=time_budget,
+                    failure_receipt=receipt,
                 )
             # BUD-03/06: checkpoint after a failed slice; a budget shock is
             # merged into the already-open case rather than asked twice.
@@ -3014,17 +3363,13 @@ class L2Engine:
             )
 
         if receipt.merged:
-            runtime_verified = any(
-                check.name.startswith("runtime_") and check.passed
-                for check in receipt.mechanical_checks
-            ) and all(check.passed for check in receipt.mechanical_checks)
-            if runtime_verified and receipt.source_spec_version == l2.spec_version:
-                for case in l2.adjudication_cases:
-                    if case.status != "open" or case.trigger != "l3_circuit_breaker" or case.target_group_id != node.node_id:
-                        continue
-                    case.status = "resolved"
-                    case.resolved_at = case.last_updated_at = utc_now_iso()
-                    case.decision_note = "定向返工已通过运行复验并合流，技术阻塞已解除。"
+            # A technically blocked implementation is superseded only by a
+            # later, spec-matched merge that passed every hard check and QA.
+            # The human slice inspection (when docked) is linked as evidence
+            # separately below; no synthetic user option is recorded here.
+            self._resolve_superseded_technical_cases(
+                project_id, l2, l3_loaded, extra_receipts=[receipt]
+            )
             self._record_micro_tweak_results(l2, node, receipt, l3_loaded)
             # CON-05: bind merged_artifact_version / merged_candidate_* for BOTH
             # the docked awaiting-inspect path and the plain merged path.
@@ -4792,6 +5137,9 @@ class L2Engine:
                 assertions = [step for step in scenario.runtime_steps if step.op == "assert"]
                 if not scenario.runtime_steps:
                     continue
+                runtime_issues = [
+                    runtime_assertion_issue(step) for step in assertions
+                ]
                 invalid = not assertions or any(
                     step.requirement_id not in scenario.target_req_ids
                     or step.requirement_id not in requirements
@@ -4802,10 +5150,16 @@ class L2Engine:
                         for number in re.findall(r"(?<![\w.])-?\d+(?:\.\d+)?", step.criterion, flags=re.ASCII)
                     ))
                     for step in assertions
-                )
+                ) or any(runtime_issues)
                 if invalid:
                     scenario.runtime_steps = []
-                    scenario.self_check_notes.append("实测断言依据不足，需确认条款与比较值后再转为自动验收。")
+                    if any(runtime_issues):
+                        scenario.self_check_notes.append(
+                            "运行验收期望值含未解析符号或类型不匹配，已退出自动验收；"
+                            "需确认条款与比较值并冻结为具体字面量后再转为自动验收。"
+                        )
+                    else:
+                        scenario.self_check_notes.append("实测断言依据不足，需确认条款与比较值后再转为自动验收。")
             return scenarios
 
         # Mock mode: deterministic scenarios directly derived from frozen bundle.
@@ -5102,19 +5456,13 @@ class L2Engine:
                     "\n\n【上一轮裁决方案未通过 0-Token 校验，请逐条修正后重新输出完整 3 套方案】\n"
                     + "\n".join(f"- {item}" for item in errors)
                 )
-            try:
-                payload, _meta = await self.llm_client.invoke_structured(
-                    slot="architect",
-                    schema=_AdjudicationPlanLLMOutput,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    project_id=project_id,
-                )
-            except WorkbenchError as err:
-                self.projects.record_model_failure_attention(
-                    project_id, layer="l2", slot="architect", error=err
-                )
-                raise
+            payload, _meta = await self.llm_client.invoke_structured(
+                slot="architect",
+                schema=_AdjudicationPlanLLMOutput,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                project_id=project_id,
+            )
             output = (
                 payload
                 if isinstance(payload, _AdjudicationPlanLLMOutput)
@@ -5146,20 +5494,15 @@ class L2Engine:
                 message="；".join(errors)[:500],
                 payload={"attempt": attempt + 1, "errors": errors},
             )
-        failure = WorkbenchError(
+        raise WorkbenchError(
             "L2_ADJUDICATION_PLAN_INVALID",
             layer="l2",
             meaning=(
                 "架构师 AI 连续 3 轮未通过裁决方案 0-Token 校验："
                 + "；".join(last_errors)[:300]
             ),
-            action="请检查模型输出后重试，项目已冻结波次派发等待裁决。",
             details={"errors": last_errors},
         )
-        self.projects.record_model_failure_attention(
-            project_id, layer="l2", slot="architect", error=failure
-        )
-        raise failure
 
     @staticmethod
     def _validate_adjudication_plan_output(
@@ -5195,6 +5538,7 @@ class L2Engine:
         problem_statement: str,
         target_group_id: str,
         time_budget_minutes: float = 0.0,
+        failure_receipt: MergeAndVerifyReceipt | None = None,
     ) -> AdjudicationCase:
         # Step 1: Freeze dispatch immediately.
         l2.status = "AWAITING_ADJUDICATION"
@@ -5215,23 +5559,30 @@ class L2Engine:
         seed_ids = {resolved_target} if resolved_target and resolved_target in node_map else set()
         dirty_ids, reusable_ids = compute_transitive_dirty_nodes(seed_ids, l2.nodes, l2.edges)
 
-        # Candidate cut nodes for Option C (prefer non-core, non-merged feature slices).
-        cut_candidates = [
-            n
-            for n in l2.nodes
-            if n.kind == "feature_slice" and n.status not in ("cut", "merged") and not n.is_core
-        ]
-        if not cut_candidates:
-            cut_candidates = [
-                n for n in l2.nodes if n.kind == "feature_slice" and n.status not in ("cut", "merged")
-            ]
-        cut_node_ids = [cut_candidates[-1].node_id] if cut_candidates else []
+        row_meta, l1, _, l3 = self.projects.load_all(project_id)
+        if failure_receipt is None and trigger in ("l3_circuit_breaker", "time_budget_overrun"):
+            failure_receipt = next((
+                receipt for receipt in reversed(l3.receipts)
+                if receipt.group_id == resolved_target and receipt.receipt_kind != "placeholder"
+            ), None)
+        target = node_map.get(resolved_target)
+        technical = is_technical_adjudication(trigger, target, failure_receipt)
+        structural_request = trigger in ("player_revision_request", "scope_guard_violation") and bool(
+            _revision_structural_intent(problem_statement)
+        )
+        can_revise = bool(
+            not technical and not structural_request and target and target.status != "cut"
+            and self._bundle_reqs_by_id(l1.frozen_bundle).keys() & set(target.req_ids)
+        )
+        cut_candidates = eligible_adjudication_cut_ids(l2, resolved_target) if can_revise else set()
+        eligible_cut_ids = [node.node_id for node in l2.nodes if node.node_id in cut_candidates]
+        cut_node_ids = eligible_cut_ids[-1:]
         cut_saved = round(sum(node_map[nid].est_minutes for nid in cut_node_ids if nid in node_map), 2)
 
         target_est = node_map[resolved_target].est_minutes if resolved_target in node_map else 2.0
         dirty_est = sum(node_map[nid].est_minutes for nid in dirty_ids if nid in node_map)
 
-        a_delta = round(max(1.0, min(3.0, target_est * 0.4)), 1)
+        a_delta = round(max(0.5, target_est) if technical else max(1.0, min(3.0, target_est * 0.4)), 1)
         b_delta = round(max(2.0, dirty_est * 0.75 + 1.5), 1)
         c_delta = round(b_delta - cut_saved, 1)
 
@@ -5255,21 +5606,7 @@ class L2Engine:
             error_summary=problem_statement,
         )
 
-        ai_text_by_id: dict[str, _AdjudicationOptionText] = {}
-        ai_plan: _AdjudicationPlanLLMOutput | None = None
-        row_meta = (
-            self.db.get_project_row(project_id)
-            if hasattr(self.db, "get_project_row")
-            else None
-        )
-        execution_mode = str((row_meta or {}).get("execution_mode") or "mock")
-        if execution_mode == "real":
-            eligible_cut_ids = [
-                node.node_id
-                for node in l2.nodes
-                if node.kind == "feature_slice"
-                and node.status not in ("cut", "merged")
-            ]
+        if row_meta.get("execution_mode") == "real" and eligible_cut_ids:
             try:
                 ai_plan = await self._generate_adjudication_plan_with_architect(
                     project_id=project_id,
@@ -5287,134 +5624,67 @@ class L2Engine:
                     limit_floor=limit_floor,
                     elapsed=elapsed,
                 )
-            except WorkbenchError:
-                l2.status = "AWAITING_ADJUDICATION"
-                self.projects.save_l2(project_id, l2)
-                raise
-            ai_text_by_id = {item.option_id: item for item in ai_plan.options}
-            cut_node_ids = [
-                cid.strip()
-                for cid in dict.fromkeys(ai_plan.cut_node_ids)
-                if cid.strip()
-            ]
-            cut_saved = round(
-                sum(node_map[nid].est_minutes for nid in cut_node_ids if nid in node_map),
-                2,
-            )
-            c_delta = round(b_delta - cut_saved, 1)
-            c_projected = round(max(base_projected + b_delta - cut_saved, elapsed), 2)
+            except WorkbenchError as error:
+                self.event_bus.emit_event(
+                    project_id=project_id, layer="l2", kind="adjudication_architect_plan_unavailable",
+                    actor="紧急裁决室", title="使用已校验的支线清单生成裁决",
+                    message=error.meaning, payload={"cut_node_ids": cut_node_ids},
+                )
+            else:
+                cut_node_ids = list(dict.fromkeys(cid.strip() for cid in ai_plan.cut_node_ids if cid.strip()))
+                cut_saved = round(sum(node_map[nid].est_minutes for nid in cut_node_ids), 2)
+                c_delta = round(b_delta - cut_saved, 1)
+                c_projected = round(max(base_projected + b_delta - cut_saved, elapsed), 2)
 
-        # Step 3: quantified time-bill options. Every option states projected
-        # total cost, what is kept, what is lost and whether re-acceptance is needed.
-        # BUD-07: budget inquiries must offer "add explicit budget", "cut/defer
-        # scope", "change approach", and "pause or stop". Non-budget triggers keep
-        # the classic 3-option A/B/C decision unless a real overrun is present.
-        budget_involved = trigger == "time_budget_overrun" or overrun_now > 0
-        a_text = ai_text_by_id.get("A_workaround")
-        b_text = ai_text_by_id.get("B_revise_spec")
-        c_text = ai_text_by_id.get("C_scope_tradeoff")
+        # Render the actions implemented by the decision handler. The model can
+        # rank eligible cuts, but its prose cannot authorize additional actions.
+        budget_involved = limit_now is not None and (overrun_now > 0 or trigger == "time_budget_overrun")
         classic_options = [
             AdjudicationOption(
                 option_id="A_workaround",
-                title=(a_text.title.strip() if a_text else "方案 A · 保工期绕行"),
-                description=(
-                    a_text.description.strip()
-                    if a_text
-                    else "不改动冻结策划案，通过现有参数与表现层微调逼近诉求。"
-                ),
+                title="方案 A · 按现行策划重做",
+                description="按现行冻结契约重新派发并验收此切片。",
                 delta_minutes=a_delta,
                 dirty_node_ids=sorted(seed_ids),
                 reusable_node_ids=reusable_for_a,
                 cut_node_ids=[],
-                tradeoff_note=(
-                    a_text.tradeoff_note.strip()
-                    if a_text
-                    else "改动最小、不升版，但可能仅实现部分理想效果。"
-                ),
-                keeps=(
-                    a_text.keeps.strip()
-                    if a_text
-                    else "冻结策划案的范围与核心规则、已合流切片全部保留"
-                ),
-                loses=(
-                    a_text.loses.strip()
-                    if a_text
-                    else "部分理想效果（仅能以现有参数逼近诉求）"
-                ),
+                tradeoff_note="重新验收该切片，改动须符合现行冻结契约。",
+                keeps="冻结策划案及其他已合流切片",
+                loses="投入本次重做的时间",
                 requires_reacceptance=True,
                 projected_total_minutes=a_projected,
-                new_authorized_minutes=round(max(limit_floor, a_projected), 2),
+                new_authorized_minutes=round(max(limit_floor, a_projected), 2) if limit_now is not None else None,
                 workaround_mode=True,
             ),
             AdjudicationOption(
                 option_id="B_revise_spec",
-                title=(b_text.title.strip() if b_text else "方案 B · 定向修订策划案"),
-                description=(
-                    b_text.description.strip()
-                    if b_text
-                    else "签发受控改案单升版至 v1.x，仅标脏依赖受影响切片，未变已合流切片 100% 复用。"
-                ),
+                title="方案 B · 定向修订策划案",
+                description="按裁决批注修订目标切片已冻结需求的标题、描述或验收标准。修订验证通过后升版并重新验收受影响切片。",
                 delta_minutes=b_delta,
                 dirty_node_ids=dirty_ids,
                 reusable_node_ids=reusable_ids,
                 cut_node_ids=[],
-                tradeoff_note=(
-                    b_text.tradeoff_note.strip()
-                    if b_text
-                    else f"精准满足诉求并保证策划案一致，预计新增 {b_delta:.1f} 分钟。"
-                ),
-                keeps=(
-                    b_text.keeps.strip()
-                    if b_text
-                    else "完整满足诉求，未受影响已合流切片 100% 复用"
-                ),
-                loses=(
-                    b_text.loses.strip()
-                    if b_text
-                    else "新增修订与返工耗时，需复核受影响的方案与产物"
-                ),
+                tradeoff_note=f"预计新增 {b_delta:.1f} 分钟，批注需明确改法与验收标准。",
+                keeps="未受影响的已合流切片",
+                loses="新增修订与返工耗时，需复核受影响的方案与产物",
                 requires_reacceptance=True,
                 projected_total_minutes=b_projected,
-                new_authorized_minutes=round(max(limit_floor, b_projected), 2),
+                new_authorized_minutes=round(max(limit_floor, b_projected), 2) if limit_now is not None else None,
             ),
             AdjudicationOption(
                 option_id="C_scope_tradeoff",
-                title=(c_text.title.strip() if c_text else "方案 C · 置换减重保总期"),
-                description=(
-                    "执行方案 B 的受控修订，同时裁剪本方案列出的非核心支线。修订与裁剪将一起提交。"
-                    if cut_node_ids
-                    else "执行方案 B 的受控修订。当前没有可裁剪的非核心支线。"
-                ),
+                title="方案 C · 修订并裁减支线",
+                description="按批注执行方案 B 的受控修订，同时裁减列出的非核心支线。修订与裁减一起提交。",
                 delta_minutes=c_delta,
-                dirty_node_ids=sorted(seed_ids),
+                dirty_node_ids=dirty_ids,
                 reusable_node_ids=reusable_ids,
                 cut_node_ids=cut_node_ids,
-                tradeoff_note=(
-                    c_text.tradeoff_note.strip()
-                    if c_text
-                    else (
-                        f"裁剪 {', '.join(cut_node_ids)} 可节省 {cut_saved:.1f} 分钟以保护总工期。"
-                        if cut_node_ids
-                        else "当前无可裁支线，工期按修订后的切片重新估算。"
-                    )
-                ),
-                keeps=(
-                    c_text.keeps.strip()
-                    if c_text
-                    else "本次调整诉求与核心交付，已合流切片保留"
-                ),
-                loses=(
-                    c_text.loses.strip()
-                    if c_text
-                    else (
-                        f"裁减非核心范围：{', '.join(cut_node_ids)}"
-                        if cut_node_ids
-                        else "需复核受修订影响的方案与产物"
-                    )
-                ),
+                tradeoff_note=f"裁减支线预计节省 {cut_saved:.1f} 分钟，批注需明确改法与验收标准。",
+                keeps="核心交付及未受影响的已合流切片",
+                loses=f"裁减非核心范围：{', '.join(cut_node_ids)}",
                 requires_reacceptance=True,
                 projected_total_minutes=c_projected,
-                new_authorized_minutes=(round(max(limit_floor, c_projected), 2) if budget_involved else None),
+                new_authorized_minutes=round(max(limit_floor, c_projected), 2) if limit_now is not None else None,
             ),
         ]
         budget_options = [
@@ -5422,7 +5692,8 @@ class L2Engine:
                 option_id="D_add_budget",
                 title="方案 D · 追加预算继续",
                 description=(
-                    "保持原策划案与范围不变，由人类追加预算授权覆盖当前预计超支后继续按计划执行。"
+                    "由人类追加预算授权覆盖预计超支后按现行计划继续。"
+                    if overrun_now > 0 else "由人类明确追加分钟数或设为不限时，继续按现行计划执行。"
                 ),
                 delta_minutes=round(max(overrun_now, 0.0), 2),
                 dirty_node_ids=[],
@@ -5430,19 +5701,20 @@ class L2Engine:
                 cut_node_ids=[],
                 tradeoff_note=(
                     f"当前预计总耗时 {base_projected:.1f} 分钟，已授权 {limit_floor:.1f} 分钟，"
-                    f"超出 {overrun_now:.1f} 分钟；追加授权后不裁范围、不降质量，但总耗时与成本上升。"
+                    f"超出 {overrun_now:.1f} 分钟。"
+                    if overrun_now > 0 else "当前预计工期在授权内。追加预算会提高可投入的上限。"
                 ),
                 keeps="原计划范围、质量目标与全部已合流切片",
                 loses="总耗时与成本上升（需追加预算授权）",
                 requires_reacceptance=False,
                 projected_total_minutes=base_projected,
-                new_authorized_minutes=round(max(limit_floor, base_projected), 2),
+                new_authorized_minutes=base_projected if overrun_now > 0 else None,
             ),
             AdjudicationOption(
                 option_id="E_pause_or_stop",
-                title="方案 E · 暂停或终止",
+                title="方案 E · 暂停派发",
                 description=(
-                    "立即暂停全部新波次派发并保留当前已合流交付物，不再产生未授权投入；由人类稍后决定继续或终止。"
+                    "立即暂停全部新波次派发，保留当前已合流交付物与工作区，以便稍后恢复。"
                 ),
                 delta_minutes=0.0,
                 dirty_node_ids=[],
@@ -5456,7 +5728,9 @@ class L2Engine:
                 new_authorized_minutes=None,
             ),
         ]
-        options = classic_options + (budget_options if budget_involved else [])
+        options = (classic_options if can_revise else classic_options[:1]) + (
+            budget_options if budget_involved else budget_options[1:]
+        )
 
         case = AdjudicationCase(
             case_id=f"adj_{uuid.uuid4().hex[:8]}",
@@ -5486,6 +5760,7 @@ class L2Engine:
                 else []
             ),
         )
+        case.options = available_adjudication_options(l2, case, l1.frozen_bundle, failure_receipt)
         l2.adjudication_cases.append(case)
         self.event_bus.emit_event(
             project_id=project_id,
@@ -5493,12 +5768,12 @@ class L2Engine:
             kind="adjudication_opened",
             actor="紧急裁决室",
             title=f"已开启 L2 紧急裁决：{title}",
-            message=f"已冻结新波次派发并生成 {len(options)} 套时间账单方案，请拍板决定。",
+            message=f"已冻结新波次派发，当前有 {len(case.options)} 套可执行方案。",
             payload={
                 "case_id": case.case_id,
                 "trigger": trigger,
                 "target_group_id": resolved_target,
-                "option_count": len(options),
+                "option_count": len(case.options),
                 "budget": case.budget.model_dump(mode="json"),
             },
         )
@@ -5619,11 +5894,8 @@ class L2Engine:
         if e_option is None:
             e_option = AdjudicationOption(
                 option_id="E_pause_or_stop",
-                title="方案 E · 暂停或终止",
-                description=(
-                    "立即暂停全部新波次派发并保留当前已合流交付物，不再产生未授权投入；"
-                    "由人类稍后决定继续或终止。"
-                ),
+                title="方案 E · 暂停派发",
+                description="立即暂停全部新波次派发，保留当前已合流交付物与工作区，以便稍后恢复。",
                 delta_minutes=0.0,
                 dirty_node_ids=[],
                 reusable_node_ids=[n.node_id for n in l2.nodes if n.status == "merged"],
@@ -5687,6 +5959,135 @@ class L2Engine:
         clean = re.sub(r"[^A-Za-z0-9_.-]", "_", default_stem) or "asset"
         return f"{default_dir}/{clean}{ext_l}"
 
+    @classmethod
+    def _normalize_shared_art_asset_ownership(
+        cls,
+        nodes: list[TaskGraphNode],
+        previous_contracts: dict[str, Any] | None = None,
+    ) -> list[dict[str, str]]:
+        """Keep one producer for every art asset across the whole plan.
+
+        L1 may legitimately reference an existing asset from several slices
+        (for example a shared character or animation).  Asset IDs are global
+        manifest keys, so an already materialised slice (or, for a new plan,
+        the earliest planned slice) is the sole art producer of that ID.
+        Later slices reuse the registered file by reference and must not list
+        the same asset ID in their own art task: their independent legacy
+        write scopes would otherwise freeze a second, contradictory path and
+        turn a planning conflict into endless art "naming" rework.
+
+        Mutates only editable nodes' art tasks and returns the removed
+        duplicate claims (used for audit events and contract refreezing).
+        """
+        prior_by_node = previous_contracts or {}
+        claims: list[dict[str, Any]] = []
+        for node in nodes:
+            if node.status == "cut":
+                continue
+            prior = prior_by_node.get(node.node_id)
+            if not isinstance(prior, dict):
+                prior = node.slice_contract if isinstance(node.slice_contract, dict) else {}
+            contract_paths: dict[str, str] = {}
+            for entry in prior.get("file_assets") or []:
+                if not isinstance(entry, dict) or entry.get("kind") != "svg":
+                    continue
+                aid = str(entry.get("asset_id") or "").strip()
+                path = str(entry.get("path") or "").replace("\\", "/").strip()
+                if aid and path:
+                    contract_paths.setdefault(aid, path)
+            for task in node.tasks:
+                if task.discipline != "art":
+                    continue
+                ids = list(dict.fromkeys(str(aid) for aid in (task.asset_ids or []) if str(aid).strip()))
+                for index, aid in enumerate(ids):
+                    path = contract_paths.get(aid) or cls._contract_asset_path(
+                        task.write_scopes, index, len(ids), ".svg", aid, "assets/svg"
+                    )
+                    claims.append(
+                        {
+                            "node": node,
+                            "task": task,
+                            "asset_id": aid,
+                            "path": path,
+                            "had_prior_claim": aid in contract_paths,
+                            "index": index,
+                        }
+                    )
+
+        by_asset: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for claim in claims:
+            by_asset[claim["asset_id"]].append(claim)
+
+        removed: list[dict[str, str]] = []
+        emptied_tasks: set[tuple[str, str]] = set()
+        for aid in sorted(by_asset):
+            group = by_asset[aid]
+            if len(group) <= 1:
+                continue
+            group.sort(
+                key=lambda claim: (
+                    # Committed slices keep the path recorded in the global
+                    # manifest. Dirty slices retain their earlier path ahead
+                    # of brand-new slices; a fresh plan simply uses DAG order.
+                    0
+                    if claim["node"].status in ("merged", "awaiting_inspect")
+                    else 1
+                    if claim["node"].status == "dirty"
+                    else 2,
+                    0 if claim["had_prior_claim"] else 1,
+                    int(claim["node"].wave_index or 0),
+                    claim["node"].node_id,
+                    claim["task"].task_id,
+                )
+            )
+            owner = group[0]
+            for claim in group[1:]:
+                node = claim["node"]
+                task = claim["task"]
+                # Already materialised slices cannot be rewritten in place;
+                # their evidence is immutable. A genuine double-merge is left
+                # for explicit reconciliation instead of silently editing it.
+                if node.status in ("merged", "awaiting_inspect"):
+                    continue
+                if aid not in task.asset_ids:
+                    continue
+                remaining_ids = [item for item in task.asset_ids if item != aid]
+                task.asset_ids = remaining_ids
+                removed_scope = _normalize_scope(claim["path"])
+                # One SVG requirement may bundle several asset IDs into one
+                # file. Keep the write scope while any remaining asset owned by
+                # this task still maps to that same file.
+                remaining_paths = {
+                    _normalize_scope(other["path"])
+                    for other in claims
+                    if other["task"] is task
+                    and other["asset_id"] in remaining_ids
+                }
+                if removed_scope not in remaining_paths:
+                    task.write_scopes = [
+                        scope for scope in task.write_scopes
+                        if _normalize_scope(scope) != removed_scope
+                    ]
+                task.minimal_context = {}
+                if not task.asset_ids:
+                    emptied_tasks.add((node.node_id, task.task_id))
+                removed.append(
+                    {
+                        "asset_id": aid,
+                        "path": claim["path"],
+                        "owner_node_id": owner["node"].node_id,
+                        "owner_path": str(owner["path"]),
+                        "reused_by_node_id": node.node_id,
+                        "reused_by_task_id": task.task_id,
+                    }
+                )
+        if emptied_tasks:
+            for node in nodes:
+                if any(nid == node.node_id for nid, _ in emptied_tasks):
+                    drop_ids = {tid for nid, tid in emptied_tasks if nid == node.node_id}
+                    node.tasks = [task for task in node.tasks if task.task_id not in drop_ids]
+        return removed
+
     @staticmethod
     def _slice_contract_digest(contract: dict[str, Any]) -> str:
         payload = {k: v for k, v in contract.items() if k != "digest"}
@@ -5724,12 +6125,61 @@ class L2Engine:
             refs = [t.task_id for t in tasks]
         return ",".join(sorted(dict.fromkeys(refs)))
 
+    def _project_workspace(self, project_id: str, l3: Any) -> Path:
+        return Path(l3.workspace_dir) if l3.workspace_dir else self.settings.workspaces_dir / project_id
+
+    def _project_audio_paths(self, project_id: str, l3: Any) -> dict[str, str]:
+        return self._registered_audio_paths(self._project_workspace(project_id, l3))
+
+    @staticmethod
+    def _registered_audio_paths(workspace: Path) -> dict[str, str]:
+        # The committed manifest preserves paths from earlier versions of the
+        # workbench, even when a file has to be restored at its original path.
+        try:
+            manifest = json.loads((workspace / "asset_manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        assets = manifest.get("assets") if isinstance(manifest, dict) else None
+        paths: dict[str, str] = {}
+        counts: dict[str, int] = defaultdict(int)
+        for asset_id, entry in (assets.items() if isinstance(assets, dict) else ()):
+            if not isinstance(entry, dict) or entry.get("kind") != "wav":
+                continue
+            path = str(entry.get("path") or "").replace("\\", "/")
+            if (
+                PurePosixPath(path).suffix.lower() == ".wav"
+                and not any(char in path for char in ":*?[]")
+                and all(part not in ("", ".", "..") for part in path.split("/"))
+            ):
+                paths[asset_id] = path
+                counts[path.casefold()] += 1
+        return {aid: path for aid, path in paths.items() if counts[path.casefold()] == 1}
+
+    @staticmethod
+    def _project_audio_path(asset_id: str, registered_audio: dict[str, str]) -> str:
+        if asset_id in registered_audio:
+            return registered_audio[asset_id]
+        # Keep filenames short for Windows sandbox and snapshot nesting. Hash
+        # the original ID so case and punctuation never turn into aliases.
+        digest = hashlib.sha256(asset_id.encode("utf-8")).hexdigest()[:24]
+        return f"assets/audio/shared/{digest}.wav"
+
+    @staticmethod
+    def _effective_audio_task_ids(task: TaskSpec, audio_contract: list[AudioAssetContractItem]) -> list[str]:
+        ids = list(dict.fromkeys(task.asset_ids or []))
+        planned = [item.asset_id for item in audio_contract]
+        if planned and set(ids).issubset(planned):
+            # Upgrade persisted plans that still carry a slice-local subset.
+            return planned
+        return ids
+
     def _build_slice_contract_content(
         self,
         l2: L2State,
         node: TaskGraphNode,
         bundle: Any,
         tasks: list[TaskSpec],
+        registered_audio: dict[str, str],
     ) -> dict[str, Any]:
         req_by_id = self._bundle_reqs_by_id(bundle) if bundle is not None else {}
         reqs = [req_by_id[rid] for rid in node.req_ids if rid in req_by_id]
@@ -5738,14 +6188,15 @@ class L2Engine:
         ordered_tasks = sorted(tasks or [], key=lambda t: t.task_id)
 
         audio_assets: list[dict[str, str]] = []
+        seen_audio_ids: set[str] = set()
         file_assets: list[dict[str, str]] = []
         for task in ordered_tasks:
             if task.discipline == "audio":
-                ids = list(dict.fromkeys(task.asset_ids or []))
-                for idx, aid in enumerate(ids):
-                    path = self._contract_asset_path(
-                        task.write_scopes, idx, len(ids), ".wav", aid, "assets/audio"
-                    )
+                for aid in self._effective_audio_task_ids(task, audio_contract):
+                    if aid in seen_audio_ids:
+                        continue
+                    seen_audio_ids.add(aid)
+                    path = self._project_audio_path(aid, registered_audio)
                     item = audio_map.get(aid)
                     audio_assets.append(
                         {
@@ -5863,7 +6314,10 @@ class L2Engine:
         if l2.selected_engine in ("html5_canvas", "html5_web") and any(task.discipline == "system" for task in ordered_tasks):
             existing = node.slice_contract or {}
             if node.source_spec_version and node.source_spec_version != l2.spec_version and existing:
-                runtime_scenarios = list(existing.get("runtime_scenarios") or [])
+                runtime_scenarios = [
+                    row for row in (existing.get("runtime_scenarios") or [])
+                    if not runtime_scenario_has_invalid_expectation(row)
+                ]
             else:
                 req_ids = {rid for task in ordered_tasks for rid in task.req_ids} | set(node.req_ids)
                 runtime_scenarios = [
@@ -5871,6 +6325,7 @@ class L2Engine:
                     for scenario in l2.acceptance_scenarios
                     if scenario.self_check_passed and scenario.target_req_ids
                     and set(scenario.target_req_ids).issubset(req_ids)
+                    and not runtime_scenario_has_invalid_expectation(scenario)
                     and any(step.op == "assert" for step in scenario.runtime_steps)
                 ]
 
@@ -5895,8 +6350,9 @@ class L2Engine:
         bundle: Any,
         tasks: list[TaskSpec],
         now: str,
+        registered_audio: dict[str, str],
     ) -> dict[str, Any]:
-        content = self._build_slice_contract_content(l2, node, bundle, tasks)
+        content = self._build_slice_contract_content(l2, node, bundle, tasks, registered_audio)
         content_digest = self._slice_contract_digest(content)
         existing = node.slice_contract if isinstance(node.slice_contract, dict) else None
         if existing:
@@ -5934,6 +6390,7 @@ class L2Engine:
         bundle: Any,
         *,
         now: str,
+        registered_audio: dict[str, str],
         node_ids: set[str] | None = None,
         previous_contracts: dict[str, Any] | None = None,
     ) -> None:
@@ -5944,7 +6401,7 @@ class L2Engine:
                 prev = previous_contracts.get(node.node_id)
                 node.slice_contract = copy.deepcopy(prev) if isinstance(prev, dict) else None
             node.slice_contract = self._freeze_slice_contract(
-                l2, node, bundle, node.tasks, now
+                l2, node, bundle, node.tasks, now, registered_audio,
             )
 
     def _resolve_slice_contract(
@@ -5953,25 +6410,11 @@ class L2Engine:
         node: TaskGraphNode,
         bundle: Any,
         tasks: list[TaskSpec],
+        registered_audio: dict[str, str],
     ) -> dict[str, Any]:
-        existing = node.slice_contract if isinstance(node.slice_contract, dict) else None
-        content = self._build_slice_contract_content(l2, node, bundle, tasks)
-        content_digest = self._slice_contract_digest(content)
-        if existing:
-            try:
-                self_ok = existing.get("digest") == self._slice_contract_digest(existing)
-            except Exception:
-                self_ok = False
-            if self_ok and self._slice_contract_content_digest(existing) == content_digest:
-                return copy.deepcopy(existing)
-        fallback_now = str(existing.get("frozen_at") or "") if existing else ""
-        if not fallback_now:
-            fallback_now = (
-                l2.plan_approved_at
-                or str(getattr(bundle, "signed_at", "") or "")
-                or ""
-            )
-        return self._freeze_slice_contract(l2, node, bundle, tasks, fallback_now)
+        existing = node.slice_contract or {}
+        frozen_at = str(existing.get("frozen_at") or l2.plan_approved_at or bundle.signed_at or "")
+        return self._freeze_slice_contract(l2, node, bundle, tasks, frozen_at, registered_audio)
 
     def _build_package_from_state(
         self,
@@ -5979,6 +6422,7 @@ class L2Engine:
         l1: L1State,
         l2: L2State,
         node: TaskGraphNode,
+        registered_audio: dict[str, str],
     ) -> WaveTaskPackage:
         bundle = l1.frozen_bundle
         if bundle is not None:
@@ -6015,32 +6459,21 @@ class L2Engine:
                     adjacent_interfaces.append(iface)
 
         audio_contract = build_audio_contract(bundle) if bundle is not None else []
-        declared_audio_ids = {item.asset_id for item in audio_contract}
         tasks: list[TaskSpec] = []
         for task in node.tasks:
             if task.discipline != "audio":
                 tasks.append(task)
                 continue
-            original_ids = list(task.asset_ids)
-            effective_ids = list(original_ids)
-            # Persisted plans created before the audio contract existed may
-            # carry only a module-local subset.  Upgrade them at execution time
-            # to the full frozen-plan contract.  Explicit custom ids from old
-            # callers/tests are preserved untouched.
-            if audio_contract and (not original_ids or set(original_ids).issubset(declared_audio_ids)):
-                effective_ids = [item.asset_id for item in audio_contract]
-            base_scopes = list(task.write_scopes)
-            if len(base_scopes) > 1:
-                old_expanded = _audio_write_scopes([base_scopes[0]], original_ids)
-                if old_expanded == base_scopes:
-                    # Rebuild from the single anchor so a revised contract with
-                    # additional cues still gets one unique WAV scope per cue.
-                    base_scopes = [base_scopes[0]]
+            effective_ids = self._effective_audio_task_ids(task, audio_contract)
+            scopes = list(task.write_scopes)
+            if bundle is not None and effective_ids:
+                scopes = [scope for scope in scopes if not scope.lower().endswith(".wav")]
+                scopes.extend(self._project_audio_path(aid, registered_audio) for aid in effective_ids)
             tasks.append(
                 task.model_copy(
                     update={
                         "asset_ids": effective_ids,
-                        "write_scopes": _audio_write_scopes(base_scopes, effective_ids),
+                        "write_scopes": scopes,
                     }
                 )
             )
@@ -6055,7 +6488,7 @@ class L2Engine:
         )
         slice_contract: dict[str, Any] | None = None
         if bundle is not None:
-            slice_contract = self._resolve_slice_contract(l2, node, bundle, tasks)
+            slice_contract = self._resolve_slice_contract(l2, node, bundle, tasks, registered_audio)
         # M4 minimal-context trimmer (0-Token): attach each task's own
         # branch-local contract slice. Complete contract remains in the package
         # for L3 deterministic gates and whole-slice QA.

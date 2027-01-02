@@ -197,6 +197,8 @@ export function AttentionModal() {
     (c) => c.status === "open" && (!adjCaseId || c.case_id === adjCaseId)
   );
   const revisionTarget = adjCase && l2State?.nodes.find((node) => node.node_id === adjCase.target_group_id);
+  const revisionChoices = adjCase?.options.filter((option) => option.option_id === "B_revise_spec" || option.option_id === "C_scope_tradeoff") ?? [];
+  const revisionSelected = revisionChoices.some((option) => option.option_id === selectedOption);
 
   const selectDecision = (optionId: AdjudicationOption["option_id"]) => {
     if (submittingDecision) return;
@@ -214,8 +216,8 @@ export function AttentionModal() {
       setDecisionError("方案 D 需要填写大于 0 的授权分钟，或勾选不限时授权。");
       return;
     }
-    if (optionId === "B_revise_spec" && !note) {
-      setDecisionError("请在裁决批注中填写方案 B 的修订要求。");
+    if ((optionId === "B_revise_spec" || optionId === "C_scope_tradeoff") && !note) {
+      setDecisionError("请在裁决批注中填写具体改法和改完后的验收标准。");
       return;
     }
     setSubmittingDecision(true);
@@ -624,10 +626,10 @@ export function AttentionModal() {
                 <div className="panel-sub" style={{ margin: 0 }}>摘要：{adjCase.snapshot.error_summary}</div>
               )}
               <label className="studio-form-field">
-                <span>裁决批注（方案 B 必填）</span>
+                <span>{revisionChoices.length ? "裁决批注（受控改案必填）" : "裁决批注"}</span>
                 <input
                   className="studio-attn-input"
-                  placeholder="方案 B 请写明具体改法和改完后的验收标准"
+                  placeholder={revisionSelected ? "填写具体改法和改完后的验收标准" : "填写本次裁决的说明"}
                   value={decisionNote}
                   disabled={submittingDecision}
                   onChange={(e) => {
@@ -636,8 +638,8 @@ export function AttentionModal() {
                   }}
                 />
               </label>
-              {selectedOption === "B_revise_spec" && !!revisionTarget?.req_ids.length && (
-                <div className="panel-sub">方案 B 可修订「{revisionTarget.title}」的需求（{revisionTarget.req_ids.join("、")}）。</div>
+              {revisionSelected && !!revisionTarget?.req_ids.length && (
+                <div className="panel-sub">可修订「{revisionTarget.title}」的需求（{revisionTarget.req_ids.join("、")}）。</div>
               )}
               {adjCase.budget && (
                 <div className="gov-chip-row" style={{ marginBottom: 6 }}>

@@ -25,6 +25,7 @@ from app.models.l2 import (
     L2GatePlanRequest,
     L2SliceInspectRequest,
 )
+from app.models.l3 import TaskExecutionRecord
 from test_l2_governance import (
     _merge,
     _merge_all,
@@ -33,6 +34,7 @@ from test_l2_governance import (
     _to_running,
 )
 from test_l2_pipeline import _build_env
+from test_l3_pipeline import _build_env as _build_l3_env
 
 REQUIRED_CONTRACT_KEYS = (
     "contract_version",
@@ -140,6 +142,67 @@ async def test_rev05_frozen_slice_contract_schema_digest_and_dispatch_package(
     assert _node(after, "grp_pilot_slice").slice_contract == contract
     # 只含 foundation 任务的节点同样是合法冻结契约
     assert_valid_contract(_node(after, "grp_foundation").slice_contract)
+
+
+async def test_shared_audio_contract_schedules_one_writer_and_reuses_the_registry(tmp_path: Path) -> None:
+    pid, eng, projects, _, _ = await _to_running(tmp_path / "plan")
+    _, _, _, _, _, l3_engine, _ = _build_l3_env(tmp_path / "worker")
+    _, _, l2, l3 = projects.load_all(pid)
+    pilot = _node(l2, "grp_pilot_slice")
+    audio = next(task for task in pilot.tasks if task.discipline == "audio")
+    # Two otherwise independent slices refer to the same cue under distinct
+    # historical write scopes. Only their shared audio should serialize them.
+    for index, node in enumerate(l2.nodes):
+        node.status = "merged"
+        if node.kind == "feature_slice":
+            node.status = "ready"
+            node.tasks = [audio.model_copy(update={
+                "task_id": f"test_audio_{index}", "group_id": node.node_id,
+                "write_scopes": [f"assets/audio/old_{index}.wav"],
+            })]
+    l2.pilot_gate_passed = True
+    projects.save_l2(pid, l2)
+    feature_ids = [node.node_id for node in l2.nodes if node.kind == "feature_slice"]
+    first, second = [eng.build_wave_task_package(pid, gid) for gid in feature_ids]
+    first_paths = {row["asset_id"]: row["path"] for row in first.slice_contract["audio_assets"]}
+    second_paths = {row["asset_id"]: row["path"] for row in second.slice_contract["audio_assets"]}
+    assert first_paths and first_paths == second_paths
+    assert set(first_paths.values()).issubset(second.tasks[0].write_scopes)
+    assert len(eng.next_ready_wave_packages(pid)) == 1
+
+    # Preserve a published legacy path even when its file needs repair.
+    from app.services.l3_engine import update_manifest_entry
+
+    workspace = Path(l3.workspace_dir)
+    legacy_id = next(iter(first_paths))
+    legacy_path = "assets/audio/legacy/published.wav"
+    manifest = workspace / "asset_manifest.json"
+    workspace.mkdir(parents=True, exist_ok=True)
+    update_manifest_entry(manifest, legacy_id, legacy_path, "wav", "Published label")
+
+    def produce(package: Any) -> TaskExecutionRecord:
+        task = package.tasks[0]
+        record = TaskExecutionRecord(
+            task_id=task.task_id, group_id=task.group_id, discipline="audio", title=task.title,
+        )
+        l3_engine._produce_audio_assets(workspace, package, task, record)
+        return record
+
+    first_package = eng.build_wave_task_package(pid, feature_ids[0])
+    assert legacy_path in first_package.tasks[0].write_scopes
+    first_record = produce(first_package)
+    assert legacy_path in first_record.files_written
+    manifest_before = manifest.read_bytes()
+    assert json.loads(manifest_before)["assets"][legacy_id]["label"] == "Published label"
+    assert len(eng.next_ready_wave_packages(pid)) == 2
+    second_package = eng.build_wave_task_package(pid, feature_ids[1])
+    assert produce(second_package).files_written == []
+    assert manifest.read_bytes() == manifest_before
+    assert not [
+        defect for defect in l3_engine._collect_deterministic_defects(
+            sandbox_dir=workspace, changed_files=[], pkg=second_package, execution_mode="mock",
+        ) if defect["requirement_id"] == "contract:audio_assets"
+    ]
 
 
 async def test_rev05_slice_contract_freezes_registered_copy_and_numeric_constants(
@@ -374,3 +437,156 @@ async def test_rev05_initial_budget_option_b_package_binding_stays_consistent(
             assert node_pkg.source_revision_id.startswith(f"rev_{case.case_id}_")
     # 本次 B 改案确实重派生了受影响节点（下游/目标），且它们携带新修订
     assert revised_nodes
+
+
+async def test_art_asset_ownership_has_one_producer_and_heals_legacy_conflicts(
+    tmp_path: Path,
+) -> None:
+    """A shared SVG asset ID has one frozen producer across slices; a later
+    editable slice reuses it by path instead of re-writing a conflicting copy.
+    Existing persisted conflicts self-heal on the first authoritative read."""
+    pid, eng, projects, _, _ = await _to_running(tmp_path / "plan")
+    _, l1, l2, _ = projects.load_all(pid)
+    owner = _node(l2, "grp_pilot_slice")
+    owner.status = "merged"
+    owner_contract = copy.deepcopy(owner.slice_contract)
+    owner_paths = {
+        a["asset_id"]: a["path"]
+        for a in owner_contract["file_assets"]
+        if a["kind"] == "svg"
+    }
+    duplicate_id = "svg_ball"
+    assert duplicate_id in owner_paths
+
+    legacy_duplicates: dict[str, tuple[str, str, str]] = {}
+    for index, node_id in enumerate(
+        ("grp_feature_slice_1", "grp_feature_slice_2")
+    ):
+        node = _node(l2, node_id)
+        # Simulate a frozen legacy plan where two editable slices retained
+        # their own independent write scopes for the same global asset ID.
+        node.status = "blocked"
+        art = next(t for t in node.tasks if t.discipline == "art")
+        own_id = art.asset_ids[0]
+        stale_path = f"assets/svg/legacy_{index}/{duplicate_id}.svg"
+        kept_path = f"assets/svg/kept_{index}/{own_id}.svg"
+        art.asset_ids = [duplicate_id, own_id]
+        art.write_scopes = [stale_path, kept_path]
+        art.minimal_context = {"legacy_conflict": True}
+        contract = copy.deepcopy(node.slice_contract)
+        contract["file_assets"].append(
+            {
+                "asset_id": duplicate_id,
+                "path": stale_path,
+                "kind": "svg",
+                "label": "legacy duplicate",
+            }
+        )
+        node.slice_contract = contract
+        legacy_duplicates[node_id] = (own_id, stale_path, kept_path)
+
+    saved = projects.save_l2(pid, l2)
+    healed = eng.get_state(pid)
+
+    # The already-materialised producer keeps its contract and manifest path.
+    assert _node(healed, "grp_pilot_slice").slice_contract == owner_contract
+    # Both later slices lose only the duplicate claim; their own assets remain.
+    for node_id, (own_id, stale_path, kept_path) in legacy_duplicates.items():
+        node = _node(healed, node_id)
+        art = next(t for t in node.tasks if t.discipline == "art")
+        assert art.asset_ids == [own_id]
+        assert art.write_scopes == [kept_path]
+        assert stale_path not in art.write_scopes
+        assert art.minimal_context == {}
+        assert node.status == "blocked"
+        contract = node.slice_contract
+        assert_valid_contract(contract)
+        # The legacy contract was version 1; the first self-heal refreezes once.
+        assert contract["contract_version"] == 2
+        svg_ids = {
+            row["asset_id"]
+            for row in contract["file_assets"]
+            if row["kind"] == "svg"
+        }
+        assert svg_ids == {own_id}
+        assert duplicate_id not in svg_ids
+        own_row = next(
+            row for row in contract["file_assets"] if row["asset_id"] == own_id
+        )
+        assert own_row["path"] == kept_path
+
+    # One poll heals once; subsequent polls are no-ops (no version churn).
+    first_revision = healed.revision
+    assert first_revision > saved.revision
+    contracts_after_heal = {
+        n.node_id: copy.deepcopy(n.slice_contract) for n in healed.nodes
+    }
+    again = eng.get_state(pid)
+    assert again.revision == first_revision
+    assert {
+        n.node_id: n.slice_contract for n in again.nodes
+    } == contracts_after_heal
+
+    # A rebuilt dispatch package is derived from the healed unique ownership.
+    pkg = eng.build_wave_task_package(pid, "grp_feature_slice_1")
+    art_task = next(t for t in pkg.tasks if t.discipline == "art")
+    assert art_task.asset_ids == ["svg_grp_feature_slice_1_visual_stage"]
+    assert duplicate_id not in {
+        row["asset_id"] for row in pkg.slice_contract["file_assets"]
+    }
+
+
+async def test_art_ownership_keeps_shared_scope_for_remaining_bundled_asset(
+    tmp_path: Path,
+) -> None:
+    """If one art task bundles several SVG IDs into one file, removing a
+    duplicated asset ID must not strip the write scope still needed by the
+    task's own remaining asset."""
+    pid, eng, projects, _, _ = await _to_running(tmp_path / "plan")
+    _, _, l2, _ = projects.load_all(pid)
+    owner = _node(l2, "grp_feature_slice_1")
+    owner.status = "merged"
+    pilot = _node(l2, "grp_pilot_slice")
+    pilot.status = "blocked"
+    owner_art = next(t for t in owner.tasks if t.discipline == "art")
+    owned_id = owner_art.asset_ids[0]
+    shared_scope = "assets/svg/core_loop_REQ_ART_01.svg"
+    pilot_art = next(t for t in pilot.tasks if t.discipline == "art")
+    # Pilot already declares two SVG IDs sharing this single write scope. The
+    # later feature slice owns one of them; after dedup the pilot task still
+    # needs the same file for its other bundled SVG.
+    assert "svg_launcher" in pilot_art.asset_ids
+    assert shared_scope in pilot_art.write_scopes
+
+    # Make the pilot task the duplicate claimant of one asset that the
+    # feature slice exclusively produces; keep its own svg_launcher bundled.
+    pilot_art.asset_ids = [*pilot_art.asset_ids, owned_id]
+    pilot.slice_contract = None
+    saved = projects.save_l2(pid, l2)
+    # Pure normalizer claim: owner is merged feature slice, pilot is editable.
+    removed = eng._normalize_shared_art_asset_ownership(l2.nodes)
+    assert any(
+        row["asset_id"] == owned_id
+        and row["reused_by_node_id"] == "grp_pilot_slice"
+        for row in removed
+    )
+    assert pilot_art.asset_ids == ["svg_ball", "svg_launcher"]
+    assert shared_scope in pilot_art.write_scopes
+
+    # Persisted self-heal re-freezes both bundled survivors at that same file.
+    healed = eng.get_state(pid)
+    healed_pilot = _node(healed, "grp_pilot_slice")
+    healed_art = next(t for t in healed_pilot.tasks if t.discipline == "art")
+    assert healed_art.asset_ids == ["svg_ball", "svg_launcher"]
+    assert shared_scope in healed_art.write_scopes
+    svg_rows = {
+        row["asset_id"]: row["path"]
+        for row in healed_pilot.slice_contract["file_assets"]
+        if row["kind"] == "svg"
+    }
+    assert svg_rows == {
+        "svg_ball": shared_scope,
+        "svg_launcher": shared_scope,
+    }
+    assert owned_id not in svg_rows
+    assert saved.revision < healed.revision

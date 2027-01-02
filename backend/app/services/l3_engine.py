@@ -82,6 +82,7 @@ from app.services.runtime_acceptance import (
     frozen_runtime_scenarios,
     plan_wave_replay,
     runtime_assertion_ids,
+    runtime_scenario_has_invalid_expectation,
     runtime_scenario_prompt,
 )
 from app.services.task_context import build_task_minimal_context
@@ -3141,6 +3142,23 @@ class L3Engine:
                     layer="l3",
                     meaning="请先在 L2 选定引擎并批准排期后，再启动 L3 波次执行。",
                 )
+            # A direct dispatch may arrive before the next L2 poll. Refresh
+            # the authoritative L2 state first: a superseded technical case
+            # must not block forever, and a legacy cross-slice duplicate SVG
+            # must be reduced to one producer before a package is built.
+            refresh = getattr(self.l2_engine, "reconcile_before_dispatch", None)
+            if callable(refresh):
+                refreshed = refresh(project_id)
+                if isinstance(refreshed, L2State):
+                    l2 = refreshed
+            elif l2.status == "AWAITING_ADJUDICATION":
+                reconcile = getattr(
+                    self.l2_engine, "reconcile_superseded_technical_adjudications", None
+                )
+                if callable(reconcile):
+                    reconciled = reconcile(project_id)
+                    if isinstance(reconciled, L2State):
+                        l2 = reconciled
             if l2.status == "AWAITING_ADJUDICATION":
                 raise WorkbenchError(
                     "L2_ADJUDICATION_REQUIRED",
@@ -3443,6 +3461,12 @@ class L3Engine:
         self, project_id: str, group_id: str, req: L3RerunGroupRequest
     ) -> L3State:
         try:
+            # Self-heal legacy planning conflicts before deriving a package.
+            # The retry must start from the same globally unique asset
+            # ownership that a fresh plan would have produced.
+            refresh = getattr(self.l2_engine, "reconcile_before_dispatch", None)
+            if callable(refresh):
+                refresh(project_id)
             row, _, l2, l3 = self.projects.load_all(project_id)
             pkg = self.l2_engine.build_wave_task_package(project_id, group_id)
             if l2.status == "AWAITING_ADJUDICATION":
@@ -8174,14 +8198,17 @@ class L3Engine:
         written: list[str] = []
         for asset_id, rel_path in scoped_paths.items():
             existing_entry = existing_assets.get(asset_id)
+            registered_at_path = False
             if isinstance(existing_entry, dict):
                 existing_rel = _normalize_rel_posix(str(existing_entry.get("path") or ""))
-                # 该音频已在工作区资产清单中登记且实物存在（通常来自已合流的先前切片）：
-                # 权威登记路径继续有效，本切片不再生成一份未登记/会冲突的新 WAV。
-                if existing_rel and existing_rel != rel_path and (sandbox_dir / existing_rel).is_file():
+                registered_at_path = existing_rel == rel_path
+                # A published registration owns the asset. Reuse its bytes
+                # without touching the manifest or the earlier slice's files.
+                if _is_safe_rel_path(existing_rel) and (sandbox_dir / existing_rel).is_file():
                     continue
             atomic_write_bytes(sandbox_dir / rel_path, _synthesize_asset_wav(asset_id))
-            update_manifest_entry(manifest_path, asset_id, rel_path, "wav", f"音效 {asset_id}")
+            if not registered_at_path:
+                update_manifest_entry(manifest_path, asset_id, rel_path, "wav", f"音效 {asset_id}")
             written.append(rel_path)
         rec.files_written = written
 
@@ -8477,8 +8504,6 @@ class L3Engine:
                 last_model_id = rec.model_used or ""
                 last_family = ""
                 multi_group = len(groups) > 1
-                # 返工反馈存在时整组重新生成（质量返工需要新内容）；否则只补契约缺口。
-                regenerate_all = bool(is_rework and attempt_feedback.strip())
                 manifest_lock = asyncio.Lock()
 
                 async def _generate_art_group(group: ArtifactGroup) -> None:
@@ -8536,16 +8561,22 @@ class L3Engine:
                         written_files.append(rel_path)
                         last_model_id, last_family = model_id, family
 
-                if regenerate_all:
-                    await asyncio.gather(*[_generate_art_group(group) for group in groups])
-                    remaining = [group for group in groups if not _art_group_covered(group)]
-                else:
-                    pending_groups = [group for group in groups if not _art_group_covered(group)]
-                    if pending_groups:
-                        await asyncio.gather(
-                            *[_generate_art_group(group) for group in pending_groups]
-                        )
-                    remaining = [group for group in groups if not _art_group_covered(group)]
+                malformed_paths: set[str] = set()
+                if is_rework:
+                    for group in groups:
+                        path = sandbox_dir / group.target_path
+                        if path.is_file() and not _check_svg_file(path)[0]:
+                            malformed_paths.add(group.target_path)
+                # Structural repair is scoped to the actual XML failures and
+                # missing assets. Other art feedback retains its usual scope.
+                regenerate_all = bool(is_rework and attempt_feedback.strip() and not malformed_paths)
+                pending_groups = [
+                    group for group in groups if regenerate_all or group.target_path in malformed_paths
+                    or not _art_group_covered(group)
+                ]
+                if pending_groups:
+                    await asyncio.gather(*[_generate_art_group(group) for group in pending_groups])
+                remaining = [group for group in groups if not _art_group_covered(group)]
                 rec.model_used = last_model_id
                 rec.files_written = list(dict.fromkeys(written_files)) + ["asset_manifest.json"]
                 if not remaining:
@@ -8884,6 +8915,11 @@ class L3Engine:
             raw_owner = str(row.get("owner_task_id") or "")
             if raw_owner in target_ids:
                 owner_ids.add(raw_owner)
+            if row.get("kind") == "svg_structure":
+                row["owner_task_ids"] = sorted(owner_ids)
+                rows.append(row)
+                addressed.update(owner_ids)
+                continue
             file_rel = (
                 _normalize_rel_posix(str(row.get("file"))) if row.get("file") else ""
             )
@@ -9190,6 +9226,26 @@ class L3Engine:
 
         def _add(**kwargs: Any) -> None:
             defects.append(self._make_defect(pkg, **kwargs))
+
+        art_tasks = [task for task in tasks if task.discipline == "art"]
+        svg_owners = {
+            path: task for task in art_tasks for path in self._planned_art_paths(task).values()
+        }
+        for rel in changed_norm:
+            if not rel.lower().endswith(".svg") or not (sandbox_dir / rel).is_file():
+                continue
+            passed, evidence = _check_svg_file(sandbox_dir / rel)
+            if passed:
+                continue
+            owner = svg_owners.get(rel) or next((task for task in art_tasks if self._file_belongs_to_task(rel, task)), None)
+            row = self._make_defect(
+                pkg, requirement_id="art:svg_structure", evidence=evidence,
+                file=rel, kind="svg_structure", owner_spec=owner,
+            )
+            # An unexpected file can have no owning art scope; do not assign
+            # it to an unrelated task based on discipline or name alone.
+            row["owner_task_id"] = owner.task_id if owner else ""
+            defects.append(row)
 
         # ---- audio registry: contract items, registered WAVs, referenced ids ----
         enforce_audio = bool(frozen is not None) or (
@@ -9595,6 +9651,11 @@ class L3Engine:
             )
 
         _by_requirement(
+            "svg_structure_check",
+            "art:svg_structure",
+            f"已检查 {sum(rel.lower().endswith('.svg') for rel in changed_files)} 个 SVG 文件结构完整。",
+        )
+        _by_requirement(
             "slice_contract_copy_keys",
             "contract:copy_keys",
             "交互文案校验通过。程序实际读取的键已登记，冻结切片的文案与契约原文一致。",
@@ -9799,24 +9860,6 @@ class L3Engine:
                 )
             )
 
-        # 3. SVG structure check
-        svg_files = [f for f in changed_files if f.endswith(".svg")]
-        svg_errors: list[str] = []
-        for rel in svg_files:
-            fp = sandbox_dir / rel
-            if not fp.exists():
-                continue
-            ok, detail = _check_svg_file(fp)
-            if not ok:
-                svg_errors.append(detail)
-        checks.append(
-            MechanicalCheckItem(
-                name="svg_structure_check",
-                passed=len(svg_errors) == 0,
-                detail="；".join(svg_errors) if svg_errors else f"已检查 {len(svg_files)} 个 SVG 文件结构完整。",
-            )
-        )
-
         # 4. WAV header & audio sanity check
         wav_files = [f for f in changed_files if f.endswith(".wav")]
         wav_errors: list[str] = []
@@ -9869,6 +9912,54 @@ class L3Engine:
                 detail="；".join(closure_errors) if closure_errors else "asset_manifest 与 JSON 索引闭合通过。",
             )
         )
+
+        # 5.1 Gallery-to-canvas binding. Whenever a project has registered
+        # image/SVG artwork, a newly generated/updated program module must
+        # actually use the runtime AssetLoader and Canvas drawing API instead
+        # of silently redrawing representational art with bare primitives.
+        # The headless build gate additionally proves real load+draw calls.
+        visual_manifest = read_json_safe(manifest_path) if manifest_path.exists() else {}
+        visual_assets = visual_manifest.get("assets") if isinstance(visual_manifest, dict) else {}
+        if not isinstance(visual_assets, dict):
+            visual_assets = {}
+        visual_suffixes = {".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+        registered_visual_ids: list[str] = []
+        for aid, entry in visual_assets.items():
+            rel_visual = entry if isinstance(entry, str) else (entry or {}).get("path") or (entry or {}).get("file")
+            if isinstance(rel_visual, str) and Path(rel_visual).suffix.lower() in visual_suffixes:
+                registered_visual_ids.append(str(aid))
+        visual_js_files = [
+            _normalize_rel_posix(rel)
+            for rel in changed_files
+            if _normalize_rel_posix(rel).startswith("src/modules/") and rel.endswith(".js")
+            and (sandbox_dir / rel).exists()
+        ]
+        if module_format in ("classic_global", "esm") and registered_visual_ids and visual_js_files:
+            visual_binding_errors: list[str] = []
+            for rel in visual_js_files:
+                text = (sandbox_dir / rel).read_text(encoding="utf-8", errors="replace")
+                missing_apis = [api for api in ("getImage", "drawImage") if api not in text]
+                if missing_apis:
+                    registered_preview = "、".join(sorted(registered_visual_ids)[:8])
+                    visual_binding_errors.append(
+                        f"{rel} 未使用运行时 {'/'.join(missing_apis)} 接入已登记的画廊图像资产 "
+                        f"（项目已登记 {len(registered_visual_ids)} 个图像/SVG 实物：{registered_preview}；"
+                        "禁止只用几何图元重画替代）"
+                    )
+            checks.append(
+                MechanicalCheckItem(
+                    name="asset_visual_binding",
+                    passed=len(visual_binding_errors) == 0,
+                    detail=(
+                        "；".join(visual_binding_errors[:6])
+                        if visual_binding_errors
+                        else (
+                            f"程序模块已调用 AssetLoader.getImage 与 Canvas drawImage 接入 {len(registered_visual_ids)} 个登记图像/SVG 实物"
+                            f"（{'、'.join(sorted(registered_visual_ids)[:8])}）。"
+                        )
+                    ),
+                )
+            )
 
         # 5.5 Cross-discipline asset naming contract: art (SVG), narrative
         # (copy JSON), audio (WAV) and module files all follow the same
@@ -9993,6 +10084,7 @@ class L3Engine:
         )
 
         svg_wave_errors: list[str] = []
+        svg_files = [rel for rel in changed_files if rel.lower().endswith(".svg")]
         enemy_table_all: list[float] = []
         system_sources_all = self._system_module_sources(pkg, sandbox_dir)
         if system_sources_all:
@@ -10549,8 +10641,10 @@ class L3Engine:
 
         # 1. Run real engine build & headless replay hard gate off the event loop
         scenarios_payload = [
-            s.model_dump(mode="json") if hasattr(s, "model_dump") else s
+            dumped
             for s in l2.acceptance_scenarios
+            for dumped in [s.model_dump(mode="json") if hasattr(s, "model_dump") else s]
+            if not runtime_scenario_has_invalid_expectation(dumped)
         ]
         build_res = await asyncio.to_thread(
             engine.verify_build_and_replay, workspace, scenarios_payload

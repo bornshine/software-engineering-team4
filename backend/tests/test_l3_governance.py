@@ -24,6 +24,7 @@ from app.models.l3 import (
     L3RerunGroupRequest,
     L3RollbackTaskRequest,
     L3RunWaveRequest,
+    TaskExecutionRecord,
 )
 from app.services.l3_engine import (
     ArtifactUnit,
@@ -3592,6 +3593,46 @@ def _seed_mechanical_sandbox(
     }
 
 
+def test_svg_structure_routes_only_the_invalid_file_to_art_alongside_audio(tmp_path: Path) -> None:
+    fixture = _seed_mechanical_sandbox(tmp_path)
+    engine, package, sandbox = fixture["engine"], fixture["pkg"], fixture["sandbox"]
+    _, projects, _, _, _, _, project_id = _build_env(tmp_path / "art")
+    art = next(task for task in _nodes(projects, project_id)["grp_pilot"].tasks if task.discipline == "art")
+    bad_path = "assets/svg/scene/character.svg"
+    good_path = "assets/svg/menu/character.svg"
+    owners = [
+        art.model_copy(update={"task_id": "scene_art", "asset_ids": [], "write_scopes": [bad_path]}),
+        art.model_copy(update={"task_id": "menu_art", "asset_ids": [], "write_scopes": [good_path]}),
+    ]
+    package.tasks.extend(owners)
+    for path in [bad_path, good_path]:
+        file = sandbox / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        circle = '<circle r="1" r="2"/>' if path == bad_path else '<circle r="1"/>'
+        file.write_text(f'<svg viewBox="0 0 10 10">\n{circle}</svg>', encoding="utf-8")
+    (sandbox / "assets/audio/sfx_collect.wav").unlink()
+    changed = [bad_path, good_path]
+    defects = engine._collect_deterministic_defects(
+        sandbox_dir=sandbox, changed_files=changed, pkg=package, execution_mode="mock",
+    )
+    active = [(task, TaskExecutionRecord(
+        task_id=task.task_id, group_id=task.group_id, discipline=task.discipline, title=task.title,
+    ), True) for task in package.tasks]
+    rows, addressed = engine._attribute_structured_defects(
+        defects=[d for d in defects if d["kind"] in ("svg_structure", "missing_asset_file")],
+        active_tasks=active, contract=package.slice_contract, changed_files=changed,
+    )
+    svg = next(row for row in rows if row["kind"] == "svg_structure")
+    assert svg["file"] == bad_path and "line 2" in svg["evidence"]
+    assert svg["owner_task_ids"] == ["scene_art"]
+    assert addressed == {"scene_art", next(t.task_id for t in package.tasks if t.discipline == "audio")}
+    checks = engine._run_mechanical_checks(
+        sandbox_dir=sandbox, changed_files=changed, pkg=package, platform_paths=[], execution_mode="mock",
+    )
+    result = next(check for check in checks if check.name == "svg_structure_check")
+    assert not result.passed and bad_path in result.detail and good_path not in result.detail
+
+
 def test_twk04_twk06_con07_frozen_slice_contract_mechanical_gates_are_deterministic(
     tmp_path: Path,
 ) -> None:
@@ -3739,6 +3780,55 @@ def test_twk04_twk06_con07_frozen_slice_contract_mechanical_gates_are_determinis
     assert all(restored[name].passed for name in baseline), {
         name: restored[name].detail for name in baseline if not restored[name].passed
     }
+
+
+def test_registered_gallery_art_requires_module_to_use_loader_and_canvas_draw(tmp_path: Path) -> None:
+    """[CON-07] 有登记 SVG/图像实物的项目，程序模块必须接入 AssetLoader.getImage
+    与 Canvas drawImage；空 manifest 的纯逻辑项目不触发此门。"""
+    fixture = _seed_mechanical_sandbox(tmp_path)
+    engine, package, sandbox = fixture["engine"], fixture["pkg"], fixture["sandbox"]
+    package = package.model_copy(update={"module_format": "classic_global"})
+    changed = fixture["changed"]
+    baseline = {c.name: c for c in engine._run_mechanical_checks(
+        sandbox_dir=sandbox, changed_files=changed, pkg=package, platform_paths=[], execution_mode="real",
+    )}
+    assert "asset_visual_binding" not in baseline
+
+    art_path = "assets/svg/demo_pack/01-DEMO_CARD.svg"
+    art_file = sandbox / art_path
+    art_file.parent.mkdir(parents=True, exist_ok=True)
+    art_file.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32"/></svg>',
+        encoding="utf-8",
+    )
+    manifest_path = sandbox / "asset_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.setdefault("assets", {})["DEMO_CARD"] = {
+        "asset_id": "DEMO_CARD", "path": art_path, "kind": "svg", "label": "画廊示例实物",
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    failed = {c.name: c for c in engine._run_mechanical_checks(
+        sandbox_dir=sandbox, changed_files=changed, pkg=package, platform_paths=[], execution_mode="real",
+    )}
+    binding = failed["asset_visual_binding"]
+    assert not binding.passed
+    assert fixture["core_rel"] in binding.detail
+    assert "getImage/drawImage" in binding.detail
+    assert "DEMO_CARD" in binding.detail
+
+    core_path = sandbox / fixture["core_rel"]
+    original_core = core_path.read_text(encoding="utf-8")
+    core_path.write_text(
+        original_core
+        + '\n// gallery binding: await window.AssetLoader.getImage("DEMO_CARD"); ctx.drawImage(img, 0, 0);\n',
+        encoding="utf-8",
+    )
+    passed = {c.name: c for c in engine._run_mechanical_checks(
+        sandbox_dir=sandbox, changed_files=changed, pkg=package, platform_paths=[], execution_mode="real",
+    )}
+    assert passed["asset_visual_binding"].passed, passed["asset_visual_binding"].detail
+    assert "1 个登记图像/SVG 实物" in passed["asset_visual_binding"].detail
 
 
 @pytest.mark.asyncio
