@@ -9,6 +9,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -43,6 +45,7 @@ from se_llm.http_client import (
     resolve_provider_api_key,
 )
 from se_llm.http_limits import gateway_slot, read_body
+from se_contracts import limits as _limits
 
 logger = logging.getLogger(__name__)
 
@@ -542,6 +545,224 @@ def _to_execution_model_spec(slot_spec: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+VISUAL_CRAFT_SLOT_ID = "visual_craft"
+VISUAL_CRAFT_AUTO_SLOT_PRIORITY: Tuple[str, ...] = (
+    "architect",
+    "creative",
+    "vision_qa",
+    "engineer",
+    "fast_utility",
+)
+_VISUAL_CRAFT_API_PROVIDERS = frozenset({
+    "magpie", "openai", "deepseek", "google", "anthropic",
+    "compatible", "ollama", "lmstudio",
+})
+_VISUAL_CRAFT_CLI_PROVIDERS = frozenset({
+    "agy-cli", "codex-cli", "claude-cli", "gemini-cli",
+})
+_VISUAL_CRAFT_POOL_TAG_WEIGHTS: Tuple[Tuple[str, int], ...] = (
+    ("architect", 4),
+    ("creative", 4),
+    ("art", 3),
+    ("vision", 2),
+    ("review", 1),
+)
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_visual_api_base(api_base: str) -> None:
+    if len(api_base) > int(_limits.VISUAL_CRAFT_MAX_API_BASE_CHARS):
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft.api_base 长度超过上限。",
+            {"field": "visual_craft.api_base"},
+        )
+    parsed = urlsplit(api_base)
+    host = (parsed.hostname or "").lower()
+    if (
+        not host
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or any(ch.isspace() for ch in api_base)
+        or (
+            parsed.scheme != "https"
+            and not (
+                parsed.scheme == "http"
+                and host in {"localhost", "127.0.0.1", "::1"}
+            )
+        )
+    ):
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft.api_base 非法：必须为 HTTPS，或本机回环 HTTP 且不含凭据/查询串。",
+            {"field": "visual_craft.api_base"},
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft.api_base 端口非法。",
+            {"field": "visual_craft.api_base"},
+        ) from exc
+
+
+def _normalize_visual_craft_override(raw: Any) -> Optional[Dict[str, Any]]:
+    """Validate an optional advanced ``visual_craft`` override; returns None when absent."""
+    if raw is None or raw == "" or raw == {}:
+        return None
+    if not isinstance(raw, dict):
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft 覆写必须为 JSON 对象。",
+            {"field": "visual_craft"},
+        )
+    payload = dict(raw)
+    model = str(payload.get("model") or "").strip()
+    if not model:
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft 必须提供非空 model。",
+            {"field": "visual_craft.model"},
+        )
+    if len(model) > int(_limits.VISUAL_CRAFT_MAX_MODEL_CHARS):
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft.model 长度超过上限。",
+            {"field": "visual_craft.model"},
+        )
+    if is_banned_model(model):
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            f"visual_craft 使用了被禁用的模型: {model}",
+            {"field": "visual_craft.model"},
+        )
+    adapter = str(payload.get("adapter") or "api").strip().lower()
+    if adapter not in ("api", "cli"):
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft 仅支持 api 或 cli adapter（禁止 mock/未知值）。",
+            {"field": "visual_craft.adapter"},
+        )
+    raw_key_env = str(payload.get("api_key_env") or "").strip()
+    if len(raw_key_env) > int(_limits.VISUAL_CRAFT_MAX_API_KEY_ENV_CHARS):
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft.api_key_env 长度超过上限。",
+            {"field": "visual_craft.api_key_env"},
+        )
+    if raw_key_env and not _ENV_NAME_RE.match(raw_key_env):
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft.api_key_env 不是合法环境变量名。",
+            {"field": "visual_craft.api_key_env"},
+        )
+    if adapter == "api":
+        provider = normalize_http_provider(payload.get("provider") or "magpie")
+        if provider not in _VISUAL_CRAFT_API_PROVIDERS:
+            raise PoolModeError(
+                "ERR_VISUAL_CRAFT_INVALID",
+                f"visual_craft api provider 不在白名单: {provider!r}",
+                {"field": "visual_craft.provider"},
+            )
+        api_base = str(payload.get("api_base") or "").strip().rstrip("/")
+        if api_base:
+            _validate_visual_api_base(api_base)
+        elif provider == "compatible":
+            raise PoolModeError(
+                "ERR_VISUAL_CRAFT_INVALID",
+                "visual_craft 使用 compatible provider 时必须填写 api_base。",
+                {"field": "visual_craft.api_base"},
+            )
+        runtime = "api"
+    else:
+        runtime = str(payload.get("runtime") or payload.get("provider") or "").strip().lower()
+        if runtime not in _VISUAL_CRAFT_CLI_PROVIDERS:
+            raise PoolModeError(
+                "ERR_VISUAL_CRAFT_INVALID",
+                f"visual_craft cli runtime 不在白名单: {runtime!r}",
+                {"field": "visual_craft.runtime"},
+            )
+        provider = runtime
+        api_base = ""
+    normalized = normalize_slot_spec({
+        "adapter": adapter,
+        "provider": provider,
+        "runtime": runtime,
+        "model": model,
+        "api_base": api_base,
+        "api_key_env": raw_key_env or default_env_for_provider(
+            runtime if adapter == "cli" else provider
+        ),
+        "api_key": str(payload.get("api_key") or "").strip(),
+    })
+    if normalized.get("adapter") != adapter or normalized.get("model") != model:
+        raise PoolModeError(
+            "ERR_VISUAL_CRAFT_INVALID",
+            "visual_craft 规格规范化后失真，已拒绝。",
+            {"field": "visual_craft"},
+        )
+    return normalized
+
+
+def _visual_craft_public(normalized: Dict[str, Any]) -> Dict[str, Any]:
+    """Secret-free redacted echo of a validated visual_craft spec (never includes api_key)."""
+    spec = normalize_slot_spec(dict(normalized or {}))
+    env_name = str(spec.get("api_key_env") or "")
+    has_api_key = bool(
+        str(spec.get("api_key") or "").strip()
+        or (env_name and os.environ.get(env_name, "").strip())
+        or spec.get("provider") == "magpie"
+        or is_loopback_url(str(spec.get("api_base") or ""))
+    )
+    return {
+        "slot": VISUAL_CRAFT_SLOT_ID,
+        "adapter": spec.get("adapter") or "",
+        "provider": spec.get("provider") or "",
+        "runtime": spec.get("runtime") or "",
+        "model": spec.get("model") or "",
+        "api_base": spec.get("api_base") or "",
+        "api_key_env": env_name,
+        "has_api_key": has_api_key,
+        "redacted": True,
+    }
+
+
+def validate_visual_craft_override(raw: Any) -> Dict[str, Any]:
+    """Structured validator/redacted echo for UI/API consumers (never echoes api_key)."""
+    try:
+        normalized = _normalize_visual_craft_override(raw)
+    except PoolModeError as exc:
+        return {
+            "ok": False,
+            "errors": [exc.message],
+            "error_code": exc.code,
+            "details": exc.details,
+            "spec": None,
+            "redacted": None,
+        }
+    if normalized is None:
+        return {
+            "ok": True,
+            "errors": [],
+            "error_code": "",
+            "details": {},
+            "spec": None,
+            "redacted": None,
+        }
+    public = _visual_craft_public(normalized)
+    return {
+        "ok": True,
+        "errors": [],
+        "error_code": "",
+        "details": {},
+        "spec": public,
+        "redacted": public,
+    }
+
+
 class ModelLibraryStore:
     """跨三层共享的 5 档模型库持久化与展开控制器（本地持久化，不污染 Git）。"""
 
@@ -550,6 +771,7 @@ class ModelLibraryStore:
         self.settings_path = settings_path
         self.active_preset: str = DEFAULT_PRESET_ID
         self._slots: Dict[str, Dict[str, Any]] = copy.deepcopy(MODEL_LIBRARY_PRESETS[DEFAULT_PRESET_ID]["slots"])
+        self._visual_craft: Optional[Dict[str, Any]] = None
         self._load()
 
     def _load(self) -> None:
@@ -569,6 +791,17 @@ class ModelLibraryStore:
                         merged = dict(self._slots[sid])
                         merged.update(slots[sid])
                         self._slots[sid] = normalize_slot_spec(merged)
+            if "visual_craft" in saved:
+                try:
+                    self._visual_craft = _normalize_visual_craft_override(
+                        saved.get("visual_craft")
+                    )
+                except PoolModeError as exc:
+                    logger.warning(
+                        "Ignoring invalid visual_craft override in %s: %s",
+                        self.settings_path, exc,
+                    )
+                    self._visual_craft = None
         except Exception as exc:
             logger.warning("Failed to load model library settings from %s: %s", self.settings_path, exc)
 
@@ -580,6 +813,8 @@ class ModelLibraryStore:
             "active_preset": self.active_preset,
             "slots": self._slots,
         }
+        if self._visual_craft is not None:
+            payload["visual_craft"] = self._visual_craft
         atomic_write_json(self.settings_path, payload)
 
     def get_snapshot(self) -> Dict[str, Any]:
@@ -617,6 +852,11 @@ class ModelLibraryStore:
             return {
                 "active_preset": self.active_preset,
                 "slots": slots_out,
+                "visual_craft": (
+                    _visual_craft_public(self._visual_craft)
+                    if self._visual_craft is not None
+                    else None
+                ),
                 "presets": presets_out,
                 "mappings": {
                     "deliberation": dict(DELIBERATION_ROLE_SLOT_MAP),
@@ -666,8 +906,21 @@ class ModelLibraryStore:
                 if changed_custom and not preset_id:
                     self.active_preset = "custom"
 
+            if "visual_craft" in payload or payload.get("clear_visual_craft"):
+                if payload.get("clear_visual_craft"):
+                    self._visual_craft = None
+                else:
+                    self._visual_craft = _normalize_visual_craft_override(
+                        payload.get("visual_craft")
+                    )
+
             self._save()
             return self.get_snapshot()
+
+    def get_visual_craft_override(self) -> Optional[Dict[str, Any]]:
+        """Internal copy of the validated override (for routing, never exposed via snapshot)."""
+        with self._lock:
+            return copy.deepcopy(self._visual_craft)
 
     def expand_deliberation_agents(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -2891,3 +3144,261 @@ def pick_vision_capable_fallback(
             cand["vision_supported"] = True
             return cand
     return None
+
+
+def _visual_pool_mode(obj: Any, explicit: Optional[str]) -> str:
+    if explicit is not None:
+        return "mock" if str(explicit).strip().lower() in ("mock", "test") else "live"
+    raw = None
+    if isinstance(obj, Mapping):
+        raw = obj.get("pool_mode") if obj.get("pool_mode") is not None else obj.get("mode")
+    elif obj is not None:
+        raw = getattr(obj, "pool_mode", None) or getattr(obj, "mode", None)
+    return "mock" if str(raw or "").strip().lower() == "mock" else "live"
+
+
+def _visual_polish_spec_routable(
+    normalized: Dict[str, Any], *, pool_mode: str, allow_cli: bool
+) -> bool:
+    model = str(normalized.get("model") or "").strip()
+    if not model or is_banned_model(model):
+        return False
+    adapter = str(normalized.get("adapter") or "api").strip().lower()
+    provider = str(normalized.get("provider") or "").strip().lower()
+    if adapter == "mock":
+        return pool_mode == "mock"
+    if adapter == "cli":
+        return bool(allow_cli and provider in _VISUAL_CRAFT_CLI_PROVIDERS)
+    if adapter == "api":
+        if provider not in _VISUAL_CRAFT_API_PROVIDERS:
+            return False
+        if provider == "compatible" and not str(normalized.get("api_base") or "").strip():
+            return False
+        return True
+    return False
+
+
+def _spec_dict(spec: Any) -> Dict[str, Any]:
+    if isinstance(spec, dict):
+        return dict(spec)
+    dump = getattr(spec, "model_dump", None)
+    if callable(dump):
+        try:
+            data = dump(mode="json")
+            return data if isinstance(data, dict) else {}
+        except TypeError:
+            try:
+                data = dump()
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _roster_visual_candidates(obj: Any) -> List[Tuple[str, Dict[str, Any]]]:
+    """Extract high-aesthetic role candidates from a Roster-like object or dict."""
+    if isinstance(obj, Mapping):
+        producers = obj.get("producers") if isinstance(obj.get("producers"), list) else []
+        reviewers = obj.get("reviewers") if isinstance(obj.get("reviewers"), dict) else {}
+        tail = {key: obj.get(key) for key in ("total_qa", "dispatch", "merge")}
+    else:
+        producers = getattr(obj, "producers", None) or []
+        reviewers = getattr(obj, "reviewers", None) or {}
+        tail = {
+            key: getattr(obj, key, None)
+            for key in ("total_qa", "dispatch", "merge")
+        }
+    by_disc: Dict[str, Dict[str, Any]] = {}
+    for raw in producers:
+        spec = _spec_dict(raw)
+        disc = str(
+            spec.get("discipline")
+            if isinstance(raw, Mapping)
+            else getattr(raw, "discipline", "")
+        ).strip().lower()
+        if disc and disc not in by_disc:
+            by_disc[disc] = spec
+    ordered: List[Tuple[str, Dict[str, Any]]] = []
+    if isinstance(reviewers, Mapping):
+        for disc in ("art", "narrative", "system", "audio"):
+            if disc in reviewers:
+                spec = _spec_dict(reviewers.get(disc))
+                if spec:
+                    ordered.append((f"reviewer:{disc}", spec))
+    for disc in ("art", "narrative", "system", "audio"):
+        if disc in by_disc:
+            ordered.append((f"producer:{disc}", by_disc[disc]))
+    for key in ("total_qa", "dispatch", "merge"):
+        spec = _spec_dict(tail.get(key))
+        if spec:
+            ordered.append((key, spec))
+    return ordered
+
+
+def _pick_pool_visual_entry(
+    entries: Any, *, pool_mode: str, allow_cli: bool
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(entries, (list, tuple)):
+        return None
+    scored: List[Tuple[int, int, str, Dict[str, Any]]] = []
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("enabled") is False or raw.get("available") is False:
+            continue
+        if str(raw.get("modality") or "chat").strip().lower() != "chat":
+            continue
+        if str(raw.get("probe_status") or "").strip().lower() == "fail":
+            continue
+        adapter = str(raw.get("adapter") or "api").strip().lower()
+        if adapter not in ("api", "cli"):
+            continue
+        if adapter == "cli" and not allow_cli:
+            continue
+        model = str(raw.get("model") or "").strip()
+        if not model or is_banned_model(model):
+            continue
+        tags = {str(t).strip().lower() for t in (raw.get("tags") or []) if str(t).strip()}
+        tag_score = sum(weight for tag, weight in _VISUAL_CRAFT_POOL_TAG_WEIGHTS if tag in tags)
+        health_rank = 0 if str(raw.get("probe_status") or "").strip().lower() == "ok" else 1
+        # Higher tag_score is preferred; ties fall back to healthy status, then model id.
+        scored.append((-tag_score, health_rank, model.lower(), dict(raw)))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return scored[0][3]
+
+
+def resolve_visual_polish_model(
+    roster_or_pool: Any = None,
+    *,
+    visual_craft: Any = None,
+    pool_mode: Optional[str] = None,
+    allow_cli: bool = False,
+) -> Dict[str, Any]:
+    """Resolve the VISUAL-POLISH model: optional advanced override or auto high-aesthetic tier.
+
+    Top-level 5-slot model library stays unchanged. When no ``visual_craft`` override is
+    configured, auto-routes to the high-aesthetic slot (architect → creative → vision_qa
+    → engineer → fast_utility), Roster high-aesthetic role, or local pool model tagged
+    ``architect``/``creative``/``art``/``vision``. Returns a secret-free dict: any API key
+    value is never included (only ``api_key_env`` + ``has_api_key``).
+    """
+    obj = roster_or_pool
+    mode = _visual_pool_mode(obj, pool_mode)
+    override_raw = visual_craft
+    if override_raw is None:
+        getter = getattr(obj, "get_visual_craft_override", None)
+        if callable(getter):
+            try:
+                override_raw = getter()
+            except Exception:
+                override_raw = None
+        elif isinstance(obj, Mapping):
+            override_raw = obj.get("visual_craft")
+        else:
+            override_raw = getattr(obj, "visual_craft", None)
+    if override_raw not in (None, "", {}):
+        if not isinstance(override_raw, dict):
+            if isinstance(override_raw, Mapping):
+                override_raw = dict(override_raw)
+            else:
+                override_dict = _spec_dict(override_raw)
+                if override_dict:
+                    override_raw = override_dict
+        normalized = _normalize_visual_craft_override(override_raw)
+        if normalized is None:
+            raise PoolModeError(
+                "ERR_VISUAL_CRAFT_INVALID",
+                "visual_craft 覆写必须为 JSON 对象。",
+                {"field": "visual_craft"},
+            )
+        public = _visual_craft_public(normalized)
+        public.update({
+            "source": "override",
+            "resolved_from_slot": VISUAL_CRAFT_SLOT_ID,
+            "pool_mode": mode,
+            "override": True,
+        })
+        return public
+
+    # Auto-route: model library slots (ModelLibraryStore or snapshot dict/list)
+    slots_obj: Any = None
+    if hasattr(obj, "_slots"):
+        slots_obj = getattr(obj, "_slots")
+    elif isinstance(obj, Mapping):
+        slots_obj = obj.get("slots")
+    if isinstance(slots_obj, list):
+        slots_obj = {
+            str(item.get("slot")): item
+            for item in slots_obj
+            if isinstance(item, dict) and item.get("slot")
+        }
+    if isinstance(slots_obj, dict):
+        for slot_id in VISUAL_CRAFT_AUTO_SLOT_PRIORITY:
+            spec = slots_obj.get(slot_id)
+            if not isinstance(spec, dict):
+                continue
+            try:
+                normalized = normalize_slot_spec(dict(spec))
+            except Exception:
+                continue
+            if _visual_polish_spec_routable(normalized, pool_mode=mode, allow_cli=allow_cli):
+                public = _visual_craft_public(normalized)
+                public.update({
+                    "source": "auto",
+                    "resolved_from_slot": slot_id,
+                    "pool_mode": mode,
+                    "override": False,
+                })
+                return public
+
+    # Auto-route: Roster high-aesthetic roles
+    for role_label, spec in _roster_visual_candidates(obj):
+        try:
+            normalized = normalize_slot_spec(dict(spec))
+        except Exception:
+            continue
+        if _visual_polish_spec_routable(normalized, pool_mode=mode, allow_cli=allow_cli):
+            public = _visual_craft_public(normalized)
+            public.update({
+                "source": "auto",
+                "resolved_from_slot": role_label,
+                "pool_mode": mode,
+                "override": False,
+            })
+            return public
+
+    # Auto-route: local model pool entries
+    entries: Any = None
+    if hasattr(obj, "models"):
+        entries = getattr(obj, "models")
+    elif isinstance(obj, Mapping):
+        entries = obj.get("models")
+    elif isinstance(obj, (list, tuple)):
+        entries = obj
+    picked = _pick_pool_visual_entry(entries, pool_mode=mode, allow_cli=allow_cli)
+    if picked is not None:
+        try:
+            normalized = normalize_slot_spec(dict(picked))
+        except Exception:
+            normalized = None
+        if normalized is not None and _visual_polish_spec_routable(
+            normalized, pool_mode=mode, allow_cli=allow_cli
+        ):
+            public = _visual_craft_public(normalized)
+            public.update({
+                "source": "auto",
+                "resolved_from_slot": "pool",
+                "pool_mode": mode,
+                "override": False,
+            })
+            return public
+
+    raise PoolModeError(
+        "ERR_VISUAL_CRAFT_UNAVAILABLE",
+        "未找到可用的视觉打磨模型：请配置模型库高审美槽位、模型池或显式 visual_craft 覆写。",
+        {"pool_mode": mode},
+    )

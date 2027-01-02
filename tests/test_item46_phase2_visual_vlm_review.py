@@ -147,7 +147,7 @@ class VisionProbeAndTransportTests(unittest.TestCase):
     def test_probe_vision_200_caches_supported_and_reuses_cache(self) -> None:
         def _ok(_rec: Dict[str, Any]):
             return 200, {
-                "choices": [{"message": {"content": '{"vision":"ok"}'}, "finish_reason": "stop"}]
+                "choices": [{"message": {"content": '{"color": "GREEN"}'}, "finish_reason": "stop"}]
             }
 
         with _LocalMockHttpServer(_ok) as srv:
@@ -163,6 +163,14 @@ class VisionProbeAndTransportTests(unittest.TestCase):
             user_content = srv.requests[0]["body"]["messages"][1]["content"]
             self.assertIsInstance(user_content, list)
             self.assertTrue(any(item.get("type") == "image_url" for item in user_content))
+            image_url = next(item["image_url"]["url"] for item in user_content if item.get("type") == "image_url")
+            self.assertTrue(image_url.startswith("data:image/png;base64,"))
+            raw_png = base64.b64decode(image_url.split(",", 1)[1])
+            self.assertGreaterEqual(len(raw_png), 64)
+            self.assertTrue(raw_png.startswith(b"\x89PNG\r\n\x1a\n"))
+            import struct as _struct
+            width, height = _struct.unpack(">II", raw_png[16:24])
+            self.assertEqual((width, height), (16, 16))
             self.assertTrue(get_cached_vision_capability("compatible", srv.base_url, "vision-model-a"))
             self.assertFalse(is_vision_marked_unsupported("compatible", srv.base_url, "vision-model-a"))
 
@@ -175,6 +183,42 @@ class VisionProbeAndTransportTests(unittest.TestCase):
             self.assertTrue(r2["ok"])
             self.assertTrue(r2["cached"])
             self.assertEqual(len(srv.requests), 1)
+
+    def test_probe_vision_200_wrong_color_or_silent_ignore_caches_no_vision(self) -> None:
+        """HTTP 200 silent proxy / wrong answer must NOT be accepted as vision-capable."""
+        for answer in ("RED", "", "I cannot see the image at all.", "I am not sure"):
+            def _responder(_rec: Dict[str, Any], _answer: str = answer):
+                return 200, {
+                    "choices": [{"message": {"content": _answer}, "finish_reason": "stop"}]
+                }
+
+            with _LocalMockHttpServer(_responder) as srv:
+                model_name = f"silent-text-proxy-{abs(hash(answer)) % 9973}"
+                r1 = probe_vision_capability(
+                    {"provider": "compatible", "api_base": srv.base_url, "api_key": "test-key"},
+                    model_name,
+                    timeout_sec=10.0,
+                )
+                self.assertFalse(r1["ok"], answer)
+                self.assertFalse(r1["vision_supported"], answer)
+                self.assertEqual(r1["reason"], "vision_content_mismatch", answer)
+                self.assertTrue(r1["detail"], answer)
+                self.assertTrue(
+                    is_vision_marked_unsupported("compatible", srv.base_url, model_name),
+                    answer,
+                )
+                self.assertIs(
+                    get_cached_vision_capability("compatible", srv.base_url, model_name),
+                    False,
+                )
+                # 命中负能力缓存后不再重发请求
+                r2 = probe_vision_capability(
+                    {"provider": "compatible", "api_base": srv.base_url, "api_key": "test-key"},
+                    model_name,
+                )
+                self.assertTrue(r2["cached"])
+                self.assertFalse(r2["vision_supported"])
+                self.assertEqual(len(srv.requests), 1)
 
     def test_probe_vision_400_unsupported_caches_no_vision(self) -> None:
         def _reject(_rec: Dict[str, Any]):

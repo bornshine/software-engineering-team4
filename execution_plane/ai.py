@@ -29,7 +29,7 @@ import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from subprocess import TimeoutExpired
 from threading import Event, Lock, Thread
-from typing import Literal
+from typing import Literal, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -897,6 +897,10 @@ class Roster(Policy):
     escalation: dict[EscalationDiscipline, EscalationPolicy] = Field(
         default_factory=default_escalation_policies
     )
+    #: Optional advanced VISUAL-POLISH override slot (Phase 3A). Absent = auto-route to
+    #: high-aesthetic model library slot (architect/creative); never part of the required
+    #: 5-slot / 11-role production roster (``models()`` remains 11 roles).
+    visual_craft: Optional[Model] = None
 
     @field_validator("escalation", mode="after")
     @classmethod
@@ -944,6 +948,15 @@ class Roster(Policy):
             raise ValueError("执行 AI 的 ID 必须唯一")
         if not set(DISCIPLINES).issubset(set(self.reviewers)):
             raise ValueError("每个工种恰需一个验收 AI")
+        if self.visual_craft is not None:
+            if self.visual_craft.adapter == "mock":
+                raise ValueError(
+                    "visual_craft 不允许使用 mock adapter；请配置真实高审美模型或留空自动路由。"
+                )
+            if not str(self.visual_craft.model or "").strip():
+                raise ValueError("visual_craft 必须提供非空 model。")
+            if is_banned_model(self.visual_craft.model):
+                raise ValueError(f"visual_craft 使用了被禁用的模型: {self.visual_craft.model}")
         # 独立性硬拦截（保存时）：总合流独立 QA 不得与合流 AI 同 provider+model，
         # 否则独立验收名存实亡（方案 §11.2，仿验收 AI 独立性口径）。
         if (
@@ -1079,6 +1092,11 @@ class Roster(Policy):
             "dispatch": self.dispatch.public_settings(),
             "merge": self.merge.public_settings(),
             "total_qa": self.total_qa.public_settings(),
+            "visual_craft": (
+                self.visual_craft.public_settings()
+                if self.visual_craft is not None
+                else None
+            ),
             "escalation": {
                 kind: policy.model_dump(mode="json")
                 for kind, policy in self.escalation.items()
@@ -1153,6 +1171,14 @@ class Roster(Policy):
             old = previous_models.get(role)
             if agent.api_key is None and old and old.credential_target() == agent.credential_target():
                 agent.api_key = old.api_key
+        old_vc = getattr(previous, "visual_craft", None)
+        if (
+            self.visual_craft is not None
+            and self.visual_craft.api_key is None
+            and old_vc is not None
+            and old_vc.credential_target() == self.visual_craft.credential_target()
+        ):
+            self.visual_craft.api_key = old_vc.api_key
 
     def ensure_ready(self):
         # total_qa readiness is checked at merge/QA time (machine-failure

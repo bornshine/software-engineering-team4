@@ -10,16 +10,19 @@ from se_llm.http_limits import (
     stream_effective_max_bytes,
     stream_wire_max_bytes,
 )
+import base64
 import json
 import logging
 import math
 import os
 import re
+import struct
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -258,10 +261,149 @@ def reset_stream_options_caps() -> None:
     reset_endpoint_param_caps()
 
 
-#: 合法 1x1 像素透明 PNG（68 字节，用于零依赖轻量视觉能力探针）。
-_TINY_1X1_PNG_BASE64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+def _build_solid_color_png(width: int, height: int, rgb: Tuple[int, int, int]) -> bytes:
+    """Build a deterministic solid-color 8-bit RGB PNG using only stdlib."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    r, g, b = (max(0, min(255, int(v))) for v in rgb)
+    row = b"\x00" + bytes((r, g, b)) * w
+    raw = row * h
+
+    def _chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw, 9))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _vision_probe_limits() -> Tuple[int, int, int]:
+    """Read registered probe geometry/limits lazily from the shared limits module."""
+    try:
+        from se_contracts import limits as _limits
+
+        return (
+            int(_limits.VISION_PROBE_PNG_WIDTH),
+            int(_limits.VISION_PROBE_PNG_HEIGHT),
+            int(_limits.VISION_PROBE_RESPONSE_MAX_CHARS),
+        )
+    except Exception:
+        return 16, 16, 300
+
+
+_VISION_PROBE_EXPECTED_COLOR = "GREEN"
+_VISION_PROBE_COLOR_WORDS: Tuple[str, ...] = ("RED", "GREEN", "BLUE")
+_VISION_PROBE_RGB: Tuple[int, int, int] = (0, 200, 0)
+_VISION_PROBE_PNG_BASE64 = base64.b64encode(
+    _build_solid_color_png(16, 16, _VISION_PROBE_RGB)
+).decode("ascii")
+_VISION_PROBE_REFUSAL_PATTERNS: Tuple[str, ...] = (
+    "看不到",
+    "无法查看",
+    "无法看到",
+    "不能查看",
+    "不能看到",
+    "没有看到",
+    "无法识别图片",
+    "看不到图片",
+    "cannot see",
+    "can't see",
+    "can not see",
+    "unable to see",
+    "unable to view",
+    "cannot view",
+    "can't view",
+    "not able to see",
+    "no image",
+    "no picture",
+    "doesn't have image",
+    "does not have image",
+    "text only",
+    "纯文本",
 )
+
+
+def _extract_probe_response_text(parsed: Any, protocol: str) -> str:
+    """Extract assistant text from OpenAI-compatible/Google/Anthropic responses."""
+    if not isinstance(parsed, dict):
+        return ""
+    normalized = (
+        parsed
+        if protocol == "openai_compat"
+        else normalize_llm_response_to_choices(parsed, protocol)
+    )
+    choices = normalized.get("choices") if isinstance(normalized, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ""
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _classify_vision_probe_answer(
+    content: str, *, expected_color: str = _VISION_PROBE_EXPECTED_COLOR
+) -> Tuple[bool, str]:
+    """Validate that a 200 response actually identified the probe image color.
+
+    A proxy that silently drops ``image_url`` may still answer HTTP 200; requiring the
+    exact dominant color (and rejecting refusals / blank / multiple guesses) closes
+    that false-positive hole while keeping transient failures out of ``no_vision``.
+    """
+    _w, _h, max_chars = _vision_probe_limits()
+    try:
+        from se_contracts import limits as _limits
+
+        text = _limits.clip_head_tail(content, max_chars)
+    except Exception:
+        text = str(content or "")[:max_chars]
+    low = text.strip().lower()
+    if not low:
+        return False, "empty_response"
+    if any(pat in low for pat in _VISION_PROBE_REFUSAL_PATTERNS):
+        return False, "refusal_no_vision"
+    colors: set[str] = set()
+    parsed_obj: Any = None
+    if "{" in text and "}" in text:
+        try:
+            parsed_obj = extract_json_object(text)
+        except Exception:
+            parsed_obj = None
+    if isinstance(parsed_obj, dict):
+        raw_color = parsed_obj.get("color")
+        if isinstance(raw_color, str):
+            token = raw_color.strip().upper()
+            if token in _VISION_PROBE_COLOR_WORDS:
+                colors.add(token)
+    if not colors:
+        for match in re.findall(r"\b(red|green|blue)\b", low):
+            colors.add(match.upper())
+    if len(colors) != 1:
+        return False, "ambiguous_or_no_color"
+    observed = next(iter(colors))
+    if observed != expected_color.upper():
+        return False, f"wrong_color:{observed}"
+    return True, "ok"
 
 _VISION_UNSUPPORTED_PATTERNS: Tuple[str, ...] = (
     "image_url",
@@ -357,14 +499,17 @@ def probe_vision_capability(
     use_cache: bool = True,
     opener: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Lightweight 1x1 PNG multimodal capability probe cached in ``_ENDPOINT_PARAM_CAPS``.
+    """Lightweight semantic solid-color PNG vision probe cached in ``_ENDPOINT_PARAM_CAPS``.
 
     Accepts either an endpoint/entry dict as ``endpoint_or_secret`` or explicit keyword args
     (``provider`` / ``api_base`` / ``api_key`` / ``model``). Runs through the exact same
     :func:`build_messages_http_request` protocol adapter used in production (OpenAI-compat,
-    Google Gemini native, Anthropic native). Only caches ``no_vision=True`` when the
-    upstream explicitly rejects image/vision inputs (HTTP 400/422 etc.); transient network
-    or auth failures leave capability unknown (``None``).
+    Google Gemini native, Anthropic native). Sends a deterministic 16x16 solid GREEN PNG
+    and requires the answer to identify GREEN; HTTP 400/422 vision rejection **or** an
+    HTTP 200 response that fails to identify the color (proxy silently dropping
+    ``image_url``, blank answer, refusal, wrong color) caches ``no_vision=True`` and
+    reports ``reason="vision_content_mismatch"``. Transient failures (429/5xx/timeout/
+    missing key) leave capability unknown (``None``) without poisoning the cache.
     """
     cfg = endpoint_or_secret if isinstance(endpoint_or_secret, dict) else {}
     raw_str = endpoint_or_secret.strip() if isinstance(endpoint_or_secret, str) else ""
@@ -412,15 +557,35 @@ def probe_vision_capability(
             "reason": "missing_model_or_api_key",
         }
 
+    probe_w, probe_h, _probe_chars = _vision_probe_limits()
+    probe_png_b64 = (
+        _VISION_PROBE_PNG_BASE64
+        if (probe_w, probe_h) == (16, 16)
+        else base64.b64encode(
+            _build_solid_color_png(probe_w, probe_h, _VISION_PROBE_RGB)
+        ).decode("ascii")
+    )
     messages = [
-        {"role": "system", "content": 'Return JSON only: {"vision":"ok"}'},
+        {
+            "role": "system",
+            "content": (
+                "You are a vision-capable assistant. Look at the attached image and answer "
+                "only with its dominant color name: RED, GREEN, or BLUE."
+            ),
+        },
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": 'Confirm receipt of this 1x1 PNG as JSON: {"vision":"ok"}'},
+                {
+                    "type": "text",
+                    "text": (
+                        "Identify the solid color in this image. Reply with exactly one word: "
+                        "RED, GREEN, or BLUE."
+                    ),
+                },
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/png;base64,{_TINY_1X1_PNG_BASE64}"},
+                    "image_url": {"url": f"data:image/png;base64,{probe_png_b64}"},
                 },
             ],
         },
@@ -486,6 +651,27 @@ def probe_vision_capability(
                 "reason": "upstream_error",
                 "detail": _preserve_error_tail(err_msg, 240),
             }
+        answer_text = _extract_probe_response_text(parsed, protocol)
+        matched, mismatch_reason = _classify_vision_probe_answer(
+            answer_text, expected_color=_VISION_PROBE_EXPECTED_COLOR
+        )
+        if not matched:
+            mark_vision_capability(eff_provider, eff_base, eff_model, supported=False)
+            return {
+                "ok": False,
+                "vision_supported": False,
+                "cached": False,
+                "provider": eff_provider,
+                "api_base": eff_base,
+                "model": eff_model,
+                "protocol": protocol,
+                "status": 200,
+                "reason": "vision_content_mismatch",
+                "detail": mismatch_reason,
+                "expected_color": _VISION_PROBE_EXPECTED_COLOR,
+                "observed_color": "",
+                "probe_image": {"width": probe_w, "height": probe_h},
+            }
         mark_vision_capability(eff_provider, eff_base, eff_model, supported=True)
         return {
             "ok": True,
@@ -497,6 +683,9 @@ def probe_vision_capability(
             "protocol": protocol,
             "status": 200,
             "reason": "ok",
+            "expected_color": _VISION_PROBE_EXPECTED_COLOR,
+            "observed_color": _VISION_PROBE_EXPECTED_COLOR,
+            "probe_image": {"width": probe_w, "height": probe_h},
         }
     except urllib.error.HTTPError as exc:
         detail = ""

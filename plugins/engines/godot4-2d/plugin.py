@@ -2599,6 +2599,34 @@ class Godot4Plugin(GameEnginePlugin):
             "严禁仅靠 print 日志或元数据字段假装已接媒体。"
         )
 
+    def capture_visual_frames(
+        self,
+        workspace: Path,
+        contract: Any = None,
+        output_dir: Optional[Path] = None,
+        timeout_sec: float = 30.0,
+    ):
+        """Delegate Godot keyframe capture to the offscreen GL Compatibility collector."""
+        from execution_plane.godot_release_entry import capture_godot_visual_frames
+
+        visual_contract = None
+        release_contract = None
+        if isinstance(contract, dict) and (
+            contract.get("schema_version") == "visual_style_contract/v1"
+            or "palette_tokens" in contract
+            or "render_mode" in contract
+        ):
+            visual_contract = contract
+        else:
+            release_contract = contract
+        return capture_godot_visual_frames(
+            Path(workspace),
+            contract=release_contract,
+            visual_style_contract=visual_contract,
+            output_dir=output_dir,
+            timeout_sec=timeout_sec,
+        )
+
     def verify_playable_entry(
         self,
         workspace: Path,

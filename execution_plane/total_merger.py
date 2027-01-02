@@ -1350,6 +1350,7 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
         max_seam_rework_attempts=2,
         seam_env_provider=None,
         seam_build_smoke_runner=None,
+        visual_polish_runner: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> None:
         self.state_root = Path(state_root).resolve()
         self.state_root.mkdir(parents=True, exist_ok=True)
@@ -1374,6 +1375,9 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
         self.max_seam_rework_attempts = max(1, int(max_seam_rework_attempts))
         self.seam_env_provider = seam_env_provider
         self.seam_build_smoke_runner = seam_build_smoke_runner
+        # Phase 3A: optional controlled VISUAL-POLISH stage runner. Default None keeps
+        # every existing TotalMerger/QA-FINAL test and production path unchanged.
+        self.visual_polish_runner = visual_polish_runner
         # Manager only supplies connector generation / contracts / build-smoke;
         # its workspace layout is not used (GitSandbox binds the repo directly).
         self._manager = WorkspaceManager(

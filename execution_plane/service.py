@@ -620,8 +620,11 @@ class ExecutionService(
                      json.dumps(change_meta, ensure_ascii=False)),
                 )
             effective_mode = "mock" if self.force_mock else _roster_mode(roster)
+            saved_keys = [role for role, agent in roster.models().items() if agent.api_key]
+            if roster.visual_craft is not None and roster.visual_craft.api_key:
+                saved_keys.append("visual_craft")
             return {"revision": revision, "roster": roster.public_settings(),
-                    "saved_keys": [role for role, agent in roster.models().items() if agent.api_key],
+                    "saved_keys": saved_keys,
                     "force_mock": self.force_mock, "effective_mode": effective_mode,
                     "roster_locked": bool(active_tasks), "active_tasks": active_tasks}
 

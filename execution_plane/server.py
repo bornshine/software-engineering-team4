@@ -225,6 +225,7 @@ def _safe_model_settings(roster, discipline, *, revision=None, item=None) -> dic
         "producer": _slot(producer),
         "reviewer": _slot(reviewer),
         "total_qa": _slot(getattr(roster, "total_qa", None)),
+        "visual_craft": _slot(getattr(roster, "visual_craft", None)),
     }
     if isinstance(item, dict) and item.get("next_round_model_override"):
         settings["next_round_model_override"] = str(item.get("next_round_model_override"))

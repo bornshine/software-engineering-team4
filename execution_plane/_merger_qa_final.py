@@ -1606,6 +1606,215 @@ class _TotalMergerQaFinalMixin:
             visual_report_data["disposition_hint"] = "WAITING_DISPOSITION"
         return visual_report_data
 
+    def _maybe_run_qa_final_visual_polish(
+        self,
+        checkout: Path,
+        visual_report_data: Optional[Dict[str, Any]],
+        *,
+        project_id: str,
+        spec_version: str,
+        engine: Optional[str],
+        head_commit: Optional[str],
+        head_tree: Optional[str],
+        qa_config: Optional[Dict[str, Any]],
+        release_contract: Any,
+        output_dir: Path,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Optional controlled VISUAL-POLISH hook (Phase 3A).
+
+        Only runs when a ``visual_polish_runner`` was injected into ``TotalMerger`` and
+        ``SE_VISUAL_POLISH_V1`` is enabled. Default ``visual_polish_runner=None`` keeps
+        every existing QA-FINAL path byte-for-byte compatible.
+        """
+        runner = getattr(self, "visual_polish_runner", None)
+        if runner is None or not isinstance(visual_report_data, dict):
+            return visual_report_data
+        from se_contracts import limits as _limits
+        from .visual_polish import visual_polish_v1_enabled
+
+        if not visual_polish_v1_enabled():
+            visual_report_data["visual_polish_status"] = "disabled_by_env"
+            return visual_report_data
+        if not visual_report_data.get("captured"):
+            visual_report_data["visual_polish_status"] = "skipped_visual_not_captured"
+            return visual_report_data
+        gate = (
+            visual_report_data.get("visual_gate_decision")
+            if isinstance(visual_report_data.get("visual_gate_decision"), dict)
+            else {}
+        )
+        needs_polish = bool(
+            visual_report_data.get("passed") is False
+            or visual_report_data.get("visual_disposition_required")
+            or (
+                isinstance(gate, dict)
+                and (
+                    gate.get("blocking")
+                    or gate.get("disposition_required")
+                    or str(gate.get("action") or "") in ("rework", "optional_polish")
+                    or int(gate.get("p0_count") or 0) > 0
+                )
+            )
+        )
+        if not needs_polish:
+            visual_report_data["visual_polish_status"] = "not_needed"
+            return visual_report_data
+
+        try:
+            output_path = Path(output_dir)
+            output_path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            output_path = Path(output_dir)
+        context: Dict[str, Any] = {
+            "project_id": project_id,
+            "spec_version": spec_version,
+            "engine": engine,
+            "checkout": str(checkout),
+            "logic_green_baseline": {
+                "head_commit": head_commit,
+                "head_tree": head_tree,
+                "worktree": str(checkout),
+            },
+            "visual_style_contract": copy.deepcopy(
+                visual_report_data.get("visual_style_contract") or {}
+            ),
+            "initial_visual_report": copy.deepcopy(visual_report_data),
+            "qa_config": copy.deepcopy(qa_config or {}),
+            "release_contract": release_contract,
+            "output_dir": str(output_path),
+        }
+        self._emit_qa_final_progress(
+            {
+                "stage": "visual_polish",
+                "status": "running",
+                "label": "正在执行受限表现层视觉打磨（零逻辑回归原子回滚锁）",
+            },
+            progress_cb=progress_cb,
+        )
+
+        import inspect
+
+        def _call_runner(fn, checkout_path: Path, ctx: Dict[str, Any]):
+            mapping = {
+                "checkout": checkout_path,
+                "worktree": checkout_path,
+                "workspace": checkout_path,
+                "context": ctx,
+                "payload": ctx,
+                "ctx": ctx,
+            }
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                return fn(checkout_path, ctx)
+            params = list(sig.parameters.values())
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+                return fn(checkout=checkout_path, context=ctx)
+            positional = [
+                p for p in params
+                if p.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            kwargs = {
+                p.name: mapping[p.name]
+                for p in params
+                if p.name in mapping
+                and p.kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
+            if len(positional) >= 2:
+                return fn(checkout_path, ctx)
+            if len(positional) == 1 and positional[0].name in mapping:
+                return fn(mapping[positional[0].name])
+            if kwargs:
+                return fn(**kwargs)
+            if len(positional) == 1:
+                return fn(checkout_path)
+            return fn()
+
+        try:
+            raw_result = _call_runner(runner, Path(checkout), context)
+        except Exception as exc:
+            err_text = _limits.clip_head_tail(
+                f"{type(exc).__name__}: {exc}", int(_limits.VISUAL_POLISH_REASON_CHARS)
+            )
+            visual_report_data["visual_polish_status"] = "error"
+            visual_report_data["visual_polish_error"] = err_text
+            return visual_report_data
+        result_dict = raw_result if isinstance(raw_result, dict) else {}
+        status = str(result_dict.get("status") or "").strip()
+        accepted = bool(result_dict.get("accepted")) or status.lower() in ("passed", "accepted")
+        history = result_dict.get("polish_history")
+        if not isinstance(history, list):
+            history = result_dict.get("history") if isinstance(result_dict.get("history"), list) else []
+        frames = result_dict.get("before_after_frames")
+        if not isinstance(frames, dict):
+            frames = {}
+        visual_report_data["visual_polish"] = result_dict
+        visual_report_data["polish_history"] = history
+        visual_report_data["before_after_frames"] = frames
+        visual_report_data["visual_polish_status"] = status or ("accepted" if accepted else "unknown")
+        visual_report_data["visual_polish_accepted"] = accepted
+        visual_report_data["visual_polish_rounds_attempted"] = int(
+            result_dict.get("rounds_attempted") or len(history)
+        )
+        visual_report_data["visual_polish_rollback_reason"] = str(
+            result_dict.get("rollback_reason") or ""
+        )
+        visual_report_data["visual_polish_disposition_required"] = bool(
+            result_dict.get("disposition_required")
+        )
+        final_report = result_dict.get("final_visual_report")
+        if accepted and isinstance(final_report, dict):
+            for key in (
+                "passed",
+                "failed_checks",
+                "checks",
+                "frames",
+                "capture_bundle_path",
+                "viewport",
+                "visual_style_contract",
+            ):
+                if key in final_report:
+                    visual_report_data[key] = copy.deepcopy(final_report[key])
+            visual_report_data["visual_rework_guidance"] = list(
+                final_report.get("visual_rework_guidance") or []
+            )
+            visual_report_data["visual_disposition_required"] = bool(
+                final_report.get("visual_disposition_required")
+                or result_dict.get("disposition_required")
+            )
+            if isinstance(final_report.get("visual_gate_decision"), dict):
+                visual_report_data["visual_gate_decision"] = copy.deepcopy(
+                    final_report["visual_gate_decision"]
+                )
+            else:
+                # Drop stale pre-polish blocking gate; L1 verdict/final report is authoritative.
+                visual_report_data.pop("visual_gate_decision", None)
+            visual_report_data["visual_vlm_status"] = str(
+                final_report.get("visual_vlm_status") or "NOT_REVIEWED_AFTER_POLISH"
+            )
+            if isinstance(final_report.get("visual_vlm_review"), dict):
+                visual_report_data["visual_vlm_review"] = copy.deepcopy(
+                    final_report["visual_vlm_review"]
+                )
+            else:
+                visual_report_data["visual_vlm_review"] = {
+                    "schema_version": "visual_review/v1",
+                    "visual_vlm_status": visual_report_data["visual_vlm_status"],
+                    "verdict": "PASS",
+                    "summary": "表现层打磨后重新采集视觉 L1 已通过（未重新调用 VLM）。",
+                }
+        elif result_dict.get("disposition_required"):
+            visual_report_data["visual_disposition_required"] = True
+            visual_report_data["disposition_hint"] = "WAITING_DISPOSITION"
+        return visual_report_data
+
     def _run_qa_final_locked(
         self, project_id: str, spec_version: str, *,
         triggered_by: str, session: Optional[SessionState], bundle: Optional[HandoffBundle],
@@ -1793,6 +2002,26 @@ class _TotalMergerQaFinalMixin:
                                     "summary": f"多模态视觉评审执行异常：{type(exc).__name__}: {exc}",
                                     "human_spot_check_recommended": True,
                                 }
+                        try:
+                            visual_report_data = self._maybe_run_qa_final_visual_polish(
+                                checkout,
+                                visual_report_data,
+                                project_id=project_id,
+                                spec_version=spec_version,
+                                engine=getattr(sess.tech_profile, "engine_plugin_id", None),
+                                head_commit=head_commit,
+                                head_tree=head_tree_value,
+                                qa_config=qa_config,
+                                release_contract=release_contract_for_visual,
+                                output_dir=verify_root / "visual_polish",
+                                progress_cb=progress_cb,
+                            )
+                        except Exception as exc:
+                            if isinstance(visual_report_data, dict):
+                                visual_report_data["visual_polish_status"] = "error"
+                                visual_report_data["visual_polish_error"] = (
+                                    f"{type(exc).__name__}: {exc}"
+                                )
                 manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
                 self._emit_qa_final_progress(
                     {
@@ -1999,6 +2228,34 @@ class _TotalMergerQaFinalMixin:
                     )
                 elif vlm_gate.get("action") == "optional_polish":
                     notes.append("visual_vlm_p1_optional_polish")
+            polish_status = str(
+                visual_report.get("visual_polish_status") or ""
+            ).strip().lower()
+            if visual_report.get("visual_polish_accepted") or polish_status in ("passed", "accepted"):
+                notes.append(
+                    "visual_polish_accepted: rounds="
+                    f"{visual_report.get('visual_polish_rounds_attempted')}"
+                )
+            elif polish_status and polish_status != "not_needed":
+                polish_rollback = str(
+                    visual_report.get("visual_polish_rollback_reason") or ""
+                ).strip()
+                notes.append(f"visual_polish_{polish_status}: {polish_rollback}".strip())
+            if visual_report.get("visual_polish_disposition_required"):
+                notes.append(
+                    "visual_polish_disposition_required: WAITING_DISPOSITION"
+                )
+                if (
+                    verification_mode == "real"
+                    and not legacy_plan
+                    and not any(
+                        str(b).startswith(
+                            ("visual_l1_checks_failed:", "visual_vlm_", "visual_polish_")
+                        )
+                        for b in blocking
+                    )
+                ):
+                    blocking.append("visual_polish_disposition_required")
         if acceptance_evidence and not acceptance_evidence["legacy_plan"] \
                 and not acceptance_evidence["acceptance_basis_valid"]:
             blocking.append("acceptance_basis_mismatch")

@@ -634,6 +634,34 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
             self.assertEqual(kwargs.get("contract"), release_contract)
             self.assertIsNone(kwargs.get("visual_style_contract"))
 
+    def test_03d_godot_plugin_delegates_capture_visual_frames(self) -> None:
+        """Godot 插件必须把离屏关键帧采集委托给共享 GL Compatibility 采集器。"""
+        plugin = self.registry.resolve("godot4-2d")
+        self.assertIsNotNone(plugin)
+        sentinel = object()
+        out_dir = self.tmp / "visual_out_godot"
+        with patch(
+            "execution_plane.godot_release_entry.capture_godot_visual_frames",
+            return_value=sentinel,
+        ) as captured:
+            result = plugin.capture_visual_frames(
+                self.tmp / "ws_godot",
+                contract={"render_mode": "procedural_vector"},
+                output_dir=out_dir,
+                timeout_sec=12,
+            )
+        self.assertIs(result, sentinel)
+        self.assertEqual(captured.call_count, 1)
+        args, kwargs = captured.call_args
+        self.assertEqual(str(args[0]), str(self.tmp / "ws_godot"))
+        self.assertEqual(
+            kwargs.get("visual_style_contract"),
+            {"render_mode": "procedural_vector"},
+        )
+        self.assertIsNone(kwargs.get("contract"))
+        self.assertEqual(kwargs.get("timeout_sec"), 12)
+        self.assertEqual(str(kwargs.get("output_dir")), str(out_dir))
+
     def test_04_enabling_plugin_auto_selects_tech_stack_for_new_projects(self) -> None:
         snap = self.registry.set_enabled("godot4-2d", True)
         self.assertEqual(snap["default_plugin_id"], "godot4-2d")
