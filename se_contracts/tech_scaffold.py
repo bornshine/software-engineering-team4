@@ -55,10 +55,16 @@ LEGACY_BUILD_MJS_TEMPLATE_SHA256 = frozenset({
     "13442757d64f05331fae605bc425bf7d436f3e556eb90167d5e5f8b31b5bf796",
 })
 LEGACY_RUN_TESTS_TEMPLATE_SHA256 = frozenset({
+    # Item45 Batch 3 之前（Item44 Wave 1 / Batch 1-2）的 web_canvas_ts_run_tests.mjs 模板
+    "acdbbc4bc4dd7f53713e6e2c78e5ec4c520a6d9cfbcf1f934c2e13b00bff0a6d",
     # 892459e 基线模板（含 clipTestOutput 2000，但无 scenarios 目录/作用域更新）
     "efb0a47600923e2c14fe80ad6830287454c68924fb2ee4376af42606ececcf00",
     # 更早历史模板：失败详情硬截断 slice(0, 400)（proj-23a103-ab8a 现有总工程实测版本）
     "f70a70686b6f121767b938d5f204ba8809143580935745ef792f33e8626f7da0",
+})
+#: Item45 Batch 3 之前的 html5-web run_smoke_tests.mjs 历史模板（未覆盖 tests/replay.test.mjs）
+LEGACY_RUN_SMOKE_TESTS_TEMPLATE_SHA256 = frozenset({
+    "2e206bac768eaee129c5969aaf322ee245f520351c279dd76125c8d0688de240",
 })
 #: Wave1 之前所有历史版本共用的旧版 styles.css 模板（960px 固定画布把
 #: 开始按钮挤出 1280x720 视口；仅内容精确命中该历史模板哈希时刷新，
@@ -1636,6 +1642,15 @@ def refresh_managed_scaffold_files(
     )
     if run_tests_state == "refreshed":
         refreshed.append("game/tools/run_tests.mjs")
+    smoke_tests_state = refresh_managed_template_file(
+        workspace,
+        "game/tools/run_smoke_tests.mjs",
+        _render_html5_smoke_mjs(),
+        legacy_sha256=LEGACY_RUN_SMOKE_TESTS_TEMPLATE_SHA256,
+        header_marker="",
+    )
+    if smoke_tests_state == "refreshed":
+        refreshed.append("game/tools/run_smoke_tests.mjs")
     styles_state = refresh_managed_template_file(
         workspace,
         "game/styles.css",

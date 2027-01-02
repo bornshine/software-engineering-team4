@@ -3,7 +3,7 @@ from __future__ import annotations
 from enum import Enum
 import re
 from typing import Annotated, Any, Dict, List, Literal, Optional
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 
 # 标识符安全约束：禁止路径分隔符、盘符、控制字符与 '..'，防止拼路径时发生目录穿越。
@@ -522,6 +522,43 @@ class ScenarioExpect(BaseModel):
     final_state: Dict[str, Any] = Field(default_factory=dict)
     events_include: List[str] = Field(default_factory=list)
     events_exclude: List[str] = Field(default_factory=list)
+
+
+class EntryPlaybackSpec(BaseModel):
+    """G2 冻结场景包可选顶层 entry_playback 节奏声明（单源复用 entry_contract 边界）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    initial_wait_before_ms: Optional[int] = None
+    wait_before_ms: Optional[int] = None
+    wait_ms: Optional[int] = None
+    max_repeat: Optional[int] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_and_validate_playback(cls, value: Any) -> Dict[str, int]:
+        from .entry_contract import _ENTRY_PLAYBACK_ALIASES, normalize_entry_playback
+
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("entry_playback 必须是对象映射")
+        unknown = [
+            str(k)
+            for k in value.keys()
+            if str(k or "").strip().lower() not in _ENTRY_PLAYBACK_ALIASES
+        ]
+        if unknown:
+            raise ValueError(f"entry_playback 包含未知字段: {sorted(unknown)}")
+        return normalize_entry_playback(value)
+
+    def to_compact_dict(self) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        for key in ("initial_wait_before_ms", "wait_before_ms", "wait_ms", "max_repeat"):
+            val = getattr(self, key, None)
+            if val is not None:
+                out[key] = int(val)
+        return out
 
 
 class ScenarioSpec(BaseModel):

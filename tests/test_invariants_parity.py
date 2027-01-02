@@ -380,6 +380,15 @@ class CrossLayerParityTests(unittest.TestCase):
             before = cases[0]["steps"][0]["before"]
             self.assertIn(before, entry_contract.ENTRY_STATES)
 
+    def test_dual_web_smoke_runners_cover_replay_and_scenarios_parity(self) -> None:
+        """e) web-canvas-ts 与 html5-web 冒烟测试执行器必须同时覆盖 replay.test.mjs、YAML 场景与 SE_SMOKE_REQ_IDS。"""
+        wcts = (ROOT / "se_contracts" / "templates" / "web_canvas_ts_run_tests.mjs").read_text(encoding="utf-8")
+        html5 = (ROOT / "se_contracts" / "templates" / "run_smoke_tests.mjs").read_text(encoding="utf-8")
+        for label, src in (("web_canvas_ts_run_tests.mjs", wcts), ("run_smoke_tests.mjs", html5)):
+            self.assertIn("replay.test.mjs", src, f"{label} 缺少 tests/replay.test.mjs 覆盖")
+            self.assertIn("scenario_replay.mjs", src, f"{label} 缺少 scenario_replay.mjs 场景回放覆盖")
+            self.assertIn("SE_SMOKE_REQ_IDS", src, f"{label} 缺少 SE_SMOKE_REQ_IDS 作用域隔离")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -287,6 +287,24 @@ const executionBoard = (() => {
     return false;
   }
 
+  function _isSyncableAuthBlocker(ab) {
+    if (!ab) return false;
+    const raw = typeof ab === "string"
+      ? ab
+      : [ab.code, ab.reason, ab.error_code, ab.kind, ab.message, ab.detail].filter(Boolean).join(" ");
+    const low = String(raw || "").toLowerCase();
+    return (
+      low.includes("rework_authorization_required")
+      || low.includes("auto_renewal_limit_exceeded")
+      || low.includes("upstream_receipt_drift")
+      || low.includes("authorization_expired")
+      || raw.includes("授权过期")
+      || raw.includes("上游生效回执")
+      || raw.includes("重新授权")
+      || raw.includes("重派")
+    );
+  }
+
   function collectReworkAuthBlockedGroups(snap) {
     if (!snap || typeof snap !== "object") {
       return { needsSync: false, blockedGroupIds: [], reason: "" };
@@ -2520,7 +2538,11 @@ const executionBoard = (() => {
               const artifactVersion = Number(it?.artifact?.version || 0);
               const canRestoreHere = Boolean(
                 gid && !gObj?.delivery && !gObj?.candidate && !it?.claim
-                && (artifactVersion > 1 || (Array.isArray(it?.versions) && it.versions.length > 0))
+                && (
+                  artifactVersion > 1
+                  || (Array.isArray(it?.version_history) && it.version_history.length > 0)
+                  || (Array.isArray(it?.versions) && it.versions.length > 0)
+                )
               );
               const canCcrHere = Boolean(
                 gid && snap?.remote_role !== "orchestrator" && !it?.derived
@@ -3142,7 +3164,13 @@ const executionBoard = (() => {
       const ab = group.authorization_blocker;
       const abText = typeof ab === "string" ? ab : (ab.reason || ab.message || "当前执行组授权受阻，请展开排查详情。");
       const abRaw = typeof ab === "object" ? `<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:11.5px;">展开排查详情</summary><pre style="white-space:pre-wrap;font-size:11px;max-height:160px;overflow:auto;margin-top:4px;">${esc(JSON.stringify(ab, null, 2))}</pre></details>` : "";
-      groupBanners.push(`<div class="exec-banner-alert">授权阻断：${esc(abText)}${abRaw}</div>`);
+      const isSyncAuthBusy = _isBtnBusy("sync_l2_rework", "");
+      const syncAuthBtnHtml = (_isSyncableAuthBlocker(ab) && snapshot.remote_role !== "orchestrator")
+        ? `<div class="exec-actions" style="margin-top:8px;">
+            <button type="button" class="primary-btn btn-xs${isSyncAuthBusy ? " exec-btn-loading" : ""}" data-exec-action="sync_l2_rework" data-auth-sync-btn="1" data-group="${esc(group.group_id)}" ${busy ? "disabled" : ""}>${isSyncAuthBusy ? `<span class="exec-btn-spinner" aria-hidden="true"></span>正在同步 L2 重派授权…` : "↻ 同步 L2 重派授权"}</button>
+          </div>`
+        : "";
+      groupBanners.push(`<div class="exec-banner-alert" data-auth-blocker-banner="1">授权阻断：${esc(abText)}${syncAuthBtnHtml}${abRaw}</div>`);
     }
     if (group.rework_stop) {
       const rs = group.rework_stop;
@@ -3447,19 +3475,137 @@ const executionBoard = (() => {
       </details>`;
   }
 
+  function buildRestoreVersionOptions(item) {
+    const rawList = Array.isArray(item?.version_history) && item.version_history.length
+      ? item.version_history
+      : (Array.isArray(item?.versions) ? item.versions : []);
+    const options = [];
+    for (const v of rawList) {
+      if (!v || typeof v !== "object") continue;
+      const ver = Number(v.version);
+      if (!Number.isInteger(ver) || ver < 1) continue;
+      const mode = String(v.verification_mode || "").trim();
+      let reviewRes = String(v.ai_review_result || "").trim().toUpperCase();
+      if (!reviewRes && Array.isArray(v.checks)) {
+        const rev = v.checks.filter((c) => c && c.check_id === "AI.REVIEW.v1").pop();
+        if (rev && rev.result) reviewRes = String(rev.result).trim().toUpperCase();
+      }
+      const restorable = typeof v.restorable === "boolean"
+        ? v.restorable
+        : (mode === "real" && reviewRes === "PASS");
+      const fileCount = Number.isFinite(Number(v.file_count))
+        ? Number(v.file_count)
+        : (Array.isArray(v.files) ? v.files.length : 0);
+      const filePaths = Array.isArray(v.file_paths)
+        ? v.file_paths.map((p) => String(p || "").trim()).filter(Boolean)
+        : (Array.isArray(v.files) ? v.files.map((f) => String(f?.path || "").trim()).filter(Boolean) : []);
+      const createdRaw = String(v.created_at || "").trim();
+      let timeText = "";
+      if (createdRaw) {
+        const dt = new Date(createdRaw);
+        timeText = Number.isNaN(dt.getTime()) ? createdRaw.slice(0, 19) : dt.toLocaleTimeString();
+      }
+      const tag = restorable
+        ? "★ 可回退 · real · AI.REVIEW PASS"
+        : `${mode || "unknown"}${reviewRes ? ` · AI.REVIEW ${reviewRes}` : " · 未过审"}`;
+      const parts = [`v${ver}`, tag, `${fileCount} 文件`];
+      if (timeText) parts.push(timeText);
+      options.push({
+        version: ver,
+        restorable,
+        verification_mode: mode,
+        ai_review_result: reviewRes,
+        file_count: fileCount,
+        file_paths: filePaths,
+        created_at: createdRaw,
+        label: parts.join(" · "),
+      });
+    }
+    options.sort((a, b) => {
+      if (a.restorable !== b.restorable) return a.restorable ? -1 : 1;
+      return b.version - a.version;
+    });
+    return options;
+  }
+
+  function buildRestoreVersionPayload(group, item, opts = {}) {
+    const taskId = String(item?.task_id || "").trim();
+    const versionOptions = buildRestoreVersionOptions(item);
+    const defaultVer = versionOptions.length ? versionOptions[0].version : 1;
+    const rawVer = opts.ver !== undefined ? opts.ver : drafts.get(`restore:${taskId}:ver`);
+    const ver = rawVer !== undefined && rawVer !== null && String(rawVer).trim() !== ""
+      ? Number(rawVer)
+      : defaultVer;
+    const actor = String(
+      opts.actor !== undefined ? opts.actor : (drafts.get(`restore:${taskId}:actor`) || "human_director")
+    ).trim() || "human_director";
+    const reason = String(
+      opts.reason !== undefined ? opts.reason : (drafts.get(`restore:${taskId}:reason`) || "")
+    ).trim();
+    if (!Number.isInteger(ver) || ver < 1 || !reason) {
+      return { ok: false, error: "回退版本请填写有效源版本号（>=1）与回退原因。" };
+    }
+    const payload = {
+      task_id: taskId,
+      expected_revision: group?.state_revision,
+      source_version: ver,
+      actor,
+      audit_id: opts.audit_id || `restore-${taskId}-v${ver}-${Date.now()}`,
+      reason,
+    };
+    const overridePath = String(
+      opts.override_path !== undefined ? opts.override_path : (drafts.get(`restore:${taskId}:override_path`) || "")
+    ).trim();
+    const overrideContent = String(
+      opts.override_content !== undefined ? opts.override_content : (drafts.get(`restore:${taskId}:override_content`) || "")
+    );
+    if (overridePath) {
+      payload.file_overrides = { [overridePath]: overrideContent };
+    }
+    return { ok: true, payload };
+  }
+
   function renderRestoreVersionHtml(snap, group, item, opts = {}) {
     const tid = String(item?.task_id || "").trim();
     if (!tid) return "";
     const disabled = Boolean(opts.disabled);
     const disabledAttr = disabled ? "disabled" : "";
+    const versionOptions = buildRestoreVersionOptions(item);
+    const draftVer = drafts.get(`restore:${tid}:ver`);
+    const selectedVer = draftVer !== undefined && draftVer !== ""
+      ? String(draftVer)
+      : (versionOptions.length ? String(versionOptions[0].version) : "1");
+    const knownPaths = Array.from(new Set(
+      versionOptions.flatMap((o) => o.file_paths || [])
+        .concat(Array.isArray(item?.artifact?.files) ? item.artifact.files.map((f) => String(f?.path || "").trim()).filter(Boolean) : [])
+    ));
+    const versionControlHtml = versionOptions.length
+      ? `<select data-review-field="restore:${esc(tid)}:ver" data-restore-version-select="1" style="max-width:340px;" ${disabledAttr}>
+          ${versionOptions.map((o) => `<option value="${esc(o.version)}" ${String(o.version) === selectedVer ? "selected" : ""}>${esc(o.label)}</option>`).join("")}
+        </select>`
+      : `<input type="number" min="1" data-review-field="restore:${esc(tid)}:ver" value="${esc(selectedVer)}" placeholder="源版本号" style="width:88px" ${disabledAttr} />`;
+    const datalistId = `restore-files-${esc(tid)}`;
+    const datalistHtml = knownPaths.length
+      ? `<datalist id="${datalistId}">${knownPaths.map((p) => `<option value="${esc(p)}"></option>`).join("")}</datalist>`
+      : "";
+    const overridePathVal = String(drafts.get(`restore:${tid}:override_path`) || "");
+    const overrideContentVal = String(drafts.get(`restore:${tid}:override_content`) || "");
     return `<details class="exec-sub-panel" data-details="restore:${esc(tid)}">
-        <summary>回退历史版本（restore_version）</summary>
+        <summary>回退历史版本（restore_version${versionOptions.length ? ` · ${versionOptions.length} 个历史版本` : ""}）</summary>
         <div class="exec-inline-ctrl">
-          <input type="number" min="1" data-review-field="restore:${esc(tid)}:ver" value="${esc(drafts.get(`restore:${tid}:ver`) || "1")}" placeholder="源版本号" style="width:88px" />
-          <input type="text" data-review-field="restore:${esc(tid)}:actor" value="${esc(drafts.get(`restore:${tid}:actor`) || "human_director")}" placeholder="操作人 actor" style="width:120px" />
-          <input type="text" data-review-field="restore:${esc(tid)}:reason" value="${esc(drafts.get(`restore:${tid}:reason`) || "")}" placeholder="回退原因（必填）" />
+          ${versionControlHtml}
+          <input type="text" data-review-field="restore:${esc(tid)}:actor" value="${esc(drafts.get(`restore:${tid}:actor`) || "human_director")}" placeholder="操作人 actor" style="width:120px" ${disabledAttr} />
+          <input type="text" data-review-field="restore:${esc(tid)}:reason" value="${esc(drafts.get(`restore:${tid}:reason`) || "")}" placeholder="回退原因（必填）" ${disabledAttr} />
           <button type="button" class="quiet-btn btn-xs" data-exec-action="restore_version" data-task="${esc(tid)}" ${disabledAttr}>回退版本</button>
         </div>
+        <details class="exec-sub-panel" data-details="restore-override:${esc(tid)}" data-restore-overrides-panel="1" style="margin-top:6px;">
+          <summary style="font-size:11.5px;">可选：单文件覆写（file_overrides，默认留空不改动原文件）</summary>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px;">
+            <input type="text" data-review-field="restore:${esc(tid)}:override_path" value="${esc(overridePathVal)}" ${knownPaths.length ? `list="${datalistId}"` : ""} placeholder="相对路径（如 game/src/main.js，须为源版本已有文件）" ${disabledAttr} />
+            ${datalistHtml}
+            <textarea data-review-field="restore:${esc(tid)}:override_content" rows="3" placeholder="仅填写路径时生效：填入该文件的完整新内容" ${disabledAttr}>${esc(overrideContentVal)}</textarea>
+          </div>
+        </details>
       </details>`;
   }
 
@@ -3497,7 +3643,11 @@ const executionBoard = (() => {
     const canRestoreVersion = Boolean(
       enabled && !group.candidate && !item.claim
       && (item.state === "QUEUED" || item.state === "REJECTED_BY_GOD" || item.state === "WAITING_DISPOSITION")
-      && (Number(artifact?.version || 0) > 1 || (Array.isArray(item.versions) && item.versions.length > 0))
+      && (
+        Number(artifact?.version || 0) > 1
+        || (Array.isArray(item.version_history) && item.version_history.length > 0)
+        || (Array.isArray(item.versions) && item.versions.length > 0)
+      )
     );
     const failedChecks = (artifact?.checks || []).filter((c) => c.result === "FAIL");
     const canSubmitCcr = Boolean(
@@ -4639,22 +4789,13 @@ const executionBoard = (() => {
     } else if (item && action === "reset_autorun_retries") {
       Object.assign(body, buildDispositionActionBody("reset_autorun_retries", taskId, item, group));
     } else if (item && action === "restore_version") {
-      const ver = Number(drafts.get(`restore:${taskId}:ver`) || 0);
-      const actor = (drafts.get(`restore:${taskId}:actor`) || "human_director").trim() || "human_director";
-      const reason = (drafts.get(`restore:${taskId}:reason`) || "").trim();
-      if (!Number.isInteger(ver) || ver < 1 || !reason) {
-        error = "回退版本请填写有效源版本号（>=1）与回退原因。";
+      const built = buildRestoreVersionPayload(group, item);
+      if (!built.ok) {
+        error = built.error;
         render();
         return;
       }
-      Object.assign(body, {
-        task_id: taskId,
-        expected_revision: group.state_revision,
-        source_version: ver,
-        actor,
-        audit_id: `restore-${taskId}-v${ver}-${Date.now()}`,
-        reason,
-      });
+      Object.assign(body, built.payload);
     } else if (item && action === "criteria_change_request") {
       const ccrReq = buildCcrRequestPayload(snapshot, group, item, {
         change_type: drafts.get(`ccr:${taskId}:type`) || "CLARIFY",
@@ -5833,6 +5974,9 @@ const executionBoard = (() => {
       evidenceLogUrl,
       renderCcrEntryHtml,
       renderRestoreVersionHtml,
+      buildRestoreVersionOptions,
+      buildRestoreVersionPayload,
+      _isSyncableAuthBlocker,
       deriveSuggestedRejectGroups,
       buildSuggestedRejectReason,
       computeQaFinalSig,

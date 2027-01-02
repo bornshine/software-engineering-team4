@@ -1909,13 +1909,15 @@ class _ServiceReviewMixin:
                  delivery_status=(group.get("delivery") or {}).get("status"),
                  has_candidate=bool(group.get("candidate")),
                  has_pending_review=bool(group.get("pending_review")))
-        # REJECTED_BY_GOD 同样可恢复：总合流 QA 打回恢复包后子项经
-        # 三级警告进 WAITING_DISPOSITION，老大裁决 retryround 后变
-        # REJECTED_BY_GOD（未领取），此时应能再次 restore。
-        if item.get("state") not in {"QUEUED", "REJECTED_BY_GOD"} \
+        # QUEUED / REJECTED_BY_GOD / WAITING_DISPOSITION 均可在未领取时恢复：
+        # 总合流或审校打回进 WAITING_DISPOSITION 后，人工可直接回退到历史
+        # 真实已审版本并自动解除当前阻断（写明 disposition=RESTORE_VERSION
+        # 与完整审计事件），仍须通过全部确定性检查与既有送审门禁。
+        was_waiting_disposition = item.get("state") == "WAITING_DISPOSITION"
+        if item.get("state") not in {"QUEUED", "REJECTED_BY_GOD", "WAITING_DISPOSITION"} \
                 or item.get("claim"):
             fail("restore_item_not_queued",
-                 "只有 QUEUED 或 REJECTED_BY_GOD 且未被领取的子项"
+                 "只有 QUEUED、REJECTED_BY_GOD 或 WAITING_DISPOSITION 且未被领取的子项"
                  "可回退版本。",
                  task_id=task_id, item_state=item.get("state"),
                  has_claim=bool(item.get("claim")))
@@ -2122,7 +2124,34 @@ class _ServiceReviewMixin:
         item["versions"].append(artifact)
         item["claim"] = None
         item["autorun_retry_count"] = 0
+        item["machine_failure_streak"] = 0
+        item["failure_fingerprints"] = []
         item.pop("last_ai_error", None)
+        active_block = (
+            item.get("blocking")
+            if isinstance(item.get("blocking"), dict)
+            and not item["blocking"].get("resolved_at")
+            else None
+        )
+        if active_block is not None:
+            active_block.update(
+                resolved_at=_svc().utc_now_iso(),
+                disposition="RESTORE_VERSION",
+                disposition_reason=reason,
+                disposition_by=actor,
+                restored_from_version=source.get("version"),
+                restored_to_version=new_version,
+                restore_audit_id=audit_id,
+            )
+            item.setdefault("blocking_history", []).append(dict(active_block))
+            self._emit(db, key, group, "god_disposition", dict(active_block), actor=actor)
+            if active_block.get("frozen_at"):
+                self._emit(
+                    db, key, group, "downstream_frozen",
+                    {**active_block, "downstream_frozen": False},
+                )
+        if isinstance(group.get("blockers"), list):
+            group["blockers"] = [tid for tid in group["blockers"] if tid != task_id]
         self._emit(db, key, group, "artifact_restored", {
             "task_id": task_id, "source_version": source.get("version"),
             "artifact_version": new_version,
@@ -2133,6 +2162,7 @@ class _ServiceReviewMixin:
             "review_carried_from_version": source.get("version"),
             "override_paths": restored_from["override_paths"],
             "overrides": override_records,
+            **({"resolved_waiting_disposition": True} if was_waiting_disposition else {}),
         }, actor=actor)
         self._transition(db, key, group, item, "SUBMITTED", actor,
                          restored_from_version=source.get("version"),

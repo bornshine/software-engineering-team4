@@ -1118,6 +1118,31 @@ class _ServiceStateMixin:
                         max_highlights=3,
                         group_rejection=group.get("last_total_rejection"),
                     )
+                raw_versions = item.get("versions") or []
+                version_history = []
+                for ver in raw_versions:
+                    if not isinstance(ver, dict):
+                        continue
+                    v_checks = [c for c in (ver.get("checks") or []) if isinstance(c, dict)]
+                    v_reviews = [c for c in v_checks if c.get("check_id") == "AI.REVIEW.v1"]
+                    ai_review_res = str(v_reviews[-1].get("result") or "") if v_reviews else ""
+                    failed_cnt = sum(1 for c in v_checks if c.get("result") == "FAIL")
+                    v_files = [f for f in (ver.get("files") or []) if isinstance(f, dict)]
+                    v_mode = str(ver.get("verification_mode") or "")
+                    v_restored = ver.get("restored_from") if isinstance(ver.get("restored_from"), dict) else None
+                    version_history.append({
+                        "version": ver.get("version"),
+                        "sha256": str(ver.get("sha256") or "")[:16],
+                        "created_at": ver.get("created_at"),
+                        "verification_mode": v_mode,
+                        "file_count": len(v_files),
+                        "file_paths": [str(f.get("path") or "") for f in v_files if f.get("path")],
+                        "ai_review_result": ai_review_res,
+                        "failed_check_count": failed_cnt,
+                        "restorable": bool(v_mode == "real" and ai_review_res == "PASS"),
+                        "restored_from_version": v_restored.get("version") if v_restored else None,
+                    })
+                item["version_history"] = version_history
                 del item["versions"]
             group["timeline"] = [
                 {"seq": seq, **json.loads(event)}

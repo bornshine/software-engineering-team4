@@ -24,7 +24,15 @@ from .context import (
     skeleton_review_context,
 )
 from .hashing import compute_file_sha256
-from .limits import L2_QA_RUNTIME_ENTRY_READ_CHARS
+from .limits import (
+    L2_QA_FINAL_EXCERPT_TOTAL_CHARS,
+    L2_QA_FINAL_TIER1_RESERVE_CHARS,
+    L2_QA_MANAGED_FILE_MAX_READ_BYTES,
+    L2_QA_RUNTIME_ENTRY_READ_CHARS,
+    L2_QA_SVG_MAX_READ_BYTES,
+    L2_QA_SVG_MAX_TEXT_LABELS,
+    L2_QA_SVG_SUMMARY_SNIPPET_CHARS,
+)
 from .contract_checks import (
     apply_contract_strength,
     collect_contract_evidence,
@@ -1706,8 +1714,8 @@ def _l2_resolve_html_runtime_entries(
     return resolved
 
 
-def _l2_artifact_tier(norm_rel: str) -> int:
-    """摘录优先级分层：0=核心源码/入口/SYS 声明/冻结场景/契约，1=其它，2=文档/生成物/资产。"""
+def _l2_artifact_tier(norm_rel: str, *, qa_final_mode: bool = False) -> int:
+    """摘录优先级分层：0=核心源码/入口/SYS 声明/冻结场景/契约，1=其它（QA-FINAL 含叙事/生成索引），2=文档/资产。"""
     rel = _norm_rel_path(norm_rel).lower()
     if not rel:
         return 1
@@ -1724,7 +1732,7 @@ def _l2_artifact_tier(norm_rel: str) -> int:
     if suffix in _L2_DOC_SUFFIXES:
         return 2
     if "/generated/" in "/" + rel or name.endswith("_index.json"):
-        return 2
+        return 1 if qa_final_mode else 2
     if "/assets/" in "/" + rel:
         return 2
     if suffix in _L2_SOURCE_CODE_SUFFIXES and (
@@ -1739,6 +1747,205 @@ def _l2_artifact_tier(norm_rel: str) -> int:
     return 1
 
 
+_MANAGED_PLATFORM_HASH_CACHE: Optional[Dict[str, frozenset]] = None
+_SVG_ATTR_RE = re.compile(r"""\b(width|height|viewBox)\s*=\s*["']([^"']{1,80})["']""", re.I)
+_SVG_TAG_RE = re.compile(r"<\s*([A-Za-z][A-Za-z0-9:_-]*)\b")
+_SVG_TEXT_CONTENT_RE = re.compile(r"<\s*(?:text|tspan)\b[^>]*>([\s\S]*?)</\s*(?:text|tspan)\s*>", re.I)
+_XML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_SVG_SHAPE_TAGS = frozenset({"rect", "circle", "ellipse", "polygon", "polyline", "line"})
+
+
+def _managed_platform_template_hashes() -> Dict[str, frozenset]:
+    """Build LF-normalized SHA-256 whitelist for unmodified platform-managed read-only files."""
+    global _MANAGED_PLATFORM_HASH_CACHE
+    if _MANAGED_PLATFORM_HASH_CACHE is not None:
+        return _MANAGED_PLATFORM_HASH_CACHE
+
+    from . import tech_scaffold
+
+    tpl_dir = Path(__file__).resolve().parent / "templates"
+    table: Dict[str, set] = {}
+
+    def _add_hash(rel: str, h: str) -> None:
+        norm = _norm_rel_path(rel)
+        clean = str(h or "").strip().lower()
+        if norm and clean:
+            table.setdefault(norm, set()).add(clean)
+
+    def _add_text(rel: str, text: str) -> None:
+        if text:
+            _add_hash(rel, tech_scaffold.template_text_sha256(text))
+
+    def _add_file(rel: str, path: Path) -> None:
+        try:
+            if path.is_file():
+                _add_text(rel, path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+
+    _add_file("game/tools/rule_runtime.mjs", tpl_dir / "rule_runtime.mjs")
+    _add_file("game/src/platform/rule_runtime.mjs", tpl_dir / "rule_runtime.mjs")
+    _add_file("game/src/platform/html5_media_runtime.mjs", tpl_dir / "html5_media_runtime.mjs")
+    _add_file("game/tools/scenario_replay.mjs", tpl_dir / "scenario_replay.mjs")
+    _add_file("game/tools/run_tests.mjs", tpl_dir / "web_canvas_ts_run_tests.mjs")
+    _add_file("game/tools/run_smoke_tests.mjs", tpl_dir / "run_smoke_tests.mjs")
+    _add_file("game/tools/perf_probe.mjs", tpl_dir / "web_canvas_ts_perf_probe.mjs")
+    _add_file("game/tools/save_load_check.mjs", tpl_dir / "web_canvas_ts_save_load_check.mjs")
+    _add_file("game/tools/render_preview.mjs", tpl_dir / "web_canvas_ts_render_preview.mjs")
+
+    try:
+        _add_text("game/tools/build.mjs", tech_scaffold._render_build_mjs())
+        _add_text("game/tools/build_check.mjs", tech_scaffold._render_html5_build_check_mjs())
+    except Exception:
+        pass
+    for h in getattr(tech_scaffold, "LEGACY_RUN_TESTS_TEMPLATE_SHA256", ()):
+        _add_hash("game/tools/run_tests.mjs", h)
+    for h in getattr(tech_scaffold, "LEGACY_RUN_SMOKE_TESTS_TEMPLATE_SHA256", ()):
+        _add_hash("game/tools/run_smoke_tests.mjs", h)
+    for h in getattr(tech_scaffold, "LEGACY_BUILD_MJS_TEMPLATE_SHA256", ()):
+        _add_hash("game/tools/build.mjs", h)
+
+    # Optional html5-web / godot4-2d plugin templates (best-effort, zero hard coupling).
+    repo_root = Path(__file__).resolve().parent.parent
+    try:
+        html_plugin_path = repo_root / "plugins" / "engines" / "html5-web" / "plugin.py"
+        if html_plugin_path.is_file():
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("_se_qa_html5_tpl", html_plugin_path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)  # type: ignore[union-attr]
+                for rel, content in (getattr(mod, "TOOL_FILES", None) or {}).items():
+                    if isinstance(content, str):
+                        _add_text(str(rel), content)
+    except Exception:
+        pass
+    try:
+        godot_plugin_path = repo_root / "plugins" / "engines" / "godot4-2d" / "plugin.py"
+        if godot_plugin_path.is_file():
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("_se_qa_godot_tpl", godot_plugin_path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)  # type: ignore[union-attr]
+                for rel, attr in (
+                    ("game/tools/rule_runtime.gd", "RULE_RUNTIME_GD_TEMPLATE"),
+                    ("game/tools/scenario_replay.gd", "SCENARIO_REPLAY_TEMPLATE"),
+                    ("game/tools/run_unit_tests.gd", "UNIT_TEST_TEMPLATE"),
+                    ("game/tools/perf_probe.gd", "PERF_PROBE_TEMPLATE"),
+                    ("game/tools/save_load_check.gd", "SAVE_LOAD_CHECK_TEMPLATE"),
+                ):
+                    val = getattr(mod, attr, None)
+                    if isinstance(val, str):
+                        _add_text(rel, val)
+    except Exception:
+        pass
+
+    _MANAGED_PLATFORM_HASH_CACHE = {k: frozenset(v) for k, v in table.items()}
+    return _MANAGED_PLATFORM_HASH_CACHE
+
+
+def _try_managed_platform_excerpt(
+    fpath: Path, norm_rel: str, size_bytes: int
+) -> Optional[Dict[str, Any]]:
+    """Return structured metadata summary ONLY when content SHA-256 matches managed template."""
+    allowed = _managed_platform_template_hashes().get(norm_rel)
+    if not allowed or size_bytes > L2_QA_MANAGED_FILE_MAX_READ_BYTES:
+        return None
+    try:
+        raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    from .tech_scaffold import template_text_sha256
+
+    digest = template_text_sha256(raw_text)
+    if digest not in allowed:
+        # Hash mismatch => modified/tampered file; MUST fall back to full text review.
+        return None
+    return {
+        "path": norm_rel,
+        "kind": "managed_platform_file",
+        "managed_platform_file": True,
+        "verified_sha256": digest,
+        "bytes": size_bytes,
+        "size_bytes": size_bytes,
+        "truncated": False,
+        "excerpt_chars": 0,
+    }
+
+
+def _is_svg_asset_path(norm_rel: str) -> bool:
+    low = _norm_rel_path(norm_rel).lower()
+    return low.endswith(".svg") and ("/assets/" in "/" + low or low.startswith("assets/"))
+
+
+def _summarize_svg_asset(
+    fpath: Path, norm_rel: str, size_bytes: int
+) -> Dict[str, Any]:
+    """Produce a compact structural summary for an SVG art asset instead of raw path XML."""
+    try:
+        raw_bytes = fpath.read_bytes()
+    except OSError:
+        raw_bytes = b""
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes[:L2_QA_SVG_MAX_READ_BYTES].decode("utf-8", errors="replace")
+    root_match = re.search(r"<\s*svg\b([^>]*)>", text, re.I)
+    root_attrs: Dict[str, str] = {}
+    if root_match:
+        for attr_m in _SVG_ATTR_RE.finditer(root_match.group(1)):
+            k = attr_m.group(1).lower()
+            root_attrs["viewBox" if k == "viewbox" else k] = attr_m.group(2).strip()
+    path_count = 0
+    shape_count = 0
+    text_count = 0
+    group_count = 0
+    total_elements = 0
+    for tag_m in _SVG_TAG_RE.finditer(text):
+        tag = tag_m.group(1).split(":")[-1].lower()
+        total_elements += 1
+        if tag == "path":
+            path_count += 1
+        elif tag in _SVG_SHAPE_TAGS:
+            shape_count += 1
+        elif tag == "text":
+            text_count += 1
+        elif tag == "g":
+            group_count += 1
+    labels: List[str] = []
+    for txt_m in _SVG_TEXT_CONTENT_RE.finditer(text):
+        clean = re.sub(r"\s+", " ", _XML_TAG_STRIP_RE.sub("", txt_m.group(1))).strip()
+        if clean and clean not in labels:
+            labels.append(clean)
+            if len(labels) >= L2_QA_SVG_MAX_TEXT_LABELS:
+                break
+    snippet_text = " | ".join(labels)[:L2_QA_SVG_SUMMARY_SNIPPET_CHARS]
+    return {
+        "path": norm_rel,
+        "kind": "svg_summary",
+        "svg_summary": True,
+        "bytes": size_bytes,
+        "size_bytes": size_bytes,
+        "sha256": sha256,
+        "width": root_attrs.get("width", ""),
+        "height": root_attrs.get("height", ""),
+        "viewBox": root_attrs.get("viewBox", ""),
+        "element_counts": {
+            "root": 1 if root_match else 0,
+            "path": path_count,
+            "shape": shape_count,
+            "text": text_count,
+            "group": group_count,
+            "total": total_elements,
+        },
+        "text_labels": labels,
+        "snippet": snippet_text,
+        "truncated": False,
+        "excerpt_chars": len(snippet_text),
+    }
+
+
 def collect_artifact_excerpts(
     workdir: Path,
     changed_files: List[str],
@@ -1749,6 +1956,8 @@ def collect_artifact_excerpts(
     max_image_bytes: int = 2 * 1024 * 1024,
     priority_paths: Optional[Any] = None,
     bind_source: bool = False,
+    qa_final_mode: bool = False,
+    tier1_reserve_chars: int = 0,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     从尝试工作区真实读取 Worker 产出的文本/代码/SVG 正文及可选视觉预览图，
@@ -1854,6 +2063,25 @@ def collect_artifact_excerpts(
         }
         return len(snippet)
 
+    # QA-FINAL 受管平台只读文件摘要化 + SVG 资产结构化摘要（不占正文预算；
+    # 受管文件若内容哈希不匹配白名单，自动回退普通文本审查绝不跳过）。
+    if qa_final_mode:
+        for entry in entries:
+            if entry["kind"] != "text":
+                continue
+            managed_ex = _try_managed_platform_excerpt(
+                entry["fpath"], entry["norm_rel"], entry["size_bytes"]
+            )
+            if managed_ex is not None:
+                entry["kind"] = "managed_platform_file"
+                entry["excerpt"] = managed_ex
+                continue
+            if _is_svg_asset_path(entry["norm_rel"]):
+                entry["kind"] = "svg_summary"
+                entry["excerpt"] = _summarize_svg_asset(
+                    entry["fpath"], entry["norm_rel"], entry["size_bytes"]
+                )
+
     # 关键文件先行：每个取 min(单文件硬上限, 剩余总预算)，小关键文件
     # 只占实际字符数，省下的预算留给后面的关键/非关键文件。
     used_chars = 0
@@ -1863,8 +2091,9 @@ def collect_artifact_excerpts(
             used_chars += _read_text(entry, limit)
 
     # 非关键文本文件按层级分配剩余预算：
-    #   核心模块（含真实入口直接依赖）→ 普通文件 → 文档/生成物/资产索引。
-    # 每层内部仍用 _allocate_excerpt_budgets 水位填充。
+    #   核心模块（含真实入口直接依赖）→ 普通文件（QA-FINAL 含叙事/生成索引）→ 文档/资产。
+    # 每层内部仍用 _allocate_excerpt_budgets 水位填充；当配置 tier1_reserve_chars
+    # 时为 Tier 1 保留保底池，防止 Tier 0 吃光总预算导致叙事与索引饿死成 0 字符。
     non_key_text = [
         entry for entry in entries if entry["kind"] == "text" and entry["rank"] is None
     ]
@@ -1872,7 +2101,7 @@ def collect_artifact_excerpts(
     middle_text: List[Dict[str, Any]] = []
     low_text: List[Dict[str, Any]] = []
     for entry in non_key_text:
-        tier = _l2_artifact_tier(entry["norm_rel"])
+        tier = _l2_artifact_tier(entry["norm_rel"], qa_final_mode=qa_final_mode)
         if tier == 0:
             core_text.append(entry)
         elif tier == 2:
@@ -1880,10 +2109,18 @@ def collect_artifact_excerpts(
         else:
             middle_text.append(entry)
     core_text.sort(key=_core_sort_key)
-    for tier_entries in (core_text, middle_text, low_text):
+    tier1_need = sum(min(int(e["size_bytes"]), per_file_cap) for e in middle_text)
+    effective_tier1_reserve = (
+        min(max(0, int(tier1_reserve_chars)), total_budget // 3, tier1_need)
+        if middle_text and tier1_reserve_chars > 0
+        else 0
+    )
+    for tier_idx, tier_entries in enumerate((core_text, middle_text, low_text)):
         if not tier_entries:
             continue
         remaining = max(0, total_budget - used_chars)
+        if tier_idx == 0 and effective_tier1_reserve > 0:
+            remaining = max(0, remaining - effective_tier1_reserve)
         if remaining <= 0:
             allocations = [0] * len(tier_entries)
         else:
@@ -3825,14 +4062,28 @@ def _l2_excerpt_budget(ctx: Dict[str, Any], workdir=None, paths=()) -> Dict[str,
     """
     if isinstance(ctx, dict) and isinstance(ctx.get("output_contract"), dict):
         output = ctx["output_contract"]
+        is_qa_final = (
+            str(ctx.get("task_id") or "").strip().upper() == "QA-FINAL"
+            or str(ctx.get("kind") or "").strip().upper() == "QA_FINAL"
+        )
         budget: Dict[str, Any] = {
             "max_chars_per_file": _L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE,
-            "max_total_chars": _L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS,
+            "max_total_chars": (
+                L2_QA_FINAL_EXCERPT_TOTAL_CHARS
+                if is_qa_final
+                else _L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS
+            ),
         }
+        if is_qa_final:
+            budget["qa_final_mode"] = True
+            budget["tier1_reserve_chars"] = L2_QA_FINAL_TIER1_RESERVE_CHARS
         priorities: List[str] = []
+        managed_keys = set(_managed_platform_template_hashes()) if is_qa_final else set()
 
         def _add_priorities(candidates: Any) -> None:
             for rel in _l2_normalize_candidate_files(candidates or []):
+                if is_qa_final and rel in managed_keys:
+                    continue
                 if rel not in priorities:
                     priorities.append(rel)
 
@@ -4435,7 +4686,9 @@ def _deterministic_contract_check_facts(
             bool(entry.get("in_candidate_files"))
             and bool(entry.get("in_candidate_files"))
             and not bool(entry.get("truncated"))
-            and str(entry.get("excerpt_kind") or "") in ("text", "binary")
+            and str(entry.get("excerpt_kind") or "") in (
+                "text", "binary", "managed_platform_file", "svg_summary"
+            )
             and int(entry.get("size_bytes") or 0) > 0
             for entry in key_status if isinstance(entry, dict)
         )

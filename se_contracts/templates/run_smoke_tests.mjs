@@ -327,6 +327,7 @@ function pathContainsReqId(relPath, reqId) {
 
 function testInSmokeScope(category, filePath) {
   if (!scopedReqSet.size) return true;
+  if (category === "replay") return true;
   const relPath = rel(filePath);
   if (category === "systems") {
     for (const reqId of scopedReqIds) {
@@ -444,6 +445,10 @@ function collectTestFiles(dir, out = []) {
 }
 
 const testSources = [];
+const replayTest = path.join(root, "tests", "replay.test.mjs");
+if (fs.existsSync(replayTest)) {
+  testSources.push({ category: "replay", file: replayTest });
+}
 for (const category of ["systems", "integration"]) {
   for (const file of collectTestFiles(path.join(root, "tests", category))) {
     testSources.push({ category, file });

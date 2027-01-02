@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from se_llm.http_limits import gateway_slot, read_body
+import inspect
 import json
 import logging
 import math
@@ -38,7 +39,9 @@ from .scenario_policy import (
     inspect_scenario_bundle,
     read_scenario_bundle,
 )
+from .limits import MAX_BROWSER_STEP_REPEAT, MAX_BROWSER_STEP_WAIT_MS
 from .schemas import (
+    EntryPlaybackSpec,
     HandoffBundle,
     OrchestratorError,
     ScenarioExpect,
@@ -1207,6 +1210,19 @@ def _collect_scenario_validation_issues(
     return issues
 
 
+def _parse_authored_entry_playback(parsed: Any) -> Optional[Dict[str, int]]:
+    """Extract and strictly validate optional top-level ``entry_playback`` from LLM JSON."""
+    if not isinstance(parsed, dict) or parsed.get("entry_playback") is None:
+        return None
+    raw = parsed.get("entry_playback")
+    try:
+        spec = EntryPlaybackSpec.model_validate(raw)
+    except Exception as exc:
+        raise ValueError(f"entry_playback 无效: {exc}") from exc
+    compact = spec.to_compact_dict()
+    return compact or None
+
+
 def _author_scenarios_via_llm(
     bundle: HandoffBundle,
     sys_item: SystemDeliverable,
@@ -1214,6 +1230,7 @@ def _author_scenarios_via_llm(
     qa_config: Dict[str, Any],
     *,
     force_revision_note: str = "",
+    meta_out: Optional[Dict[str, Any]] = None,
 ) -> List[ScenarioSpec]:
     """真实模式下由独立 QA 模型（绝不接触作者代码）编写声明式 scenario/v1 验收场景（支持 Magpie 网关）。"""
     raw_provider = str(qa_config.get("provider") or "openai").strip().lower()
@@ -1367,7 +1384,13 @@ def _author_scenarios_via_llm(
         "请保持场景紧凑高密度：优先合并覆盖多条 AC、边界与正负路径，控制在 3~6 个精炼场景内，严禁输出 15~20 个冗余场景导致输出截断，只输出紧凑 JSON。"
         "可从接近边界的合法初值验证越界钳制，另用重复动作验证过程。frame 跳号不会自动补动作。"
         "注意：steps[].actions 的每个对象只能包含字符串键 input（或 inject_event）与可选字符串键 mode（用于区分同一输入的不同幅度/分支，严禁使用数值键如 delta/amount）。"
-        '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "...", "mode": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}]}'
+        "【可选顶层 entry_playback 节奏声明（仅实时节拍/冷却类玩法按需填写）】"
+        "仅当本系统需求或验收条款明确要求显式冷却时间、倒计时、蓄力时长或固定节拍窗口时，"
+        "才在 JSON 顶层附带可选字段 \"entry_playback\"（仅允许以下整数键："
+        f"initial_wait_before_ms / wait_before_ms / wait_ms 取值 0..{MAX_BROWSER_STEP_WAIT_MS}，"
+        f"max_repeat 取值 1..{MAX_BROWSER_STEP_REPEAT}），用于指导真实浏览器入口门禁的点击节奏；"
+        "普通即时点击/回合制玩法严禁填该字段，直接省略即可。"
+        '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "...", "mode": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}], "entry_playback"?: {"initial_wait_before_ms"?: 0, "wait_before_ms"?: 0, "wait_ms"?: 200, "max_repeat"?: 16}}'
     )
     use_local_sem = is_loopback_url(api_base)
     user_text = json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))
@@ -1436,7 +1459,16 @@ def _author_scenarios_via_llm(
                         if isinstance(cli_res.payload, dict)
                         else extract_json_object(cli_raw_text)
                     )
-                    return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
+                    authored_playback = _parse_authored_entry_playback(parsed)
+                    authored_scenarios = _sanitize_authored_scenarios(
+                        parsed.get("scenarios") or [], sys_item, contract
+                    )
+                    if isinstance(meta_out, dict):
+                        if authored_playback:
+                            meta_out["entry_playback"] = authored_playback
+                        else:
+                            meta_out.pop("entry_playback", None)
+                    return authored_scenarios
                 except ValueError as exc:
                     detail = _diagnose_json_parse_error(cli_raw_text, exc)
                     truncated = _looks_truncated_json(cli_raw_text)
@@ -1529,7 +1561,16 @@ def _author_scenarios_via_llm(
                         time.sleep(compute_retry_delay(attempts_used - 1, exc, base_sec=base_backoff, max_sec=10.0))
                         continue
                     break
-                return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
+                authored_playback = _parse_authored_entry_playback(parsed)
+                authored_scenarios = _sanitize_authored_scenarios(
+                    parsed.get("scenarios") or [], sys_item, contract
+                )
+                if isinstance(meta_out, dict):
+                    if authored_playback:
+                        meta_out["entry_playback"] = authored_playback
+                    else:
+                        meta_out.pop("entry_playback", None)
+                return authored_scenarios
             except urllib.error.HTTPError as exc:
                 detail = ""
                 detail_full = ""
@@ -1640,6 +1681,7 @@ def _author_scenarios_via_llm(
                 break
             except ValueError as exc:
                 last_error = f"响应解析失败: {exc}"
+                repair_hint = f"\n上次输出校验失败：{exc}，请修正后重新输出严格 JSON。"
                 if attempts_used < max_attempts:
                     time.sleep(compute_retry_delay(attempts_used - 1, exc, base_sec=base_backoff, max_sec=10.0))
                     continue
@@ -1925,6 +1967,7 @@ def author_scenarios_for_sys(
     """
     req_id = sys_item.req_id
     scenarios: List[ScenarioSpec] = []
+    authored_entry_playback: Optional[Dict[str, int]] = None
 
     if not is_mock_mode and qa_config is not None:
         cli_runtime = _resolve_cli_qa_runtime(qa_config)
@@ -1968,14 +2011,32 @@ def author_scenarios_for_sys(
                     _model_call_failed = False
                     _semantic_revisions_used = 0
                     for attempt in range(3):
+                        _attempt_meta: Dict[str, Any] = {}
                         try:
-                            scenarios = _author_scenarios_via_llm(
-                                bundle, sys_item, contract, _cfg, force_revision_note=revision,
-                            )
+                            _author_params = inspect.signature(_author_scenarios_via_llm).parameters
+                            if "meta_out" in _author_params:
+                                scenarios = _author_scenarios_via_llm(
+                                    bundle,
+                                    sys_item,
+                                    contract,
+                                    _cfg,
+                                    force_revision_note=revision,
+                                    meta_out=_attempt_meta,
+                                )
+                            else:
+                                scenarios = _author_scenarios_via_llm(
+                                    bundle, sys_item, contract, _cfg, force_revision_note=revision,
+                                )
                         except OrchestratorError as call_err:
                             _last_gap = call_err
                             _model_call_failed = True
                             break
+                        authored_entry_playback = (
+                            dict(_attempt_meta["entry_playback"])
+                            if isinstance(_attempt_meta.get("entry_playback"), dict)
+                            and _attempt_meta.get("entry_playback")
+                            else None
+                        )
                         # 个别恒真场景直接剔除：若剩余场景完整通过校验+覆盖策略则立即接受；
                         # 若至少仍覆盖全部 AC 则保留干净子集进入后续合并校验与反馈。
                         _pruned_taut: List[str] = []
@@ -2339,6 +2400,7 @@ def author_scenarios_for_sys(
         "fingerprint": compute_scenario_fingerprint(sys_item, contract, spec_version=spec_version),
         "coverage": coverage,
         "revision_note": force_revision_note,
+        **({"entry_playback": authored_entry_playback} if authored_entry_playback else {}),
         "scenarios": [s.model_dump(mode="json") for s in scenarios],
     }
     out_file.write_text(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8")
